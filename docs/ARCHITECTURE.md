@@ -868,6 +868,21 @@ This does not add optimized support for Hopper's optional BF16 weight cache or
 ROCm MXFP8 layouts; mismatches remain failures. Warm reloads skip cold-load
 preparation and retain their existing same-identity restrictions.
 
+**Weight release, resume and reload.** SGLang keeps the loader alive after boot
+and calls optional hooks around `release_memory_occupation` and
+`resume_memory_occupation` on every ModelRunner's loader, so the main and each
+draft session handle their own publication.
+- `before_weights_release` unpublishes the session, shuts down its NIXL agent and
+  unregisters TransferEngine memory.
+- `after_weights_resume` republishes only on `nixl`, and only if SGLang preserved
+  the weights; otherwise the session stays unpublished until `reload_model`.
+- `reload_model` backs `update_weights_from_disk` with
+  `load_format=remote_instance`. It reuses the boot context, runs the strategy
+  chain and republishes. It supports only `nixl`, so a `transfer_engine` worker
+  stays unpublished after release until the process restarts. SGLang reloads
+  only the target; draft sessions are unaffected, and SGLang rejects the reload
+  if the release discarded the draft weights.
+
 **Speculative draft sessions.** SGLang loads each draft through the same
 `remote_instance` ModelExpress backend as the target. In
 `engines/sglang/adapter.py`, `build_sglang_load_context()` and
