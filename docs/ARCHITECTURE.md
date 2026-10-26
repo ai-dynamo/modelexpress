@@ -963,6 +963,16 @@ If initialization fails, recovery aborts without attempting another loader.
 
 See [ModelExpress Benchmarks](BENCHMARKS.md) for measured loading-path, NIXL registration, and artifact-transfer results with explicit timing boundaries.
 
+**Publication contexts.** Engine integrations can opt into independent model
+sessions through `LoadContext.publication_namespace` and `port_offset`.
+Non-empty namespaces separate worker servers, manifests, and heartbeats;
+registration, RDMA rollback, reader draining, and unpublication use the same
+session scope. NIXL and worker gRPC listeners add the offset to their base port
+plus local device ordinal, and K8s-Service discovery applies it to the service
+endpoint. Empty namespaces and zero offsets preserve existing main and shared
+draft behavior. Engines remain responsible for selecting compatible source
+identities.
+
 ### External Loading Strategies
 
 `MX_LOAD_STRATEGY_CHAIN=RDMA_ONLY` uses the shared rank-agreed executor with
