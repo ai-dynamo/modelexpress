@@ -15,7 +15,7 @@ import shutil
 import threading
 import time
 from collections import defaultdict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -36,6 +36,9 @@ from modelexpress_rl.inference.checkpoint_store import (
 from modelexpress_rl.inference.staging import (
     StagedDelta,
     StagingCollector,
+    StagedTensor,
+    staged_window,
+    staging_size,
     write_staging,
 )
 from modelexpress_rl.object_storage import ObjectStorageType
@@ -131,6 +134,11 @@ class PreparedCheckpoint:
     staging: Path | None = None
     staging_base: str | None = None
     overlay: tuple[Path, ...] = ()
+    overlay_base: str | None = None
+
+    @property
+    def materialized(self) -> bool:
+        return not self.overlay
 
 
 @dataclass(frozen=True)
@@ -177,6 +185,44 @@ def _write_all(fd: int, data: memoryview, offset: int) -> None:
         if written <= 0:
             raise OSError("checkpoint write made no progress")
         done += written
+
+
+def _xor_staged(target: np.ndarray, staged: StagedTensor, position: int) -> None:
+    """XOR a staged delta's nonzero bytes into the block of its tensor at ``position``."""
+    begin, end = staged_window(staged, position, position + target.size)
+    target[staged.positions[begin:end] - position] ^= staged.values[begin:end]
+
+
+def _staged_tensors(layers: list[StagedDelta]) -> dict[str, tuple[StagedTensor, ...]]:
+    """Each staged tensor's deltas, oldest first, from the layers that change it."""
+    tensors: dict[str, tuple[StagedTensor, ...]] = {}
+    for layer in layers:
+        for name in layer.names():
+            tensors[name] = (*tensors.get(name, ()), layer.tensor(name))
+    return tensors
+
+
+def _staged_layers(
+    store: LocalCheckpointStore, state: CheckpointRecord
+) -> tuple[str, ...]:
+    """Versions staged on the head's checkpoint files, oldest first.
+
+    These are the head's deltas after the version its files hold, ending with
+    the head itself; a READY head has none.
+    """
+    if state.status is not CheckpointState.STAGED:
+        return ()
+    chain = store.chain(state.version)
+    deltas = chain.get("deltas") if chain is not None else None
+    if not isinstance(deltas, list) or not deltas or deltas[-1] != state.version:
+        raise RuntimeError(f"checkpoint chain for {state.version!r} is missing")
+    if state.base == chain.get("full_version"):
+        return tuple(deltas)
+    if state.base not in deltas:
+        raise RuntimeError(
+            f"staged base {state.base!r} is not in the chain of {state.version!r}"
+        )
+    return tuple(deltas[deltas.index(state.base) + 1 :])
 
 
 def _zstd_stream_reader(data: memoryview) -> Any:
@@ -396,16 +442,25 @@ def _active_version(store: LocalCheckpointStore) -> str | None:
 def _protected_versions(
     store: LocalCheckpointStore,
     *versions: str,
+    head: bool = False,
 ) -> set[str]:
     """Return versions excluded from cache eviction during this operation.
 
     Callers supply the operation's working set. The installed version is also
-    retained so recovery can rebuild from the checkpoint backing the engine.
+    retained so recovery can rebuild from the checkpoint backing the engine,
+    and with ``head``, so is the cache head.
     """
     protected = set(versions)
     active = _active_version(store)
     if active is not None:
         protected.add(active)
+    state = store.state()
+    if head and state is not None:
+        protected.add(state.version)
+    # A STAGED version's bytes are its base's files plus the staged deltas.
+    if state is not None and state.base is not None and state.version in protected:
+        protected.add(state.base)
+        protected.update(_staged_layers(store, state))
     return protected
 
 
@@ -474,10 +529,7 @@ def bootstrap_object_storage_checkpoint(
     store.initialize()
     target = store.full_path(version.version_id)
     with store.installation_locked(), store.locked():
-        protected_versions = _protected_versions(store, version.version_id)
-        state = store.state()
-        if state is not None:
-            protected_versions.add(state.version)
+        protected_versions = _protected_versions(store, version.version_id, head=True)
         _ensure_full_checkpoint(
             store=store,
             target=target,
@@ -577,11 +629,15 @@ class _LocalCheckpoint:
         ):
             state = self.store.state()
         version = self.initial_version
-        if cached_seed and state is not None and state.status is CheckpointState.READY:
+        if (
+            cached_seed
+            and state is not None
+            and state.status is not CheckpointState.UPDATING
+        ):
             # A co-located rank may already have reconstructed the desired
             # target. Reuse that verified cache head instead of rewinding it.
             version = state.version
-        reusable = self._reuse_ready_checkpoint(state=state, version=version)
+        reusable = self._reuse_prepared_checkpoint(state=state, version=version)
         if reusable and (
             cached_seed
             or self.store.chain(self.initial_version)
@@ -608,7 +664,7 @@ class _LocalCheckpoint:
             self.reset_initial_checkpoint()
         return self.initial_version
 
-    def _reuse_ready_checkpoint(
+    def _reuse_prepared_checkpoint(
         self,
         *,
         state: CheckpointRecord | None,
@@ -616,12 +672,12 @@ class _LocalCheckpoint:
     ) -> bool:
         if (
             state is None
-            or state.status is not CheckpointState.READY
+            or state.status is CheckpointState.UPDATING
             or state.version != version
         ):
             return False
         try:
-            checkpoint = self.store.checkpoint_path(version)
+            checkpoint = self.store.checkpoint_path(state.files_version)
             if not any(checkpoint.glob("*.safetensors")):
                 return False
             self._set_local_checkpoint(checkpoint)
@@ -653,7 +709,7 @@ class _LocalCheckpoint:
         """Restore a usable cache head after an in-process replay failure."""
         with self.store.installation_locked(), self.store.locked():
             state = self.store.state()
-            if state is None or state.status is CheckpointState.READY:
+            if state is None or state.status is not CheckpointState.UPDATING:
                 return
             if self._restore_prefetch_head():
                 return
@@ -855,6 +911,11 @@ class _LocalCheckpoint:
                     return prepared
             with self.store.installation_locked(), self.store.locked():
                 state, active_version = self._load_ready_state()
+                if state.status is CheckpointState.STAGED and (
+                    not self.stage_deltas or rl_envs.MX_REFIT_STAGED_LAYERS == 0
+                ):
+                    self._materialize_staged(state)
+                    state, active_version = self._load_ready_state()
                 if expected_head is not None and (
                     state.version != target.version_id
                     and (
@@ -891,6 +952,26 @@ class _LocalCheckpoint:
                     target=target,
                     base_version=state.version,
                 )
+                staged_metrics = None
+                if manifests[0][0].payload_format is WeightPayloadFormat.XOR_DELTA:
+                    limit = rl_envs.MX_REFIT_STAGED_LAYERS if self.stage_deltas else 0
+                    defer = limit > 0 and len(manifests) == 1
+                    if state.status is CheckpointState.STAGED and (
+                        not defer or len(_staged_layers(self.store, state)) >= limit
+                    ):
+                        self._materialize_staged(state)
+                        state, active_version = self._load_ready_state()
+                    if defer:
+                        staged_metrics = self._stage_target(
+                            state, manifests[0], index_download_time
+                        )
+                        if (
+                            staged_metrics is None
+                            and state.status is CheckpointState.STAGED
+                        ):
+                            self._materialize_staged(state)
+                            state, active_version = self._load_ready_state()
+
                 recovery = self.store.cache / "prefetch-recovery.json"
                 if expected_head is not None:
                     self.store._write_json(recovery, state.to_dict())
@@ -905,14 +986,20 @@ class _LocalCheckpoint:
                         record["base_record"] = state.to_dict()
                         self.store._write_json(self.store.speculation_path, record)
                 try:
-                    prepared = self._reconstruct_target(
-                        manifests=manifests,
-                        target=target,
-                        active_version=active_version,
-                        index_download_time=index_download_time,
-                        lock_wait=lock_wait,
-                        preserve_head=expected_head is not None,
-                    )
+                    if staged_metrics is not None:
+                        staged_metrics["perf/mx_receive_prepare_lock_wait"] = lock_wait
+                        prepared = self._staged_result(
+                            target, base=state.files_version, metrics=staged_metrics
+                        )
+                    else:
+                        prepared = self._reconstruct_target(
+                            manifests=manifests,
+                            target=target,
+                            active_version=active_version,
+                            index_download_time=index_download_time,
+                            lock_wait=lock_wait,
+                            preserve_head=expected_head is not None,
+                        )
                     if expected_head is not None:
                         self.store._write_json(
                             self.store.cache / "prefetched-base.json",
@@ -966,8 +1053,7 @@ class _LocalCheckpoint:
         record = CheckpointRecord.from_dict(self.store._read_json(path))
         if record is None:
             return False
-        files_version = record.to_dict().get("base", record.version)
-        self._set_local_checkpoint(self.store.checkpoint_path(files_version))
+        self._set_local_checkpoint(self.store.checkpoint_path(record.files_version))
         if record.files != checkpoint_files_state(self.checkpoint_paths):
             raise RuntimeError("background recovery checkpoint files changed")
         self.store._write_json(self.store.state_path, record.to_dict())
@@ -1033,13 +1119,15 @@ class _LocalCheckpoint:
         self.store.clear_speculation()
 
     def _load_ready_state(self) -> tuple[CheckpointRecord, str]:
+        """Return the READY or STAGED head and the active version, indexing its files."""
         state = self.store.state()
         if state is None:
             raise RuntimeError("local checkpoint state is missing")
-        if state.status is not CheckpointState.READY:
+        if state.status is CheckpointState.UPDATING:
             raise RuntimeError("local checkpoint update is incomplete")
         active_version = _active_version(self.store) or state.version
-        state_checkpoint = self.store.checkpoint_path(state.version)
+        state_checkpoint = self.store.checkpoint_path(state.files_version)
+        # A process that attaches without initializing has indexed nothing yet.
         if self.local_checkpoint != state_checkpoint or not self.checkpoint_paths:
             self._set_local_checkpoint(state_checkpoint)
         if state.files != checkpoint_files_state(self.checkpoint_paths):
@@ -1053,28 +1141,22 @@ class _LocalCheckpoint:
         target: _ObjectStorageVersion,
         lock_wait: float,
     ) -> PreparedCheckpoint | None:
-        if state.version != target.version_id:
+        if state.version != target.version_id or (
+            state.status is CheckpointState.STAGED
+            and (not self.stage_deltas or rl_envs.MX_REFIT_STAGED_LAYERS == 0)
+        ):
             return None
-        delta_changes = self._delta_changes(target.version_id)
-        # Followers reach this after the lock holder has reconstructed the
-        # target. Source identity prevents attaching to a reused UID artifact.
         self.store.verify_artifact_source(
-            self._artifact_path(target),
-            _source_identity(target),
+            self._artifact_path(target), _source_identity(target)
         )
-        staging, staging_base = self._staged_from(target.version_id)
-        return PreparedCheckpoint(
-            target_version=target.version_id,
-            path=self.local_checkpoint,
-            metrics={
+        return self._prepared(
+            state,
+            {
                 "perf/mx_receive_prepare_lock_wait": lock_wait,
                 "perf/mx_receive_delta_index_download": 0.0,
                 "perf/mx_receive_delta_download": 0.0,
                 "perf/mx_receive_delta_apply": 0.0,
             },
-            delta_changes=delta_changes,
-            staging=staging,
-            staging_base=staging_base,
         )
 
     def _delta_changes(self, version_id: str) -> tuple[DeltaChange, ...]:
@@ -1197,7 +1279,7 @@ class _LocalCheckpoint:
                         index_data,
                         metadata,
                         weight_map,
-                        restore_version=restore.version,
+                        restore=restore,
                     )
                 download_time += downloaded
                 apply_time += applied
@@ -1207,12 +1289,16 @@ class _LocalCheckpoint:
                     source=_source_identity(version),
                 )
         except CheckpointCacheCapacityError:
-            self._set_local_checkpoint(self.store.checkpoint_path(restore.version))
+            self._overlay(restore)
+            self._set_local_checkpoint(
+                self.store.checkpoint_path(restore.files_version)
+            )
             self.store.write_state(
                 status=restore.status,
                 version=restore.version,
                 checkpoint_paths=self.checkpoint_paths,
                 source=restore.source,
+                base=restore.base,
             )
             raise
         except Exception as error:
@@ -1280,9 +1366,16 @@ class _LocalCheckpoint:
         metadata: dict[str, Any],
         weight_map: dict[str, str],
         *,
-        restore_version: str | None = None,
+        restore: CheckpointRecord,
     ) -> tuple[float, float]:
         """Admit a full checkpoint without evicting the checkpoint needed for recovery."""
+        restore_version = restore.version
+        protected_versions = _protected_versions(
+            self.store, version.version_id, restore_version
+        )
+        if restore.base is not None:
+            protected_versions.add(restore.base)
+            protected_versions.update(_staged_layers(self.store, restore))
         # Cached or not, another full checkpoint leaves the active one's working
         # copy unused.
         active_version = _active_version(self.store)
@@ -1295,11 +1388,7 @@ class _LocalCheckpoint:
             source = self.store.artifact_source(target)
             if source is not None:
                 self.store.enforce_capacity(
-                    protected_versions=_protected_versions(
-                        self.store,
-                        version.version_id,
-                        restore_version or version.version_id,
-                    ),
+                    protected_versions=protected_versions,
                 )
                 self.store.verify_artifact_source(
                     target,
@@ -1325,9 +1414,6 @@ class _LocalCheckpoint:
             non_weight_source = self.local_checkpoint
         # A working copy of the full checkpoint being replaced is stale.
         self.store.drop_working_copy(version.version_id)
-        protected_versions = _protected_versions(
-            self.store, version.version_id, restore_version or version.version_id
-        )
         shard_bytes = _full_shard_bytes(self.reader, weight_map, version.uri)
         metadata_bytes = self._non_weight_files_size(non_weight_source) + len(
             index_data
@@ -1395,54 +1481,20 @@ class _LocalCheckpoint:
     ) -> tuple[float, float]:
         """Verify and materialize a delta using an eligible working copy when available."""
         assert version.base_version_id is not None
-        base_chain = self.store.chain(version.base_version_id)
-        if base_chain is None:
-            raise RuntimeError(
-                "checkpoint chain for exact base "
-                f"{version.base_version_id!r} is missing"
-            )
-
+        chain = self._delta_chain(version)
         artifact = self.store.delta_path(version.version_id)
-        downloaded = None
-        download_started = time.perf_counter()
-        if artifact.exists():
-            self.store.verify_artifact_source(
-                artifact,
-                _source_identity(version),
-            )
-        else:
-            protected_versions = _protected_versions(
-                self.store,
-                version.base_version_id,
-                version.version_id,
-            )
-            downloaded = self._download_deltas(weight_map, version.uri)
-            self.store.ensure_capacity(
-                len(index_data)
-                + sum(len(data) for data, _names in downloaded.values()),
-                protected_versions=protected_versions,
-            )
-            with self.store.replace_directory(artifact) as temporary:
-                (temporary / Path(version.uri).name).write_bytes(index_data)
-                for filename, (data, _names) in downloaded.items():
-                    (temporary / filename).write_bytes(data)
-                self.store.record_artifact(
-                    temporary,
-                    source=_source_identity(version),
-                )
-        download_time = time.perf_counter() - download_started
-
-        chain = {
-            "version": version.version_id,
-            "full_version": base_chain["full_version"],
-            "deltas": [*base_chain["deltas"], version.version_id],
-        }
+        downloaded, download_time = self._delta_shards(
+            version,
+            index_data,
+            weight_map,
+            protected_versions=_protected_versions(
+                self.store, version.base_version_id, version.version_id
+            ),
+        )
         sink = StagingCollector(host_memory_budget()) if self.stage_deltas else None
         target = self.store.materialized_path(version.version_id)
         apply_started = time.perf_counter()
-        self.store.verify_artifact(self.store.full_path(chain["full_version"]))
-        for delta_version in base_chain["deltas"]:
-            self.store.verify_artifact(self.store.delta_path(delta_version))
+        self._verify_lineage(chain)
         base_checkpoint = self.store.checkpoint_path(version.base_version_id)
         if base_checkpoint.parent != self.store.materialized_cache:
             base_checkpoint = (
@@ -1507,10 +1559,7 @@ class _LocalCheckpoint:
     ) -> None:
         assert version.base_version_id is not None
         self.store.ensure_capacity(
-            sum(
-                positions.nbytes + values.nbytes
-                for _n, positions, values in tensors.values()
-            ),
+            staging_size(version.base_version_id, tensors),
             protected_versions=_protected_versions(
                 self.store,
                 version.base_version_id,
@@ -1608,14 +1657,282 @@ class _LocalCheckpoint:
             working_copy=working_copy,
         )
 
+    def _prepared(
+        self, state: CheckpointRecord, metrics: dict[str, float]
+    ) -> PreparedCheckpoint:
+        """Describe the cache head ``state`` on the indexed files as a preparation."""
+        staging = self.store.staging_path(state.version)
+        staging_base = StagedDelta.base_of(staging) if self.stage_deltas else None
+        overlay = self._overlay(state)
+        if overlay:
+            metrics = {**metrics, "perf/mx_receive_staged_layers": float(len(overlay))}
+        return PreparedCheckpoint(
+            target_version=state.version,
+            path=self.local_checkpoint,
+            metrics=metrics,
+            delta_changes=self._delta_changes(state.version),
+            staging=staging if staging_base is not None else None,
+            staging_base=staging_base,
+            overlay=overlay,
+            overlay_base=state.base,
+        )
+
+    def _overlay(self, state: CheckpointRecord) -> tuple[Path, ...]:
+        """Staging of each delta staged on the head's files, oldest first."""
+        paths = []
+        base = state.files_version
+        for version in _staged_layers(self.store, state):
+            path = self.store.staging_path(version)
+            if StagedDelta.base_of(path) != base:
+                raise RuntimeError(f"staged target {state.version!r} lost its staging")
+            paths.append(path)
+            base = version
+        return tuple(paths)
+
+    @contextmanager
+    def _open_layers(self, state: CheckpointRecord) -> Iterator[list[StagedDelta]]:
+        """Open the deltas staged on the head's files, oldest first, and close them on exit."""
+        layers: list[StagedDelta] = []
+        try:
+            for path in self._overlay(state):
+                try:
+                    layer = StagedDelta(path)
+                except (OSError, ValueError) as error:
+                    raise RuntimeError(f"staging {path} is unreadable") from error
+                layers.append(layer)
+                unknown = [name for name in layer.names() if name not in self.locations]
+                if unknown:
+                    raise ValueError(
+                        f"staged tensors {unknown[:3]} are absent from the checkpoint"
+                    )
+            yield layers
+        finally:
+            for layer in layers:
+                layer.close()
+
+    def _delta_chain(self, version: _ObjectStorageVersion) -> dict[str, Any]:
+        """Return the chain record of a delta on top of its exact base."""
+        assert version.base_version_id is not None
+        base_chain = self.store.chain(version.base_version_id)
+        if base_chain is None:
+            raise RuntimeError(
+                "checkpoint chain for exact base "
+                f"{version.base_version_id!r} is missing"
+            )
+        return {
+            "version": version.version_id,
+            "full_version": base_chain["full_version"],
+            "deltas": [*base_chain["deltas"], version.version_id],
+        }
+
+    def _verify_lineage(self, chain: dict[str, Any]) -> None:
+        """Check the cached artifacts a chain's base was built from."""
+        self.store.verify_artifact(self.store.full_path(chain["full_version"]))
+        for delta_version in chain["deltas"][:-1]:
+            self.store.verify_artifact(self.store.delta_path(delta_version))
+
+    def _delta_shards(
+        self,
+        version: _ObjectStorageVersion,
+        index_data: bytes,
+        weight_map: dict[str, str],
+        *,
+        protected_versions: set[str],
+    ) -> tuple[dict[str, tuple[bytes, list[str]]], float]:
+        """Return a delta's shards and the time to get them.
+
+        A delta downloaded now is recorded as an artifact and returned from
+        memory rather than read back from its copy on disk.
+        """
+        artifact = self.store.delta_path(version.version_id)
+        started = time.perf_counter()
+        if artifact.exists():
+            self.store.verify_artifact_source(artifact, _source_identity(version))
+            self.store.verify_artifact(artifact)
+            shards = {
+                filename: ((artifact / filename).read_bytes(), names)
+                for filename, names in _group_tensors_by_shard(weight_map).items()
+            }
+        else:
+            shards = self._download_deltas(weight_map, version.uri)
+            self.store.ensure_capacity(
+                len(index_data) + sum(len(data) for data, _names in shards.values()),
+                protected_versions=protected_versions,
+            )
+            with self.store.replace_directory(artifact) as temporary:
+                (temporary / Path(version.uri).name).write_bytes(index_data)
+                for filename, (data, _names) in shards.items():
+                    (temporary / filename).write_bytes(data)
+                self.store.record_artifact(
+                    temporary,
+                    source=_source_identity(version),
+                )
+        return shards, time.perf_counter() - started
+
+    def _materialize_staged(self, state: CheckpointRecord) -> PreparedCheckpoint:
+        """Finish rewriting the valid head before considering any incoming delta."""
+        assert state.base is not None
+        original = self.store.checkpoint_path(state.files_version)
+        checkpoint = (
+            (self.store.working_copy(state.files_version) or original)
+            if original.parent == self.store.full_cache
+            else original
+        )
+        target = self.store.materialized_path(state.version)
+        reuse = checkpoint.parent == self.store.materialized_cache
+        self.store.ensure_capacity(
+            0 if reuse else self.store.path_size_bytes(checkpoint),
+            protected_versions=_protected_versions(
+                self.store, state.version, state.base
+            ),
+        )
+        started = time.perf_counter()
+        with self._open_layers(state) as layers:
+            pending = _staged_tensors(layers)
+
+            if reuse:
+                self.store.write_state(
+                    status=CheckpointState.UPDATING,
+                    version=state.version,
+                    checkpoint_paths=self.checkpoint_paths,
+                )
+                shutil.rmtree(target, ignore_errors=True)
+                checkpoint.replace(target)
+                self._set_local_checkpoint(target)
+                self._write_overlays(pending)
+            else:
+                try:
+                    with self.store.replace_directory(
+                        target, copy_from=checkpoint
+                    ) as temporary:
+                        self._set_local_checkpoint(temporary)
+                        self._write_overlays(pending)
+                except Exception:
+                    self._set_local_checkpoint(original)
+                    raise
+        self._set_local_checkpoint(target)
+        ready = self.store.write_state(
+            status=CheckpointState.READY,
+            version=state.version,
+            checkpoint_paths=self.checkpoint_paths,
+            source=state.source,
+        )
+        return self._prepared(
+            ready, {"perf/mx_receive_delta_rewrite": time.perf_counter() - started}
+        )
+
+    def materialize_head(self) -> PreparedCheckpoint | None:
+        with (
+            self.store.preparation_locked(),
+            self.store.installation_locked(),
+            self.store.locked(),
+        ):
+            state, _ = self._load_ready_state()
+            if (
+                state.status is not CheckpointState.STAGED
+                or self.store.active_version() != state.version
+            ):
+                return None
+            return self._materialize_staged(state)
+
+    def _stage_target(
+        self,
+        state: CheckpointRecord,
+        manifest: _ObjectStorageManifest,
+        index_download_time: float,
+    ) -> dict[str, float] | None:
+        """Verify one delta without modifying the base. Return None for eager replay."""
+        version, index_data, metadata, weight_map = manifest
+        chain = self._delta_chain(version)
+        shards, download_time = self._delta_shards(
+            version,
+            index_data,
+            weight_map,
+            protected_versions=_protected_versions(
+                self.store, state.version, version.version_id
+            ),
+        )
+        started = time.perf_counter()
+        try:
+            self._verify_lineage(chain)
+            sink = StagingCollector(host_memory_budget())
+            with self._open_layers(state) as layers:
+                self._apply_shards(
+                    shards,
+                    index_metadata=metadata,
+                    sink=sink,
+                    overlay=_staged_tensors(layers),
+                )
+            if sink.disabled:
+                logger.info("Host staging budget exceeded; materializing checkpoint")
+                return None
+            sink.finish()
+            self._write_staging(version, sink)
+            self.store.write_chain(version.version_id, chain)
+        except CheckpointCacheCapacityError:
+            logger.info("Staging exceeds checkpoint quota; materializing checkpoint")
+            return None
+        except Exception as error:
+            raise RuntimeError(
+                f"target {version.version_id!r}: staging failed: {error}"
+            ) from error
+        return {
+            "perf/mx_receive_delta_index_download": index_download_time,
+            "perf/mx_receive_delta_download": download_time,
+            "perf/mx_receive_delta_apply": time.perf_counter() - started,
+        }
+
+    def _staged_result(
+        self,
+        version: _ObjectStorageVersion,
+        *,
+        base: str,
+        metrics: dict[str, float],
+    ) -> PreparedCheckpoint:
+        """Record a verified, staged delta as the STAGED head on files holding ``base``."""
+        state = self.store.write_state(
+            status=CheckpointState.STAGED,
+            version=version.version_id,
+            checkpoint_paths=self.checkpoint_paths,
+            source=_source_identity(version),
+            base=base,
+        )
+        return self._prepared(state, metrics)
+
+    def _write_overlays(self, pending: dict[str, tuple[StagedTensor, ...]]) -> None:
+        """Apply all deferred changes to each affected tensor in bounded chunks."""
+
+        def write(name: str) -> None:
+            path, offset, size = self.locations[name]
+            with path.open("r+b", buffering=0) as file:
+                buffer = np.empty(min(size, _APPLY_CHUNK_BYTES), dtype=np.uint8)
+                for position in range(0, size, _APPLY_CHUNK_BYTES):
+                    chunk = buffer[: size - position]
+                    view = memoryview(chunk)
+                    _read_exactly(file.fileno(), view, offset + position)
+                    for delta in pending[name]:
+                        _xor_staged(chunk, delta, position)
+                    _write_all(file.fileno(), view, offset + position)
+
+        if pending:
+            list(
+                threadpool_map(
+                    pending,
+                    write,
+                    max_workers=min(len(pending), rl_envs.MX_REFIT_DELTA_WORKERS),
+                    thread_name_prefix="modelexpress-delta-rewrite",
+                )
+            )
+
     def _apply_shards(
         self,
         shards: dict[str, tuple[bytes, list[str]]],
         *,
         index_metadata: dict[str, Any],
         sink: StagingCollector | None = None,
+        overlay: dict[str, tuple[StagedTensor, ...]] | None = None,
     ) -> None:
-        """Apply bounded XOR chunks and verify target checksums in tensor byte order."""
+        """An overlay (even empty) verifies against the logical head without writing."""
         if not shards:
             return
 
@@ -1688,10 +2005,14 @@ class _LocalCheckpoint:
             target = local.buffer[: delta.size]
             view = memoryview(target)
             _read_exactly(fd, view, offset + position)
+            if overlay is not None:
+                for layer in overlay.get(name, ()):
+                    _xor_staged(target, layer, position)
             np.bitwise_xor(target, delta, out=target)
             checksum = checksum_factory(checksum_format)
             checksum.update(target)
-            _write_all(fd, view, offset + position)
+            if overlay is None:
+                _write_all(fd, view, offset + position)
             if sink is not None:
                 sink.add(name, size, delta, position)
             return checksum, delta.size
@@ -1712,6 +2033,10 @@ class _LocalCheckpoint:
                     end = position + delta.size
                     region = target[position:end]
                     try:
+                        if overlay is not None:
+                            region = region.copy()
+                            for layer in overlay.get(name, ()):
+                                _xor_staged(region, layer, position)
                         np.bitwise_xor(region, delta, out=region)
                         checksum.update(region)
                     finally:
@@ -1727,11 +2052,16 @@ class _LocalCheckpoint:
             for name, _data, _checksum in items:
                 path, _, size = self.locations[name]
                 if path not in files:
-                    descriptor = os.open(path, os.O_RDWR)
+                    descriptor = os.open(
+                        path, os.O_RDWR if overlay is None else os.O_RDONLY
+                    )
                     stack.callback(os.close, descriptor)
                     files[path] = descriptor
                 if not spread_tensor(size) and path not in maps:
-                    maps[path] = stack.enter_context(mmap.mmap(files[path], 0))
+                    access = mmap.ACCESS_WRITE if overlay is None else mmap.ACCESS_READ
+                    maps[path] = stack.enter_context(
+                        mmap.mmap(files[path], 0, access=access)
+                    )
             chunks = stack.enter_context(
                 ThreadPoolExecutor(
                     max_workers=chunk_workers,
@@ -1841,8 +2171,14 @@ class _LocalCheckpoint:
         state = self.store.state()
         if (
             state is None
-            or state.status is not CheckpointState.READY
+            or state.status
+            is not (
+                CheckpointState.READY
+                if prepared.materialized
+                else CheckpointState.STAGED
+            )
             or state.version != prepared.target_version
+            or (not prepared.materialized and state.base != prepared.overlay_base)
             or state.files != checkpoint_files_state(self.checkpoint_paths)
         ):
             raise ReceiverInstallError(message)
@@ -1854,10 +2190,13 @@ class _LocalCheckpoint:
                 prepared,
                 message="prepared checkpoint changed before activation",
             )
-            self.store.activate(prepared.target_version)
-            self.store.enforce_capacity(
-                protected_versions={prepared.target_version},
-            )
+            self._activate(prepared)
+
+    def _activate(self, prepared: PreparedCheckpoint) -> None:
+        self.store.enforce_capacity(
+            protected_versions=_protected_versions(self.store, prepared.target_version),
+        )
+        self.store.activate(prepared.target_version)
 
     @contextmanager
     def installation_context(
@@ -1880,10 +2219,7 @@ class _LocalCheckpoint:
                         prepared,
                         message="prepared checkpoint changed during installation",
                     )
-                    self.store.activate(prepared.target_version)
-                    self.store.enforce_capacity(
-                        protected_versions={prepared.target_version},
-                    )
+                    self._activate(prepared)
 
 
 __all__ = [

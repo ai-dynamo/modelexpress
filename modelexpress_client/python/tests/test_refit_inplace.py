@@ -1202,7 +1202,7 @@ def test_in_place_install_needs_the_staged_base_to_be_live(staged_checkpoint):
     assert _InPlace.calls == [(staged_checkpoint.path, staged_checkpoint.staging)]
 
 
-@pytest.mark.parametrize("materialized", [True])
+@pytest.mark.parametrize("materialized", [True, False])
 def test_unsupported_in_place_install_falls_back_to_a_reload(
     staged_checkpoint, monkeypatch, materialized
 ):

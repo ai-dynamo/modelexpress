@@ -16,7 +16,7 @@ import hashlib
 import logging
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, nullcontext, closing
 from dataclasses import dataclass
 from functools import cached_property
@@ -44,6 +44,7 @@ from modelexpress_rl.inference.engines.vllm.inplace import (
     InPlaceInstaller,
     InPlaceUnsupported,
     Peers,
+    with_staged_deltas,
     xor_into,
     xor_restore,
 )
@@ -555,13 +556,17 @@ class _VllmInstaller(EngineInstaller):
                         else None
                     )
                     if changed is None:
-                        self.install_checkpoint(checkpoint.path)
+                        self.install_checkpoint(
+                            checkpoint.path, overlay=checkpoint.overlay
+                        )
                         metrics["installation_checkpoint_load_plan"] = float(
                             self._checkpoint_load_plan is not None
                         )
                     else:
                         metrics.update(
-                            self.install_changed_tensors(checkpoint.path, changed)
+                            self.install_changed_tensors(
+                                checkpoint.path, changed, overlay=checkpoint.overlay
+                            )
                         )
                 else:
                     metrics.update(inplace)
@@ -1004,8 +1009,9 @@ class _VllmInstaller(EngineInstaller):
                 metrics = self._inplace.install(
                     checkpoint.path,
                     validated,
+                    overlay=checkpoint.overlay,
                     reload_values=lambda names: self.install_changed_tensors(
-                        checkpoint.path, frozenset(names)
+                        checkpoint.path, frozenset(names), overlay=checkpoint.overlay
                     ),
                 )
             except InPlaceUnsupported as failure:
@@ -1057,10 +1063,14 @@ class _VllmInstaller(EngineInstaller):
             seed_checkpoint_path=seed_checkpoint_path,
         )
 
-    def install_checkpoint(self, path: str | Path) -> None:
+    def install_checkpoint(
+        self, path: str | Path, *, overlay: Sequence[Path] = ()
+    ) -> None:
         """Reload a prepared safetensors checkpoint into the live model."""
         if self._checkpoint_load_plan is not None:
-            self._checkpoint_load_plan.install(path, peers=_tensor_parallel_peers())
+            self._checkpoint_load_plan.install(
+                path, peers=_tensor_parallel_peers(), overlay=overlay
+            )
             return
         try:
             from vllm.model_executor.model_loader.default_loader import (
@@ -1081,14 +1091,34 @@ class _VllmInstaller(EngineInstaller):
         model_config.revision = None
         loader = DefaultModelLoader(load_config)
 
-        self._reload(lambda _aliases: loader.load_weights(self._model, model_config))
+        if overlay:
+
+            def load(_aliases):
+                expected = set(dict(self._model.named_parameters()))
+                weights = loader.get_all_weights(model_config, self._model)
+                loaded = self._model.load_weights(with_staged_deltas(weights, overlay))
+                if (
+                    getattr(model_config, "quantization", None) is None
+                    and loaded is not None
+                ):
+                    missing = expected.difference(loaded)
+                    if missing:
+                        raise ValueError(
+                            f"Weights not initialized from checkpoint: {sorted(missing)}"
+                        )
+
+            self._reload(load)
+        else:
+            self._reload(
+                lambda _aliases: loader.load_weights(self._model, model_config)
+            )
         # Same synchronize as install_tensors, so a checkpoint refit
         # reports the stage too rather than charging it to the caller's total.
         with refit_span("post_install"):
             self._synchronize()
 
     def install_changed_tensors(
-        self, path: str | Path, changed: frozenset[str]
+        self, path: str | Path, changed: frozenset[str], *, overlay: Sequence[Path] = ()
     ) -> dict[str, float]:
         """Reload only the modules whose checkpoint tensors a delta changed.
 
@@ -1122,7 +1152,7 @@ class _VllmInstaller(EngineInstaller):
 
         def load(_aliases: _ParameterAliases) -> None:
             nonlocal fallback
-            self._model.load_weights(subset())
+            self._model.load_weights(with_staged_deltas(subset(), overlay))
             incomplete = [
                 type(layer).__name__
                 for layer, info in LAYERWISE_INFO.items()
@@ -1148,7 +1178,10 @@ class _VllmInstaller(EngineInstaller):
                 model_config, self._model
             )
             self._model.load_weights(
-                (name, tensor) for name, tensor in rest if name not in names
+                with_staged_deltas(
+                    ((name, tensor) for name, tensor in rest if name not in names),
+                    overlay,
+                )
             )
 
         unloaded = _UnloadedLayerFilter()

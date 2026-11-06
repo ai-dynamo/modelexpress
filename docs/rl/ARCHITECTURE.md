@@ -1837,6 +1837,13 @@ Ranks also agree on backend eligibility and staging-reader allocation before
 any staged-byte gather or live write. A local setup failure closes pending readers
 and makes every rank use the checkpoint reload fallback.
 
+When `MX_REFIT_STAGED_LAYERS` is positive, the checkpoint store can record a
+`STAGED` head. Its version identifies the verified target and its base identifies
+the checkpoint files on disk. Preparation reads those files with the intervening
+XOR deltas applied, as do full and selective reloads. The cache protects the base
+and staged deltas through activation. Writing the accumulated changes advances
+the files to the target version and marks the head `READY`.
+
 The opt-in GPU regression `MX_TEST_INDEXER_PAIR_RELOAD=1 pytest tests/gpu/test_indexer_pair_reload.py`
 (from `modelexpress_client/python`) exercises real vLLM FP8 pair loading and
 layerwise reload accounting for completed and stranded pairs, including final

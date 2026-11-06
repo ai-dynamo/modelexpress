@@ -22,7 +22,7 @@ import time
 import traceback
 import warnings
 from collections import defaultdict
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
@@ -165,6 +165,34 @@ def device_offsets(positions: np.ndarray, device: torch.device) -> torch.Tensor:
             & 0xFFFFFFFF
         )
     return torch.from_numpy(positions.view(np.int64)).to(device)
+
+
+def with_staged_deltas(
+    tensors: Iterable[tuple[str, torch.Tensor]], overlay: Sequence[Path]
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Checkpoint tensors from files of an earlier version, with the staged deltas since XORed in."""
+    if not overlay:
+        yield from tensors
+        return
+    layers: list[StagedDelta] = []
+    try:
+        for staging in overlay:
+            layers.append(StagedDelta(staging))
+        for name, tensor in tensors:
+            deltas = [layer.tensor(name) for layer in layers if name in layer]
+            if deltas:
+                tensor = tensor.clone(memory_format=torch.contiguous_format)
+                data = tensor.reshape(-1).view(torch.uint8)
+                for delta in deltas:
+                    if delta.nbytes != data.numel():
+                        raise ValueError(f"Staged tensor size mismatch for {name}")
+                    positions = torch.from_numpy(delta.positions.astype(np.int64))
+                    values = torch.from_numpy(np.array(delta.values))
+                    data[positions.to(data.device)] ^= values.to(data.device)
+            yield name, tensor
+    finally:
+        for layer in layers:
+            layer.close()
 
 
 def staged_bytes(

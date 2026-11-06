@@ -846,3 +846,12 @@ does not label an older engine version as the current checkpoint files.
 Full-checkpoint capacity checks protect the last completed replay head even
 when the engine still serves an older version, so rejection can restore it.
 A redundant working copy of a full checkpoint can be discarded during admission.
+
+## Deferred checkpoint materialization
+
+With `MX_REFIT_STAGED_LAYERS>0`, a `STAGED` head represents the base files XOR
+every staged delta after that base. Installation and fallback reloads see those
+overlays. Immutable full checkpoints are copied (or use a verified working copy)
+before modification. A failed copy preserves the staged head. An interrupted
+rewrite of a derived checkpoint leaves it `UPDATING` and requires recovery. Engine activation remains
+separate from preparation. Incoming deltas never join an unfinished rewrite.
