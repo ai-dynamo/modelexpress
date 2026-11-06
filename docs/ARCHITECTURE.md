@@ -1348,6 +1348,14 @@ for ownership boundaries, [bounded staging and replay](rl/ARCHITECTURE.md#staged
 and failure handling.
 
 
+The optional vLLM in-place checkpoint path uses `inference/staging.py` to store
+verified nonzero XOR offsets/bytes and `engines/vllm/inplace.py` with
+`sparse_experts.py` to install them while preserving live storage. It reuses the
+shared stage worker and protects cache artifacts through installation. Host
+collection and snapshot budgets select checkpoint reload when staging is too
+large; TP ranks agree before entering in-place collectives. Partial live writes
+require all-rank recovery from a verified checkpoint before serving resumes.
+
 ## Inference CI correctness
 
 `ci/k8s/client/inference_parity.py` runs pinned AIPerf's built-in MMLU

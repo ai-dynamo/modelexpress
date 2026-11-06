@@ -1815,3 +1815,9 @@ in the preserved-base record, so a sibling request can restore the still-serving
 base before activation. Preparation, install and cache-head locks
 protect the served base; a background target never advances again before activation.
 The shared stage-process supervisor handles startup, replacement, and shutdown.
+
+The optional in-place checkpoint installer uses `inference/staging.py` for
+nonzero XOR offsets and values, and vLLM `inplace.py` / `sparse_experts.py` for
+layout-aware installation. It preserves live addresses and zero-initializes
+reload temporaries, including padding. Peers agree on sparse layouts and drain
+remaining collective reads on local failure; failed installs are not atomic.

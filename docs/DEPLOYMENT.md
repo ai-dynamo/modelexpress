@@ -1779,3 +1779,9 @@ See [validation, timing, and cleanup](rl/ARCHITECTURE.md#validation-timing-and-c
 RL background preparation and prepared-target priority retain their existing
 `MX_REFIT_PREFETCH`, `MX_REFIT_PREFETCH_S3_WATCH`, `MX_REFIT_PREFETCH_WORKERS`,
 and `MX_REFIT_PREFER_PREPARED` controls; see [RL configuration](rl/CONFIGURATION.md).
+
+`MX_REFIT_INPLACE` defaults to `false`. Supported vLLM generators can opt into
+verified XOR staging and live installation, including through the shared stage
+worker. Checkpoint files are still materialized first. See
+[RL configuration](rl/CONFIGURATION.md) for bounded-memory fallback and the
+required recovery after a failed live install.
