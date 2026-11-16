@@ -761,12 +761,13 @@ generator = get_modelexpress_generator(model_runner)
 ```
 
 The factory reads `model_runner.server_args.modelexpress_config` as JSON or a
-dictionary and caches the client on `model_runner.modelexpress_generator`.
+dictionary and creates a new client on each call. SGLang's weight updater
+keeps one client per runner and reuses it across refits.
 With `weight_source=TRAINER`, each rank pulls packed weights from trainer
 buffers over NIXL. The default `OBJECT_STORAGE` path resolves the seed
 checkpoint locally when needed and uses `object_storage_endpoint_url` and
 `object_storage_region_name` for S3. SGLang coordinates updates and closes
-the cached client during scheduler shutdown.
+the client during scheduler shutdown.
 
 ### RL generator installation
 

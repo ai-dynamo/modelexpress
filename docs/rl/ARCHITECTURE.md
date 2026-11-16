@@ -786,9 +786,10 @@ modelexpress_client/python/modelexpress_rl/
 SGLang obtains its rank-local refit client through
 `modelexpress_rl.inference.engines.sglang.get_modelexpress_generator(model_runner)`.
 The factory reads `model_runner.server_args.modelexpress_config` as JSON or a
-dictionary and caches the client on `model_runner.modelexpress_generator`.
+dictionary and creates a new client on each call. SGLang's weight updater
+keeps one client per runner and reuses it across refits.
 
-SGLang closes the cached client during scheduler shutdown. The `weight_source`
+SGLang closes the client during scheduler shutdown. The `weight_source`
 setting selects how each rank receives an update.
 
 #### Trainer pull over NIXL (`TRAINER`)

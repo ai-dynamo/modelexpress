@@ -21,7 +21,9 @@ def _initialize_trainer_receiver(_result, runner) -> None:
     if getattr(runner, "is_draft_worker", False):
         return
     # SGLang uses this slot for both the first update and scheduler shutdown.
-    runner.weight_updater._modelexpress.generator = get_modelexpress_generator(runner)
+    state = runner.weight_updater._modelexpress
+    if state.generator is None:
+        state.generator = get_modelexpress_generator(runner)
 
 
 def _hook_registry(*, required: bool):
