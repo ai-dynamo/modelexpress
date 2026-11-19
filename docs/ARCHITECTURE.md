@@ -409,6 +409,13 @@ on GPUs; expert parallelism has not been validated end to end on GPUs.
 
 The optional Redis-backed RefitService, immutable WeightVersion model, shard publication protocol, and generator/trainer control clients are described in the [RL refit architecture](rl/ARCHITECTURE.md#refit-service-and-version-model).
 
+The NCCL M2N collective client has optional host timing in
+`modelexpress_rl.collective.profile`. It buffers nested control-plane, group
+submission, wait, and loader-callback spans for each round; repeated tensor
+stages are accumulated by group. It adds no device synchronization and leaves
+the transfer protocol unchanged. See the [collective profiling setting](DEPLOYMENT.md#collective-refit-nccl-m2n-environment-variables)
+for record fields, overlap limits, and failure/report-retry behavior.
+
 ## Rust Server
 
 ### Startup Flow

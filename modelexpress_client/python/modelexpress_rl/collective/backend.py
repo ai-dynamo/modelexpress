@@ -33,6 +33,7 @@ from .comm import (
     stream_handle,
 )
 from .plan import submission_order, validate_layer_groups
+from .profile import profiled, span, timed_context
 from .spi import LocalParamSpec, RefitCtx, resolve_specs
 from .types import ParamPlan, ReshardPlan
 
@@ -251,15 +252,17 @@ class _blocked_reshard_watch:
         started: float,
         *,
         calls: int = 1,
+        profile=None,
     ):
         self._entry = entry
         self._lane = lane
         self._started = started
         self._calls = calls
-        self._done = threading.Event()
-        self._thread = threading.Thread(
-            target=self._watch, name="mx-reshard-watch", daemon=True
-        )
+        with span(profile, "watcher.create"):
+            self._done = threading.Event()
+            self._thread = threading.Thread(
+                target=self._watch, name="mx-reshard-watch", daemon=True
+            )
 
     def __enter__(self):
         self._thread.start()
@@ -381,6 +384,7 @@ def _reshard(
     src: Any,
     dst: Any,
     handle: Any,
+    profile=None,
 ) -> None:
     """Issue one ``nccl.m2n.reshard`` on the half's explicit M2N handle.
 
@@ -397,25 +401,26 @@ def _reshard(
     ``handle`` is passed by keyword and always, so no call ever lands on the
     process-wide default handle that nothing finalizes.
     """
-    require_nccl_m2n()
-    from nccl.m2n import reshard
+    with span(profile, "reshard_metadata", aggregate=True):
+        require_nccl_m2n()
+        from nccl.m2n import reshard
 
-    kwargs: dict[str, Any] = {
-        "src_mesh": entry.src_mesh.nested(),
-        "src_placements": [p.to_wire() for p in entry.src_placements],
-        "dst_mesh": entry.dst_mesh.nested(),
-        "dst_placements": [p.to_wire() for p in entry.dst_placements],
-        "handle": handle,
-    }
-    stream = comm.stream
-    if stream is not None:
-        kwargs["stream"] = stream_handle(stream)
-
+        kwargs: dict[str, Any] = {
+            "src_mesh": entry.src_mesh.nested(),
+            "src_placements": [p.to_wire() for p in entry.src_placements],
+            "dst_mesh": entry.dst_mesh.nested(),
+            "dst_placements": [p.to_wire() for p in entry.dst_placements],
+            "handle": handle,
+        }
+        stream = comm.stream
+        if stream is not None:
+            kwargs["stream"] = stream_handle(stream)
     # NCCL M2N's native runtime is process-global and not host-thread-safe,
     # including across different communicator handles. Serializing the Python
     # submissions still permits device-side overlap on the supplied streams.
-    with _M2N_CALL_LOCK:
-        reshard(src, dst, comm.handle, **kwargs)
+    with span(profile, "native_reshard_host", aggregate=True):
+        with _M2N_CALL_LOCK:
+            reshard(src, dst, comm.handle, **kwargs)
 
 
 class _CollectiveHalf:
@@ -452,6 +457,7 @@ class _CollectiveHalf:
                 f"[0, {plan.source_partition_count})"
             )
 
+        self._profile = None
         self._plan = plan
         self._specs = specs
         self._group_id = group_id
@@ -499,6 +505,7 @@ class _CollectiveHalf:
     def m2n_handle(self) -> Any | None:
         return self._m2n_handle
 
+    @profiled("ensure_m2n_handle")
     def _ensure_m2n_handle(self) -> Any:
         if self._closed:
             raise RuntimeError(
@@ -768,6 +775,7 @@ class _CollectiveHalf:
     def _record_lane(self, lane: LaneCommunicator) -> None:
         self._active_lanes[id(lane)] = lane
 
+    @profiled("drain_active_lanes")
     def _drain_active_lanes(self) -> None:
         lanes = list(self._active_lanes.values())
         for lane in lanes:
@@ -781,6 +789,7 @@ class _CollectiveHalf:
         self._active_lanes.clear()
         self._pending_contexts.clear()
 
+    @profiled("submit_layer_group")
     def _submit_layer_group(
         self,
         entries: list[ParamPlan],
@@ -827,20 +836,21 @@ class _CollectiveHalf:
         Returns the lanes the group used, in submission order.
         """
         self._remaining()
-        ordered = submission_order(entries)
+        with span(self._profile, "submission_order"):
+            ordered = submission_order(entries)
         if not ordered:
             return []
         handle = self._m2n_handle
         if handle is None:
             raise RuntimeError("start_weight_update must run before a transfer")
-        lanes: OrderedDict[int, LaneCommunicator] = OrderedDict()
-        for entry in ordered:
-            lane = self._lane(entry.partition_id)
-            lanes[id(lane)] = lane
-            # Recorded before anything is enqueued, so a hook or reshard that
-            # raises partway still leaves the lane in the drain set.
-            self._record_lane(lane)
-
+        with span(self._profile, "group_lane_lookup"):
+            lanes: OrderedDict[int, LaneCommunicator] = OrderedDict()
+            for entry in ordered:
+                lane = self._lane(entry.partition_id)
+                lanes[id(lane)] = lane
+                # Recorded before anything is enqueued, so a hook or reshard that
+                # raises partway still leaves the lane in the drain set.
+                self._record_lane(lane)
         import nccl.m2n as m2n
 
         staged: list[tuple[ParamPlan, LaneCommunicator, LocalParamSpec, RefitCtx]] = []
@@ -853,37 +863,47 @@ class _CollectiveHalf:
         # Each per-call reshard takes the lock itself, so the windowed path
         # does not hold it across the window waits.
         group_lock = _M2N_CALL_LOCK if window is None else nullcontext()
-        with group_lock, _blocked_reshard_watch(
-            ordered[0], next(iter(lanes.values())), started, calls=len(ordered)
-        ), (m2n.group() if grouped else nullcontext()):
+        with timed_context(self._profile, "group_lock", group_lock), timed_context(
+            self._profile, "watcher", _blocked_reshard_watch(
+                ordered[0], next(iter(lanes.values())), started, calls=len(ordered),
+                profile=self._profile,
+            )
+        ), timed_context(
+            self._profile, "native_group", m2n.group() if grouped else nullcontext()
+        ):
             for entry in ordered:
                 if not grouped:
                     # Each per-call reshard is issued on its own, so the
                     # budget is re-checked before every one; a group only
                     # records here and was checked before it opened.
                     self._remaining()
-                lane = self._lane(entry.partition_id)
-                spec = self._specs[entry.name]
-                with self._stream_context(lane, spec):
-                    ctx = spec.enter()
+                with span(self._profile, "entry_lane_lookup", aggregate=True):
+                    lane = self._lane(entry.partition_id)
+                    spec = self._specs[entry.name]
+                with span(self._profile, "pre_hook", aggregate=True):
+                    with self._stream_context(lane, spec):
+                        ctx = spec.enter()
                 # Retain staging buffers and hook state until the asynchronous
                 # CUDA work is complete. Relying only on an allocator's stream
                 # tracking is not sufficient for engine-owned or external buffers.
                 self._pending_contexts.append(ctx)
                 checked = len(regions)
-                _check_storage(regions, entry, src(ctx), dst(ctx))
+                with span(self._profile, "storage_check", aggregate=True):
+                    _check_storage(regions, entry, src(ctx), dst(ctx))
                 _reshard(
                     comm=lane,
                     entry=entry,
                     src=src(ctx),
                     dst=dst(ctx),
                     handle=handle,
+                    **({"profile": self._profile} if self._profile is not None else {}),
                 )
                 if window is None:
                     staged.append((entry, lane, spec, ctx))
                     continue
-                with self._stream_context(lane, spec):
-                    spec.leave(ctx)
+                with span(self._profile, "post_hook", aggregate=True):
+                    with self._stream_context(lane, spec):
+                        spec.leave(ctx)
                 nbytes = _scratch_bytes(spec, ctx)
                 # Only scratch regions are forgotten on release: the allocator
                 # may hand that memory to a later call of this group, which is
@@ -911,8 +931,9 @@ class _CollectiveHalf:
                 elapsed,
             )
         for _, lane, spec, ctx in staged:
-            with self._stream_context(lane, spec):
-                spec.leave(ctx)
+            with span(self._profile, "post_hook", aggregate=True):
+                with self._stream_context(lane, spec):
+                    spec.leave(ctx)
         return list(lanes.values())
 
     def _wait_marks(self, marks: list[tuple[LaneCommunicator, Any]]) -> None:
@@ -929,6 +950,7 @@ class _CollectiveHalf:
             except TimeoutError:
                 self._fail_deadline()
 
+    @profiled("release_windows")
     def _release_windows(
         self, window: _ScratchWindow, regions: list[_StorageRegion]
     ) -> None:
@@ -943,6 +965,7 @@ class _CollectiveHalf:
             gone = {id(region) for region in released}
             regions[:] = [region for region in regions if id(region) not in gone]
 
+    @profiled("finish_misc")
     def _finish_misc(self, broadcast_lane_id: int) -> None:
         if not self._pending_misc:
             return
@@ -973,11 +996,13 @@ class NcclM2nSender(_CollectiveHalf):
     def __init__(self, *, source_partition: int | None = None, **kwargs: Any) -> None:
         super().__init__(active_partition=source_partition, **kwargs)
 
+    @profiled("backend.start_weight_update")
     def start_weight_update(self, version: str) -> None:
         self._ensure_m2n_handle()
         self._begin_transfer(version)
         logger.debug("collective sender starting version %s", version)
 
+    @profiled("publish_weights", group_arg="layer_group_id")
     def publish_weights(self, layer_group_id: int) -> None:
         """Issue this group's reshards. Bulk only.
 
@@ -1008,6 +1033,7 @@ class NcclM2nSender(_CollectiveHalf):
             time.monotonic() - started,
         )
 
+    @profiled("backend.finish_weight_update")
     def finish_weight_update(self, broadcast_lane_id: int) -> None:
         """Drain every reshard lane, then broadcast the misc parameters once."""
         self._require_every_group()
@@ -1017,6 +1043,7 @@ class NcclM2nSender(_CollectiveHalf):
 class NcclM2nReceiver(_CollectiveHalf):
     """Generator half: supplies each parameter's destination to the collective."""
 
+    @profiled("backend.start_weight_update")
     def start_weight_update(self, version: str) -> None:
         self._ensure_m2n_handle()
         self._begin_transfer(version)
@@ -1027,6 +1054,7 @@ class NcclM2nReceiver(_CollectiveHalf):
         self.issue_weights(layer_group_id)
         self.wait_weights(layer_group_id)
 
+    @profiled("issue_weights", group_arg="layer_group_id")
     def issue_weights(self, layer_group_id: int) -> None:
         """Enqueue one layer group's receives without waiting for them.
 
@@ -1049,7 +1077,8 @@ class NcclM2nReceiver(_CollectiveHalf):
             window_bytes=envs.MX_NCCL_REFIT_RECEIVE_WINDOW_BYTES,
         )
         # Recorded after the group's post hooks, so a mark covers them too.
-        marks = [(lane, lane.record_event()) for lane in lanes]
+        with span(self._profile, "record_receive_events"):
+            marks = [(lane, lane.record_event()) for lane in lanes]
         self._in_flight[layer_group_id] = (marks, self._pending_contexts[first:])
         logger.info(
             "collective receiver issued layer group %s (%d entries) in %.2fs",
@@ -1058,6 +1087,7 @@ class NcclM2nReceiver(_CollectiveHalf):
             time.monotonic() - started,
         )
 
+    @profiled("wait_weights", group_arg="layer_group_id")
     def wait_weights(self, layer_group_id: int) -> None:
         """Block until one issued layer group's receives and post hooks are done.
 
@@ -1091,6 +1121,7 @@ class NcclM2nReceiver(_CollectiveHalf):
             time.monotonic() - started,
         )
 
+    @profiled("backend.finish_weight_update")
     def finish_weight_update(self, broadcast_lane_id: int) -> None:
         self._require_every_group()
         self._finish_misc(broadcast_lane_id)

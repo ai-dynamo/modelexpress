@@ -49,6 +49,7 @@ from .plan import (
     validate_coverage,
     validate_layer_groups,
 )
+from .profile import profiled, profiled_round, span
 from .rendezvous import (
     CollectiveRendezvous,
     LaneDeclaration,
@@ -162,6 +163,8 @@ class _RefitClientBase:
         streams: list[Any] | None = None,
         barrier_alloc: Callable[[Any], Any] | None = None,
     ) -> None:
+        self._profile_enabled = envs.MX_NCCL_REFIT_PROFILE
+        self._profile = None
         self._rendezvous = rendezvous
         self._model_name = model_name
         self._trainer_slots = list(trainer_slots)
@@ -239,6 +242,7 @@ class _RefitClientBase:
             )
         return self._half
 
+    @profiled("fail_round")
     def _fail_round(self, error: BaseException) -> None:
         """The one exit for a bound round that failed anywhere after binding.
 
@@ -340,6 +344,7 @@ class _RefitClientBase:
         self._round_membership = None
         self._report_pending = False
 
+    @profiled("bind_operation")
     def _bind_operation(self, version: str, operation_id: str) -> None:
         """Bind the round about to open to its control-plane operation.
 
@@ -364,6 +369,7 @@ class _RefitClientBase:
         self._operation_id = operation_id
         self._round_membership = membership
 
+    @profiled_round(begin=True)
     def create_operation(self, version: str, *, key_prefix: str) -> str:
         """Create, or replay, the operation for ``version`` at the current epoch.
 
@@ -385,6 +391,7 @@ class _RefitClientBase:
                 f"round in flight is bound to {self._operation_id!r}"
             )
 
+    @profiled("report")
     def _report(self, *, succeeded: bool, message: str = "") -> Any:
         """Report the bound round's outcome against the identity it was admitted with."""
         if self._operation_id is None or self._round_membership is None:
@@ -398,6 +405,7 @@ class _RefitClientBase:
             message=message,
         )
 
+    @profiled("report_success")
     def _report_success(self) -> None:
         """Report the bound round as succeeded, then release the binding.
 
@@ -430,7 +438,8 @@ class _RefitClientBase:
                         attempt,
                     )
                     raise
-                time.sleep(_SUCCESS_REPORT_BACKOFF_S * 2 ** (attempt - 1))
+                with span(self._profile, "report_retry_backoff"):
+                    time.sleep(_SUCCESS_REPORT_BACKOFF_S * 2 ** (attempt - 1))
             else:
                 operation_id = self._operation_id
                 self._reset_round()
@@ -443,6 +452,7 @@ class _RefitClientBase:
                     )
                 return
 
+    @profiled_round(finish=True)
     def retry_report(self) -> None:
         """Deliver a success report that ``finish_weight_update`` could not.
 
@@ -455,6 +465,7 @@ class _RefitClientBase:
             raise RuntimeError("no undelivered success report is pending")
         self._report_success()
 
+    @profiled("check_still_current")
     def _check_still_current(self) -> None:
         """One freshness read before a round prepares the engine.
 
@@ -754,6 +765,7 @@ class _RefitClientBase:
                 exc_info=True,
             )
 
+    @profiled_round(cleanup=True)
     def cleanup(self) -> None:
         if self._wedged is not None:
             # A wedged abort already tore down what could be torn down; what
@@ -779,6 +791,8 @@ class _RefitClientBase:
 
 class RefitClientTrainer(_RefitClientBase):
     """Trainer-side lifecycle."""
+
+    _profile_role = "trainer"
 
     def initialize(
         self,
@@ -852,6 +866,7 @@ class RefitClientTrainer(_RefitClientBase):
             raise
         return membership
 
+    @profiled_round(begin=True)
     def start_weight_update(self, version: str, operation_id: str) -> None:
         """Open the round for ``version``, bound to ``operation_id``.
 
@@ -866,7 +881,8 @@ class RefitClientTrainer(_RefitClientBase):
             raise RuntimeError("initialize must run before start_weight_update")
         self._bind_operation(version, operation_id)
         try:
-            self._publisher.start_new_round(version)
+            with span(self._profile, "publisher.start_new_round"):
+                self._publisher.start_new_round(version)
             self._half.start_weight_update(version)
         except BaseException as error:
             self._fail_round(error)
@@ -874,6 +890,7 @@ class RefitClientTrainer(_RefitClientBase):
         self._round_started = True
         self._version = version
 
+    @profiled_round()
     def publish_weights(
         self, version: str, layer_group_id: int = DEFAULT_LAYER_GROUP
     ) -> None:
@@ -884,6 +901,7 @@ class RefitClientTrainer(_RefitClientBase):
             self._fail_round(error)
             raise
 
+    @profiled_round(finish=True)
     def finish_weight_update(
         self, version: str, *, operation_id: str | None = None
     ) -> None:
@@ -949,6 +967,8 @@ class RefitClientGenerator(_RefitClientBase):
     transfer. A depth of N keeps up to N groups' receive buffers live.
     """
 
+    _profile_role = "generator"
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._unfinished: deque[int] = deque()
@@ -990,6 +1010,7 @@ class RefitClientGenerator(_RefitClientBase):
             raise
         return membership
 
+    @profiled_round(begin=True)
     def start_weight_update(self, version: str, operation_id: str) -> None:
         """Open the round for ``version``, bound to ``operation_id``.
 
@@ -1002,7 +1023,8 @@ class RefitClientGenerator(_RefitClientBase):
             raise RuntimeError("initialize must run before start_weight_update")
         self._bind_operation(version, operation_id)
         try:
-            self._loader.start_new_round(version)
+            with span(self._profile, "loader.start_new_round"):
+                self._loader.start_new_round(version)
             self._half.start_weight_update(version)
         except BaseException as error:
             self._fail_round(error)
@@ -1019,8 +1041,10 @@ class RefitClientGenerator(_RefitClientBase):
     def _install_oldest(self, half: NcclM2nReceiver) -> None:
         layer_group_id = self._unfinished.popleft()
         half.wait_weights(layer_group_id)
-        self._loader.install(layer_group_id)
+        with span(self._profile, "loader.install", group_id=layer_group_id):
+            self._loader.install(layer_group_id)
 
+    @profiled_round()
     def update_weights(
         self, version: str, layer_group_id: int = DEFAULT_LAYER_GROUP
     ) -> None:
@@ -1036,6 +1060,7 @@ class RefitClientGenerator(_RefitClientBase):
             self._fail_round(error)
             raise
 
+    @profiled_round(finish=True)
     def finish_weight_update(
         self, version: str, *, operation_id: str | None = None
     ) -> None:
@@ -1052,7 +1077,8 @@ class RefitClientGenerator(_RefitClientBase):
             while self._unfinished:
                 self._install_oldest(half)
             half.finish_weight_update(self.membership.broadcast_lane.lane_id)
-            self._loader.finish()
+            with span(self._profile, "loader.finish"):
+                self._loader.finish()
         except BaseException as error:
             self._fail_round(error)
             raise

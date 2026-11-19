@@ -983,6 +983,29 @@ exercised against a real engine.
 
 The collective refit environment variables are documented in the [RL configuration guide](rl/CONFIGURATION.md#collective-refit-nccl-m2n-environment-variables).
 
+Profiling records use `schema_version=1`, `component="mx_collective"`, and the
+model name, version, worker ID, role, and role-local rank. `spans` contain
+full-precision `time.monotonic()` start/end times, durations, span IDs, parent
+IDs, and layer-group IDs. These clocks are local to a process; do not subtract
+timestamps from different hosts. `aggregated_host_spans` contain duration sums
+and invocation counts for repeated per-tensor work inside one group, without
+inventing a continuous interval for those separate calls. Parent durations
+include their children, so do not add both as independent costs.
+
+`native_reshard_host` measures argument-ready host submission including lock
+acquisition, not wire time. With grouped submission it measures recording;
+`native_group.exit` measures the host call that issues the group. Receive waits
+measure the remaining work at the existing event wait and can overlap earlier
+submission or engine work. `loader.install` is the engine callback's host time,
+not a GPU kernel duration. No buffer contents or addresses are logged.
+
+`status="completed"` and `completion_scope="local_worker"` mean that this
+worker finished and reported successfully, not that every peer has finished.
+A transient report failure retains the buffered record with the existing
+operation binding until `retry_report()` succeeds or cleanup aborts the round.
+A process killed before either outcome may have no record. These diagnostics
+do not change grouping, storage checks, timeouts, retry policy, or stream order.
+
 ### NIXL Backend Selection
 
 `MX_NIXL_BACKEND` selects the NIXL plugin used for GPU-to-GPU RDMA.

@@ -62,6 +62,7 @@ stock behavior. Design: [NCCL_M2N_REFIT.md](../NCCL_M2N_REFIT.md).
 
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `MX_NCCL_REFIT_PROFILE` | `0` | Opt-in host stage timing, read once per collective client. Buffers one `M2N_PROFILE_JSON` INFO record per worker/version until local completion or failure. Adds no CUDA events or synchronization. Compare an unprofiled run to quantify measurement overhead. |
 | `MX_NCCL_REFIT_GROUP_TIMEOUT_S` | `600.0` | Deadline for group formation, from join until the group reports `READY` with every participant admitted. |
 | `MX_NCCL_REFIT_POLL_INTERVAL_S` | `0.25` | Backoff floor for `GetCollectiveGroup` polling while waiting for formation and for lane bootstrap ids to be published. |
 | `MX_NCCL_REFIT_COMM_INIT_TIMEOUT_S` | `300.0` | Deadline for bringing up one lane's NCCL communicator once its bootstrap id is published. Communicators are created non-blocking, and this bounds the poll to `ncclSuccess`. Setting `NCCL_COMM_BLOCKING` to anything other than `0` is rejected at startup, because blocking initialization would defeat this deadline. |
