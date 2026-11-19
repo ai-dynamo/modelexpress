@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     MX_NCCL_REFIT_PROFILE: bool
+    MX_NCCL_REFIT_PROFILE_DIR: str | None
     MX_NCCL_REFIT_NUM_STREAMS: int
     MX_NCCL_REFIT_GROUP_TIMEOUT_S: float
     MX_NCCL_REFIT_POLL_INTERVAL_S: float
@@ -77,9 +78,16 @@ def _float(name: str, default: float) -> float:
 
 environment_variables: dict[str, Callable[[], Any]] = {
     "MX_NCCL_REFIT_PROFILE": lambda: _flag("MX_NCCL_REFIT_PROFILE"),
+    "MX_NCCL_REFIT_PROFILE_DIR": lambda: (
+        os.environ.get("MX_NCCL_REFIT_PROFILE_DIR") or None
+    ),
     "MX_NCCL_REFIT_NUM_STREAMS": lambda: _int("MX_NCCL_REFIT_NUM_STREAMS", 2),
-    "MX_NCCL_REFIT_GROUP_TIMEOUT_S": lambda: _float("MX_NCCL_REFIT_GROUP_TIMEOUT_S", 600.0),
-    "MX_NCCL_REFIT_POLL_INTERVAL_S": lambda: _float("MX_NCCL_REFIT_POLL_INTERVAL_S", 0.25),
+    "MX_NCCL_REFIT_GROUP_TIMEOUT_S": lambda: _float(
+        "MX_NCCL_REFIT_GROUP_TIMEOUT_S", 600.0
+    ),
+    "MX_NCCL_REFIT_POLL_INTERVAL_S": lambda: _float(
+        "MX_NCCL_REFIT_POLL_INTERVAL_S", 0.25
+    ),
     "MX_NCCL_REFIT_COMM_INIT_TIMEOUT_S": lambda: _float(
         "MX_NCCL_REFIT_COMM_INIT_TIMEOUT_S", 300.0
     ),

@@ -992,6 +992,15 @@ and invocation counts for repeated per-tensor work inside one group, without
 inventing a continuous interval for those separate calls. Parent durations
 include their children, so do not add both as independent costs.
 
+Each record uses a private INFO sink, independent of framework logger levels
+and handlers. It does not propagate through the application's logger hierarchy
+or change its configuration. With `MX_NCCL_REFIT_PROFILE_DIR` set, the sink writes
+only to a per-process file; otherwise it writes to stderr. Hostname and PID are
+resolved at emission, after any worker fork. Disabled profiling creates no sink
+or directory. Emission happens after the timed spans close, although its cost
+can still be included in an enclosing framework timer. Sink failures do not
+change the refit's outcome; a strict collector must reject missing records.
+
 `native_reshard_host` measures argument-ready host submission including lock
 acquisition, not wire time. With grouped submission it measures recording;
 `native_group.exit` measures the host call that issues the group. Receive waits

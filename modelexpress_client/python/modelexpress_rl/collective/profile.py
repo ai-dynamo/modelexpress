@@ -7,12 +7,36 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import socket
 import time
 from contextlib import contextmanager, nullcontext
 from functools import wraps
+from pathlib import Path
 from typing import Any
 
-logger = logging.getLogger("modelexpress_rl.collective.profile")
+from . import envs
+
+
+def _emit_record(record: dict[str, Any]) -> None:
+    # Framework loggers can suppress INFO or propagate to several handlers.
+    # This private sink is created only for an enabled profile's final record.
+    logger = logging.Logger(__name__, level=logging.INFO)
+    logger.propagate = False
+    directory = envs.MX_NCCL_REFIT_PROFILE_DIR
+    if directory:
+        path = Path(directory)
+        path.mkdir(parents=True, exist_ok=True)
+        path /= f"{socket.gethostname()}.{os.getpid()}.mx_collective.log"
+        handler = logging.FileHandler(path, mode="a", encoding="utf-8")
+    else:
+        handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    logger.addHandler(handler)
+    try:
+        logger.info("M2N_PROFILE_JSON %s", json.dumps(record, separators=(",", ":")))
+    finally:
+        handler.close()
 
 
 class RefitProfile:
@@ -73,9 +97,7 @@ class RefitProfile:
             "aggregated_host_spans": list(self.aggregates.values()),
         }
         try:
-            logger.info(
-                "M2N_PROFILE_JSON %s", json.dumps(record, separators=(",", ":"))
-            )
+            _emit_record(record)
         except Exception:
             # A diagnostics sink must not change the round's outcome.
             pass
