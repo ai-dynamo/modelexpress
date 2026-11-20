@@ -103,7 +103,7 @@ def test_tcp_releases_receiver_then_registers_for_publication(adaptive, monkeypa
     ctx.nixl_manager = MagicMock(shutdown=lambda: events.append("close"))
     result = LoadResult(value=torch.nn.Linear(2, 2), model=torch.nn.Linear(2, 2))
     monkeypatch.setattr(
-        "modelexpress.load_strategy.tcp_strategy.register_tensors",
+        "modelexpress.load_strategy.nixl_p2p_strategy.register_tensors",
         lambda result, ctx: events.append("register"),
     )
     TcpStrategy().finalize(result, ctx)
@@ -233,7 +233,6 @@ def loading(adaptive, monkeypatch):
         return LoadResult(value=model, model=model)
 
     adapter.reinit_for_retry = rebuild
-    monkeypatch.setattr(p2p, "is_nixl_available", lambda: True)
     monkeypatch.setattr(base, "is_nixl_available", lambda: True)
     monkeypatch.setattr(p2p, "check_transfer_allowed", lambda config: (True, ""))
     monkeypatch.setattr(p2p, "_init_nixl_manager", create)
@@ -303,6 +302,15 @@ def test_tcp_checks_listener_support_before_target_preparation(
         prepare.assert_not_called()
         assert not loading.managers
     assert ("rebuild",) not in loading.events
+
+
+def test_only_shared_draft_requires_ephemeral_listener_for_auto(loading, monkeypatch):
+    monkeypatch.setenv("MX_P2P_TOPOLOGY_ENFORCEMENT", "required")
+    monkeypatch.setattr(_nixl, "package_version", lambda package: "1.1.0")
+    loading.ctx.p2p_role = "draft"
+    assert not RdmaStrategy().is_available(loading.ctx)
+    loading.ctx.publication_namespace = "sglang-draft-0"
+    assert RdmaStrategy().is_available(loading.ctx)
 
 
 @pytest.mark.parametrize("domain", [None, " \t"])
@@ -624,6 +632,7 @@ def test_source_retry_cleanup_failure_remains_fatal(loading, monkeypatch, channe
         return manager
 
     monkeypatch.setattr(p2p, "_init_nixl_manager", init)
+    monkeypatch.setattr(base, "_init_nixl_manager", init)
     with pytest.raises(StrategyRecoveryError, match="close failed"):
         run_loading(loading)
     assert [e for e in loading.events if e[0] == "read"] == [("read", channel, "same")]

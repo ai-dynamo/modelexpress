@@ -65,8 +65,9 @@ def _manager(agent=None, metadata=b"md", accelerator=None):
 
 @pytest.mark.parametrize("state", ["PROC", "ERR", RuntimeError("status query failed")])
 @pytest.mark.parametrize("submit_fails", [False, True])
+@pytest.mark.parametrize("p2p_role", ["main", "draft"])
 def test_incomplete_model_read_blocks_fallback_until_safe(
-    mock_accelerator_backend_cls, state, submit_fails, caplog,
+    mock_accelerator_backend_cls, state, submit_fails, p2p_role, caplog,
 ):
     import gc
     import weakref
@@ -123,7 +124,8 @@ def test_incomplete_model_read_blocks_fallback_until_safe(
     fallback.is_available.return_value = True
     ctx = SimpleNamespace(
         global_rank=0, identity=SimpleNamespace(model_name="m"), adapter=None,
-        nixl_manager=manager, tensors=manager._tensors, p2p_role="main",
+        nixl_manager=manager, tensors=manager._tensors, p2p_role=p2p_role,
+        shared_nixl_manager=MagicMock() if p2p_role == "draft" else None,
         is_reload=False,
     )
     with (
@@ -136,6 +138,8 @@ def test_incomplete_model_read_blocks_fallback_until_safe(
     fallback.prepare.assert_not_called()
     fallback.load.assert_not_called()
     assert ctx.nixl_manager is manager
+    if p2p_role == "draft":
+        ctx.shared_nixl_manager.shutdown.assert_not_called()
 
     if state != "PROC":
         message = "status query failed" if isinstance(state, Exception) else "retained until process exit"
@@ -217,6 +221,42 @@ def test_source_release_failure_does_not_block_shutdown(caplog):
     assert "lease expired" in caplog.text
     manager.shutdown()
     release_source.assert_called_once()
+
+
+def test_draft_shutdown_retains_failed_registration(monkeypatch):
+    from modelexpress.adapter import StrategyRecoveryError
+    from modelexpress.load_strategy.rdma_strategy import RdmaStrategy
+
+    agent = FakeAgent()
+    manager = _manager(agent=agent)
+    first, second = object(), object()
+    tensors = {"draft.weight": object()}
+    manager._registered_memory = [first, second]
+    manager._tensors = tensors
+    ctx = SimpleNamespace(
+        p2p_role="draft", nixl_manager=manager, shared_nixl_manager=None, tensors=tensors,
+    )
+    deregister = agent.deregister_memory
+
+    def fail_first(registered):
+        if registered is first:
+            raise RuntimeError("registration is busy")
+        deregister(registered)
+
+    monkeypatch.setattr(agent, "deregister_memory", fail_first)
+    with pytest.raises(StrategyRecoveryError, match="registration is busy"):
+        RdmaStrategy().rollback(ctx)
+    assert manager._agent is agent
+    assert manager._tensors is tensors
+    assert manager._registered_memory == [first]
+    assert agent.deregistered == [second]
+    assert ctx.nixl_manager is manager
+
+    monkeypatch.setattr(agent, "deregister_memory", deregister)
+    RdmaStrategy().rollback(ctx)
+    assert manager._agent is None
+    assert ctx.nixl_manager is None
+    assert agent.deregistered == [second, first]
 
 
 class TestTracksLoadedPeers:
