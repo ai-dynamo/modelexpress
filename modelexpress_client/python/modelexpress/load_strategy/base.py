@@ -543,7 +543,7 @@ def publish_source_if_supported(result: LoadResult, ctx: LoadContext) -> None:
     publish_metadata(ctx)
 
 
-def unpublish_metadata(ctx: LoadContext) -> None:
+def unpublish_metadata(ctx: LoadContext, *, strict: bool = False) -> None:
     """Stop heartbeat, stop worker gRPC server, and mark STALE on MX server.
 
     Call before memory becomes invalid (e.g., VMM unmap during sleep).
@@ -554,7 +554,8 @@ def unpublish_metadata(ctx: LoadContext) -> None:
     unpublish_metadata_for_worker(
         worker_rank=ctx.worker_rank,
         device_id=ctx.device_id,
-        **({"publication_namespace": ctx.publication_namespace} if ctx.publication_namespace else {}),
+        publication_namespace=ctx.publication_namespace,
+        strict=strict,
     )
 
 
@@ -577,6 +578,7 @@ def drain_tensor_readers(ctx: LoadContext, *, timeout: float) -> None:
 
 def unpublish_metadata_for_worker(
     *, worker_rank: int, device_id: int, publication_namespace: str = "",
+    strict: bool = False,
 ) -> None:
     """Stop one worker's publication without requiring a boot-load context."""
     from ..metadata.publish import (
@@ -585,8 +587,24 @@ def unpublish_metadata_for_worker(
         _worker_servers,
     )
 
-    _central_manifests.pop(publication_key(device_id, publication_namespace), None)
-    hb = _heartbeat_threads.pop(publication_key(worker_rank, publication_namespace), None)
+    worker_key = publication_key(worker_rank, publication_namespace)
+    device_key = publication_key(device_id, publication_namespace)
+    if strict:
+        hb = _heartbeat_threads.get(worker_key)
+        if hb is not None:
+            hb.quiesce(strict=True)
+        ws = _worker_servers.get(device_key)
+        if ws is not None:
+            ws.stop(strict=True)
+            _worker_servers.pop(device_key, None)
+        if hb is not None:
+            hb.stop(strict=True)
+            _heartbeat_threads.pop(worker_key, None)
+        _central_manifests.pop(device_key, None)
+        return
+
+    _central_manifests.pop(device_key, None)
+    hb = _heartbeat_threads.pop(worker_key, None)
     if hb is not None:
         try:
             hb.stop()  # also marks STALE on MX server
@@ -596,7 +614,7 @@ def unpublish_metadata_for_worker(
                 f"[Worker {worker_rank}] Failed to stop heartbeat cleanly: {e}"
             )
 
-    ws = _worker_servers.pop(publication_key(device_id, publication_namespace), None)
+    ws = _worker_servers.pop(device_key, None)
     if ws is not None:
         try:
             ws.stop()

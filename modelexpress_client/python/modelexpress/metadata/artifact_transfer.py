@@ -696,6 +696,7 @@ class NixlArtifactChunkManager:
         self._free_slots: list[int] = []
         self._leases: dict[str, _ArtifactChunkLease] = {}
         self._lock = threading.Lock()
+        self._quiesced = False
 
     def prepare(
         self,
@@ -753,25 +754,46 @@ class NixlArtifactChunkManager:
         self._release_slot(lease.slot_index)
         return lease.artifact_id, lease.chunk
 
-    def close(self) -> None:
+    def quiesce(self) -> None:
+        """Stop new prepares only when the worker can safely stop serving releases."""
         with self._lock:
-            slots = self._slots
-            self._slots = []
+            if self._quiesced:
+                return
+            self._expire_leases_locked()
+            # A prepare reserves its slot before reading the file and issuing a lease.
+            if len(self._free_slots) != len(self._slots):
+                raise RuntimeError("Cannot withdraw source with active artifact reads")
+            self._quiesced = True
+
+    def close(self, *, retain_buffers: bool = False, strict: bool = False) -> None:
+        """Keep failed registrations owned so a later close can retry them."""
+        with self._lock:
+            slots = list(self._slots)
             self._free_slots = []
             self._leases = {}
+        cleanup_error = None
         for slot in slots:
             if slot.registered is None:
                 continue
             try:
                 self._nixl_manager.deregister_memory(slot.registered)
-            except Exception:
+                slot.registered = None
+            except Exception as error:
+                cleanup_error = error
                 logger.warning(
                     "Failed to deregister source artifact buffer",
                     exc_info=True,
                 )
+        if not retain_buffers:
+            with self._lock:
+                self._slots = [slot for slot in self._slots if slot.registered is not None]
+        if strict and cleanup_error is not None:
+            raise cleanup_error
 
     def _reserve_slot(self, buffer_size: int) -> int:
         with self._lock:
+            if self._quiesced:
+                raise RuntimeError("artifact source is draining")
             self._expire_leases_locked()
             if self._slots and buffer_size > self._slots[0].buffer.numel():
                 raise ValueError(
