@@ -40,6 +40,46 @@ def heartbeat(mx_client, nixl_manager):
     hb.stop()
 
 
+@pytest.mark.parametrize("failure", [False, RuntimeError("coordinator unavailable")])
+@pytest.mark.parametrize("started", [False, True])
+def test_strict_stop_retries_failed_stale_demotion(monkeypatch, failure, started):
+    from modelexpress.load_strategy.base import unpublish_metadata_for_worker
+    from modelexpress.metadata import publish
+
+    client = MagicMock()
+    client.update_status.side_effect = [failure, True]
+    heartbeat = PublisherThread(
+        client, mx_source_id="source", worker_id="worker", worker_rank=0,
+    )
+    heartbeat._started = started
+    monkeypatch.setattr(publish, "_worker_servers", {})
+    monkeypatch.setattr(publish, "_heartbeat_threads", {0: heartbeat})
+
+    with pytest.raises(RuntimeError):
+        unpublish_metadata_for_worker(worker_rank=0, device_id=0, strict=True)
+    assert heartbeat._started is started
+    assert publish._heartbeat_threads[0] is heartbeat
+
+    unpublish_metadata_for_worker(worker_rank=0, device_id=0, strict=True)
+    assert not heartbeat._started
+    assert not publish._heartbeat_threads
+
+
+def test_strict_stop_does_not_succeed_while_republication_is_pending(mx_client):
+    heartbeat = PublisherThread(
+        mx_client, mx_source_id="source", worker_id="worker", worker_rank=0,
+        publish_fn=MagicMock(return_value="source"),
+    )
+    heartbeat._tick()
+    heartbeat.republish()
+    mx_client.update_status.reset_mock()
+
+    with pytest.raises(RuntimeError, match="Coordinator rejected STALE"):
+        heartbeat.stop(strict=True)
+    assert heartbeat._started
+    mx_client.update_status.assert_not_called()
+
+
 class TestHeartbeatSendsReady:
     def test_sends_ready_when_healthy(self, heartbeat, mx_client, nixl_manager):
         heartbeat.start()
@@ -208,9 +248,18 @@ class TestPublisherPublishAndReady:
 
         assert waits == [5]
 
-    def test_can_stop_after_publish_without_heartbeat(self, mx_client, nixl_manager):
+    @pytest.mark.parametrize("stop_during_publish", [False, True])
+    def test_can_stop_after_publish_without_heartbeat(
+        self, mx_client, nixl_manager, stop_during_publish
+    ):
         ready = MagicMock(return_value=True)
-        publish = MagicMock(return_value="abc123")
+
+        def publish_source():
+            if stop_during_publish:
+                publisher._stop_event.set()
+            return "abc123"
+
+        publish = MagicMock(side_effect=publish_source)
         publisher = PublisherThread(
             mx_client=mx_client,
             worker_id="w1",
@@ -218,7 +267,7 @@ class TestPublisherPublishAndReady:
             nixl_manager=nixl_manager,
             publish_fn=publish,
             ready_fn=ready,
-            heartbeat_after_publish=False,
+            heartbeat_after_publish=stop_during_publish,
             interval_secs=1,
         )
 
@@ -230,6 +279,16 @@ class TestPublisherPublishAndReady:
         assert publisher._stop_event.is_set()
         ready.assert_called_once_with()
         publish.assert_called_once_with()
+        if not stop_during_publish:
+            mx_client.update_status.return_value = False
+        publisher.stop(strict=True)
+        publisher.stop(strict=True)
+        if stop_during_publish:
+            mx_client.update_status.assert_called_once()
+            assert mx_client.update_status.call_args.kwargs["status"] == 3
+        else:
+            mx_client.update_status.assert_not_called()
+        assert publisher.mx_source_id == "abc123"
 
     def test_publish_failure_can_stop_without_retrying(
         self, mx_client, nixl_manager, caplog
@@ -273,13 +332,16 @@ class TestHeartbeatStop:
         ]
         assert len(stale_calls) == 1
 
-    def test_stop_without_ready_skips_stale(self, heartbeat, mx_client, nixl_manager):
+    @pytest.mark.parametrize("registered", [False, True])
+    def test_stop_before_ready_marks_only_registered_workers_stale(
+        self, heartbeat, mx_client, nixl_manager, registered
+    ):
+        if not registered:
+            heartbeat._mx_source_id = None
         nixl_manager.is_healthy.return_value = False
-        heartbeat.start()
-        time.sleep(1.5)
+        heartbeat._tick()
         heartbeat.stop()
 
-        # Never became READY, so _mark_stale should not send STALE
         stale_calls = [
             c for c in mx_client.update_status.call_args_list
             if c == call(
@@ -290,7 +352,7 @@ class TestHeartbeatStop:
                 source_load=None,
             )
         ]
-        assert len(stale_calls) == 0
+        assert len(stale_calls) == int(registered)
 
     def test_stop_is_idempotent(self, heartbeat, mx_client):
         heartbeat.start()
