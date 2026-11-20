@@ -175,11 +175,9 @@ class TestDemotesUnhealthyWorker:
 
         assert len(_status_calls(mx_client, READY)) > ready_before
 
-    def test_a_worker_that_never_went_ready_is_not_demoted(
+    def test_initializing_worker_is_demoted_only_on_stop(
         self, mx_client, nixl_manager
     ):
-        """Nothing can have selected it, so STALE would be noise - and it may still
-        be INITIALIZING, which STALE would misrepresent."""
         nixl_manager.is_healthy.return_value = False
         with patch.dict("os.environ", {"MX_HEARTBEAT_INTERVAL_SECS": "1"}):
             pub = PublisherThread(
@@ -189,8 +187,7 @@ class TestDemotesUnhealthyWorker:
                 worker_rank=0,
                 nixl_manager=nixl_manager,
             )
-        pub.start()
-        time.sleep(1.5)
-        pub.stop()
-
+        pub._tick()
         assert _status_calls(mx_client, STALE) == []
+        pub.stop()
+        assert len(_status_calls(mx_client, STALE)) == 1
