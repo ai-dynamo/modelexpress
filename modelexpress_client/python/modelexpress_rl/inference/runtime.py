@@ -62,6 +62,7 @@ class FullTensorEngineCapability:
     publish_runtime_tensors: Callable[[str], None]
     build_identity: Callable[[str], p2p_pb2.SourceIdentity]
     nixl_manager: Any | None = None
+    defer_preparation: bool = False
 
 
 @dataclass(frozen=True)
@@ -202,7 +203,9 @@ def _trainer_method_factory(
         )
 
     bounded = streaming is not None
-    artifact = LoadTimeTensorNixlUpdateMethod.capabilities_for(bounded).artifact_type
+    artifact = LoadTimeTensorNixlUpdateMethod.capabilities_for(
+        bounded or engine.full_tensor.defer_preparation
+    ).artifact_type
     if artifact not in supported:
         mode = "bounded streaming" if bounded else "full-copy"
         raise ValueError(f"engine does not support {mode} installation")
@@ -230,6 +233,11 @@ def _create_load_time_tensor_method(
     )
     return LoadTimeTensorNixlUpdateMethod(
         transfer=transfer,
+        **(
+            {"defer_preparation": True}
+            if getattr(capability, "defer_preparation", False)
+            else {}
+        ),
     )
 
 

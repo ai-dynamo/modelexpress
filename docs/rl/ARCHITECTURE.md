@@ -947,6 +947,63 @@ The RL-specific `MX_REFIT_*` and `MX_RESHARD_*` settings are registered in
 `modelexpress_rl.envs`; shared client configuration remains in
 `modelexpress.envs`.
 
+### vLLM load-plan installation
+
+Set `MX_REFIT_VLLM_USE_LOAD_PLAN=1` on inference workers to select
+`inference/engines/vllm/load_plan.py`. The default remains the LazyWeight
+capture and layerwise installer. Set `VLLM_RELOAD_MODE=direct` before model
+construction: a model loaded without checkpoint-layout metadata cannot switch
+to direct reload after startup. The installed vLLM must expose `check_plannable`,
+`plan_loads`, `start_reload`, `finish_reload`, and
+`reload.direct.mark_loaded`; unsupported configurations fail rather than
+silently selecting another installer.
+
+In this mode, `stage_weight()` retains source selection and version leases but
+defers trainer transfer planning and reads. Inside the caller's paused
+`apply_weight()` safe point, the installer starts native reload, obtains a
+rank-local vLLM load plan, and translates its destination views into the shared
+trainer-transfer geometry format. It does not trace vLLM loaders with
+LazyWeight. Trainer-to-HF conversion runs on ordinary meta tensors and must
+preserve source storage and dtype; renaming, slicing, permuting and unstacking
+views are supported. Conversion that synthesizes values or copies storage is
+rejected.
+
+The existing NIXL executor intersects the required regions with trainer shards,
+manages registered receive buffers and leases, and supplies source batches.
+Bounded mode retains the configured arena budget, placement, and buffer count;
+without a staging budget the transfer uses full-copy receive storage during
+application. The installer copies into vLLM's destination views with tensor
+conversion semantics and records loaded parameters. Names vLLM marks as
+fallbacks are received in full and passed through native `model.load_weights`.
+Their independent input copies remain alive through finalization and consume
+memory in addition to the receive arena budget.
+
+`finish_reload()` owns coverage checks and post-load processing. An incomplete
+transfer never runs finish or commits the serving version. All source writes
+must be quiescent before retry or cleanup; uncertain stream cleanup retains the
+existing resources and leases. Plans are reused while the source schema and
+model storage remain compatible. Moved model parameter storage requires an
+engine restart. Compatible inference-peer runtime-tensor copies retain their
+separate installation path; object-storage checkpoint installation is not
+supported by this opt-in installer.
+
+```mermaid
+sequenceDiagram
+    participant C as Paused caller
+    participant M as MX installer and transport
+    participant V as vLLM reload API
+    participant T as Trainer shards
+    C->>M: apply_weight(staged)
+    M->>V: start_reload(model)
+    M->>V: plan_loads(metadata), first compatible update
+    V-->>M: checkpoint boxes and destination views
+    M->>T: NIXL reads into receive arenas
+    T-->>M: required source slices
+    M->>V: copy destination views, load native fallbacks
+    M->>V: mark_loaded, finish_reload
+    V-->>C: successful installation
+```
+
 ### No-gather Refit Resharding
 
 `modelexpress_rl.refit.reshard` captures the slices and destination views selected

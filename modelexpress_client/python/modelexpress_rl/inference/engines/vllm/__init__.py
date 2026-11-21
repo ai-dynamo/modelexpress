@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from modelexpress import envs
+from modelexpress_rl import envs as rl_envs
 
 from ...adapter import GeneratorEngineContext
 from ...runtime import EngineRuntime, FullTensorEngineCapability
@@ -45,7 +46,13 @@ def _create_vllm_engine_runtime(
         else None
     )
 
-    installer = _VllmInstaller(
+    use_load_plan = rl_envs.MX_REFIT_VLLM_USE_LOAD_PLAN
+    installer_type = _VllmInstaller
+    if use_load_plan:
+        from .load_plan import _VllmLoadPlanInstaller
+
+        installer_type = _VllmLoadPlanInstaller
+    installer = installer_type(
         model=model,
         vllm_config=vllm_config,
         model_config=model_config,
@@ -84,6 +91,7 @@ def _create_vllm_engine_runtime(
             build_identity=build_identity,
             nixl_manager=loader.nixl_manager if loader is not None else None,
             generator_fingerprint=lambda: installer.capture_generator_fingerprint(),
+            defer_preparation=use_load_plan,
         ),
     )
 

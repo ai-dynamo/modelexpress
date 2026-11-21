@@ -15,6 +15,7 @@ from modelexpress_rl.inference.engines.vllm import (
 
 
 @pytest.mark.parametrize("model_name", [None, "mx_model_abc"])
+@pytest.mark.parametrize("use_load_plan", [False, True])
 @pytest.mark.parametrize(
     (
         "quant_config",
@@ -45,7 +46,9 @@ def test_vllm_engine_runtime_exposes_installation_and_full_tensor_geometry(
     has_nixl_manager,
     runtime_p2p_available,
     model_name,
+    use_load_plan,
 ):
+    monkeypatch.setenv("MX_REFIT_VLLM_USE_LOAD_PLAN", str(int(use_load_plan)))
     if model_name is None:
         monkeypatch.delenv("MX_MODEL_NAME_OVERRIDE", raising=False)
     else:
@@ -128,6 +131,15 @@ def test_vllm_engine_runtime_exposes_installation_and_full_tensor_geometry(
         installer_module,
     )
 
+    class LoadPlanInstaller(Installer):
+        pass
+
+    load_plan_module = ModuleType(
+        "modelexpress_rl.inference.engines.vllm.load_plan"
+    )
+    load_plan_module._VllmLoadPlanInstaller = LoadPlanInstaller
+    monkeypatch.setitem(sys.modules, load_plan_module.__name__, load_plan_module)
+
     config = VllmConfig()
     config.model_config.enforce_eager = enforce_eager
     convert_native_to_hf = lambda weights: weights
@@ -140,6 +152,8 @@ def test_vllm_engine_runtime_exposes_installation_and_full_tensor_geometry(
     )
 
     assert runtime.model_name == (model_name or "test/model")
+    assert isinstance(runtime.installer, LoadPlanInstaller) is use_load_plan
+    assert runtime.full_tensor.defer_preparation is use_load_plan
     assert config.model_config.model == "test/model"
     assert {
         key: value
