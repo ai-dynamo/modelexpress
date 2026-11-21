@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from uuid import uuid4
 
 from modelexpress_rl.refit.timing import (
     add_refit_bytes,
@@ -44,15 +45,19 @@ class LoadTimeTensorNixlUpdateMethod(UpdateMethod):
         self,
         *,
         transfer: _NixlStagedTransfer,
+        defer_preparation: bool = False,
     ) -> None:
         if transfer is None:
             raise ValueError("transfer is required")
         self._transfer = transfer
+        self._defer_preparation = defer_preparation
         self._active: PreparedEngineTensors | PreparedStreamingTensors | None = None
 
     @property
     def capabilities(self) -> MethodCapabilities:
-        return self.capabilities_for(self._transfer.bounded_staging)
+        return self.capabilities_for(
+            self._transfer.bounded_staging or self._defer_preparation
+        )
 
     @staticmethod
     def capabilities_for(bounded: bool) -> MethodCapabilities:
@@ -68,6 +73,27 @@ class LoadTimeTensorNixlUpdateMethod(UpdateMethod):
             raise RuntimeError("release the active update before preparing another")
         if not isinstance(source, ResolvedTrainerSource):
             raise TypeError("load-time tensor method requires a trainer source")
+        if self._defer_preparation:
+            metrics = {}
+
+            def batches():
+                with refit_span("transfer_planning", accumulate_metadata=True) as counters:
+                    prepared = self._transfer.prepare(
+                        trainer_snapshot=source.snapshot,
+                        checksums=source.checksums,
+                    )
+                    counters.update(prepared.metrics)
+                metrics.update(prepared.metrics)
+                set_refit_cold(not bool(metrics.get("plan_cache_hits")))
+                if self._transfer.bounded_staging:
+                    yield from self._transfer.iter_bounded(prepared, metrics)
+                else:
+                    staged = self._transfer.stage(prepared)
+                    metrics.update(staged.metrics)
+                    yield staged.tensors
+
+            self._active = PreparedStreamingTensors(batches, uuid4(), metrics)
+            return self._active
         is_streaming = self._transfer.bounded_staging
         with refit_span("transfer_planning", accumulate_metadata=True) as counters:
             prepared = self._transfer.prepare(
