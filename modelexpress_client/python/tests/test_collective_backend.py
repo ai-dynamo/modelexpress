@@ -62,7 +62,9 @@ def recorder(monkeypatch):
                 group_depth=module.depth,
             )
         )
-        module.events.append(("reshard", getattr(src, "name", src), getattr(dst, "name", dst)))
+        module.events.append(
+            ("reshard", getattr(src, "name", src), getattr(dst, "name", dst))
+        )
 
     module = ModuleType("nccl.m2n")
     module.reshard = reshard
@@ -162,6 +164,40 @@ def build(
         kwargs["source_partition"] = source_partition
     half = half_cls(**kwargs)
     return half, cache
+
+
+def test_prepared_geometry_reuses_metadata_but_resolves_current_buffers_and_streams(
+    recorder, monkeypatch
+):
+    plan = ReshardPlan(bulk=[entry("a")])
+    half, cache = build(recorder, plan=plan, half_cls=NcclM2nSender)
+    lane_obj = cache._lanes[LaneKey("g", 1, 0)]
+    prepared = half._reshard_metadata["a"]
+
+    def unexpected_prepare(*args, **kwargs):
+        raise AssertionError("warm submission rebuilt geometry or ordering")
+
+    with monkeypatch.context() as warm:
+        warm.setattr(backend, "_reshard_metadata", unexpected_prepare)
+        warm.setattr(backend, "submission_order", unexpected_prepare)
+        for version in ("v1", "v2"):
+            stream = FakeStream(recorder, version)
+            lane_obj.stream = stream
+            half._specs["a"] = LocalParamSpec(base=f"current::{version}")
+            half.start_weight_update(version)
+            half.publish_weights(0)
+            half.finish_weight_update(broadcast_lane_id=1)
+            transfer = [op for op in recorder.ops if op.kind == "reshard"][-1]
+            assert transfer.src == f"current::{version}"
+            assert transfer.kwargs["stream"] == stream.cuda_stream
+            assert transfer.kwargs["src_mesh"] is prepared["src_mesh"]
+            assert transfer.kwargs["src_placements"] is prepared["src_placements"]
+
+    replacement, _ = build(recorder, plan=plan, half_cls=NcclM2nSender)
+    assert replacement._reshard_metadata["a"] is not prepared
+    half.abort()
+    with pytest.raises(RuntimeError, match="aborted or closed"):
+        half.start_weight_update("v3")
 
 
 class TestOpOrdering:
@@ -821,7 +857,7 @@ class TestTransferDeadline:
         monkeypatch.delenv("MX_NCCL_REFIT_GROUPED_SUBMISSION", raising=False)
         dispatched = []
 
-        def slow_reshard(*, comm, entry, src, dst, handle):
+        def slow_reshard(*, comm, entry, src, dst, handle, metadata):
             dispatched.append((entry.name, clock.now))
             clock.advance(20.0)
 
@@ -1009,10 +1045,14 @@ class TestGroupedSubmission:
         receiver.update_weights(1)
         reshards = [op for op in recorder.ops if op.kind == "reshard"]
         assert [op.group_depth for op in reshards] == [1, 1, 1, 1]
-        assert self._events(recorder, "group_start", "group_end", "group_abort") == [
-            ("group_start",),
-            ("group_end",),
-        ] * 2
+        assert (
+            self._events(recorder, "group_start", "group_end", "group_abort")
+            == [
+                ("group_start",),
+                ("group_end",),
+            ]
+            * 2
+        )
 
     def test_runs_are_lane_major_and_a_lane_s_order_matches_on_both_sides(
         self, recorder
@@ -1022,7 +1062,9 @@ class TestGroupedSubmission:
         )
         receiver.start_weight_update("v")
         receiver.update_weights(0)
-        received = [(op.comm._name, op.dst) for op in recorder.ops if op.kind == "reshard"]
+        received = [
+            (op.comm._name, op.dst) for op in recorder.ops if op.kind == "reshard"
+        ]
         assert received == [
             ("lane0", "buf::b"),
             ("lane0", "buf::d"),
@@ -1040,7 +1082,9 @@ class TestGroupedSubmission:
             )
             sender.start_weight_update("v")
             sender.publish_weights(0)
-            sent = [(op.comm._name, op.src) for op in recorder.ops if op.kind == "reshard"]
+            sent = [
+                (op.comm._name, op.src) for op in recorder.ops if op.kind == "reshard"
+            ]
             # A trainer on one lane records exactly that lane's subsequence.
             assert sent == [
                 (name, buf) for name, buf in received if name == f"lane{partition}"
@@ -1258,7 +1302,9 @@ class TestM2nHandle:
             half.start_weight_update(version)
             half.publish_weights(0)
             half.finish_weight_update(broadcast_lane_id=1)
-        handles = {id(op.kwargs["handle"]) for op in recorder.ops if op.kind == "reshard"}
+        handles = {
+            id(op.kwargs["handle"]) for op in recorder.ops if op.kind == "reshard"
+        }
         assert handles == {id(half.m2n_handle)}
         assert handle_events(recorder.m2n) == [("init", 0)]
 
@@ -1333,7 +1379,6 @@ class TestM2nHandle:
         half, _ = self._half(recorder)
         with pytest.raises(backend.NcclUnavailableError, match="destroy"):
             half.start_weight_update("v1")
-
 
 
 class TestQuiesceDeadline:
@@ -1586,7 +1631,7 @@ class TestReceiveWindow:
     def tracker(self, recorder, monkeypatch):
         tracker = _Tracker()
 
-        def reshard(*, comm, entry, src, dst, handle):
+        def reshard(*, comm, entry, src, dst, handle, metadata):
             name = comm.handle._name
             tracker.issued[name] = tracker.issued.get(name, 0) + 1
             if isinstance(dst, _Scratch):
@@ -1610,9 +1655,7 @@ class TestReceiveWindow:
                 return _Event(name, tracker.issued.get(name, 0))
 
             def wait_event(ev, timeout_s, name=name):
-                tracker.completed[name] = max(
-                    tracker.completed.get(name, 0), ev.covers
-                )
+                tracker.completed[name] = max(tracker.completed.get(name, 0), ev.covers)
 
             def synchronize(timeout_s=None, name=name):
                 tracker.completed[name] = tracker.issued.get(name, 0)
@@ -1792,7 +1835,7 @@ class TestSendWindow:
     def tracker(self, recorder, monkeypatch):
         tracker = _Tracker()
 
-        def reshard(*, comm, entry, src, dst, handle):
+        def reshard(*, comm, entry, src, dst, handle, metadata):
             name = comm.handle._name
             tracker.issued[name] = tracker.issued.get(name, 0) + 1
             if isinstance(src, _Scratch):
@@ -1814,9 +1857,7 @@ class TestSendWindow:
                 return _Event(name, tracker.issued.get(name, 0))
 
             def wait_event(ev, timeout_s, name=name):
-                tracker.completed[name] = max(
-                    tracker.completed.get(name, 0), ev.covers
-                )
+                tracker.completed[name] = max(tracker.completed.get(name, 0), ev.covers)
 
             def synchronize(timeout_s=None, name=name):
                 tracker.completed[name] = tracker.issued.get(name, 0)
@@ -1854,9 +1895,7 @@ class TestSendWindow:
         assert tracker.live == 0
         assert tracker.violations == []
 
-    def test_the_default_budget_bounds_the_sender(
-        self, recorder, tracker, monkeypatch
-    ):
+    def test_the_default_budget_bounds_the_sender(self, recorder, tracker, monkeypatch):
         monkeypatch.delenv("MX_NCCL_REFIT_SEND_WINDOW_BYTES", raising=False)
         from modelexpress_rl.collective import envs
 

@@ -377,6 +377,15 @@ def require_nccl_m2n() -> None:
         )
 
 
+def _reshard_metadata(entry: ParamPlan) -> dict[str, Any]:
+    return {
+        "src_mesh": entry.src_mesh.nested(),
+        "src_placements": [p.to_wire() for p in entry.src_placements],
+        "dst_mesh": entry.dst_mesh.nested(),
+        "dst_placements": [p.to_wire() for p in entry.dst_placements],
+    }
+
+
 def _reshard(
     *,
     comm: LaneCommunicator,
@@ -384,6 +393,7 @@ def _reshard(
     src: Any,
     dst: Any,
     handle: Any,
+    metadata: dict[str, Any],
     profile=None,
 ) -> None:
     """Issue one ``nccl.m2n.reshard`` on the half's explicit M2N handle.
@@ -405,13 +415,7 @@ def _reshard(
         require_nccl_m2n()
         from nccl.m2n import reshard
 
-        kwargs: dict[str, Any] = {
-            "src_mesh": entry.src_mesh.nested(),
-            "src_placements": [p.to_wire() for p in entry.src_placements],
-            "dst_mesh": entry.dst_mesh.nested(),
-            "dst_placements": [p.to_wire() for p in entry.dst_placements],
-            "handle": handle,
-        }
+        kwargs = dict(metadata, handle=handle)
         stream = comm.stream
         if stream is not None:
             kwargs["stream"] = stream_handle(stream)
@@ -482,6 +486,11 @@ class _CollectiveHalf:
             entry.name for entry in plan.misc
         ]
         resolve_specs(plan, specs, required)
+        # Geometry belongs to this plan/epoch; buffers, handles and streams
+        # are resolved at submission so the cache cannot retain stale storage.
+        self._reshard_metadata = {
+            entry.name: _reshard_metadata(entry) for entry in self._bulk
+        }
         self._groups: OrderedDict[int, list[ParamPlan]] = OrderedDict()
         self.setup_layer_groups(None)
         self._pending_misc = False
@@ -578,8 +587,7 @@ class _CollectiveHalf:
         except Exception:  # noqa: BLE001 - the lanes must still be torn down
             _QUARANTINED_M2N_HANDLES.append(handle)
             logger.exception(
-                "destroying the M2N handle of group %s at epoch %s failed; "
-                "quarantined",
+                "destroying the M2N handle of group %s at epoch %s failed; quarantined",
                 self._group_id,
                 self._epoch,
             )
@@ -617,7 +625,7 @@ class _CollectiveHalf:
         """
         self._groups = OrderedDict()
         if groupings is None:
-            self._groups[DEFAULT_LAYER_GROUP] = list(self._bulk)
+            self._groups[DEFAULT_LAYER_GROUP] = submission_order(self._bulk)
             return
 
         validate_layer_groups(self._plan, groupings)
@@ -626,11 +634,13 @@ class _CollectiveHalf:
             name_set = set(names)
             # Caller order is not trusted as collective order. Every worker
             # executes the group's active subset in the same canonical order.
-            self._groups[group_id] = [
-                entry
-                for entry in self._all_bulk
-                if entry.name in name_set and entry.name in active_names
-            ]
+            self._groups[group_id] = submission_order(
+                [
+                    entry
+                    for entry in self._all_bulk
+                    if entry.name in name_set and entry.name in active_names
+                ]
+            )
 
     @property
     def layer_group_ids(self) -> list[int]:
@@ -741,9 +751,7 @@ class _CollectiveHalf:
         if wedged is not None:
             # The kernel the abort could not stop may still use these buffers,
             # so they are quarantined, never freed; new containers replace them.
-            _QUARANTINED_REFIT_BUFFERS.append(
-                (self._pending_contexts, self._in_flight)
-            )
+            _QUARANTINED_REFIT_BUFFERS.append((self._pending_contexts, self._in_flight))
             self._pending_contexts = []
             self._in_flight = OrderedDict()
         self._active_lanes.clear()
@@ -781,9 +789,7 @@ class _CollectiveHalf:
         for lane in lanes:
             remaining = self._remaining()
             try:
-                lane.synchronize(
-                    timeout_s=None if remaining == math.inf else remaining
-                )
+                lane.synchronize(timeout_s=None if remaining == math.inf else remaining)
             except TimeoutError:
                 self._fail_deadline()
         self._active_lanes.clear()
@@ -837,7 +843,7 @@ class _CollectiveHalf:
         """
         self._remaining()
         with span(self._profile, "submission_order"):
-            ordered = submission_order(entries)
+            ordered = entries
         if not ordered:
             return []
         handle = self._m2n_handle
@@ -863,13 +869,22 @@ class _CollectiveHalf:
         # Each per-call reshard takes the lock itself, so the windowed path
         # does not hold it across the window waits.
         group_lock = _M2N_CALL_LOCK if window is None else nullcontext()
-        with timed_context(self._profile, "group_lock", group_lock), timed_context(
-            self._profile, "watcher", _blocked_reshard_watch(
-                ordered[0], next(iter(lanes.values())), started, calls=len(ordered),
-                profile=self._profile,
-            )
-        ), timed_context(
-            self._profile, "native_group", m2n.group() if grouped else nullcontext()
+        with (
+            timed_context(self._profile, "group_lock", group_lock),
+            timed_context(
+                self._profile,
+                "watcher",
+                _blocked_reshard_watch(
+                    ordered[0],
+                    next(iter(lanes.values())),
+                    started,
+                    calls=len(ordered),
+                    profile=self._profile,
+                ),
+            ),
+            timed_context(
+                self._profile, "native_group", m2n.group() if grouped else nullcontext()
+            ),
         ):
             for entry in ordered:
                 if not grouped:
@@ -896,6 +911,7 @@ class _CollectiveHalf:
                     src=src(ctx),
                     dst=dst(ctx),
                     handle=handle,
+                    metadata=self._reshard_metadata[entry.name],
                     **({"profile": self._profile} if self._profile is not None else {}),
                 )
                 if window is None:
