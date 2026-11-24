@@ -20,7 +20,7 @@ import torch.nn as nn
 
 from modelexpress import p2p_pb2
 from modelexpress.adapter import StrategyFailed
-from modelexpress.load_strategy import base, rdma_strategy
+from modelexpress.load_strategy import base, nixl_p2p_strategy as rdma_strategy
 from modelexpress.load_strategy.context import LoadContext, LoadResult
 from modelexpress.load_strategy.rdma_strategy import RdmaStrategy
 
