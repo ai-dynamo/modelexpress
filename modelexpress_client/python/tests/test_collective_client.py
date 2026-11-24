@@ -148,7 +148,9 @@ class FakeRendezvous:
         return SimpleNamespace(operation_id=kwargs["operation_id"])
 
     def bind_transfer(self, membership, operation_id, version):
-        self.binds.append((membership.group_id, membership.epoch, operation_id, version))
+        self.binds.append(
+            (membership.group_id, membership.epoch, operation_id, version)
+        )
         if self.bind_error is not None:
             raise self.bind_error
         return SimpleNamespace(
@@ -287,6 +289,13 @@ def install_fake_m2n_handles(m2n, timeline=None):
     class Config:
         pass
 
+    class Mesh:
+        @classmethod
+        def from_ranks(cls, ranks):
+            mesh = cls()
+            mesh.ranks = ranks
+            return mesh
+
     def init(config=None):
         handle = Handle(len([e for e in m2n.events if e[0] == "init"]))
         m2n.events.append(("init", handle.serial))
@@ -309,6 +318,7 @@ def install_fake_m2n_handles(m2n, timeline=None):
             m2n.depth -= 1
 
     m2n.Config = Config
+    m2n.Mesh = Mesh
     m2n.init = init
     m2n.group = group
     return m2n
@@ -316,7 +326,9 @@ def install_fake_m2n_handles(m2n, timeline=None):
 
 def handle_events(m2n):
     """The handle lifecycle and communicator aborts, without group bookkeeping."""
-    return [event for event in m2n.events if event[0] in ("init", "destroy", "comm_abort")]
+    return [
+        event for event in m2n.events if event[0] in ("init", "destroy", "comm_abort")
+    ]
 
 
 def _raises(error):
@@ -1195,9 +1207,7 @@ class TestReporting:
         assert rz.binds == [("g", 1, "op1", "v1")]
         assert [report["operation_id"] for report in rz.reports] == ["op1"]
 
-    def test_create_operation_replays_against_the_admitted_membership(
-        self, fake_nccl
-    ):
+    def test_create_operation_replays_against_the_admitted_membership(self, fake_nccl):
         rz = FakeRendezvous()
         created = []
 
@@ -1472,9 +1482,7 @@ class TestOneFailurePath:
         monkeypatch.setattr(engine, "install", _raises(RuntimeError("install failed")))
         with pytest.raises(RuntimeError, match="install failed"):
             client.update_weights("v1")
-        self._assert_failed_round(
-            client, rz, "install failed", method="update_weights"
-        )
+        self._assert_failed_round(client, rz, "install failed", method="update_weights")
 
     def test_an_interrupt_mid_round_still_releases_and_reports(
         self, fake_nccl, monkeypatch
@@ -1483,7 +1491,9 @@ class TestOneFailurePath:
         client = trainer(rz, FakeEngine())
         client.compute_plan()
         client.start_weight_update("v1", "op1")
-        monkeypatch.setattr(collective_backend, "_reshard", _raises(KeyboardInterrupt()))
+        monkeypatch.setattr(
+            collective_backend, "_reshard", _raises(KeyboardInterrupt())
+        )
         with pytest.raises(KeyboardInterrupt):
             client.publish_weights("v1")
         self._assert_failed_round(client, rz, "KeyboardInterrupt")
@@ -2108,7 +2118,9 @@ class TestM2nBuildInDigest:
             digests.append(trainer(FakeRendezvous(), FakeEngine())._digest)
         assert digests[0] != digests[1]
 
-    def test_an_explicit_version_wins_over_the_installed_build(self, fake_nccl, monkeypatch):
+    def test_an_explicit_version_wins_over_the_installed_build(
+        self, fake_nccl, monkeypatch
+    ):
         digests = []
         for version in ("0.3.1", "0.4.0"):
             self._install_fake_metadata(monkeypatch, version)
@@ -2211,7 +2223,9 @@ class TestSuccessReportDelivery:
         client.publish_weights("v1")
         return client
 
-    def test_a_transient_failure_is_retried_and_then_released(self, fake_nccl, monkeypatch):
+    def test_a_transient_failure_is_retried_and_then_released(
+        self, fake_nccl, monkeypatch
+    ):
         rz = FlakyReportRendezvous(failures=1)
         client = self._finish(rz, monkeypatch)
         client.finish_weight_update("v1")
@@ -2219,7 +2233,9 @@ class TestSuccessReportDelivery:
         assert client._operation_id is None
         client.start_weight_update("v2", "op2")
 
-    def test_an_undelivered_report_keeps_the_binding_for_retry(self, fake_nccl, monkeypatch):
+    def test_an_undelivered_report_keeps_the_binding_for_retry(
+        self, fake_nccl, monkeypatch
+    ):
         rz = FlakyReportRendezvous(failures=3)
         client = self._finish(rz, monkeypatch)
         with pytest.raises(_ReportRpcError):

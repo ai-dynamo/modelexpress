@@ -378,10 +378,12 @@ def require_nccl_m2n() -> None:
 
 
 def _reshard_metadata(entry: ParamPlan) -> dict[str, Any]:
+    from nccl.m2n import Mesh
+
     return {
-        "src_mesh": entry.src_mesh.nested(),
+        "src_mesh": Mesh.from_ranks(entry.src_mesh.nested()),
         "src_placements": [p.to_wire() for p in entry.src_placements],
-        "dst_mesh": entry.dst_mesh.nested(),
+        "dst_mesh": Mesh.from_ranks(entry.dst_mesh.nested()),
         "dst_placements": [p.to_wire() for p in entry.dst_placements],
     }
 
@@ -403,11 +405,10 @@ def _reshard(
     from the two meshes. Both sides still pass *both* meshes, because each has
     to know the shape of the other end to route into it.
 
-    The argument shape is pinned to the one NeMo RL's ``xferdtensor`` uses, so
-    an MX-brokered deployment and a NeMo-RL-native one issue the identical
-    call: tensors and communicator positional, meshes and placements by
-    keyword, meshes nested to their shape, placements as DTensor objects wherever torch is installed,
-    and ``stream`` passed as a raw handle only when there is one. The M2N
+    Tensors and communicator are positional; meshes and placements are passed
+    by keyword. Public M2N Mesh objects retain the admitted rank geometry
+    without reparsing rank lists on every call. Placements use the framework-neutral wire conversion,
+    and ``stream`` is a raw handle when present. The M2N
     ``handle`` is passed by keyword and always, so no call ever lands on the
     process-wide default handle that nothing finalizes.
     """

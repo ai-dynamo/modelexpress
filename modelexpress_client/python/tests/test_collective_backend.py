@@ -13,6 +13,7 @@ import math
 import sys
 import threading
 import time
+from dataclasses import replace
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -166,11 +167,12 @@ def build(
     return half, cache
 
 
+@pytest.mark.parametrize("half_cls", [NcclM2nSender, NcclM2nReceiver])
 def test_prepared_geometry_reuses_metadata_but_resolves_current_buffers_and_streams(
-    recorder, monkeypatch
+    recorder, monkeypatch, half_cls
 ):
     plan = ReshardPlan(bulk=[entry("a")])
-    half, cache = build(recorder, plan=plan, half_cls=NcclM2nSender)
+    half, cache = build(recorder, plan=plan, half_cls=half_cls)
     lane_obj = cache._lanes[LaneKey("g", 1, 0)]
     prepared = half._reshard_metadata["a"]
 
@@ -180,21 +182,46 @@ def test_prepared_geometry_reuses_metadata_but_resolves_current_buffers_and_stre
     with monkeypatch.context() as warm:
         warm.setattr(backend, "_reshard_metadata", unexpected_prepare)
         warm.setattr(backend, "submission_order", unexpected_prepare)
+        warm.setattr(recorder.m2n.Mesh, "from_ranks", unexpected_prepare)
         for version in ("v1", "v2"):
             stream = FakeStream(recorder, version)
             lane_obj.stream = stream
             half._specs["a"] = LocalParamSpec(base=f"current::{version}")
             half.start_weight_update(version)
-            half.publish_weights(0)
+            if half_cls is NcclM2nSender:
+                half.publish_weights(0)
+            else:
+                half.update_weights(0)
             half.finish_weight_update(broadcast_lane_id=1)
             transfer = [op for op in recorder.ops if op.kind == "reshard"][-1]
-            assert transfer.src == f"current::{version}"
+            if half_cls is NcclM2nSender:
+                assert transfer.src == f"current::{version}"
+                assert transfer.dst is None
+            else:
+                assert transfer.src is None
+                assert transfer.dst == f"current::{version}"
             assert transfer.kwargs["stream"] == stream.cuda_stream
             assert transfer.kwargs["src_mesh"] is prepared["src_mesh"]
+            assert transfer.kwargs["dst_mesh"] is prepared["dst_mesh"]
             assert transfer.kwargs["src_placements"] is prepared["src_placements"]
 
-    replacement, _ = build(recorder, plan=plan, half_cls=NcclM2nSender)
+    replacement_plan = ReshardPlan(
+        bulk=[
+            replace(
+                entry("a"),
+                src_mesh=MeshSpec(shape=(4,)),
+                dst_mesh=MeshSpec(shape=(2,), rank_offset=4),
+            )
+        ]
+    )
+    replacement, _ = build(recorder, plan=replacement_plan, half_cls=half_cls)
     assert replacement._reshard_metadata["a"] is not prepared
+    assert replacement._reshard_metadata["a"]["src_mesh"] is not prepared["src_mesh"]
+    assert replacement._reshard_metadata["a"]["dst_mesh"] is not prepared["dst_mesh"]
+    assert replacement._reshard_metadata["a"]["src_mesh"].ranks == [0, 1, 2, 3]
+    assert replacement._reshard_metadata["a"]["dst_mesh"].ranks == [4, 5]
+    assert prepared["src_mesh"].ranks == [0, 1]
+    assert prepared["dst_mesh"].ranks == [2, 3]
     half.abort()
     with pytest.raises(RuntimeError, match="aborted or closed"):
         half.start_weight_update("v3")
@@ -322,18 +349,11 @@ class TestOpOrdering:
         )
         sender.start_weight_update("v")
         sender.publish_weights(0)
-        assert recorder.ops[0].src_mesh == [0, 1]
-        assert recorder.ops[0].dst_mesh == [2, 3]
+        assert recorder.ops[0].src_mesh.ranks == [0, 1]
+        assert recorder.ops[0].dst_mesh.ranks == [2, 3]
 
-    def test_the_call_shape_matches_the_nemo_rl_contract(self, recorder):
-        """Pins the binding against NeMo RL's xferdtensor call site.
-
-        Every one of these was wrong in the first draft, and each would have
-        failed at the first real transfer rather than at import: tensors and
-        communicator are positional, meshes and placements are keyword,
-        placements are DTensor objects rather than strings, and stream is
-        omitted entirely when there is none.
-        """
+    def test_the_call_shape_uses_the_public_m2n_contract(self, recorder):
+        """Keep tensors live and pass prepared geometry through the public API."""
         from torch.distributed.tensor.placement_types import Shard
 
         plan = ReshardPlan(bulk=[entry("a")])
@@ -357,6 +377,8 @@ class TestOpOrdering:
         # The half's own handle, never the process-wide default.
         assert op.kwargs["handle"] is sender.m2n_handle
         assert op.kwargs["handle"] is not None
+        assert isinstance(op.kwargs["src_mesh"], recorder.m2n.Mesh)
+        assert isinstance(op.kwargs["dst_mesh"], recorder.m2n.Mesh)
         assert isinstance(op.kwargs["src_placements"][0], Shard)
         assert op.kwargs["src_placements"][0].dim == 0
 
@@ -377,7 +399,7 @@ class TestOpOrdering:
         )
         sender.start_weight_update("v")
         sender.publish_weights(0)
-        assert recorder.ops[0].src_mesh == [[0, 1], [2, 3]]
+        assert recorder.ops[0].src_mesh.ranks == [[0, 1], [2, 3]]
 
     def test_a_stream_is_passed_as_a_raw_handle_when_present(self, recorder):
         plan = ReshardPlan(bulk=[entry("a")])

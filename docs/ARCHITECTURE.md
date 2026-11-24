@@ -417,9 +417,11 @@ the transfer protocol unchanged. See the [collective profiling setting](DEPLOYME
 for record fields, overlap limits, and failure/report-retry behavior.
 
 Each collective backend prepares submission order and native mesh/placement
-arguments once for its admitted plan and epoch. Recomputing the plan creates
-new prepared metadata. Every submission still resolves the current lane,
-handle, stream and source/receive hook buffers, validates storage and deadlines,
+arguments once for its admitted plan and epoch. Public M2N `Mesh` objects
+preserve the rank geometry without reparsing rank lists for each tensor on
+every update. Recomputing the plan creates new prepared metadata. Every
+submission still resolves the current lane, handle, stream and source/receive
+hook buffers, validates storage and deadlines,
 and retains asynchronous buffers through completion. Prepared geometry does not
 cache version admission, participant health or installed tensor values.
 
