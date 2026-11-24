@@ -201,9 +201,9 @@ def test_prepared_geometry_reuses_metadata_but_resolves_current_buffers_and_stre
                 assert transfer.src is None
                 assert transfer.dst == f"current::{version}"
             assert transfer.kwargs["stream"] == stream.cuda_stream
-            assert transfer.kwargs["src_mesh"] is prepared["src_mesh"]
-            assert transfer.kwargs["dst_mesh"] is prepared["dst_mesh"]
-            assert transfer.kwargs["src_placements"] is prepared["src_placements"]
+            assert transfer.kwargs["src_mesh"] is prepared["src"].mesh
+            assert transfer.kwargs["dst_mesh"] is prepared["dst"].mesh
+            assert transfer.kwargs["src_placements"] == prepared["src_placements"]
 
     replacement_plan = ReshardPlan(
         bulk=[
@@ -216,15 +216,111 @@ def test_prepared_geometry_reuses_metadata_but_resolves_current_buffers_and_stre
     )
     replacement, _ = build(recorder, plan=replacement_plan, half_cls=half_cls)
     assert replacement._reshard_metadata["a"] is not prepared
-    assert replacement._reshard_metadata["a"]["src_mesh"] is not prepared["src_mesh"]
-    assert replacement._reshard_metadata["a"]["dst_mesh"] is not prepared["dst_mesh"]
-    assert replacement._reshard_metadata["a"]["src_mesh"].ranks == [0, 1, 2, 3]
-    assert replacement._reshard_metadata["a"]["dst_mesh"].ranks == [4, 5]
-    assert prepared["src_mesh"].ranks == [0, 1]
-    assert prepared["dst_mesh"].ranks == [2, 3]
+    assert replacement._reshard_metadata["a"]["src"].mesh is not prepared["src"].mesh
+    assert replacement._reshard_metadata["a"]["dst"].mesh is not prepared["dst"].mesh
+    assert replacement._reshard_metadata["a"]["src"].mesh.ranks == [0, 1, 2, 3]
+    assert replacement._reshard_metadata["a"]["dst"].mesh.ranks == [4, 5]
+    assert replacement._reshard_metadata["a"]["src"].local_shape == (2, 4)
+    assert prepared["src"].mesh.ranks == [0, 1]
+    assert prepared["dst"].mesh.ranks == [2, 3]
+    assert prepared["src"].buffer is None and prepared["dst"].buffer is None
     half.abort()
     with pytest.raises(RuntimeError, match="aborted or closed"):
         half.start_weight_update("v3")
+
+
+@pytest.mark.parametrize("side", ["src", "dst"])
+def test_live_descriptor_resolves_new_buffers_and_detects_in_place_resize(
+    recorder, side
+):
+    import torch
+
+    parameter = entry("a")
+    prepared = backend._reshard_metadata(parameter)
+    first = torch.empty((4, 4), dtype=torch.bfloat16)
+    second = torch.empty_like(first)
+    first_descriptor = backend._live_descriptor(parameter, side, first, prepared)
+    second_descriptor = backend._live_descriptor(parameter, side, second, prepared)
+    assert first_descriptor.buffer is first
+    assert second_descriptor.buffer is second
+    assert first_descriptor.data_ptr == first.data_ptr()
+    assert second_descriptor.data_ptr == second.data_ptr()
+    assert first_descriptor.data_ptr != second_descriptor.data_ptr
+    assert backend._live_descriptor(parameter, side, None, prepared) is prepared[side]
+    first.resize_(2, 8)
+    with pytest.raises(ValueError, match="differs from the admitted plan"):
+        backend._live_descriptor(parameter, side, first, prepared)
+
+
+@pytest.mark.parametrize("side", ["src", "dst"])
+@pytest.mark.parametrize("invalid", ["shape", "dtype", "noncontiguous"])
+def test_live_descriptor_rejects_wrong_geometry_before_dispatch(
+    recorder, side, invalid
+):
+    import torch
+
+    parameter = entry("a")
+    prepared = backend._reshard_metadata(parameter)
+    buffer = torch.empty((4, 4), dtype=torch.bfloat16)
+    if invalid == "shape":
+        buffer = buffer.view(2, 8)
+    elif invalid == "dtype":
+        buffer = buffer.float()
+    else:
+        buffer = buffer.t()
+    handle = recorder.m2n.init()
+    with pytest.raises(ValueError, match="admitted plan|contiguous"):
+        backend._reshard(
+            comm=lane(recorder, "test"),
+            entry=parameter,
+            src=buffer if side == "src" else None,
+            dst=buffer if side == "dst" else None,
+            handle=handle,
+            metadata=prepared,
+        )
+    assert not recorder.ops
+
+
+@pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
+def test_prepared_descriptors_preserve_multiaxis_geometry(recorder, dtype):
+    parameter = ParamPlan(
+        name="tile",
+        global_shape=(32, 64, 128),
+        dtype=dtype,
+        partition_id=0,
+        src_mesh=MeshSpec((8, 32)),
+        src_placements=(Placement.shard(1), Placement.shard(0)),
+        dst_mesh=MeshSpec((32,), rank_offset=256),
+        dst_placements=(Placement.shard(0),),
+    )
+    prepared = backend._reshard_metadata(parameter)
+    assert prepared["src"].local_shape == (1, 8, 128)
+    assert prepared["dst"].local_shape == (1, 64, 128)
+    assert prepared["src"].dtype == prepared["dst"].dtype == dtype
+    assert [p.dim for p in prepared["src_placements"]] == [1, 0]
+    assert [p.dim for p in prepared["dst_placements"]] == [0]
+
+
+def test_missing_public_handle_reshard_is_rejected(recorder, monkeypatch):
+    monkeypatch.delattr(recorder.m2n.Handle, "reshard")
+    with pytest.raises(
+        backend.NcclUnavailableError, match="Handle must provide public reshard"
+    ):
+        backend.require_nccl_m2n()
+
+
+def test_invalid_initialized_handle_is_destroyed_before_rejection(
+    recorder, monkeypatch
+):
+    destroyed = []
+    monkeypatch.setattr(
+        recorder.m2n,
+        "init",
+        lambda config: SimpleNamespace(destroy=lambda: destroyed.append(True)),
+    )
+    with pytest.raises(backend.NcclUnavailableError, match="initialized M2N handle"):
+        backend._m2n_init()
+    assert destroyed == [True]
 
 
 class TestOpOrdering:
@@ -354,8 +450,6 @@ class TestOpOrdering:
 
     def test_the_call_shape_uses_the_public_m2n_contract(self, recorder):
         """Keep tensors live and pass prepared geometry through the public API."""
-        from torch.distributed.tensor.placement_types import Shard
-
         plan = ReshardPlan(bulk=[entry("a")])
         sender, _ = build(
             recorder,
@@ -379,7 +473,7 @@ class TestOpOrdering:
         assert op.kwargs["handle"] is not None
         assert isinstance(op.kwargs["src_mesh"], recorder.m2n.Mesh)
         assert isinstance(op.kwargs["dst_mesh"], recorder.m2n.Mesh)
-        assert isinstance(op.kwargs["src_placements"][0], Shard)
+        assert isinstance(op.kwargs["src_placements"][0], recorder.m2n.Shard)
         assert op.kwargs["src_placements"][0].dim == 0
 
     def test_a_multi_axis_mesh_is_nested_not_flattened(self, recorder):
@@ -1184,9 +1278,9 @@ class TestGroupedSubmission:
 
         plan = ReshardPlan(bulk=[entry("a"), entry("b")])
         receiver, _ = build(recorder, plan=plan, half_cls=NcclM2nReceiver)
-        shared = torch.zeros(8, 4)
+        shared = torch.zeros(6, 4, dtype=torch.bfloat16)
         receiver._specs = {
-            "a": LocalParamSpec(base=shared),
+            "a": LocalParamSpec(base=shared[:4]),
             "b": LocalParamSpec(base=shared[2:]),
         }
         receiver.start_weight_update("v")
@@ -1199,10 +1293,10 @@ class TestGroupedSubmission:
 
         plan = ReshardPlan(bulk=[entry("a"), entry("b")])
         receiver, _ = build(recorder, plan=plan, half_cls=NcclM2nReceiver)
-        fused = torch.zeros(16, 4)
+        fused = torch.zeros(8, 4, dtype=torch.bfloat16)
         receiver._specs = {
-            "a": LocalParamSpec(base=fused[:8]),
-            "b": LocalParamSpec(base=fused[8:]),
+            "a": LocalParamSpec(base=fused[:4]),
+            "b": LocalParamSpec(base=fused[4:]),
         }
         receiver.start_weight_update("v")
         receiver.update_weights(0)
@@ -1216,7 +1310,7 @@ class TestGroupedSubmission:
             source_partition_count=2,
         )
         sender, _ = build(recorder, plan=plan, half_cls=NcclM2nSender, partitions=2)
-        source = torch.zeros(8, 4)
+        source = torch.zeros(4, 4, dtype=torch.bfloat16)
         sender._specs = {
             "a": LocalParamSpec(base=source),
             "b": LocalParamSpec(base=source),
@@ -1285,9 +1379,9 @@ class TestGroupedSubmissionFlag:
         monkeypatch.delenv("MX_NCCL_REFIT_GROUPED_SUBMISSION", raising=False)
         plan = ReshardPlan(bulk=[entry("a"), entry("b")])
         receiver, _ = build(recorder, plan=plan, half_cls=NcclM2nReceiver)
-        shared = torch.zeros(8, 4)
+        shared = torch.zeros(6, 4, dtype=torch.bfloat16)
         receiver._specs = {
-            "a": LocalParamSpec(base=shared),
+            "a": LocalParamSpec(base=shared[:4]),
             "b": LocalParamSpec(base=shared[2:]),
         }
         receiver.start_weight_update("v")
@@ -1495,6 +1589,7 @@ class TestNcclVersionFloor:
     def _importable(monkeypatch):
         module = ModuleType("nccl.m2n")
         module.reshard = lambda *args, **kwargs: None
+        install_fake_m2n_handles(module)
         monkeypatch.setitem(sys.modules, "nccl", ModuleType("nccl"))
         monkeypatch.setitem(sys.modules, "nccl.m2n", module)
 

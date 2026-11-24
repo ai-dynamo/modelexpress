@@ -416,14 +416,17 @@ stages are accumulated by group. It adds no device synchronization and leaves
 the transfer protocol unchanged. See the [collective profiling setting](DEPLOYMENT.md#collective-refit-nccl-m2n-environment-variables)
 for record fields, overlap limits, and failure/report-retry behavior.
 
-Each collective backend prepares submission order and native mesh/placement
-arguments once for its admitted plan and epoch. Public M2N `Mesh` objects
-preserve the rank geometry without reparsing rank lists for each tensor on
-every update. Recomputing the plan creates new prepared metadata. Every
-submission still resolves the current lane, handle, stream and source/receive
-hook buffers, validates storage and deadlines,
-and retains asynchronous buffers through completion. Prepared geometry does not
-cache version admission, participant health or installed tensor values.
+Each collective backend prepares submission order, mesh/placement geometry and
+non-participating `DistTensor(buffer=None)` descriptors once for its admitted
+plan and epoch. It uses the public `nccl.m2n.Mesh`, `DistTensor` and
+`Handle.reshard(comm, src, dst, stream=...)` APIs; a runtime lacking these APIs
+is rejected before rendezvous. Recomputing the plan creates new descriptors.
+Every submission resolves the current lane, handle, stream and hook buffers.
+The participating buffer gets a fresh descriptor whose inferred shape and dtype
+must match the admitted plan; its address is never cached. Contiguity, storage
+overlap and deadline checks remain active, and asynchronous buffers are retained
+through completion. Prepared geometry does not cache version admission,
+participant health or installed tensor values.
 
 ## Rust Server
 

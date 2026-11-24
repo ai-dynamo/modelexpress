@@ -286,6 +286,20 @@ def install_fake_m2n_handles(m2n, timeline=None):
             if timeline is not None:
                 timeline.append("m2n_destroy")
 
+        def reshard(self, comm, src, dst, *, stream=None):
+            if self.destroyed:
+                raise RuntimeError("M2N handle was destroyed")
+            kwargs = {
+                "src_mesh": src.mesh,
+                "dst_mesh": dst.mesh,
+                "src_placements": src.placements,
+                "dst_placements": dst.placements,
+                "handle": self,
+            }
+            if stream is not None:
+                kwargs["stream"] = stream
+            m2n.reshard(src.buffer, dst.buffer, comm, **kwargs)
+
     class Config:
         pass
 
@@ -295,6 +309,31 @@ def install_fake_m2n_handles(m2n, timeline=None):
             mesh = cls()
             mesh.ranks = ranks
             return mesh
+
+    class Replicate:
+        pass
+
+    class Shard:
+        def __init__(self, dim):
+            self.dim = dim
+
+    class DistTensor:
+        def __init__(self, buffer, local_shape=None, dtype=None, *, mesh, placements):
+            # Legacy ordering/lifetime fixtures use strings or untyped scratch.
+            # Typed buffers exercise descriptor geometry and contiguity checks.
+            if buffer is not None and hasattr(buffer, "dtype"):
+                if not buffer.is_contiguous():
+                    raise ValueError("buffer must be contiguous")
+                local_shape = buffer.shape if local_shape is None else local_shape
+                dtype = buffer.dtype if dtype is None else dtype
+            self.buffer = buffer
+            self.local_shape = tuple(local_shape or (4, 4))
+            self.dtype = str(dtype or "bfloat16").removeprefix("torch.")
+            self.mesh = mesh
+            self.placements = tuple(placements)
+            self.data_ptr = (
+                buffer.data_ptr() if callable(getattr(buffer, "data_ptr", None)) else 0
+            )
 
     def init(config=None):
         handle = Handle(len([e for e in m2n.events if e[0] == "init"]))
@@ -318,7 +357,11 @@ def install_fake_m2n_handles(m2n, timeline=None):
             m2n.depth -= 1
 
     m2n.Config = Config
+    m2n.Handle = Handle
     m2n.Mesh = Mesh
+    m2n.DistTensor = DistTensor
+    m2n.Replicate = Replicate
+    m2n.Shard = Shard
     m2n.init = init
     m2n.group = group
     return m2n

@@ -35,7 +35,7 @@ from .comm import (
 from .plan import submission_order, validate_layer_groups
 from .profile import profiled, span, timed_context
 from .spi import LocalParamSpec, RefitCtx, resolve_specs
-from .types import ParamPlan, ReshardPlan
+from .types import ParamPlan, PlacementKind, ReshardPlan
 
 logger = logging.getLogger("modelexpress_rl.collective.backend")
 
@@ -78,9 +78,13 @@ def _m2n_init() -> Any:
         handle = m2n.init(m2n.Config())
     if not callable(getattr(handle, "destroy", None)):
         raise NcclUnavailableError(
-            "this nccl-extensions build returns an M2N handle without destroy(); "
-            "the collective refit needs an explicit, finalizable handle"
+            "this nccl-extensions build must provide an explicit M2N handle "
+            "with destroy() and reshard()"
         )
+    if not callable(getattr(handle, "reshard", None)):
+        with _M2N_CALL_LOCK:
+            handle.destroy()
+        raise NcclUnavailableError("the initialized M2N handle must provide reshard()")
     return handle
 
 
@@ -352,14 +356,16 @@ def require_nccl_m2n() -> None:
     joins a group.
     """
     try:
-        from nccl.m2n import reshard as _  # noqa: F401
+        from nccl.m2n import DistTensor, Handle, Mesh, Replicate, Shard  # noqa: F401
     except (ImportError, OSError) as error:  # pragma: no cover - environment dependent
         raise NcclUnavailableError(
             "the collective refit data plane needs nccl.m2n, which ships as "
             "the nccl-extensions distribution rather than as part of nccl4py; "
-            "install nccl-extensions[cu12] or nccl-extensions[cu13] to match "
-            "the host CUDA toolkit"
+            "install a compatible nccl-extensions[cu12] or nccl-extensions[cu13] "
+            "providing public DistTensor, Mesh and Handle.reshard APIs"
         ) from error
+    if not callable(getattr(Handle, "reshard", None)):
+        raise NcclUnavailableError("nccl.m2n.Handle must provide public reshard()")
     found = loaded_nccl_version()
     if found is None:
         logger.debug(
@@ -378,14 +384,51 @@ def require_nccl_m2n() -> None:
 
 
 def _reshard_metadata(entry: ParamPlan) -> dict[str, Any]:
-    from nccl.m2n import Mesh
+    from nccl.m2n import DistTensor, Mesh, Replicate, Shard
 
-    return {
-        "src_mesh": Mesh.from_ranks(entry.src_mesh.nested()),
-        "src_placements": [p.to_wire() for p in entry.src_placements],
-        "dst_mesh": Mesh.from_ranks(entry.dst_mesh.nested()),
-        "dst_placements": [p.to_wire() for p in entry.dst_placements],
-    }
+    metadata = {}
+    for side, mesh, placements in (
+        ("src", entry.src_mesh, entry.src_placements),
+        ("dst", entry.dst_mesh, entry.dst_placements),
+    ):
+        shape = list(entry.global_shape)
+        native_placements = []
+        for size, placement in zip(mesh.shape, placements, strict=True):
+            if placement.kind is PlacementKind.SHARD:
+                shape[placement.dim] //= size
+                native_placements.append(Shard(placement.dim))
+            else:
+                native_placements.append(Replicate())
+        metadata[side] = DistTensor(
+            None,
+            local_shape=shape,
+            dtype=entry.dtype,
+            mesh=Mesh.from_ranks(mesh.nested()),
+            placements=native_placements,
+        )
+        metadata[f"{side}_placements"] = tuple(native_placements)
+    return metadata
+
+
+def _live_descriptor(entry: ParamPlan, side: str, buf: Any, metadata: dict[str, Any]):
+    from nccl.m2n import DistTensor
+
+    expected = metadata[side]
+    if buf is None:
+        return expected
+    descriptor = DistTensor(
+        buf, mesh=expected.mesh, placements=metadata[f"{side}_placements"]
+    )
+    if (
+        descriptor.local_shape != expected.local_shape
+        or descriptor.dtype != expected.dtype
+    ):
+        raise ValueError(
+            f"{entry.name}: {side} buffer shape/dtype "
+            f"{descriptor.local_shape}/{descriptor.dtype} differs from the admitted "
+            f"plan {expected.local_shape}/{expected.dtype}"
+        )
+    return descriptor
 
 
 def _reshard(
@@ -398,34 +441,29 @@ def _reshard(
     metadata: dict[str, Any],
     profile=None,
 ) -> None:
-    """Issue one ``nccl.m2n.reshard`` on the half's explicit M2N handle.
+    """Issue one public ``nccl.m2n.Handle.reshard`` on the half's M2N handle.
 
     Co-called: the trainer passes ``dst=None`` and the generator passes
     ``src=None``, and NCCL routes the many-to-many redistribution internally
     from the two meshes. Both sides still pass *both* meshes, because each has
     to know the shape of the other end to route into it.
 
-    Tensors and communicator are positional; meshes and placements are passed
-    by keyword. Public M2N Mesh objects retain the admitted rank geometry
-    without reparsing rank lists on every call. Placements use the framework-neutral wire conversion,
-    and ``stream`` is a raw handle when present. The M2N
-    ``handle`` is passed by keyword and always, so no call ever lands on the
-    process-wide default handle that nothing finalizes.
+    The non-participating side reuses its plan-owned DistTensor descriptor.
+    A participating side resolves the current buffer through a fresh descriptor
+    and checks it against the admitted geometry. No live address is cached.
     """
     with span(profile, "reshard_metadata", aggregate=True):
         require_nccl_m2n()
-        from nccl.m2n import reshard
-
-        kwargs = dict(metadata, handle=handle)
         stream = comm.stream
-        if stream is not None:
-            kwargs["stream"] = stream_handle(stream)
+        stream = stream_handle(stream) if stream is not None else None
     # NCCL M2N's native runtime is process-global and not host-thread-safe,
     # including across different communicator handles. Serializing the Python
     # submissions still permits device-side overlap on the supplied streams.
     with span(profile, "native_reshard_host", aggregate=True):
         with _M2N_CALL_LOCK:
-            reshard(src, dst, comm.handle, **kwargs)
+            src_descriptor = _live_descriptor(entry, "src", src, metadata)
+            dst_descriptor = _live_descriptor(entry, "dst", dst, metadata)
+            handle.reshard(comm.handle, src_descriptor, dst_descriptor, stream=stream)
 
 
 class _CollectiveHalf:
