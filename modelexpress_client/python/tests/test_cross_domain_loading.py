@@ -610,20 +610,21 @@ def test_service_discovery_skips_adaptive_p2p(loading):
 
 
 @pytest.mark.parametrize("domain", [None, "fabric"])
-def test_adaptive_artifacts_skip_before_allocating_receive_resources(
+def test_adaptive_unsupported_artifact_backend_skips_receive_resources(
     adaptive, monkeypatch, domain
 ):
-    from modelexpress.metadata.artifact_lifecycle import install_artifacts
-    from modelexpress.metadata.nixl_artifact_transport import NixlArtifactTransport
-    from modelexpress.metadata.artifact_transport import ArtifactCacheMiss
+    from modelexpress.metadata import artifact_lifecycle
 
+    monkeypatch.setenv("MX_ARTIFACT_TRANSFER", "1")
+    create_transport = MagicMock(return_value=MagicMock())
+    monkeypatch.setattr(artifact_lifecycle, "_create_artifact_transport", create_transport)
     if domain is None:
         monkeypatch.delenv("MX_P2P_TOPOLOGY_DOMAIN")
+    monkeypatch.setenv("MX_ARTIFACT_BACKEND", "mooncake")
     factory = MagicMock()
-    install_artifacts(context([]), factory, engine_label="test")
+    artifact_lifecycle.install_artifacts(context([]), factory, engine_label="test")
+    create_transport.assert_not_called()
     factory.assert_not_called()
-    with pytest.raises(ArtifactCacheMiss, match="adaptive"):
-        NixlArtifactTransport().fetch(None, None, None)
 
 
 @pytest.mark.parametrize("cleanup_fails", [False, True])
