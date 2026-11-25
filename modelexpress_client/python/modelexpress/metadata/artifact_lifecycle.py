@@ -29,12 +29,15 @@ import torch
 
 from .. import envs
 from .. import p2p_pb2
+from ..adapter import StrategyRecoveryError
 from ..load_strategy.base import _init_nixl_manager, _metadata_publication_configured
 from ..load_strategy.context import LoadContext
 from ..nixl_transfer import is_nixl_available
+from ..topology import adaptive_enabled
 from .artifact_transfer import (
     ArtifactCacheRoot,
     ArtifactTransfer,
+    ArtifactTransferCleanupError,
 )
 from .artifact_transport import (
     ArtifactCacheMiss,
@@ -71,14 +74,12 @@ def install_artifacts(
     log: logging.Logger = logger,
 ) -> None:
     """Best-effort install of compatible artifacts before model loading."""
-    from ..topology import adaptive_enabled
-
-    if adaptive_enabled():
-        return
     if not _artifact_transfer_enabled():
         return
     backend = _artifact_backend()
-    transport = _create_artifact_transport(ctx, backend, engine_label, log)
+    if adaptive_enabled() and backend != "nixl":
+        return
+    transport = _create_artifact_transport(ctx, backend, engine_label, log, for_install=True)
     if transport is None:
         return
     for transfer, identity in transfers_factory():
@@ -114,6 +115,8 @@ def install_artifacts(
                 header.total_size / (1024 * 1024),
                 elapsed,
             )
+        except ArtifactTransferCleanupError:
+            raise
         except ArtifactCacheStale as exc:
             log.warning(
                 "[Worker %s] Remote %s artifact is stale for %s "
@@ -320,7 +323,7 @@ def install_artifact_once(
             return header
 
     backend = _artifact_backend()
-    transport = _create_artifact_transport(ctx, backend, engine_label, logger)
+    transport = _create_artifact_transport(ctx, backend, engine_label, logger, for_install=True)
     if transport is None:
         raise RuntimeError(f"Artifact backend {backend!r} is unavailable")
     header, _ = _install_artifact_via_transports(
@@ -769,6 +772,7 @@ def _create_artifact_transport(
     log: logging.Logger,
     *,
     worker_grpc_server=None,
+    for_install: bool = False,
 ) -> ArtifactTransport | None:
     """Select exactly one supported transport and validate its prerequisites."""
     if backend == "mooncake":
@@ -783,6 +787,11 @@ def _create_artifact_transport(
     if backend == "nixl":
         if not _nixl_artifact_install_available(ctx, engine_label, log):
             return None
+        # Adaptive fetches create a private receiver only after selecting a source.
+        if not (for_install and adaptive_enabled()):
+            _ensure_nixl_manager(ctx, engine_label, log)
+            if ctx.nixl_manager is None:
+                return None
         return NixlArtifactTransport(
             mx_client=ctx.mx_client,
             nixl_manager=ctx.nixl_manager,
@@ -821,8 +830,7 @@ def _nixl_artifact_install_available(
             engine_label,
         )
         return False
-    _ensure_nixl_manager(ctx, engine_label, log)
-    return ctx.nixl_manager is not None
+    return True
 
 
 def _p2p_metadata_enabled_for_artifacts(
@@ -855,6 +863,8 @@ def _ensure_nixl_manager(
             "artifact",
             envs.MX_METADATA_PORT + ctx.device_id,
         )
+    except StrategyRecoveryError:
+        raise
     except Exception as exc:
         log.warning(
             "[Worker %s] NIXL initialization failed, skipping %s artifacts: %s",
