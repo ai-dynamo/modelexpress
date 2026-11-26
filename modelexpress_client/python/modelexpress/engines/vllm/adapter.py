@@ -548,16 +548,20 @@ class VllmAdapter(EngineAdapter):
         torch.distributed._symmetric_memory, with an MRO walk so subclasses
         defined outside those modules match too.
         """
-        cls = type(obj)
-        if (
-            cls.__module__ == "vllm.models.kimi_k3.nvidia.ops.latent_moe_tail"
-            and cls.__name__ == "KimiK3LatentMoETailOp"
+        mro = type(obj).__mro__
+        if any(
+            (cls.__module__, cls.__name__) in {
+                ("vllm.models.kimi_k3.nvidia.ops.latent_moe_tail",
+                 "KimiK3LatentMoETailOp"),
+                ("vllm.v1.attention.ops.cp_common", "DirectCPWorkspace"),
+            }
+            for cls in mro
         ):
             return True
         return any(
             isinstance(module := getattr(base, "__module__", None), str)
             and (module + ".").startswith(_DISTRIBUTED_MODULE_PREFIXES)
-            for base in cls.__mro__
+            for base in mro
         )
 
     def discovers_host_parameters(self) -> bool:
