@@ -500,21 +500,18 @@ def build_sglang_source_identity(
     except Exception:
         mx_version = "0.0.0"
 
-    extra_parameters = {}
+    tensor_parallel_size = _get_parallel_size("get_tensor_model_parallel_world_size")
+    extra_parameters = _get_layout_parameters(tensor_parallel_size)
     if is_sglang_draft_model(model_config):
-        extra_parameters = {
-            "model_role": "draft",
-            "draft_model_idx": str(_draft_model_index(load_config)),
-        }
+        extra_parameters["model_role"] = "draft"
+        extra_parameters["draft_model_idx"] = str(_draft_model_index(load_config))
 
     return p2p_pb2.SourceIdentity(
         mx_version=mx_version,
         mx_source_type=p2p_pb2.MX_SOURCE_TYPE_WEIGHTS,
         model_name=_get_model_name(model_config),
         backend_framework=p2p_pb2.BACKEND_FRAMEWORK_SGLANG,
-        tensor_parallel_size=_get_parallel_size(
-            "get_tensor_model_parallel_world_size"
-        ),
+        tensor_parallel_size=tensor_parallel_size,
         pipeline_parallel_size=_get_parallel_size(
             "get_pipeline_model_parallel_world_size"
         ),
@@ -616,6 +613,45 @@ def _get_parallel_size(name: str) -> int:
     from sglang.srt.distributed import parallel_state
 
     return int(getattr(parallel_state, name)())
+
+
+def _get_layout_parameters(tensor_parallel_size: int) -> dict[str, str]:
+    """Resolve the weight layout even when workers have the same overall TP."""
+    try:
+        parallel = _get_sglang_parallel_context()
+        if parallel is None:
+            from sglang.srt.layers.dp_attention import (
+                get_attention_cp_size,
+                get_attention_dp_size,
+                get_attention_tp_size,
+            )
+            from sglang.srt.server_args import get_global_server_args
+
+            attention_tp = get_attention_tp_size()
+            attention_cp = get_attention_cp_size()
+            attention_dp = get_attention_dp_size()
+            dense_tp = get_global_server_args().moe_dense_tp_size
+        else:
+            from sglang.srt.runtime_context import get_server_args
+
+            attention_tp = parallel.attn_tp_size
+            attention_cp = parallel.attn_cp_size
+            attention_dp = parallel.attn_dp_size
+            dense_tp = get_server_args().moe_dense_tp_size
+
+        if dense_tp is None:
+            dense_tp = tensor_parallel_size
+        return {
+            "attention_tp_size": str(int(attention_tp)),
+            "attention_cp_size": str(int(attention_cp)),
+            "attention_dp_size": str(int(attention_dp)),
+            "dense_mlp_tp_size": str(int(dense_tp)),
+        }
+    except Exception as exc:
+        raise RuntimeError(
+            "Cannot build a safe SGLang ModelExpress source identity before "
+            "the resolved parallel layout is available"
+        ) from exc
 
 
 def _get_sglang_worker_rank(load_config: LoadConfig) -> int:
