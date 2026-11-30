@@ -1,0 +1,59 @@
+{
+  "purpose": "Historical review artifacts; not applied to this branch runtime",
+  "patch_application": "Each patch targets its recorded parent; these are not a contiguous series for current main. Intervening unrelated commits are omitted.",
+  "patches": [
+    {
+      "file": "patches/01-mx-submission-metadata.patch",
+      "repository": "ai-dynamo/modelexpress",
+      "commit": "e1688055219d87c0fa62e1b46b1566efc9e7606c",
+      "parent": "d8e0b1c11ebc4f2a5421c33f04957ba58ec68e6a",
+      "status": "included in measured V9 runtime"
+    },
+    {
+      "file": "patches/02-mx-public-mesh-reuse.patch",
+      "repository": "ai-dynamo/modelexpress",
+      "commit": "4297ed80a51aba9233221a87fe86f0db472a5ab8",
+      "parent": "e1688055219d87c0fa62e1b46b1566efc9e7606c",
+      "status": "included in measured V9 runtime"
+    },
+    {
+      "file": "patches/03-mx-public-descriptor-geometry.patch",
+      "repository": "ai-dynamo/modelexpress",
+      "commit": "949a0a58e31c61386980e28f23eac87b97b5bdbe",
+      "parent": "4297ed80a51aba9233221a87fe86f0db472a5ab8",
+      "status": "included in measured V9 runtime"
+    },
+    {
+      "file": "patches/04-nccl-python-prepared-descriptors.patch",
+      "repository": "NVIDIA/nccl-extensions",
+      "commit": "575547a5b076f5d27077e11dbdcf984ba9194e8f",
+      "parent": "7a9bbf1f62ff9af5ca3996bdf00ed2c6e435c7ce",
+      "status": "prototype; excluded from measured V9 runtime"
+    },
+    {
+      "file": "patches/05-mx-prepared-descriptor-integration.patch",
+      "repository": "ai-dynamo/modelexpress",
+      "commit": "9e8a8026ee99d45ed2b1c5e3b983d28461be3a0f",
+      "parent": "367acdeb7f8b597206445e84a8fc6953bb319080",
+      "status": "prototype; excluded from measured V9 runtime"
+    }
+  ],
+  "benchmark": {
+    "framework": "b9fff5db563b94226aa79f88bc0213b718c7f504",
+    "mx_python": "b69f796832490801c32c9488c8c55c4047cca1b3",
+    "coordinator": "34eea9b7f6b855fd1fb37998b9aa288a3c0c01b6",
+    "native": "7a9bbf1f62ff9af5ca3996bdf00ed2c6e435c7ce",
+    "warm_versions": [
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13
+    ]
+  }
+}

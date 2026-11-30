@@ -1,0 +1,307 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# See LICENSE.txt for more license information.
+
+"""NCCL Reshard handle lifecycle and reshard entry points."""
+
+from __future__ import annotations
+
+import threading
+
+from nccl._extensions.bindings import nccl_m2n as _m2n_bindings
+from nccl._extensions._runtime import NATIVE_CALL_LOCK
+from nccl.core.typing import NcclInvalid, NcclStreamSpec
+from nccl.m2n.config import Config
+from nccl.m2n.tensor import DistTensor
+
+
+def _extract_ptr(obj: object, *, attr: str, name: str) -> int:
+    if isinstance(obj, int):
+        return int(obj)
+    value = getattr(obj, attr, None)
+    if isinstance(value, int):
+        return value
+    raise TypeError(f"{name} must be an int or expose .{attr} as an int")
+
+
+def _stream_ptr(stream: NcclStreamSpec | None) -> int:
+    if stream is None:
+        return 0
+    if isinstance(stream, int):
+        return int(stream)
+    cuda_stream = getattr(stream, "cuda_stream", None)
+    if isinstance(cuda_stream, int):
+        return cuda_stream
+
+    try:
+        from nccl.core.cuda import get_stream_ptr
+
+        return int(get_stream_ptr(stream))
+    except (ImportError, ModuleNotFoundError):
+        pass
+
+    protocol = getattr(stream, "__cuda_stream__", None)
+    if callable(protocol):
+        value = protocol()
+        if isinstance(value, tuple):
+            return int(value[-1])
+        return int(value)
+    raise TypeError("stream must be None, an int, a torch CUDA stream, or expose __cuda_stream__")
+
+
+def _validate_tensors(src: DistTensor, dst: DistTensor) -> None:
+    if not isinstance(src, DistTensor) or not isinstance(dst, DistTensor):
+        raise TypeError("src and dst must be DistTensor descriptors")
+    if src.ndims != dst.ndims:
+        raise NcclInvalid(f"src/dst ndims mismatch: {src.ndims} != {dst.ndims}")
+    if src.dtype != dst.dtype:
+        raise NcclInvalid(f"src/dst dtype mismatch: {src.dtype} != {dst.dtype}")
+
+
+def _tensor_layout(tensor: DistTensor) -> tuple:
+    return (
+        tensor.local_shape,
+        tensor.dtype,
+        tensor.mesh.dims,
+        tensor.mesh.ndims,
+        tensor.mesh.start_rank,
+        tensor.placements,
+    )
+
+
+class PreparedReshard:
+    """Reusable host descriptor storage for one handle and fixed geometry.
+
+    Obtain this object with :meth:`Handle.prepare_reshard`. It retains no
+    tensor buffers, communicator or stream. Calls still supply fresh
+    :class:`DistTensor` objects and retain their asynchronous buffer lifetime
+    obligations. Preparing does not change native error or fail-stop semantics.
+    """
+
+    def __init__(self, handle: Handle, src: DistTensor, dst: DistTensor) -> None:
+        if not isinstance(handle, Handle):
+            raise TypeError("handle must be an nccl.m2n.Handle")
+        with NATIVE_CALL_LOCK, handle._lock:
+            handle._check_valid("prepare_reshard")
+            _validate_tensors(src, dst)
+            self._owner = handle
+            self._src_layout = _tensor_layout(src)
+            self._dst_layout = _tensor_layout(dst)
+            # Keep separate structs even when source and destination layouts
+            # match: their live data pointers can differ on the same rank.
+            self._src = src.as_binding()
+            self._dst = dst.as_binding()
+            self._src.struct.dataPtr = 0
+            self._dst.struct.dataPtr = 0
+
+    def _reshard(
+        self,
+        handle: Handle,
+        comm: object,
+        src: DistTensor,
+        dst: DistTensor,
+        stream: NcclStreamSpec | None,
+    ) -> None:
+        # Handle.reshard holds both locks through validation, pointer updates
+        # and the native call. No cached live pointer survives that call.
+        if self._owner is not handle:
+            raise NcclInvalid("prepared descriptors belong to a different handle")
+        _validate_tensors(src, dst)
+        if _tensor_layout(src) != self._src_layout:
+            raise NcclInvalid("source geometry differs from prepared descriptors")
+        if _tensor_layout(dst) != self._dst_layout:
+            raise NcclInvalid("destination geometry differs from prepared descriptors")
+        try:
+            self._src.struct.dataPtr = src.data_ptr
+            self._dst.struct.dataPtr = dst.data_ptr
+            _m2n_bindings.reshard(
+                handle._ptr,
+                _extract_ptr(comm, attr="ptr", name="comm"),
+                int(self._src.struct.ptr),
+                int(self._dst.struct.ptr),
+                _stream_ptr(stream),
+            )
+        finally:
+            # Native submission snapshots descriptor geometry and pointers;
+            # tensor data itself must remain live until device work completes.
+            self._src.struct.dataPtr = 0
+            self._dst.struct.dataPtr = 0
+
+
+def _reshard(
+    handle: int,
+    comm: object,
+    src: DistTensor,
+    dst: DistTensor,
+    stream: NcclStreamSpec | None = None,
+) -> None:
+    with NATIVE_CALL_LOCK:
+        _validate_tensors(src, dst)
+        src_prepared = src.as_binding()
+        dst_prepared = dst.as_binding()
+        _m2n_bindings.reshard(
+            handle,
+            _extract_ptr(comm, attr="ptr", name="comm"),
+            int(src_prepared.struct.ptr),
+            int(dst_prepared.struct.ptr),
+            _stream_ptr(stream),
+        )
+
+
+def _reshard_with_window(
+    handle: int,
+    comm: object,
+    window: object,
+    src: DistTensor,
+    dst: DistTensor,
+    stream: NcclStreamSpec | None = None,
+) -> None:
+    with NATIVE_CALL_LOCK:
+        _validate_tensors(src, dst)
+        src_prepared = src.as_binding()
+        dst_prepared = dst.as_binding()
+        _m2n_bindings.reshard_with_window(
+            handle,
+            _extract_ptr(comm, attr="ptr", name="comm"),
+            _extract_ptr(window, attr="handle", name="window"),
+            int(src_prepared.struct.ptr),
+            int(dst_prepared.struct.ptr),
+            _stream_ptr(stream),
+        )
+
+
+class Handle:
+    """NCCL Reshard runtime handle.
+
+    Construct with :meth:`create` and release with :meth:`destroy`, or use it
+    as a context manager. The handle wraps ``ncclM2nHandle_t`` and is invalid
+    after destruction. Native calls from this package are serialized
+    process-wide because M2N runtime state is shared across handles.
+
+    CUDA work remains asynchronous. Synchronize user streams before calling
+    :meth:`destroy` or leaving a handle context.
+    """
+
+    def __init__(self, ptr: int) -> None:
+        self._ptr = int(ptr)
+        self._lock = threading.RLock()
+
+    @classmethod
+    def create(cls, config: Config | None = None) -> "Handle":
+        with NATIVE_CALL_LOCK:
+            config_ptr = 0
+            if config is not None:
+                if not isinstance(config, Config):
+                    raise TypeError(
+                        f"config must be nccl.m2n.Config or None, got {type(config).__name__}"
+                    )
+                cfg = config.to_binding()
+                config_ptr = int(cfg.ptr)
+                if config_ptr == 0:
+                    raise NcclInvalid("config binding pointer must be non-null")
+            handle_ptr = int(_m2n_bindings.init(config_ptr))
+            if handle_ptr == 0:
+                raise NcclInvalid("ncclM2nInit returned a null handle")
+            return cls(handle_ptr)
+
+    @property
+    def ptr(self) -> int:
+        """Raw opaque ``ncclM2nHandle_t`` token."""
+        with self._lock:
+            self._check_valid("read ptr")
+            return self._ptr
+
+    def _check_valid(self, operation: str) -> None:
+        if not self._ptr:
+            raise NcclInvalid(
+                f"Cannot {operation}: Handle is not initialized or has been destroyed"
+            )
+
+    def reshard_with_window(
+        self,
+        comm: object,
+        window: object,
+        src: DistTensor,
+        dst: DistTensor,
+        *,
+        stream: NcclStreamSpec | None = None,
+    ) -> None:
+        """Call ``ncclReshardWithWindow``.
+
+        ``comm`` may be a raw ``ncclComm_t`` integer or an NCCL4Py
+        ``Communicator``.  ``window`` may be a raw ``ncclWindow_t`` integer or
+        a NCCL4Py ``RegisteredWindowHandle``.
+
+        Buffer lifetime follows :meth:`reshard`.
+        """
+
+        with NATIVE_CALL_LOCK, self._lock:
+            self._check_valid("reshard_with_window")
+            _reshard_with_window(self._ptr, comm, window, src, dst, stream)
+
+    def reshard(
+        self,
+        comm: object,
+        src: DistTensor,
+        dst: DistTensor,
+        *,
+        stream: NcclStreamSpec | None = None,
+        prepared: PreparedReshard | None = None,
+    ) -> None:
+        """Call copy/staging-backed ``ncclReshard``.
+
+        reshard enqueues asynchronous work on stream; every buffer — including
+        PyTorch tensors — must remain allocated and unmodified until that work
+        completes. With PyTorch's caching allocator, hold references until you
+        synchronize, or call tensor.record_stream(...) yourself with your torch
+        stream.
+
+        ``prepared`` optionally reuses host descriptor storage created by
+        :meth:`prepare_reshard`. The supplied descriptors must match its fixed
+        geometry; their current pointers are used on every call. Construct
+        fresh descriptors if a buffer's storage or geometry may have changed.
+        """
+
+        with NATIVE_CALL_LOCK, self._lock:
+            self._check_valid("reshard")
+            if prepared is None:
+                _reshard(self._ptr, comm, src, dst, stream)
+            elif isinstance(prepared, PreparedReshard):
+                prepared._reshard(self, comm, src, dst, stream)
+            else:
+                raise TypeError("prepared must be an nccl.m2n.PreparedReshard")
+
+    def prepare_reshard(self, src: DistTensor, dst: DistTensor) -> PreparedReshard:
+        """Prepare reusable host descriptors for fixed source/destination layouts.
+
+        Both templates require shape, dtype, mesh and placements; their buffer
+        can be ``None``. No live buffer or native transfer resource is cached.
+        The result belongs to this handle and is invalid after its destruction.
+        Release the result when its layout is no longer needed.
+        """
+        return PreparedReshard(self, src, dst)
+
+    def destroy(self) -> None:
+        """Release the handle. Subsequent operations on this object are invalid."""
+        with NATIVE_CALL_LOCK, self._lock:
+            if self._ptr:
+                _m2n_bindings.finalize(self._ptr)
+                self._ptr = 0
+
+    def __enter__(self) -> "Handle":
+        with self._lock:
+            self._check_valid("enter context manager")
+            return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.destroy()
+
+    def __repr__(self) -> str:
+        with self._lock:
+            if self._ptr:
+                return f"<Handle ptr={self._ptr:#x}>"
+            return "<Handle destroyed>"
+
+
+__all__ = ["Handle", "PreparedReshard"]

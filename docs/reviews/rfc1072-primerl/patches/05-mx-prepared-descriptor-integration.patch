@@ -1,0 +1,185 @@
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index 219f7e76..6ffd47d8 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -431,6 +431,14 @@ overlap and deadline checks remain active, and asynchronous buffers are retained
+ through completion. Prepared geometry does not cache version admission,
+ participant health or installed tensor values.
+ 
++When the installed NCCL Python handle supports `prepare_reshard(src, dst)`,
++the backend also prepares opaque native descriptor storage once per plan and
++handle. It passes that storage to the public `Handle.reshard(..., prepared=...)`
++call, which checks geometry and assigns the current buffer addresses under its
++submission locks. The backend releases these objects with the handle. Builds
++without this optional method use ordinary `Handle.reshard`; the MX API, buffer
++retention, admission and completion rules are the same on both paths.
++
+ ## Rust Server
+ 
+ ### Startup Flow
+diff --git a/modelexpress_client/python/modelexpress_rl/collective/backend.py b/modelexpress_client/python/modelexpress_rl/collective/backend.py
+index 6bfb6b06..64710d46 100644
+--- a/modelexpress_client/python/modelexpress_rl/collective/backend.py
++++ b/modelexpress_client/python/modelexpress_rl/collective/backend.py
+@@ -463,7 +463,19 @@ def _reshard(
+         with _M2N_CALL_LOCK:
+             src_descriptor = _live_descriptor(entry, "src", src, metadata)
+             dst_descriptor = _live_descriptor(entry, "dst", dst, metadata)
+-            handle.reshard(comm.handle, src_descriptor, dst_descriptor, stream=stream)
++            prepared = metadata.get("prepared")
++            if prepared is None:
++                handle.reshard(
++                    comm.handle, src_descriptor, dst_descriptor, stream=stream
++                )
++            else:
++                handle.reshard(
++                    comm.handle,
++                    src_descriptor,
++                    dst_descriptor,
++                    stream=stream,
++                    prepared=prepared,
++                )
+ 
+ 
+ class _CollectiveHalf:
+@@ -561,7 +573,29 @@ class _CollectiveHalf:
+                 f"{self._epoch} was aborted or closed; compute_plan must run again"
+             )
+         if self._m2n_handle is None:
+-            self._m2n_handle = _m2n_init()
++            handle = _m2n_init()
++            prepared = {}
++            try:
++                prepare = getattr(handle, "prepare_reshard", None)
++                if callable(prepare):
++                    with _M2N_CALL_LOCK:
++                        prepared = {
++                            name: prepare(metadata["src"], metadata["dst"])
++                            for name, metadata in self._reshard_metadata.items()
++                        }
++            except BaseException:
++                try:
++                    _m2n_destroy(handle)
++                except Exception:  # noqa: BLE001 - retain the original failure
++                    _QUARANTINED_M2N_HANDLES.append(handle)
++                    logger.exception(
++                        "destroying the unused M2N handle after descriptor "
++                        "preparation failed; quarantined"
++                    )
++                raise
++            for name, descriptor in prepared.items():
++                self._reshard_metadata[name]["prepared"] = descriptor
++            self._m2n_handle = handle
+         return self._m2n_handle
+ 
+     def _lanes_quiesced(self, quiesce_s: float) -> bool:
+@@ -608,6 +642,8 @@ class _CollectiveHalf:
+         """
+         handle = self._m2n_handle
+         self._m2n_handle = None
++        for metadata in self._reshard_metadata.values():
++            metadata.pop("prepared", None)
+         if handle is None:
+             return
+         if not self._lanes_quiesced(quiesce_s):
+diff --git a/modelexpress_client/python/tests/test_collective_backend.py b/modelexpress_client/python/tests/test_collective_backend.py
+index 7eace839..f461570d 100644
+--- a/modelexpress_client/python/tests/test_collective_backend.py
++++ b/modelexpress_client/python/tests/test_collective_backend.py
+@@ -168,9 +168,30 @@ def build(
+ 
+ 
+ @pytest.mark.parametrize("half_cls", [NcclM2nSender, NcclM2nReceiver])
++@pytest.mark.parametrize("native_preparation", [False, True])
+ def test_prepared_geometry_reuses_metadata_but_resolves_current_buffers_and_streams(
+-    recorder, monkeypatch, half_cls
++    recorder, monkeypatch, half_cls, native_preparation
+ ):
++    preparations, submissions = [], []
++    if native_preparation:
++        ordinary_reshard = recorder.m2n.Handle.reshard
++
++        def prepare(handle, src, dst):
++            assert src.buffer is None and dst.buffer is None
++            prepared = SimpleNamespace(handle=handle, src=src, dst=dst)
++            preparations.append(prepared)
++            return prepared
++
++        def prepared_reshard(handle, comm, src, dst, *, stream=None, prepared):
++            assert prepared.handle is handle
++            submissions.append(prepared)
++            ordinary_reshard(handle, comm, src, dst, stream=stream)
++
++        monkeypatch.setattr(
++            recorder.m2n.Handle, "prepare_reshard", prepare, raising=False
++        )
++        monkeypatch.setattr(recorder.m2n.Handle, "reshard", prepared_reshard)
++
+     plan = ReshardPlan(bulk=[entry("a")])
+     half, cache = build(recorder, plan=plan, half_cls=half_cls)
+     lane_obj = cache._lanes[LaneKey("g", 1, 0)]
+@@ -205,6 +226,13 @@ def test_prepared_geometry_reuses_metadata_but_resolves_current_buffers_and_stre
+             assert transfer.kwargs["dst_mesh"] is prepared["dst"].mesh
+             assert transfer.kwargs["src_placements"] == prepared["src_placements"]
+ 
++    if native_preparation:
++        assert len(preparations) == 1
++        assert submissions == [preparations[0], preparations[0]]
++        assert prepared["prepared"] is preparations[0]
++    else:
++        assert "prepared" not in prepared
++
+     replacement_plan = ReshardPlan(
+         bulk=[
+             replace(
+@@ -225,10 +253,50 @@ def test_prepared_geometry_reuses_metadata_but_resolves_current_buffers_and_stre
+     assert prepared["dst"].mesh.ranks == [2, 3]
+     assert prepared["src"].buffer is None and prepared["dst"].buffer is None
+     half.abort()
++    assert "prepared" not in prepared
+     with pytest.raises(RuntimeError, match="aborted or closed"):
+         half.start_weight_update("v3")
+ 
+ 
++@pytest.mark.parametrize("destroy_fails", [False, True])
++def test_failed_native_preparation_releases_handle_without_partial_cache(
++    recorder, monkeypatch, destroy_fails
++):
++    preparations = []
++    quarantined = []
++    monkeypatch.setattr(backend, "_QUARANTINED_M2N_HANDLES", quarantined)
++    if destroy_fails:
++
++        def destroy(handle):
++            raise RuntimeError("handle destruction failed")
++
++        monkeypatch.setattr(recorder.m2n.Handle, "destroy", destroy)
++
++    def prepare(handle, src, dst):
++        preparations.append((handle, src, dst))
++        if len(preparations) == 2:
++            raise RuntimeError("descriptor preparation failed")
++        return object()
++
++    monkeypatch.setattr(recorder.m2n.Handle, "prepare_reshard", prepare, raising=False)
++    half, _ = build(
++        recorder,
++        plan=ReshardPlan(bulk=[entry("a"), entry("b")]),
++        half_cls=NcclM2nSender,
++    )
++    with pytest.raises(RuntimeError, match="descriptor preparation failed"):
++        half._ensure_m2n_handle()
++    assert len(preparations) == 2
++    assert half.m2n_handle is None
++    assert handle_events(recorder.m2n) == (
++        [("init", 0)] if destroy_fails else [("init", 0), ("destroy", 0)]
++    )
++    assert quarantined == ([preparations[0][0]] if destroy_fails else [])
++    assert all(
++        "prepared" not in metadata for metadata in half._reshard_metadata.values()
++    )
++
++
+ @pytest.mark.parametrize("side", ["src", "dst"])
+ def test_live_descriptor_resolves_new_buffers_and_detects_in_place_resize(
+     recorder, side

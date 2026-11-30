@@ -1,0 +1,537 @@
+diff --git a/python/nccl/m2n/README.md b/python/nccl/m2n/README.md
+index 6c8ddba..1967c3c 100644
+--- a/python/nccl/m2n/README.md
++++ b/python/nccl/m2n/README.md
+@@ -80,6 +80,52 @@ m2n.reshard(
+ stream.synchronize()
+ ```
+ 
++## Reusing descriptor storage
++
++For repeated calls with fixed tensor layouts, an explicit handle can prepare
++host descriptor storage once. Each submission still supplies ordinary
++`DistTensor` descriptors, whose current pointers are used after checking the
++complete shape, dtype, mesh and placements against the prepared layouts.
++
++```python
++src_template = m2n.DistTensor(
++    None, local_shape=src_shape, dtype=dtype,
++    mesh=src_mesh, placements=src_placements,
++)
++dst_template = m2n.DistTensor(
++    None, local_shape=dst_shape, dtype=dtype,
++    mesh=dst_mesh, placements=dst_placements,
++)
++with m2n.Handle.create() as handle:
++    prepared = handle.prepare_reshard(src_template, dst_template)
++    for src_buffer, dst_buffer in updates:
++        # Construct new descriptors if the buffers may have changed. Explicit
++        # shape/dtype are needed for a None side; live tensors infer their own.
++        src_desc = (src_template if src_buffer is None else m2n.DistTensor(
++            src_buffer, mesh=src_mesh, placements=src_placements,
++        ))
++        dst_desc = (dst_template if dst_buffer is None else m2n.DistTensor(
++            dst_buffer, mesh=dst_mesh, placements=dst_placements,
++        ))
++        handle.reshard(comm, src_desc, dst_desc, stream=stream, prepared=prepared)
++        stream.synchronize()
++```
++
++The opaque `PreparedReshard` object owns only host geometry and descriptor
++storage, including separate source and destination structs. It does not hold
++tensor buffers or cache a communicator, stream or transfer authorization.
++It belongs to the handle that created it, becomes unusable when that handle is
++destroyed, and should be released when the layout is no longer needed. Calls
++without `prepared=` retain the ordinary behavior and allocation strategy.
++
++This does not change the `DistTensor` buffer contract: raw pointers and explicit
++metadata remain the caller's responsibility, and a descriptor snapshots its
++pointer when constructed. It does not validate data lifetime on the device.
++Retain every live buffer until asynchronous work completes, including when
++grouping calls; reuse of host descriptor storage does not permit early reuse
++of tensor data. Native error and fail-stop semantics are unchanged. No new
++native library entry point is required.
++
+ ## Grouping M2N calls
+ 
+ Use `m2n.group()` to submit several reshard calls together. The context ends
+diff --git a/python/nccl/m2n/__init__.py b/python/nccl/m2n/__init__.py
+index 886bb95..696e090 100644
+--- a/python/nccl/m2n/__init__.py
++++ b/python/nccl/m2n/__init__.py
+@@ -28,7 +28,7 @@ from nccl.m2n.api import (
+ )
+ from nccl.m2n.config import Config
+ from nccl.m2n.constants import MAX_TENSOR_DIMS, MESH_NDIMS
+-from nccl.m2n.handle import Handle
++from nccl.m2n.handle import Handle, PreparedReshard
+ from nccl.m2n.mesh import Mesh
+ from nccl.m2n.placement import Replicate, Shard
+ from nccl.m2n.tensor import DistTensor
+@@ -42,6 +42,7 @@ __all__ = [
+     "Handle",
+     "Mesh",
+     "NcclReshardError",
++    "PreparedReshard",
+     "Replicate",
+     "Shard",
+     "finalize",
+diff --git a/python/nccl/m2n/handle.py b/python/nccl/m2n/handle.py
+index 4a66929..f56a23d 100644
+--- a/python/nccl/m2n/handle.py
++++ b/python/nccl/m2n/handle.py
+@@ -59,6 +59,76 @@ def _validate_tensors(src: DistTensor, dst: DistTensor) -> None:
+         raise NcclInvalid(f"src/dst dtype mismatch: {src.dtype} != {dst.dtype}")
+ 
+ 
++def _tensor_layout(tensor: DistTensor) -> tuple:
++    return (
++        tensor.local_shape,
++        tensor.dtype,
++        tensor.mesh.dims,
++        tensor.mesh.ndims,
++        tensor.mesh.start_rank,
++        tensor.placements,
++    )
++
++
++class PreparedReshard:
++    """Reusable host descriptor storage for one handle and fixed geometry.
++
++    Obtain this object with :meth:`Handle.prepare_reshard`. It retains no
++    tensor buffers, communicator or stream. Calls still supply fresh
++    :class:`DistTensor` objects and retain their asynchronous buffer lifetime
++    obligations. Preparing does not change native error or fail-stop semantics.
++    """
++
++    def __init__(self, handle: Handle, src: DistTensor, dst: DistTensor) -> None:
++        if not isinstance(handle, Handle):
++            raise TypeError("handle must be an nccl.m2n.Handle")
++        with NATIVE_CALL_LOCK, handle._lock:
++            handle._check_valid("prepare_reshard")
++            _validate_tensors(src, dst)
++            self._owner = handle
++            self._src_layout = _tensor_layout(src)
++            self._dst_layout = _tensor_layout(dst)
++            # Keep separate structs even when source and destination layouts
++            # match: their live data pointers can differ on the same rank.
++            self._src = src.as_binding()
++            self._dst = dst.as_binding()
++            self._src.struct.dataPtr = 0
++            self._dst.struct.dataPtr = 0
++
++    def _reshard(
++        self,
++        handle: Handle,
++        comm: object,
++        src: DistTensor,
++        dst: DistTensor,
++        stream: NcclStreamSpec | None,
++    ) -> None:
++        # Handle.reshard holds both locks through validation, pointer updates
++        # and the native call. No cached live pointer survives that call.
++        if self._owner is not handle:
++            raise NcclInvalid("prepared descriptors belong to a different handle")
++        _validate_tensors(src, dst)
++        if _tensor_layout(src) != self._src_layout:
++            raise NcclInvalid("source geometry differs from prepared descriptors")
++        if _tensor_layout(dst) != self._dst_layout:
++            raise NcclInvalid("destination geometry differs from prepared descriptors")
++        try:
++            self._src.struct.dataPtr = src.data_ptr
++            self._dst.struct.dataPtr = dst.data_ptr
++            _m2n_bindings.reshard(
++                handle._ptr,
++                _extract_ptr(comm, attr="ptr", name="comm"),
++                int(self._src.struct.ptr),
++                int(self._dst.struct.ptr),
++                _stream_ptr(stream),
++            )
++        finally:
++            # Native submission snapshots descriptor geometry and pointers;
++            # tensor data itself must remain live until device work completes.
++            self._src.struct.dataPtr = 0
++            self._dst.struct.dataPtr = 0
++
++
+ def _reshard(
+     handle: int,
+     comm: object,
+@@ -177,6 +247,7 @@ class Handle:
+         dst: DistTensor,
+         *,
+         stream: NcclStreamSpec | None = None,
++        prepared: PreparedReshard | None = None,
+     ) -> None:
+         """Call copy/staging-backed ``ncclReshard``.
+ 
+@@ -185,11 +256,31 @@ class Handle:
+         completes. With PyTorch's caching allocator, hold references until you
+         synchronize, or call tensor.record_stream(...) yourself with your torch
+         stream.
++
++        ``prepared`` optionally reuses host descriptor storage created by
++        :meth:`prepare_reshard`. The supplied descriptors must match its fixed
++        geometry; their current pointers are used on every call. Construct
++        fresh descriptors if a buffer's storage or geometry may have changed.
+         """
+ 
+         with NATIVE_CALL_LOCK, self._lock:
+             self._check_valid("reshard")
+-            _reshard(self._ptr, comm, src, dst, stream)
++            if prepared is None:
++                _reshard(self._ptr, comm, src, dst, stream)
++            elif isinstance(prepared, PreparedReshard):
++                prepared._reshard(self, comm, src, dst, stream)
++            else:
++                raise TypeError("prepared must be an nccl.m2n.PreparedReshard")
++
++    def prepare_reshard(self, src: DistTensor, dst: DistTensor) -> PreparedReshard:
++        """Prepare reusable host descriptors for fixed source/destination layouts.
++
++        Both templates require shape, dtype, mesh and placements; their buffer
++        can be ``None``. No live buffer or native transfer resource is cached.
++        The result belongs to this handle and is invalid after its destruction.
++        Release the result when its layout is no longer needed.
++        """
++        return PreparedReshard(self, src, dst)
+ 
+     def destroy(self) -> None:
+         """Release the handle. Subsequent operations on this object are invalid."""
+@@ -213,4 +304,4 @@ class Handle:
+             return "<Handle destroyed>"
+ 
+ 
+-__all__ = ["Handle"]
++__all__ = ["Handle", "PreparedReshard"]
+diff --git a/python/tests/test_m2n_prepared.py b/python/tests/test_m2n_prepared.py
+new file mode 100644
+index 0000000..1d7d0df
+--- /dev/null
++++ b/python/tests/test_m2n_prepared.py
+@@ -0,0 +1,325 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++
++"""CPU descriptor tests using real binding storage, without issuing GPU work."""
++
++from __future__ import annotations
++
++import gc
++import threading
++import unittest
++import weakref
++from concurrent.futures import ThreadPoolExecutor
++from unittest.mock import patch
++
++import numpy as np
++
++from nccl._extensions.bindings import nccl_m2n as bindings
++from nccl.core.typing import NcclInvalid
++from nccl.m2n import DistTensor, Handle, Mesh, PreparedReshard, Replicate, Shard
++
++
++class ArrayBuffer:
++    """CPU storage exposing array geometry; never passed to a real GPU call."""
++
++    def __init__(self, array):
++        self.array = array
++
++    @property
++    def __cuda_array_interface__(self):
++        return self.array.__array_interface__
++
++
++def descriptor(
++    buffer=None, *, shape=(4, 8), dtype="float32", mesh=None, placements=None
++):
++    return DistTensor(
++        buffer,
++        local_shape=shape if buffer is None or isinstance(buffer, int) else None,
++        dtype=dtype if buffer is None or isinstance(buffer, int) else None,
++        mesh=mesh if mesh is not None else Mesh((2,), start_rank=0),
++        placements=placements if placements is not None else (Shard(0),),
++    )
++
++
++def binding_snapshot(ptr):
++    # from_ptr copies the real descriptor and pointed-to geometry arrays.
++    tensor = bindings.DistTensor.from_ptr(ptr)
++    mesh = bindings.Mesh.from_ptr(tensor.mesh)
++    return (
++        tensor.dataPtr,
++        tensor.localShape,
++        tensor.ndims,
++        int(tensor.dtype),
++        mesh.dims,
++        mesh.startRank,
++        tensor.placements,
++    )
++
++
++class PreparedReshardTest(unittest.TestCase):
++    def setUp(self):
++        # The public raw-handle constructor avoids initializing native/GPU state.
++        self.handle = Handle(0x1000)
++        self.src = descriptor()
++        self.dst = descriptor(mesh=Mesh((2,), start_rank=2))
++        self.prepared = self.handle.prepare_reshard(self.src, self.dst)
++
++    def test_ordinary_and_prepared_bindings_match_with_current_buffers(self):
++        calls = []
++
++        def record(handle, comm, src, dst, stream):
++            calls.append(
++                (handle, comm, binding_snapshot(src), binding_snapshot(dst), stream)
++            )
++
++        buffer = ArrayBuffer(np.empty((4, 8), dtype=np.float32))
++        with patch.object(bindings, "reshard", side_effect=record):
++            for role in ("src", "dst"):
++                for _ in range(2):
++                    buffer.array = np.empty((4, 8), dtype=np.float32)
++                    src = descriptor(buffer) if role == "src" else self.src
++                    dst = (
++                        descriptor(buffer, mesh=self.dst.mesh)
++                        if role == "dst"
++                        else self.dst
++                    )
++                    self.handle.reshard(7, src, dst, stream=9)
++                    self.handle.reshard(7, src, dst, stream=9, prepared=self.prepared)
++                    self.assertEqual(calls[-2], calls[-1])
++                    live = calls[-1][2 if role == "src" else 3]
++                    self.assertEqual(live[0], buffer.array.ctypes.data)
++
++    def test_fixed_binding_storage_reused_but_pointers_cleared(self):
++        addresses = []
++        borrowed = []
++
++        def record(handle, comm, src, dst, stream):
++            addresses.append((src, dst))
++            borrowed.append(bindings.DistTensor.from_ptr(src, owner=self.prepared))
++            self.assertEqual(binding_snapshot(src)[0], 0x2000)
++
++        with patch.object(bindings, "reshard", side_effect=record):
++            for _ in range(3):
++                self.handle.reshard(
++                    7, descriptor(0x2000), self.dst, prepared=self.prepared
++                )
++                self.assertEqual(borrowed[-1].dataPtr, 0)
++        self.assertEqual(len(set(addresses)), 1)
++
++    def test_equal_geometry_keeps_source_and_destination_distinct(self):
++        prepared = self.handle.prepare_reshard(self.src, self.src)
++
++        def record(handle, comm, src, dst, stream):
++            self.assertNotEqual(src, dst)
++            self.assertEqual(binding_snapshot(src)[0], 0x2000)
++            self.assertEqual(binding_snapshot(dst)[0], 0x3000)
++
++        with patch.object(bindings, "reshard", side_effect=record):
++            self.handle.reshard(
++                7, descriptor(0x2000), descriptor(0x3000), prepared=prepared
++            )
++
++    def test_aliasing_live_pointers_are_passed_through_unchanged(self):
++        prepared = self.handle.prepare_reshard(self.src, self.src)
++
++        def record(handle, comm, src, dst, stream):
++            self.assertNotEqual(src, dst)
++            self.assertEqual(binding_snapshot(src)[0], binding_snapshot(dst)[0])
++
++        with patch.object(bindings, "reshard", side_effect=record):
++            live = descriptor(0x2000)
++            self.handle.reshard(7, live, live, prepared=prepared)
++
++    def test_every_geometry_field_is_checked_before_dispatch(self):
++        variants = {
++            "shape": descriptor(shape=(8, 4)),
++            "dtype": descriptor(dtype="bfloat16"),
++            "ndims": descriptor(shape=(32,)),
++            "mesh_dims": descriptor(mesh=Mesh((4,))),
++            "mesh_start": descriptor(mesh=Mesh((2,), start_rank=1)),
++            "mesh_ndims": descriptor(
++                mesh=Mesh((2, 1)), placements=(Shard(0), Replicate())
++            ),
++            "placement": descriptor(placements=(Shard(1),)),
++        }
++        with patch.object(bindings, "reshard") as call:
++            for name, changed in variants.items():
++                with self.subTest(field=name, side="src"):
++                    with self.assertRaises(NcclInvalid):
++                        self.handle.reshard(
++                            7, changed, self.dst, prepared=self.prepared
++                        )
++                # Use a preparation with identical layouts to exercise dst independently.
++                prepared = self.handle.prepare_reshard(self.src, self.src)
++                with self.subTest(field=name, side="dst"):
++                    with self.assertRaises(NcclInvalid):
++                        self.handle.reshard(7, self.src, changed, prepared=prepared)
++            call.assert_not_called()
++
++    def test_noncontiguous_live_buffer_is_rejected_by_public_descriptor(self):
++        buffer = ArrayBuffer(np.empty((4, 8), dtype=np.float32).T)
++        with self.assertRaisesRegex(ValueError, "contiguous"):
++            descriptor(buffer)
++
++    def test_preparation_does_not_keep_template_buffers_alive(self):
++        buffer = ArrayBuffer(np.empty((4, 8), dtype=np.float32))
++        ref = weakref.ref(buffer)
++        prepared = self.handle.prepare_reshard(descriptor(buffer), self.dst)
++        del buffer
++        gc.collect()
++        self.assertIsNone(ref())
++        self.assertIsInstance(prepared, PreparedReshard)
++
++    def test_external_binding_mutation_cannot_poison_prepared_storage(self):
++        exposed = self.src.as_binding()
++        exposed.struct.localShape = (99, 99)
++        exposed.struct.dataPtr = 0xDEAD
++        exposed.mesh.startRank = 99
++
++        def record(handle, comm, src, dst, stream):
++            expected = self.src.as_binding()
++            self.assertEqual(
++                binding_snapshot(src), binding_snapshot(expected.struct.ptr)
++            )
++
++        with patch.object(bindings, "reshard", side_effect=record):
++            self.handle.reshard(7, self.src, self.dst, prepared=self.prepared)
++
++    def test_pointer_none_pointer_sequence_resolves_every_call(self):
++        seen = []
++
++        def record(handle, comm, src, dst, stream):
++            seen.append((binding_snapshot(src)[0], binding_snapshot(dst)[0]))
++
++        with patch.object(bindings, "reshard", side_effect=record):
++            self.handle.reshard(7, descriptor(0x2000), self.dst, prepared=self.prepared)
++            self.handle.reshard(
++                7,
++                self.src,
++                descriptor(0x3000, mesh=self.dst.mesh),
++                prepared=self.prepared,
++            )
++            self.handle.reshard(7, descriptor(0x4000), self.dst, prepared=self.prepared)
++        self.assertEqual(seen, [(0x2000, 0), (0, 0x3000), (0x4000, 0)])
++
++    def test_bf16_fp32_and_multiaxis_geometry_match_ordinary_calls(self):
++        for dtype in ("bfloat16", "float32"):
++            with self.subTest(dtype=dtype):
++                src = descriptor(
++                    0x2000,
++                    dtype=dtype,
++                    mesh=Mesh((2, 2)),
++                    placements=(Shard(0), Shard(1)),
++                )
++                dst = descriptor(
++                    dtype=dtype,
++                    mesh=Mesh((2, 2), start_rank=4),
++                    placements=(Replicate(), Shard(1)),
++                )
++                prepared = self.handle.prepare_reshard(src, dst)
++                seen = []
++
++                def record(handle, comm, source, destination, stream):
++                    seen.append(
++                        (binding_snapshot(source), binding_snapshot(destination))
++                    )
++
++                with patch.object(bindings, "reshard", side_effect=record):
++                    self.handle.reshard(7, src, dst)
++                    self.handle.reshard(7, src, dst, prepared=prepared)
++                self.assertEqual(seen[0], seen[1])
++
++    def test_wrong_handle_and_destroyed_handle_are_rejected(self):
++        with patch.object(bindings, "reshard") as call:
++            with self.assertRaisesRegex(NcclInvalid, "different handle"):
++                Handle(0x1000).reshard(7, self.src, self.dst, prepared=self.prepared)
++            with patch.object(bindings, "finalize") as finalize:
++                self.handle.destroy()
++                finalize.assert_called_once_with(0x1000)
++            with self.assertRaises(NcclInvalid):
++                self.handle.reshard(7, self.src, self.dst, prepared=self.prepared)
++            with self.assertRaises(NcclInvalid):
++                self.handle.prepare_reshard(self.src, self.dst)
++            call.assert_not_called()
++
++    def test_invalid_types_fail_before_dispatch(self):
++        with patch.object(bindings, "reshard") as call:
++            with self.assertRaises(TypeError):
++                self.handle.reshard(7, self.src, self.dst, prepared=object())
++            with self.assertRaises(TypeError):
++                self.handle.reshard(7, object(), self.dst, prepared=self.prepared)
++            with self.assertRaises(TypeError):
++                self.handle.prepare_reshard(self.src, object())
++            with self.assertRaises(TypeError):
++                PreparedReshard(object(), self.src, self.dst)
++            call.assert_not_called()
++
++    def test_native_exception_preserved_and_pointer_fields_cleared(self):
++        error = RuntimeError("native submission failed")
++        borrowed = []
++
++        def fail(handle, comm, src, dst, stream):
++            borrowed.extend(
++                [
++                    bindings.DistTensor.from_ptr(src, owner=self.prepared),
++                    bindings.DistTensor.from_ptr(dst, owner=self.prepared),
++                ]
++            )
++            raise error
++
++        with patch.object(bindings, "reshard", side_effect=fail):
++            with self.assertRaises(RuntimeError) as raised:
++                self.handle.reshard(
++                    7, descriptor(0x2000), self.dst, prepared=self.prepared
++                )
++        self.assertIs(raised.exception, error)
++        self.assertEqual([item.dataPtr for item in borrowed], [0, 0])
++        # A native failure is not permission to retry the failed communicator.
++
++    def test_concurrent_calls_cannot_mix_live_pointers(self):
++        first_entered = threading.Event()
++        second_started = threading.Event()
++        release_first = threading.Event()
++        second_entered = threading.Event()
++        seen = []
++
++        def record(handle, comm, src, dst, stream):
++            before = binding_snapshot(src)[0]
++            if not seen:
++                seen.append(before)
++                first_entered.set()
++                if not release_first.wait(5):
++                    raise AssertionError("first call was not released")
++            else:
++                seen.append(before)
++                second_entered.set()
++            self.assertEqual(binding_snapshot(src)[0], before)
++
++        def second():
++            second_started.set()
++            self.handle.reshard(7, descriptor(0x3000), self.dst, prepared=self.prepared)
++
++        with patch.object(bindings, "reshard", side_effect=record):
++            with ThreadPoolExecutor(max_workers=2) as pool:
++                first = pool.submit(
++                    self.handle.reshard,
++                    7,
++                    descriptor(0x2000),
++                    self.dst,
++                    prepared=self.prepared,
++                )
++                try:
++                    self.assertTrue(first_entered.wait(5))
++                    other = pool.submit(second)
++                    self.assertTrue(second_started.wait(5))
++                    self.assertFalse(second_entered.wait(0.05))
++                finally:
++                    release_first.set()
++                first.result(timeout=5)
++                other.result(timeout=5)
++        self.assertEqual(seen, [0x2000, 0x3000])
++
++
++if __name__ == "__main__":
++    unittest.main()

@@ -1,0 +1,460 @@
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index 2b2cbf4e..b26348eb 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -395,14 +395,17 @@ stages are accumulated by group. It adds no device synchronization and leaves
+ the transfer protocol unchanged. See the [collective profiling setting](DEPLOYMENT.md#collective-refit-nccl-m2n-environment-variables)
+ for record fields, overlap limits, and failure/report-retry behavior.
+ 
+-Each collective backend prepares submission order and native mesh/placement
+-arguments once for its admitted plan and epoch. Public M2N `Mesh` objects
+-preserve the rank geometry without reparsing rank lists for each tensor on
+-every update. Recomputing the plan creates new prepared metadata. Every
+-submission still resolves the current lane, handle, stream and source/receive
+-hook buffers, validates storage and deadlines,
+-and retains asynchronous buffers through completion. Prepared geometry does not
+-cache version admission, participant health or installed tensor values.
++Each collective backend prepares submission order, mesh/placement geometry and
++non-participating `DistTensor(buffer=None)` descriptors once for its admitted
++plan and epoch. It uses the public `nccl.m2n.Mesh`, `DistTensor` and
++`Handle.reshard(comm, src, dst, stream=...)` APIs; a runtime lacking these APIs
++is rejected before rendezvous. Recomputing the plan creates new descriptors.
++Every submission resolves the current lane, handle, stream and hook buffers.
++The participating buffer gets a fresh descriptor whose inferred shape and dtype
++must match the admitted plan; its address is never cached. Contiguity, storage
++overlap and deadline checks remain active, and asynchronous buffers are retained
++through completion. Prepared geometry does not cache version admission,
++participant health or installed tensor values.
+ 
+ ## Rust Server
+ 
+diff --git a/modelexpress_client/python/modelexpress_rl/collective/backend.py b/modelexpress_client/python/modelexpress_rl/collective/backend.py
+index aa0aa56c..6bfb6b06 100644
+--- a/modelexpress_client/python/modelexpress_rl/collective/backend.py
++++ b/modelexpress_client/python/modelexpress_rl/collective/backend.py
+@@ -35,7 +35,7 @@ from .comm import (
+ from .plan import submission_order, validate_layer_groups
+ from .profile import profiled, span, timed_context
+ from .spi import LocalParamSpec, RefitCtx, resolve_specs
+-from .types import ParamPlan, ReshardPlan
++from .types import ParamPlan, PlacementKind, ReshardPlan
+ 
+ logger = logging.getLogger("modelexpress_rl.collective.backend")
+ 
+@@ -78,9 +78,13 @@ def _m2n_init() -> Any:
+         handle = m2n.init(m2n.Config())
+     if not callable(getattr(handle, "destroy", None)):
+         raise NcclUnavailableError(
+-            "this nccl-extensions build returns an M2N handle without destroy(); "
+-            "the collective refit needs an explicit, finalizable handle"
++            "this nccl-extensions build must provide an explicit M2N handle "
++            "with destroy() and reshard()"
+         )
++    if not callable(getattr(handle, "reshard", None)):
++        with _M2N_CALL_LOCK:
++            handle.destroy()
++        raise NcclUnavailableError("the initialized M2N handle must provide reshard()")
+     return handle
+ 
+ 
+@@ -352,14 +356,16 @@ def require_nccl_m2n() -> None:
+     joins a group.
+     """
+     try:
+-        from nccl.m2n import reshard as _  # noqa: F401
++        from nccl.m2n import DistTensor, Handle, Mesh, Replicate, Shard  # noqa: F401
+     except (ImportError, OSError) as error:  # pragma: no cover - environment dependent
+         raise NcclUnavailableError(
+             "the collective refit data plane needs nccl.m2n, which ships as "
+             "the nccl-extensions distribution rather than as part of nccl4py; "
+-            "install nccl-extensions[cu12] or nccl-extensions[cu13] to match "
+-            "the host CUDA toolkit"
++            "install a compatible nccl-extensions[cu12] or nccl-extensions[cu13] "
++            "providing public DistTensor, Mesh and Handle.reshard APIs"
+         ) from error
++    if not callable(getattr(Handle, "reshard", None)):
++        raise NcclUnavailableError("nccl.m2n.Handle must provide public reshard()")
+     found = loaded_nccl_version()
+     if found is None:
+         logger.debug(
+@@ -378,14 +384,51 @@ def require_nccl_m2n() -> None:
+ 
+ 
+ def _reshard_metadata(entry: ParamPlan) -> dict[str, Any]:
+-    from nccl.m2n import Mesh
++    from nccl.m2n import DistTensor, Mesh, Replicate, Shard
++
++    metadata = {}
++    for side, mesh, placements in (
++        ("src", entry.src_mesh, entry.src_placements),
++        ("dst", entry.dst_mesh, entry.dst_placements),
++    ):
++        shape = list(entry.global_shape)
++        native_placements = []
++        for size, placement in zip(mesh.shape, placements, strict=True):
++            if placement.kind is PlacementKind.SHARD:
++                shape[placement.dim] //= size
++                native_placements.append(Shard(placement.dim))
++            else:
++                native_placements.append(Replicate())
++        metadata[side] = DistTensor(
++            None,
++            local_shape=shape,
++            dtype=entry.dtype,
++            mesh=Mesh.from_ranks(mesh.nested()),
++            placements=native_placements,
++        )
++        metadata[f"{side}_placements"] = tuple(native_placements)
++    return metadata
++
+ 
+-    return {
+-        "src_mesh": Mesh.from_ranks(entry.src_mesh.nested()),
+-        "src_placements": [p.to_dtensor() for p in entry.src_placements],
+-        "dst_mesh": Mesh.from_ranks(entry.dst_mesh.nested()),
+-        "dst_placements": [p.to_dtensor() for p in entry.dst_placements],
+-    }
++def _live_descriptor(entry: ParamPlan, side: str, buf: Any, metadata: dict[str, Any]):
++    from nccl.m2n import DistTensor
++
++    expected = metadata[side]
++    if buf is None:
++        return expected
++    descriptor = DistTensor(
++        buf, mesh=expected.mesh, placements=metadata[f"{side}_placements"]
++    )
++    if (
++        descriptor.local_shape != expected.local_shape
++        or descriptor.dtype != expected.dtype
++    ):
++        raise ValueError(
++            f"{entry.name}: {side} buffer shape/dtype "
++            f"{descriptor.local_shape}/{descriptor.dtype} differs from the admitted "
++            f"plan {expected.local_shape}/{expected.dtype}"
++        )
++    return descriptor
+ 
+ 
+ def _reshard(
+@@ -398,34 +441,29 @@ def _reshard(
+     metadata: dict[str, Any],
+     profile=None,
+ ) -> None:
+-    """Issue one ``nccl.m2n.reshard`` on the half's explicit M2N handle.
++    """Issue one public ``nccl.m2n.Handle.reshard`` on the half's M2N handle.
+ 
+     Co-called: the trainer passes ``dst=None`` and the generator passes
+     ``src=None``, and NCCL routes the many-to-many redistribution internally
+     from the two meshes. Both sides still pass *both* meshes, because each has
+     to know the shape of the other end to route into it.
+ 
+-    Tensors and communicator are positional; meshes and placements are passed
+-    by keyword. Public M2N Mesh objects retain the admitted rank geometry
+-    without reparsing rank lists on every call. Placements are DTensor objects,
+-    and ``stream`` is a raw handle when present. The M2N
+-    ``handle`` is passed by keyword and always, so no call ever lands on the
+-    process-wide default handle that nothing finalizes.
++    The non-participating side reuses its plan-owned DistTensor descriptor.
++    A participating side resolves the current buffer through a fresh descriptor
++    and checks it against the admitted geometry. No live address is cached.
+     """
+     with span(profile, "reshard_metadata", aggregate=True):
+         require_nccl_m2n()
+-        from nccl.m2n import reshard
+-
+-        kwargs = dict(metadata, handle=handle)
+         stream = comm.stream
+-        if stream is not None:
+-            kwargs["stream"] = stream_handle(stream)
++        stream = stream_handle(stream) if stream is not None else None
+     # NCCL M2N's native runtime is process-global and not host-thread-safe,
+     # including across different communicator handles. Serializing the Python
+     # submissions still permits device-side overlap on the supplied streams.
+     with span(profile, "native_reshard_host", aggregate=True):
+         with _M2N_CALL_LOCK:
+-            reshard(src, dst, comm.handle, **kwargs)
++            src_descriptor = _live_descriptor(entry, "src", src, metadata)
++            dst_descriptor = _live_descriptor(entry, "dst", dst, metadata)
++            handle.reshard(comm.handle, src_descriptor, dst_descriptor, stream=stream)
+ 
+ 
+ class _CollectiveHalf:
+diff --git a/modelexpress_client/python/tests/test_collective_backend.py b/modelexpress_client/python/tests/test_collective_backend.py
+index f4a36986..7eace839 100644
+--- a/modelexpress_client/python/tests/test_collective_backend.py
++++ b/modelexpress_client/python/tests/test_collective_backend.py
+@@ -201,9 +201,9 @@ def test_prepared_geometry_reuses_metadata_but_resolves_current_buffers_and_stre
+                 assert transfer.src is None
+                 assert transfer.dst == f"current::{version}"
+             assert transfer.kwargs["stream"] == stream.cuda_stream
+-            assert transfer.kwargs["src_mesh"] is prepared["src_mesh"]
+-            assert transfer.kwargs["dst_mesh"] is prepared["dst_mesh"]
+-            assert transfer.kwargs["src_placements"] is prepared["src_placements"]
++            assert transfer.kwargs["src_mesh"] is prepared["src"].mesh
++            assert transfer.kwargs["dst_mesh"] is prepared["dst"].mesh
++            assert transfer.kwargs["src_placements"] == prepared["src_placements"]
+ 
+     replacement_plan = ReshardPlan(
+         bulk=[
+@@ -216,17 +216,113 @@ def test_prepared_geometry_reuses_metadata_but_resolves_current_buffers_and_stre
+     )
+     replacement, _ = build(recorder, plan=replacement_plan, half_cls=half_cls)
+     assert replacement._reshard_metadata["a"] is not prepared
+-    assert replacement._reshard_metadata["a"]["src_mesh"] is not prepared["src_mesh"]
+-    assert replacement._reshard_metadata["a"]["dst_mesh"] is not prepared["dst_mesh"]
+-    assert replacement._reshard_metadata["a"]["src_mesh"].ranks == [0, 1, 2, 3]
+-    assert replacement._reshard_metadata["a"]["dst_mesh"].ranks == [4, 5]
+-    assert prepared["src_mesh"].ranks == [0, 1]
+-    assert prepared["dst_mesh"].ranks == [2, 3]
++    assert replacement._reshard_metadata["a"]["src"].mesh is not prepared["src"].mesh
++    assert replacement._reshard_metadata["a"]["dst"].mesh is not prepared["dst"].mesh
++    assert replacement._reshard_metadata["a"]["src"].mesh.ranks == [0, 1, 2, 3]
++    assert replacement._reshard_metadata["a"]["dst"].mesh.ranks == [4, 5]
++    assert replacement._reshard_metadata["a"]["src"].local_shape == (2, 4)
++    assert prepared["src"].mesh.ranks == [0, 1]
++    assert prepared["dst"].mesh.ranks == [2, 3]
++    assert prepared["src"].buffer is None and prepared["dst"].buffer is None
+     half.abort()
+     with pytest.raises(RuntimeError, match="aborted or closed"):
+         half.start_weight_update("v3")
+ 
+ 
++@pytest.mark.parametrize("side", ["src", "dst"])
++def test_live_descriptor_resolves_new_buffers_and_detects_in_place_resize(
++    recorder, side
++):
++    import torch
++
++    parameter = entry("a")
++    prepared = backend._reshard_metadata(parameter)
++    first = torch.empty((4, 4), dtype=torch.bfloat16)
++    second = torch.empty_like(first)
++    first_descriptor = backend._live_descriptor(parameter, side, first, prepared)
++    second_descriptor = backend._live_descriptor(parameter, side, second, prepared)
++    assert first_descriptor.buffer is first
++    assert second_descriptor.buffer is second
++    assert first_descriptor.data_ptr == first.data_ptr()
++    assert second_descriptor.data_ptr == second.data_ptr()
++    assert first_descriptor.data_ptr != second_descriptor.data_ptr
++    assert backend._live_descriptor(parameter, side, None, prepared) is prepared[side]
++    first.resize_(2, 8)
++    with pytest.raises(ValueError, match="differs from the admitted plan"):
++        backend._live_descriptor(parameter, side, first, prepared)
++
++
++@pytest.mark.parametrize("side", ["src", "dst"])
++@pytest.mark.parametrize("invalid", ["shape", "dtype", "noncontiguous"])
++def test_live_descriptor_rejects_wrong_geometry_before_dispatch(
++    recorder, side, invalid
++):
++    import torch
++
++    parameter = entry("a")
++    prepared = backend._reshard_metadata(parameter)
++    buffer = torch.empty((4, 4), dtype=torch.bfloat16)
++    if invalid == "shape":
++        buffer = buffer.view(2, 8)
++    elif invalid == "dtype":
++        buffer = buffer.float()
++    else:
++        buffer = buffer.t()
++    handle = recorder.m2n.init()
++    with pytest.raises(ValueError, match="admitted plan|contiguous"):
++        backend._reshard(
++            comm=lane(recorder, "test"),
++            entry=parameter,
++            src=buffer if side == "src" else None,
++            dst=buffer if side == "dst" else None,
++            handle=handle,
++            metadata=prepared,
++        )
++    assert not recorder.ops
++
++
++@pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
++def test_prepared_descriptors_preserve_multiaxis_geometry(recorder, dtype):
++    parameter = ParamPlan(
++        name="tile",
++        global_shape=(32, 64, 128),
++        dtype=dtype,
++        partition_id=0,
++        src_mesh=MeshSpec((8, 32)),
++        src_placements=(Placement.shard(1), Placement.shard(0)),
++        dst_mesh=MeshSpec((32,), rank_offset=256),
++        dst_placements=(Placement.shard(0),),
++    )
++    prepared = backend._reshard_metadata(parameter)
++    assert prepared["src"].local_shape == (1, 8, 128)
++    assert prepared["dst"].local_shape == (1, 64, 128)
++    assert prepared["src"].dtype == prepared["dst"].dtype == dtype
++    assert [p.dim for p in prepared["src_placements"]] == [1, 0]
++    assert [p.dim for p in prepared["dst_placements"]] == [0]
++
++
++def test_missing_public_handle_reshard_is_rejected(recorder, monkeypatch):
++    monkeypatch.delattr(recorder.m2n.Handle, "reshard")
++    with pytest.raises(
++        backend.NcclUnavailableError, match="Handle must provide public reshard"
++    ):
++        backend.require_nccl_m2n()
++
++
++def test_invalid_initialized_handle_is_destroyed_before_rejection(
++    recorder, monkeypatch
++):
++    destroyed = []
++    monkeypatch.setattr(
++        recorder.m2n,
++        "init",
++        lambda config: SimpleNamespace(destroy=lambda: destroyed.append(True)),
++    )
++    with pytest.raises(backend.NcclUnavailableError, match="initialized M2N handle"):
++        backend._m2n_init()
++    assert destroyed == [True]
++
++
+ class TestOpOrdering:
+     def test_contiguous_trainer_groups_match_receiver_singleton_wire_order(
+         self, recorder
+@@ -354,8 +450,6 @@ class TestOpOrdering:
+ 
+     def test_the_call_shape_uses_the_public_m2n_contract(self, recorder):
+         """Keep tensors live and pass prepared geometry through the public API."""
+-        from torch.distributed.tensor.placement_types import Shard
+-
+         plan = ReshardPlan(bulk=[entry("a")])
+         sender, _ = build(
+             recorder,
+@@ -379,7 +473,7 @@ class TestOpOrdering:
+         assert op.kwargs["handle"] is not None
+         assert isinstance(op.kwargs["src_mesh"], recorder.m2n.Mesh)
+         assert isinstance(op.kwargs["dst_mesh"], recorder.m2n.Mesh)
+-        assert isinstance(op.kwargs["src_placements"][0], Shard)
++        assert isinstance(op.kwargs["src_placements"][0], recorder.m2n.Shard)
+         assert op.kwargs["src_placements"][0].dim == 0
+ 
+     def test_a_multi_axis_mesh_is_nested_not_flattened(self, recorder):
+@@ -1184,9 +1278,9 @@ class TestGroupedSubmission:
+ 
+         plan = ReshardPlan(bulk=[entry("a"), entry("b")])
+         receiver, _ = build(recorder, plan=plan, half_cls=NcclM2nReceiver)
+-        shared = torch.zeros(8, 4)
++        shared = torch.zeros(6, 4, dtype=torch.bfloat16)
+         receiver._specs = {
+-            "a": LocalParamSpec(base=shared),
++            "a": LocalParamSpec(base=shared[:4]),
+             "b": LocalParamSpec(base=shared[2:]),
+         }
+         receiver.start_weight_update("v")
+@@ -1199,10 +1293,10 @@ class TestGroupedSubmission:
+ 
+         plan = ReshardPlan(bulk=[entry("a"), entry("b")])
+         receiver, _ = build(recorder, plan=plan, half_cls=NcclM2nReceiver)
+-        fused = torch.zeros(16, 4)
++        fused = torch.zeros(8, 4, dtype=torch.bfloat16)
+         receiver._specs = {
+-            "a": LocalParamSpec(base=fused[:8]),
+-            "b": LocalParamSpec(base=fused[8:]),
++            "a": LocalParamSpec(base=fused[:4]),
++            "b": LocalParamSpec(base=fused[4:]),
+         }
+         receiver.start_weight_update("v")
+         receiver.update_weights(0)
+@@ -1216,7 +1310,7 @@ class TestGroupedSubmission:
+             source_partition_count=2,
+         )
+         sender, _ = build(recorder, plan=plan, half_cls=NcclM2nSender, partitions=2)
+-        source = torch.zeros(8, 4)
++        source = torch.zeros(4, 4, dtype=torch.bfloat16)
+         sender._specs = {
+             "a": LocalParamSpec(base=source),
+             "b": LocalParamSpec(base=source),
+@@ -1285,9 +1379,9 @@ class TestGroupedSubmissionFlag:
+         monkeypatch.delenv("MX_NCCL_REFIT_GROUPED_SUBMISSION", raising=False)
+         plan = ReshardPlan(bulk=[entry("a"), entry("b")])
+         receiver, _ = build(recorder, plan=plan, half_cls=NcclM2nReceiver)
+-        shared = torch.zeros(8, 4)
++        shared = torch.zeros(6, 4, dtype=torch.bfloat16)
+         receiver._specs = {
+-            "a": LocalParamSpec(base=shared),
++            "a": LocalParamSpec(base=shared[:4]),
+             "b": LocalParamSpec(base=shared[2:]),
+         }
+         receiver.start_weight_update("v")
+@@ -1495,6 +1589,7 @@ class TestNcclVersionFloor:
+     def _importable(monkeypatch):
+         module = ModuleType("nccl.m2n")
+         module.reshard = lambda *args, **kwargs: None
++        install_fake_m2n_handles(module)
+         monkeypatch.setitem(sys.modules, "nccl", ModuleType("nccl"))
+         monkeypatch.setitem(sys.modules, "nccl.m2n", module)
+ 
+diff --git a/modelexpress_client/python/tests/test_collective_client.py b/modelexpress_client/python/tests/test_collective_client.py
+index 49fcfefc..8e898304 100644
+--- a/modelexpress_client/python/tests/test_collective_client.py
++++ b/modelexpress_client/python/tests/test_collective_client.py
+@@ -284,6 +284,20 @@ def install_fake_m2n_handles(m2n, timeline=None):
+             if timeline is not None:
+                 timeline.append("m2n_destroy")
+ 
++        def reshard(self, comm, src, dst, *, stream=None):
++            if self.destroyed:
++                raise RuntimeError("M2N handle was destroyed")
++            kwargs = {
++                "src_mesh": src.mesh,
++                "dst_mesh": dst.mesh,
++                "src_placements": src.placements,
++                "dst_placements": dst.placements,
++                "handle": self,
++            }
++            if stream is not None:
++                kwargs["stream"] = stream
++            m2n.reshard(src.buffer, dst.buffer, comm, **kwargs)
++
+     class Config:
+         pass
+ 
+@@ -294,6 +308,31 @@ def install_fake_m2n_handles(m2n, timeline=None):
+             mesh.ranks = ranks
+             return mesh
+ 
++    class Replicate:
++        pass
++
++    class Shard:
++        def __init__(self, dim):
++            self.dim = dim
++
++    class DistTensor:
++        def __init__(self, buffer, local_shape=None, dtype=None, *, mesh, placements):
++            # Legacy ordering/lifetime fixtures use strings or untyped scratch.
++            # Typed buffers exercise descriptor geometry and contiguity checks.
++            if buffer is not None and hasattr(buffer, "dtype"):
++                if not buffer.is_contiguous():
++                    raise ValueError("buffer must be contiguous")
++                local_shape = buffer.shape if local_shape is None else local_shape
++                dtype = buffer.dtype if dtype is None else dtype
++            self.buffer = buffer
++            self.local_shape = tuple(local_shape or (4, 4))
++            self.dtype = str(dtype or "bfloat16").removeprefix("torch.")
++            self.mesh = mesh
++            self.placements = tuple(placements)
++            self.data_ptr = (
++                buffer.data_ptr() if callable(getattr(buffer, "data_ptr", None)) else 0
++            )
++
+     def init(config=None):
+         handle = Handle(len([e for e in m2n.events if e[0] == "init"]))
+         m2n.events.append(("init", handle.serial))
+@@ -316,7 +355,11 @@ def install_fake_m2n_handles(m2n, timeline=None):
+             m2n.depth -= 1
+ 
+     m2n.Config = Config
++    m2n.Handle = Handle
+     m2n.Mesh = Mesh
++    m2n.DistTensor = DistTensor
++    m2n.Replicate = Replicate
++    m2n.Shard = Shard
+     m2n.init = init
+     m2n.group = group
+     return m2n

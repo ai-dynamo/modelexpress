@@ -1,0 +1,356 @@
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index ea1e4d32..870baaeb 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -395,6 +395,13 @@ stages are accumulated by group. It adds no device synchronization and leaves
+ the transfer protocol unchanged. See the [collective profiling setting](DEPLOYMENT.md#collective-refit-nccl-m2n-environment-variables)
+ for record fields, overlap limits, and failure/report-retry behavior.
+ 
++Each collective backend prepares submission order and native mesh/placement
++arguments once for its admitted plan and epoch. Recomputing the plan creates
++new prepared metadata. Every submission still resolves the current lane,
++handle, stream and source/receive hook buffers, validates storage and deadlines,
++and retains asynchronous buffers through completion. Prepared geometry does not
++cache version admission, participant health or installed tensor values.
++
+ ## Rust Server
+ 
+ ### Startup Flow
+diff --git a/modelexpress_client/python/modelexpress_rl/collective/backend.py b/modelexpress_client/python/modelexpress_rl/collective/backend.py
+index 9bfd21fb..2c71c705 100644
+--- a/modelexpress_client/python/modelexpress_rl/collective/backend.py
++++ b/modelexpress_client/python/modelexpress_rl/collective/backend.py
+@@ -377,6 +377,15 @@ def require_nccl_m2n() -> None:
+         )
+ 
+ 
++def _reshard_metadata(entry: ParamPlan) -> dict[str, Any]:
++    return {
++        "src_mesh": entry.src_mesh.nested(),
++        "src_placements": [p.to_dtensor() for p in entry.src_placements],
++        "dst_mesh": entry.dst_mesh.nested(),
++        "dst_placements": [p.to_dtensor() for p in entry.dst_placements],
++    }
++
++
+ def _reshard(
+     *,
+     comm: LaneCommunicator,
+@@ -384,6 +393,7 @@ def _reshard(
+     src: Any,
+     dst: Any,
+     handle: Any,
++    metadata: dict[str, Any],
+     profile=None,
+ ) -> None:
+     """Issue one ``nccl.m2n.reshard`` on the half's explicit M2N handle.
+@@ -405,13 +415,7 @@ def _reshard(
+         require_nccl_m2n()
+         from nccl.m2n import reshard
+ 
+-        kwargs: dict[str, Any] = {
+-            "src_mesh": entry.src_mesh.nested(),
+-            "src_placements": [p.to_dtensor() for p in entry.src_placements],
+-            "dst_mesh": entry.dst_mesh.nested(),
+-            "dst_placements": [p.to_dtensor() for p in entry.dst_placements],
+-            "handle": handle,
+-        }
++        kwargs = dict(metadata, handle=handle)
+         stream = comm.stream
+         if stream is not None:
+             kwargs["stream"] = stream_handle(stream)
+@@ -482,6 +486,11 @@ class _CollectiveHalf:
+             entry.name for entry in plan.misc
+         ]
+         resolve_specs(plan, specs, required)
++        # Geometry belongs to this plan/epoch; buffers, handles and streams
++        # are resolved at submission so the cache cannot retain stale storage.
++        self._reshard_metadata = {
++            entry.name: _reshard_metadata(entry) for entry in self._bulk
++        }
+         self._groups: OrderedDict[int, list[ParamPlan]] = OrderedDict()
+         self.setup_layer_groups(None)
+         self._pending_misc = False
+@@ -578,8 +587,7 @@ class _CollectiveHalf:
+         except Exception:  # noqa: BLE001 - the lanes must still be torn down
+             _QUARANTINED_M2N_HANDLES.append(handle)
+             logger.exception(
+-                "destroying the M2N handle of group %s at epoch %s failed; "
+-                "quarantined",
++                "destroying the M2N handle of group %s at epoch %s failed; quarantined",
+                 self._group_id,
+                 self._epoch,
+             )
+@@ -617,7 +625,7 @@ class _CollectiveHalf:
+         """
+         self._groups = OrderedDict()
+         if groupings is None:
+-            self._groups[DEFAULT_LAYER_GROUP] = list(self._bulk)
++            self._groups[DEFAULT_LAYER_GROUP] = submission_order(self._bulk)
+             return
+ 
+         validate_layer_groups(self._plan, groupings)
+@@ -626,11 +634,13 @@ class _CollectiveHalf:
+             name_set = set(names)
+             # Caller order is not trusted as collective order. Every worker
+             # executes the group's active subset in the same canonical order.
+-            self._groups[group_id] = [
+-                entry
+-                for entry in self._all_bulk
+-                if entry.name in name_set and entry.name in active_names
+-            ]
++            self._groups[group_id] = submission_order(
++                [
++                    entry
++                    for entry in self._all_bulk
++                    if entry.name in name_set and entry.name in active_names
++                ]
++            )
+ 
+     @property
+     def layer_group_ids(self) -> list[int]:
+@@ -741,9 +751,7 @@ class _CollectiveHalf:
+         if wedged is not None:
+             # The kernel the abort could not stop may still use these buffers,
+             # so they are quarantined, never freed; new containers replace them.
+-            _QUARANTINED_REFIT_BUFFERS.append(
+-                (self._pending_contexts, self._in_flight)
+-            )
++            _QUARANTINED_REFIT_BUFFERS.append((self._pending_contexts, self._in_flight))
+             self._pending_contexts = []
+             self._in_flight = OrderedDict()
+         self._active_lanes.clear()
+@@ -781,9 +789,7 @@ class _CollectiveHalf:
+         for lane in lanes:
+             remaining = self._remaining()
+             try:
+-                lane.synchronize(
+-                    timeout_s=None if remaining == math.inf else remaining
+-                )
++                lane.synchronize(timeout_s=None if remaining == math.inf else remaining)
+             except TimeoutError:
+                 self._fail_deadline()
+         self._active_lanes.clear()
+@@ -837,7 +843,7 @@ class _CollectiveHalf:
+         """
+         self._remaining()
+         with span(self._profile, "submission_order"):
+-            ordered = submission_order(entries)
++            ordered = entries
+         if not ordered:
+             return []
+         handle = self._m2n_handle
+@@ -863,13 +869,22 @@ class _CollectiveHalf:
+         # Each per-call reshard takes the lock itself, so the windowed path
+         # does not hold it across the window waits.
+         group_lock = _M2N_CALL_LOCK if window is None else nullcontext()
+-        with timed_context(self._profile, "group_lock", group_lock), timed_context(
+-            self._profile, "watcher", _blocked_reshard_watch(
+-                ordered[0], next(iter(lanes.values())), started, calls=len(ordered),
+-                profile=self._profile,
+-            )
+-        ), timed_context(
+-            self._profile, "native_group", m2n.group() if grouped else nullcontext()
++        with (
++            timed_context(self._profile, "group_lock", group_lock),
++            timed_context(
++                self._profile,
++                "watcher",
++                _blocked_reshard_watch(
++                    ordered[0],
++                    next(iter(lanes.values())),
++                    started,
++                    calls=len(ordered),
++                    profile=self._profile,
++                ),
++            ),
++            timed_context(
++                self._profile, "native_group", m2n.group() if grouped else nullcontext()
++            ),
+         ):
+             for entry in ordered:
+                 if not grouped:
+@@ -896,6 +911,7 @@ class _CollectiveHalf:
+                     src=src(ctx),
+                     dst=dst(ctx),
+                     handle=handle,
++                    metadata=self._reshard_metadata[entry.name],
+                     **({"profile": self._profile} if self._profile is not None else {}),
+                 )
+                 if window is None:
+diff --git a/modelexpress_client/python/tests/test_collective_backend.py b/modelexpress_client/python/tests/test_collective_backend.py
+index 8de8c4a2..01e729ed 100644
+--- a/modelexpress_client/python/tests/test_collective_backend.py
++++ b/modelexpress_client/python/tests/test_collective_backend.py
+@@ -62,7 +62,9 @@ def recorder(monkeypatch):
+                 group_depth=module.depth,
+             )
+         )
+-        module.events.append(("reshard", getattr(src, "name", src), getattr(dst, "name", dst)))
++        module.events.append(
++            ("reshard", getattr(src, "name", src), getattr(dst, "name", dst))
++        )
+ 
+     module = ModuleType("nccl.m2n")
+     module.reshard = reshard
+@@ -164,6 +166,40 @@ def build(
+     return half, cache
+ 
+ 
++def test_prepared_geometry_reuses_metadata_but_resolves_current_buffers_and_streams(
++    recorder, monkeypatch
++):
++    plan = ReshardPlan(bulk=[entry("a")])
++    half, cache = build(recorder, plan=plan, half_cls=NcclM2nSender)
++    lane_obj = cache._lanes[LaneKey("g", 1, 0)]
++    prepared = half._reshard_metadata["a"]
++
++    def unexpected_prepare(*args, **kwargs):
++        raise AssertionError("warm submission rebuilt geometry or ordering")
++
++    with monkeypatch.context() as warm:
++        warm.setattr(backend, "_reshard_metadata", unexpected_prepare)
++        warm.setattr(backend, "submission_order", unexpected_prepare)
++        for version in ("v1", "v2"):
++            stream = FakeStream(recorder, version)
++            lane_obj.stream = stream
++            half._specs["a"] = LocalParamSpec(base=f"current::{version}")
++            half.start_weight_update(version)
++            half.publish_weights(0)
++            half.finish_weight_update(broadcast_lane_id=1)
++            transfer = [op for op in recorder.ops if op.kind == "reshard"][-1]
++            assert transfer.src == f"current::{version}"
++            assert transfer.kwargs["stream"] == stream.cuda_stream
++            assert transfer.kwargs["src_mesh"] is prepared["src_mesh"]
++            assert transfer.kwargs["src_placements"] is prepared["src_placements"]
++
++    replacement, _ = build(recorder, plan=plan, half_cls=NcclM2nSender)
++    assert replacement._reshard_metadata["a"] is not prepared
++    half.abort()
++    with pytest.raises(RuntimeError, match="aborted or closed"):
++        half.start_weight_update("v3")
++
++
+ class TestOpOrdering:
+     def test_contiguous_trainer_groups_match_receiver_singleton_wire_order(
+         self, recorder
+@@ -821,7 +857,7 @@ class TestTransferDeadline:
+         monkeypatch.delenv("MX_NCCL_REFIT_GROUPED_SUBMISSION", raising=False)
+         dispatched = []
+ 
+-        def slow_reshard(*, comm, entry, src, dst, handle):
++        def slow_reshard(*, comm, entry, src, dst, handle, metadata):
+             dispatched.append((entry.name, clock.now))
+             clock.advance(20.0)
+ 
+@@ -1009,10 +1045,14 @@ class TestGroupedSubmission:
+         receiver.update_weights(1)
+         reshards = [op for op in recorder.ops if op.kind == "reshard"]
+         assert [op.group_depth for op in reshards] == [1, 1, 1, 1]
+-        assert self._events(recorder, "group_start", "group_end", "group_abort") == [
+-            ("group_start",),
+-            ("group_end",),
+-        ] * 2
++        assert (
++            self._events(recorder, "group_start", "group_end", "group_abort")
++            == [
++                ("group_start",),
++                ("group_end",),
++            ]
++            * 2
++        )
+ 
+     def test_runs_are_lane_major_and_a_lane_s_order_matches_on_both_sides(
+         self, recorder
+@@ -1022,7 +1062,9 @@ class TestGroupedSubmission:
+         )
+         receiver.start_weight_update("v")
+         receiver.update_weights(0)
+-        received = [(op.comm._name, op.dst) for op in recorder.ops if op.kind == "reshard"]
++        received = [
++            (op.comm._name, op.dst) for op in recorder.ops if op.kind == "reshard"
++        ]
+         assert received == [
+             ("lane0", "buf::b"),
+             ("lane0", "buf::d"),
+@@ -1040,7 +1082,9 @@ class TestGroupedSubmission:
+             )
+             sender.start_weight_update("v")
+             sender.publish_weights(0)
+-            sent = [(op.comm._name, op.src) for op in recorder.ops if op.kind == "reshard"]
++            sent = [
++                (op.comm._name, op.src) for op in recorder.ops if op.kind == "reshard"
++            ]
+             # A trainer on one lane records exactly that lane's subsequence.
+             assert sent == [
+                 (name, buf) for name, buf in received if name == f"lane{partition}"
+@@ -1258,7 +1302,9 @@ class TestM2nHandle:
+             half.start_weight_update(version)
+             half.publish_weights(0)
+             half.finish_weight_update(broadcast_lane_id=1)
+-        handles = {id(op.kwargs["handle"]) for op in recorder.ops if op.kind == "reshard"}
++        handles = {
++            id(op.kwargs["handle"]) for op in recorder.ops if op.kind == "reshard"
++        }
+         assert handles == {id(half.m2n_handle)}
+         assert handle_events(recorder.m2n) == [("init", 0)]
+ 
+@@ -1335,7 +1381,6 @@ class TestM2nHandle:
+             half.start_weight_update("v1")
+ 
+ 
+-
+ class TestQuiesceDeadline:
+     """``quiesce_s`` bounds the whole lane quiesce, not each lane in turn."""
+ 
+@@ -1586,7 +1631,7 @@ class TestReceiveWindow:
+     def tracker(self, recorder, monkeypatch):
+         tracker = _Tracker()
+ 
+-        def reshard(*, comm, entry, src, dst, handle):
++        def reshard(*, comm, entry, src, dst, handle, metadata):
+             name = comm.handle._name
+             tracker.issued[name] = tracker.issued.get(name, 0) + 1
+             if isinstance(dst, _Scratch):
+@@ -1610,9 +1655,7 @@ class TestReceiveWindow:
+                 return _Event(name, tracker.issued.get(name, 0))
+ 
+             def wait_event(ev, timeout_s, name=name):
+-                tracker.completed[name] = max(
+-                    tracker.completed.get(name, 0), ev.covers
+-                )
++                tracker.completed[name] = max(tracker.completed.get(name, 0), ev.covers)
+ 
+             def synchronize(timeout_s=None, name=name):
+                 tracker.completed[name] = tracker.issued.get(name, 0)
+@@ -1792,7 +1835,7 @@ class TestSendWindow:
+     def tracker(self, recorder, monkeypatch):
+         tracker = _Tracker()
+ 
+-        def reshard(*, comm, entry, src, dst, handle):
++        def reshard(*, comm, entry, src, dst, handle, metadata):
+             name = comm.handle._name
+             tracker.issued[name] = tracker.issued.get(name, 0) + 1
+             if isinstance(src, _Scratch):
+@@ -1814,9 +1857,7 @@ class TestSendWindow:
+                 return _Event(name, tracker.issued.get(name, 0))
+ 
+             def wait_event(ev, timeout_s, name=name):
+-                tracker.completed[name] = max(
+-                    tracker.completed.get(name, 0), ev.covers
+-                )
++                tracker.completed[name] = max(tracker.completed.get(name, 0), ev.covers)
+ 
+             def synchronize(timeout_s=None, name=name):
+                 tracker.completed[name] = tracker.issued.get(name, 0)
+@@ -1854,9 +1895,7 @@ class TestSendWindow:
+         assert tracker.live == 0
+         assert tracker.violations == []
+ 
+-    def test_the_default_budget_bounds_the_sender(
+-        self, recorder, tracker, monkeypatch
+-    ):
++    def test_the_default_budget_bounds_the_sender(self, recorder, tracker, monkeypatch):
+         monkeypatch.delenv("MX_NCCL_REFIT_SEND_WINDOW_BYTES", raising=False)
+         from modelexpress_rl.collective import envs
+ 
