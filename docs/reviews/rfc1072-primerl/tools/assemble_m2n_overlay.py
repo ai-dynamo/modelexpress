@@ -104,7 +104,7 @@ def assemble(source: Path, revision: str, base: Path, output: Path) -> dict:
             destination.write_bytes(stream.read())
     manifest = {
         "kind": "m2n-only-source-equivalent-overlay",
-        "python_revision": revision,
+        "python_m2n_revision": revision,
         "native_binary_built_from_revision": binary_revision,
         "native_source_equivalence_verified_against": revision,
         "identical_native_paths": NATIVE_PATHS,
