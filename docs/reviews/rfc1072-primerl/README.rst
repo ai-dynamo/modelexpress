@@ -140,3 +140,11 @@ Prepared-descriptor prototype evidence
 The remaining work is watchdog reuse, agreement on descriptor ownership/API,
 full-model forward qualification and matched performance measurements. The
 prepared-descriptor prototype must not be credited for the 2.312 s result.
+
+Next campaign proposal
+----------------------
+
+See the `two- and four-replica build and validation plan <multireplica-plan.rst>`_
+for Qwen3-30B-A3B topology, memory gates, remaining technical debt and the
+matched M2N/NIXL performance protocol. This is a proposal; no new GPU run
+was started to publish it.
