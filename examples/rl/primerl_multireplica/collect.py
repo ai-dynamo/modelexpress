@@ -23,11 +23,13 @@ def compare(left, right, atol=1e-5):
         "model_snapshot",
         "seed",
         "updates",
+        "warmup",
         "sequence_length",
         "trainer_ep",
         "receive_buffer_bytes",
         "runtime",
         "verify",
+        "harness_sha256",
     )
     plans = [load(directory / "resolved-plan.json") for directory in (left, right)]
     if any(plan["updates"] < 3 for plan in plans):
@@ -46,6 +48,11 @@ def compare(left, right, atol=1e-5):
         source = [
             load(directory / f"trainer-{rank}.json") for directory in (left, right)
         ]
+        if any(
+            [row["step"] for row in records] != list(range(plans[0]["updates"]))
+            for records in source
+        ):
+            raise ValueError(f"Missing or duplicated update at trainer {rank}")
         hashes = [[row["source_sha256"] for row in records] for records in source]
         if (
             len(hashes[0]) != plans[0]["updates"]
@@ -58,6 +65,11 @@ def compare(left, right, atol=1e-5):
     receivers = [load(directory / "receiver.json") for directory in (left, right)]
     if any(len(rows) != plans[0]["updates"] for rows in receivers):
         raise ValueError("Missing receiver update")
+    if any(
+        [row["step"] for row in records] != list(range(plans[0]["updates"]))
+        for records in receivers
+    ):
+        raise ValueError("Missing or duplicated receiver update")
     max_difference = 0.0
     for a, b in zip(*receivers, strict=True):
         if (
@@ -66,8 +78,17 @@ def compare(left, right, atol=1e-5):
             or len(b["oracle"]) != len(a["oracle"])
         ):
             raise ValueError("Missing or mismatched replica observation")
-        reference = b["oracle"][0]
+        reference = (a if plans[0]["transport"] == "nixl" else b)["oracle"][0]
         for result in a["oracle"] + b["oracle"]:
+            probabilities = result["logprobs"]["token_logprobs"]
+            if not probabilities or len(probabilities) != len(
+                result["logprobs"]["tokens"]
+            ):
+                raise ValueError(
+                    "Immediate inference returned no complete token oracle"
+                )
+            if not any(value is not None for value in probabilities):
+                raise ValueError("Immediate inference returned no measured logprob")
             if (
                 result["text"] != reference["text"]
                 or result["logprobs"]["tokens"] != reference["logprobs"]["tokens"]

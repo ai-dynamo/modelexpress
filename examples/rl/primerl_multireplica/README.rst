@@ -157,6 +157,10 @@ Metric glossary
 ``pause_through_resume_s``
     PrimeRL AdminPlane's wall-clock interval covering pause, update and resume
     of all required engines. It excludes receiver work before that lifecycle.
+    M2N pauses before acknowledging the trainer; native NIXL acknowledges and
+    waits for trainer readiness before pausing. This span therefore includes
+    different readiness work in the two integrations. Use ``fleet_ready_s``
+    as the primary comparable refit interval in this fixture.
 
 ``trainer_max_local_s``
     Maximum local ``WeightSender.broadcast`` duration among trainers in one

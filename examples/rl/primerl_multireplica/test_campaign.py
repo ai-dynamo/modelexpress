@@ -59,6 +59,7 @@ class CollectionTest(unittest.TestCase):
                 verify=True,
                 transport=transport,
                 warmup=1,
+                harness_sha256={"driver.py": "same"},
             )
             self.put(directory, "resolved-plan.json", plan)
             self.put(directory, "execution.json", {"status": "COMPLETED"})
@@ -114,6 +115,30 @@ class CollectionTest(unittest.TestCase):
             self.left, "trainer-0.json", lambda d: d[1].update(source_sha256="wrong")
         )
         with self.assertRaises(ValueError):
+            compare(self.left, self.right)
+
+    def test_different_cohorts_are_rejected(self):
+        self.mutate(self.left, "resolved-plan.json", lambda d: d.update(warmup=0))
+        with self.assertRaisesRegex(ValueError, "warmup"):
+            compare(self.left, self.right)
+
+    def test_duplicate_update_is_rejected(self):
+        self.mutate(self.left, "receiver.json", lambda d: d[1].update(step=0))
+        with self.assertRaisesRegex(ValueError, "duplicated receiver update"):
+            compare(self.left, self.right)
+
+    def test_empty_oracle_does_not_prove_correctness(self):
+        for directory in (self.left, self.right):
+            self.mutate(
+                directory,
+                "receiver.json",
+                lambda rows: [
+                    result.update(logprobs=dict(tokens=[], token_logprobs=[]))
+                    for row in rows
+                    for result in row["oracle"]
+                ],
+            )
+        with self.assertRaisesRegex(ValueError, "no complete token oracle"):
             compare(self.left, self.right)
 
     def test_stale_inference_is_failure(self):

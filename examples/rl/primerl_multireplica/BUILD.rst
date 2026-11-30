@@ -50,8 +50,9 @@ machine-specific paths into this directory::
     export PYTHON=/shared/dependencies/bin/python
     export NATIVE_ARTIFACT=/shared/native-m2n-overlay
     export REDIS=/path/to/redis-server
+    export CUDA_TOOLKIT=/shared/cuda-13.0
     export BUILD=/shared/campaign/build-unique-id
-    export RUNTIME_LIBS=/shared/cuda/compat:/shared/dependencies/lib/python3.12/site-packages/nvidia/nccl/lib
+    export RUNTIME_LIBS=/shared/cuda/compat:/shared/dependencies/lib/python3.12/site-packages/nvidia/cu13/lib:/shared/dependencies/lib/python3.12/site-packages/nvidia/nccl/lib
 
 Put Rust, Cargo and protoc on ``PATH``. Cargo downloads follow ``Cargo.lock``;
 ``CARGO_TARGET_DIR`` may point to a retained build cache. Run::
@@ -60,7 +61,8 @@ Put Rust, Cargo and protoc on ``PATH``. Cargo downloads follow ``Cargo.lock``;
       "$MX_CHECKOUT/examples/rl/primerl_multireplica/build.py" \
       --mx-checkout "$MX_CHECKOUT" --primerl-checkout "$PRIMERL_CHECKOUT" \
       --uv "$UV" --python "$PYTHON" --native-artifact "$NATIVE_ARTIFACT" \
-      --redis "$REDIS" --library-path "$RUNTIME_LIBS" --output "$BUILD"
+      --redis "$REDIS" --library-path "$RUNTIME_LIBS" --cuda-home "$CUDA_TOOLKIT" \
+      --output "$BUILD"
 
 Use a new output directory each time. Tracked source changes must be committed.
 ``--dependency-checkout`` may name another PrimeRL checkout with initialized

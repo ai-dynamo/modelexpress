@@ -63,6 +63,9 @@ def main():
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--cargo", default="cargo")
     parser.add_argument(
+        "--cuda-home", type=Path, help="CUDA toolkit used for runtime JIT compilation"
+    )
+    parser.add_argument(
         "--dependency-checkout",
         type=Path,
         help="PrimeRL checkout with initialized dependency submodules; defaults to --primerl-checkout",
@@ -233,6 +236,7 @@ def main():
             "MX_NCCL_REFIT_PROFILE": "0",
             "NCCL_COMM_BLOCKING": "0",
             "PRIMERL_WEIGHT_BROADCAST_PROFILE": "0",
+            "PYTHONDONTWRITEBYTECODE": "1",
         },
         artifacts=[
             {"path": str(path), "sha256": digest(path)}
@@ -246,6 +250,8 @@ def main():
         },
         base_environment="Existing pinned environment; fresh dependency bootstrap has not been qualified by this build",
     )
+    if args.cuda_home is not None:
+        manifest["environment"]["CUDA_HOME"] = str(args.cuda_home.absolute())
     manifest["artifacts"].append(manifest["dependency_inventory"])
     (output / "runtime.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(
