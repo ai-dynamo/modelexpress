@@ -823,12 +823,13 @@ class TestCommunicatorBootstrap:
                 timeout_s=0.1,
             )
 
-    def test_blocking_override_cannot_silently_disable_the_timeout(
-        self, fake_nccl, monkeypatch
+    @pytest.mark.parametrize("override", ["0", "1", ""])
+    def test_global_override_cannot_change_communicator_modes(
+        self, fake_nccl, monkeypatch, override
     ):
-        monkeypatch.setenv("NCCL_COMM_BLOCKING", "1")
+        monkeypatch.setenv("NCCL_COMM_BLOCKING", override)
         cache = CommunicatorCache()
-        with pytest.raises(RuntimeError, match="defeat.*TIMEOUT"):
+        with pytest.raises(RuntimeError, match="NCCL_COMM_BLOCKING overrides"):
             cache.create(
                 LaneKey("g", 1, 0),
                 rank=0,

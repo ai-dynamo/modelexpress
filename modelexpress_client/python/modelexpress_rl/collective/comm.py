@@ -678,10 +678,11 @@ class CommunicatorCache:
         communicator, _, bindings = _nccl()
         timeout_s = _resolve_timeout_s(timeout_s)
         blocking_override = os.environ.get("NCCL_COMM_BLOCKING")
-        if blocking_override not in (None, "", "0"):
+        if blocking_override is not None:
             raise RuntimeError(
-                "NCCL_COMM_BLOCKING forces blocking communicator initialization and "
-                "would defeat MX_NCCL_REFIT_COMM_INIT_TIMEOUT_S; unset it or set it to 0"
+                "NCCL_COMM_BLOCKING overrides MX's per-communicator configuration; "
+                "unset it so bootstrap initialization remains bounded and the "
+                "data plane uses its configured mode"
             )
         config_type = getattr(communicator, "NCCLConfig", None)
         if config_type is None:
