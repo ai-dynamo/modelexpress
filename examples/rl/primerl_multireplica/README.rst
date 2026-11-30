@@ -102,8 +102,9 @@ to Qwen3-30B-A3B. Remove ``--smoke`` for the primary placement; use
 ``--trainers 16`` or ``--isolated`` only as separately declared campaigns.
 
 Jobs request exclusive H100 nodes, have a four-hour limit, and use
-``srun --kill-on-bad-exit=1`` with an additional process deadline. Cleanup
-targets only process groups spawned by this launcher. It never kills
+``srun --kill-on-bad-exit=1`` with an additional process deadline. The generated
+job uses its shared output directory as its working directory. Cleanup targets
+only process groups spawned by this launcher. It never kills
 unrelated cluster processes or releases historical queued jobs. Coordinator
 Redis state belongs to the current arm; no existing Redis instance is flushed.
 

@@ -111,6 +111,8 @@ def prepare(args):
         f"#SBATCH --account={args.account}\n#SBATCH --partition={args.partition}\n"
         f"#SBATCH --nodes={places['nodes']}\n#SBATCH --ntasks-per-node=1\n"
         "#SBATCH --exclusive\n#SBATCH --constraint=h100\n#SBATCH --time=04:00:00\n"
+        f"#SBATCH --job-name={args.account}-refit.r{args.replicas}-{args.transport}\n"
+        f"#SBATCH --chdir={shlex.quote(str(output))}\n"
         f"#SBATCH --output={shlex.quote(str(output / 'slurm-%j.log'))}\n"
         "set -euo pipefail\n" + command + "\n"
     )
