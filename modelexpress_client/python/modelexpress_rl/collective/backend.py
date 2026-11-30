@@ -20,7 +20,7 @@ import math
 import threading
 import time
 from collections import OrderedDict, deque
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 from . import envs
@@ -241,57 +241,87 @@ class _ScratchWindow:
         self._reset()
 
 
-class _blocked_reshard_watch:
-    """Log while one nccl.m2n reshard call still blocks the host.
+class _ReshardWatch:
+    """One diagnostic thread per update, armed only during submissions.
 
-    The transfer deadline is checked only between calls, and a call blocked
-    on a peer that never enters the same collective returns never; without
-    this the trainer stays silent for as long as it is stuck.
+    This reports stalled host calls; it cannot interrupt native NCCL work.
+    Transfer deadlines and communicator teardown remain on the calling thread.
     """
 
-    def __init__(
-        self,
-        entry: ParamPlan,
-        lane: LaneCommunicator,
-        started: float,
-        *,
-        calls: int = 1,
-        profile=None,
-    ):
-        self._entry = entry
-        self._lane = lane
-        self._started = started
-        self._calls = calls
+    def __init__(self, *, profile=None):
         with span(profile, "watcher.create"):
-            self._done = threading.Event()
-            self._thread = threading.Thread(
-                target=self._watch, name="mx-reshard-watch", daemon=True
+            self._condition = threading.Condition()
+            self._active: tuple[str, int, int, int, float, int] | None = None
+            self._closed = False
+            self._thread: threading.Thread | None = None
+
+    @contextmanager
+    def submission(self, entry, lane, started: float, *, calls: int = 1):
+        with self._condition:
+            if self._closed or self._active is not None:
+                raise RuntimeError("reshard watcher is closed or already armed")
+            self._active = (
+                entry.name,
+                entry.partition_id,
+                lane.rank,
+                lane.world_size,
+                started,
+                calls,
             )
+            if self._thread is None:
+                self._thread = threading.Thread(
+                    target=self._watch, name="mx-reshard-watch", daemon=True
+                )
+                self._thread.start()
+            self._condition.notify_all()
+        try:
+            yield
+        except BaseException:
+            self.close()
+            raise
+        finally:
+            with self._condition:
+                self._active = None
+                self._condition.notify_all()
 
-    def __enter__(self):
-        self._thread.start()
-        return self
-
-    def __exit__(self, *exc):
-        self._done.set()
-        self._thread.join()
-        return False
+    def close(self) -> None:
+        with self._condition:
+            self._closed = True
+            self._active = None
+            self._condition.notify_all()
+            thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join()
 
     def _watch(self) -> None:
-        while not self._done.wait(_SLOW_RESHARD_WARN_S):
-            group = (
-                f"submission of {self._calls} starting at " if self._calls > 1 else ""
-            )
-            logger.warning(
-                "nccl.m2n reshard %sof %r on lane %s (rank %s of %s) still blocks "
-                "the host after %.0fs",
-                group,
-                self._entry.name,
-                self._entry.partition_id,
-                self._lane.rank,
-                self._lane.world_size,
-                time.monotonic() - self._started,
-            )
+        with self._condition:
+            while not self._closed:
+                self._condition.wait_for(
+                    lambda: self._closed or self._active is not None
+                )
+                if self._closed:
+                    return
+                active = self._active
+                name, partition, rank, world_size, started, calls = active
+                next_warning = started + _SLOW_RESHARD_WARN_S
+                while not self._closed and self._active is active:
+                    remaining = next_warning - time.monotonic()
+                    if remaining > 0:
+                        self._condition.wait(remaining)
+                        continue
+                    # Hold the condition through logging so disarming cannot
+                    # return before a warning for that submission is emitted.
+                    logger.warning(
+                        "nccl.m2n reshard %sof %r on lane %s (rank %s of %s) "
+                        "still blocks the host after %.0fs",
+                        f"submission of {calls} starting at " if calls > 1 else "",
+                        name,
+                        partition,
+                        rank,
+                        world_size,
+                        time.monotonic() - started,
+                    )
+                    next_warning = time.monotonic() + _SLOW_RESHARD_WARN_S
 
 
 #: The reshard entry points were added in this NCCL release. An older library
@@ -544,6 +574,7 @@ class _CollectiveHalf:
         self._deadline: float | None = None
         self._timeout_s: float | None = None
         self._version: str | None = None
+        self._watch: _ReshardWatch | None = None
         # This half's explicit M2N handle. One per half, and a half is one group
         # at one epoch, so the handle never outlives the lanes it was used on.
         self._m2n_handle: Any | None = None
@@ -638,6 +669,7 @@ class _CollectiveHalf:
         the communicators: the caller owns those and tears them down next.
         Idempotent.
         """
+        self._stop_watch()
         self._release_m2n_handle(quiesce_s=self._quiesce_bound())
         self._closed = True
         self._active_lanes.clear()
@@ -726,12 +758,20 @@ class _CollectiveHalf:
         a version that overruns becomes an attributable failure rather than a
         hang with no owner.
         """
+        self._stop_watch()
+        self._watch = _ReshardWatch(profile=self._profile)
         self._pending_misc = True
         self._groups_run = set()
         self._in_flight.clear()
         self._version = version
         self._timeout_s = transfer_timeout()
         self._deadline = time.monotonic() + self._timeout_s
+
+    def _stop_watch(self) -> None:
+        watch = self._watch
+        self._watch = None
+        if watch is not None:
+            watch.close()
 
     def _remaining(self) -> float:
         """Seconds left on this transfer, raising once it is spent."""
@@ -773,6 +813,7 @@ class _CollectiveHalf:
         buffers are then quarantined for the life of the process rather than
         dropped, since the kernel the abort could not stop may still use them.
         """
+        self._stop_watch()
         wedged: CommunicatorWedgedError | None = None
         try:
             self._release_m2n_handle(quiesce_s=self._quiesce_bound())
@@ -886,7 +927,8 @@ class _CollectiveHalf:
         if not ordered:
             return []
         handle = self._m2n_handle
-        if handle is None:
+        watch = self._watch
+        if handle is None or watch is None:
             raise RuntimeError("start_weight_update must run before a transfer")
         with span(self._profile, "group_lane_lookup"):
             lanes: OrderedDict[int, LaneCommunicator] = OrderedDict()
@@ -913,12 +955,11 @@ class _CollectiveHalf:
             timed_context(
                 self._profile,
                 "watcher",
-                _blocked_reshard_watch(
+                watch.submission(
                     ordered[0],
                     next(iter(lanes.values())),
                     started,
                     calls=len(ordered),
-                    profile=self._profile,
                 ),
             ),
             timed_context(
@@ -1075,12 +1116,16 @@ class NcclM2nSender(_CollectiveHalf):
         """
         started = time.monotonic()
         entries = self._claim_group(layer_group_id)
-        self._submit_layer_group(
-            entries,
-            src=lambda ctx: ctx.buf,
-            dst=lambda ctx: None,
-            window_bytes=envs.MX_NCCL_REFIT_SEND_WINDOW_BYTES,
-        )
+        try:
+            self._submit_layer_group(
+                entries,
+                src=lambda ctx: ctx.buf,
+                dst=lambda ctx: None,
+                window_bytes=envs.MX_NCCL_REFIT_SEND_WINDOW_BYTES,
+            )
+        except BaseException:
+            self._stop_watch()
+            raise
         logger.info(
             "collective sender issued layer group %s (%d entries) in %.2fs",
             layer_group_id,
@@ -1091,8 +1136,11 @@ class NcclM2nSender(_CollectiveHalf):
     @profiled("backend.finish_weight_update")
     def finish_weight_update(self, broadcast_lane_id: int) -> None:
         """Drain every reshard lane, then broadcast the misc parameters once."""
-        self._require_every_group()
-        self._finish_misc(broadcast_lane_id)
+        try:
+            self._require_every_group()
+            self._finish_misc(broadcast_lane_id)
+        finally:
+            self._stop_watch()
 
 
 class NcclM2nReceiver(_CollectiveHalf):
@@ -1125,15 +1173,19 @@ class NcclM2nReceiver(_CollectiveHalf):
         started = time.monotonic()
         first = len(self._pending_contexts)
         entries = self._claim_group(layer_group_id)
-        lanes = self._submit_layer_group(
-            entries,
-            src=lambda ctx: None,
-            dst=lambda ctx: ctx.buf,
-            window_bytes=envs.MX_NCCL_REFIT_RECEIVE_WINDOW_BYTES,
-        )
-        # Recorded after the group's post hooks, so a mark covers them too.
-        with span(self._profile, "record_receive_events"):
-            marks = [(lane, lane.record_event()) for lane in lanes]
+        try:
+            lanes = self._submit_layer_group(
+                entries,
+                src=lambda ctx: None,
+                dst=lambda ctx: ctx.buf,
+                window_bytes=envs.MX_NCCL_REFIT_RECEIVE_WINDOW_BYTES,
+            )
+            # Recorded after the group's post hooks, so a mark covers them too.
+            with span(self._profile, "record_receive_events"):
+                marks = [(lane, lane.record_event()) for lane in lanes]
+        except BaseException:
+            self._stop_watch()
+            raise
         self._in_flight[layer_group_id] = (marks, self._pending_contexts[first:])
         logger.info(
             "collective receiver issued layer group %s (%d entries) in %.2fs",
@@ -1178,8 +1230,11 @@ class NcclM2nReceiver(_CollectiveHalf):
 
     @profiled("backend.finish_weight_update")
     def finish_weight_update(self, broadcast_lane_id: int) -> None:
-        self._require_every_group()
-        self._finish_misc(broadcast_lane_id)
+        try:
+            self._require_every_group()
+            self._finish_misc(broadcast_lane_id)
+        finally:
+            self._stop_watch()
 
 
 def _broadcast(lane: LaneCommunicator, buf: Any, *, root: int) -> None:

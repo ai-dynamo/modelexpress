@@ -428,6 +428,13 @@ overlap and deadline checks remain active, and asynchronous buffers are retained
 through completion. Prepared geometry does not cache version admission,
 participant health or installed tensor values.
 
+Blocked M2N host calls are reported by one diagnostic thread per update,
+started on the first submission and reused across layer groups. It is armed
+only while a submission runs; loader installation and idle gaps do not trigger
+stalled-call warnings. Finishing, aborting, closing or a failed submission
+joins the thread. The watcher does not cancel NCCL or enforce transfer
+deadlines; the launcher must still bound a process blocked inside native code.
+
 ## Rust Server
 
 ### Startup Flow

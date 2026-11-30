@@ -39,6 +39,22 @@ from modelexpress_rl.collective import (
 from tests.test_collective_client import handle_events, install_fake_m2n_handles
 
 
+@pytest.fixture(autouse=True)
+def close_test_watches(monkeypatch):
+    """Unit cases that stop mid-round still release their diagnostic threads."""
+    watches = []
+    initialize = backend._ReshardWatch.__init__
+
+    def tracked_initialize(watch, **kwargs):
+        initialize(watch, **kwargs)
+        watches.append(watch)
+
+    monkeypatch.setattr(backend._ReshardWatch, "__init__", tracked_initialize)
+    yield
+    for watch in watches:
+        watch.close()
+
+
 class Recorder:
     """Records every wire op both halves issue, in order."""
 
@@ -1634,8 +1650,7 @@ class TestNcclVersionFloor:
 
 
 class TestBlockedReshardWatch:
-    """v14/v16: a reshard call blocked on a peer that never entered it gave
-    no sign of life; the deadline is only checked between calls."""
+    """Report a stalled submission without starting a thread for each group."""
 
     @staticmethod
     def _parts():
@@ -1652,9 +1667,10 @@ class TestBlockedReshardWatch:
 
         monkeypatch.setattr(backend, "_SLOW_RESHARD_WARN_S", 0.02)
         entry, lane = self._parts()
+        watch = backend._ReshardWatch()
         with (
             caplog.at_level("WARNING", logger="modelexpress_rl.collective.backend"),
-            backend._blocked_reshard_watch(entry, lane, _time.monotonic()),
+            watch.submission(entry, lane, _time.monotonic()),
         ):
             _time.sleep(0.15)
         assert "'layers.0.w' on lane 3 (rank 1 of 18) still blocks the host" in (
@@ -1668,13 +1684,147 @@ class TestBlockedReshardWatch:
         from modelexpress_rl.collective import backend
 
         entry, lane = self._parts()
+        watch = backend._ReshardWatch()
         with (
             caplog.at_level("WARNING", logger="modelexpress_rl.collective.backend"),
-            backend._blocked_reshard_watch(entry, lane, _time.monotonic()),
+            watch.submission(entry, lane, _time.monotonic()),
         ):
             pass
+        watch.close()
         assert "still blocks" not in caplog.text
         assert not any(t.name == "mx-reshard-watch" for t in threading.enumerate())
+
+    def test_idle_period_is_silent_and_next_submission_reuses_thread(self, monkeypatch):
+        monkeypatch.setattr(backend, "_SLOW_RESHARD_WARN_S", 0.01)
+        warned = threading.Event()
+        messages = []
+
+        def warning(message, *args):
+            messages.append(message % args)
+            warned.set()
+
+        monkeypatch.setattr(backend.logger, "warning", warning)
+        entry, lane = self._parts()
+        watch = backend._ReshardWatch()
+        with watch.submission(entry, lane, time.monotonic()):
+            pass
+        thread = watch._thread
+        assert not warned.wait(0.05)
+        entry.name = "layers.1.w"
+        with watch.submission(entry, lane, time.monotonic(), calls=3):
+            assert warned.wait(1)
+        assert watch._thread is thread
+        assert all(
+            "submission of 3" in message and "layers.1.w" in message
+            for message in messages
+        )
+        count = len(messages)
+        assert not threading.Event().wait(0.03)
+        assert len(messages) == count
+
+    def test_submission_exception_stops_thread(self):
+        entry, lane = self._parts()
+        watch = backend._ReshardWatch()
+        with pytest.raises(ValueError, match="hook failed"):
+            with watch.submission(entry, lane, time.monotonic()):
+                raise ValueError("hook failed")
+        assert not watch._thread.is_alive()
+        with pytest.raises(RuntimeError, match="closed"):
+            with watch.submission(entry, lane, time.monotonic()):
+                pass
+
+    def test_close_before_first_submission_is_idempotent(self):
+        watch = backend._ReshardWatch()
+        assert watch._thread is None
+        watch.close()
+        watch.close()
+        entry, lane = self._parts()
+        with pytest.raises(RuntimeError, match="closed"):
+            with watch.submission(entry, lane, time.monotonic()):
+                pass
+
+    def test_close_during_submission_joins_before_returning(self, monkeypatch):
+        monkeypatch.setattr(backend, "_SLOW_RESHARD_WARN_S", 0.01)
+        entered = threading.Event()
+        release = threading.Event()
+        closed = threading.Event()
+
+        def warning(*args):
+            entered.set()
+            assert release.wait(1)
+
+        monkeypatch.setattr(backend.logger, "warning", warning)
+        entry, lane = self._parts()
+        watch = backend._ReshardWatch()
+        with watch.submission(entry, lane, time.monotonic()):
+            assert entered.wait(1)
+            closer = threading.Thread(target=lambda: (watch.close(), closed.set()))
+            closer.start()
+            assert not closed.wait(0.03)
+            release.set()
+            closer.join(1)
+            assert closed.is_set()
+            assert not watch._thread.is_alive()
+
+    @pytest.mark.parametrize("half_cls", [NcclM2nSender, NcclM2nReceiver])
+    @pytest.mark.parametrize("terminal", ["finish", "abort", "close"])
+    def test_update_reuses_one_thread_and_terminal_releases_it(
+        self, recorder, half_cls, terminal
+    ):
+        plan = ReshardPlan(bulk=[entry("a"), entry("b")])
+        half, _ = build(recorder, plan=plan, half_cls=half_cls)
+        half.setup_layer_groups([["a"], ["b"]])
+        for version in ("v1", "v2"):
+            half.start_weight_update(version)
+            watch = half._watch
+            issue = (
+                half.publish_weights
+                if half_cls is NcclM2nSender
+                else half.update_weights
+            )
+            issue(0)
+            thread = watch._thread
+            issue(1)
+            assert watch._thread is thread
+            if terminal == "finish":
+                half.finish_weight_update(1)
+            else:
+                getattr(half, terminal)()
+            assert half._watch is None
+            assert not thread.is_alive()
+            if terminal != "finish":
+                break
+
+    def test_failed_finish_stops_idle_watch(self, recorder):
+        plan = ReshardPlan(bulk=[entry("a"), entry("b")])
+        half, _ = build(recorder, plan=plan, half_cls=NcclM2nSender)
+        half.setup_layer_groups([["a"], ["b"]])
+        half.start_weight_update("v1")
+        half.publish_weights(0)
+        thread = half._watch._thread
+        with pytest.raises(RuntimeError, match="before layer group"):
+            half.finish_weight_update(1)
+        assert not thread.is_alive()
+
+    @pytest.mark.parametrize("half_cls", [NcclM2nSender, NcclM2nReceiver])
+    @pytest.mark.parametrize("hook", ["pre", "post"])
+    def test_hook_failure_stops_watch(self, recorder, half_cls, hook):
+        plan = ReshardPlan(bulk=[entry("a")])
+        half, _ = build(recorder, plan=plan, half_cls=half_cls)
+
+        def fail(*args):
+            raise ValueError("hook failed")
+
+        half._specs["a"] = LocalParamSpec(base="buf::a", **{hook: fail})
+        half.start_weight_update("v1")
+        watch = half._watch
+        issue = (
+            half.publish_weights if half_cls is NcclM2nSender else half.update_weights
+        )
+        with pytest.raises(ValueError, match="hook failed"):
+            issue(0)
+        assert half._watch is None
+        assert not watch._thread.is_alive()
 
 
 class _Tracker:
