@@ -41,6 +41,12 @@ The manifest records both the native binary's original source and the current
 Python facade revision, with file hashes. The initial pilot does not apply the
 optional prepared-native-descriptor prototype.
 
+Do not export ``NCCL_COMM_BLOCKING`` globally. MX creates its nonblocking
+bootstrap and blocking data-plane communicators with explicit NCCL configs.
+A global override also affects Torch and vLLM; forcing nonblocking mode can
+fail the trainer's first barrier before any refit starts. The launcher removes
+an inherited override and rejects it in the runtime manifest.
+
 Build
 -----
 

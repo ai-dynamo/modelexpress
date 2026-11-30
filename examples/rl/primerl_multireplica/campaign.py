@@ -42,6 +42,10 @@ def runtime_check(runtime):
         if sha256(artifact["path"]) != artifact["sha256"]:
             raise ValueError(f"Runtime artifact checksum mismatch: {artifact['path']}")
     for key in runtime.get("environment", {}):
+        if key == "NCCL_COMM_BLOCKING":
+            raise ValueError(
+                "Do not override communicator blocking globally; MX configures its own communicators"
+            )
         if not re.fullmatch(r"[A-Z][A-Z0-9_]*", key) or re.search(
             r"TOKEN|SECRET|PASSWORD|API_KEY", key
         ):
@@ -131,6 +135,8 @@ def prepare(args):
 
 def environment(plan):
     env = dict(os.environ)
+    # Torch and vLLM own separate communicators; MX configures its own explicitly.
+    env.pop("NCCL_COMM_BLOCKING", None)
     env.update(plan["runtime"].get("environment", {}))
     env.update(
         OMP_NUM_THREADS="4",

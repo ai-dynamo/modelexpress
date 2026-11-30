@@ -3,12 +3,25 @@
 
 import copy
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
+from campaign import environment
 from collect import compare, quantile, report
 from topology import topology
+
+
+class EnvironmentTest(unittest.TestCase):
+    def test_global_nonblocking_setting_does_not_reach_framework(self):
+        with patch.dict(os.environ, {"NCCL_COMM_BLOCKING": "0"}):
+            result = environment(
+                {"runtime": {"environment": {"MX_NCCL_REFIT_PIPELINE_DEPTH": "1"}}}
+            )
+        self.assertNotIn("NCCL_COMM_BLOCKING", result)
+        self.assertEqual(result["MX_NCCL_REFIT_PIPELINE_DEPTH"], "1")
 
 
 class TopologyTest(unittest.TestCase):

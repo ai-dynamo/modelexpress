@@ -234,7 +234,6 @@ def main():
             "LD_LIBRARY_PATH": args.library_path,
             "MX_NCCL_REFIT_PIPELINE_DEPTH": "1",
             "MX_NCCL_REFIT_PROFILE": "0",
-            "NCCL_COMM_BLOCKING": "0",
             "PRIMERL_WEIGHT_BROADCAST_PROFILE": "0",
             "PYTHONDONTWRITEBYTECODE": "1",
         },
