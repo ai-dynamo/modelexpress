@@ -113,7 +113,8 @@ workers and put the source pods behind a Service matched by
 ## Stale Sources
 
 A source goes `STALE` when its worker exits cleanly or stops heartbeating for
-`MX_HEARTBEAT_TIMEOUT_SECS`, and the reaper deletes it later
-(`docs/metadata.md`, Source Lifecycle). To inspect sources, list
+`MX_HEARTBEAT_TIMEOUT_SECS` (default 90 seconds), and the reaper deletes it
+after `MX_GC_TIMEOUT_SECS` (default 3600 seconds; `docs/metadata.md`, Source
+Lifecycle). To inspect sources, list
 `ModelMetadata` resources (`kubernetes` backend) or the scoped Redis keys
 (`redis` backend). Do not run `FLUSHALL` on a shared Redis.

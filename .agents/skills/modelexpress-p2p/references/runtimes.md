@@ -98,9 +98,9 @@ mx_config:
 ```
 
 With the `redis` or `kubernetes` backend, the worker needs the server address,
-from `mx_config.server_url` or `MX_SERVER_ADDRESS`; without one, it logs
-`No MX server configured, skipping metadata publish` and never becomes a
-source.
+from `mx_config.server_url`, `MODEL_EXPRESS_URL`, or `MX_SERVER_ADDRESS`;
+without one, it logs `No MX server configured, skipping metadata publish` and
+never becomes a source.
 
 The checked-in example (`examples/p2p_transfer_k8s/client/trtllm/`) is beta: it
 covers `LlamaForCausalLM` at TP=4 with the PyTorch backend and pins the
