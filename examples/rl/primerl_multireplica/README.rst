@@ -1,0 +1,185 @@
+PrimeRL independent-replica refit fixture
+========================================
+
+This fixture launches independent PrimeRL vLLM servers and compares MX M2N
+against PrimeRL's native NIXL weight transport. It exercises real checkpoint
+loading, FSDP source shards, three changing SGD versions, and an immediate
+public HTTP inference request on every replica after every refit.
+
+It is a **refit-only fixture**, not a continual-training workload or an AdamW
+memory qualification. It deliberately has no concurrent generation requests.
+The immediate forward happens before any reference installation or diagnostic
+hash synchronization. The trainers retain the source version until every
+replica finishes that request.
+
+Supported placements
+--------------------
+
+* Smoke: one eight-GPU node, four trainers, and four rollout GPUs split as
+  one TP4, two TP2, or four TP1 independent servers. Trainer EP1, internal
+  inference DP1, Qwen3-0.6B BF16.
+* Primary: three eight-GPU nodes, eight trainers on node 0, TP4/EP4 servers
+  on nodes 1 and 2. R=1 uses node 1 GPUs 0--3. R=2 uses GPUs 0--3 on each
+  rollout node. R=4 additionally uses GPUs 4--7 on each rollout node.
+* Trainer memory fallback: sixteen trainers on two nodes, plus the same
+  two rollout nodes. Keep the trainer count fixed across comparison arms.
+* Isolated placement: one separate node per TP4 server, plus trainer nodes.
+
+The explicit topology map is saved in ``plan.json``. It separates each
+replica's local TP rank from global M2N membership rank. The launcher does
+not use the RL launcher's automatic internal-DP expansion.
+
+Build and stage prerequisites
+-----------------------------
+
+Follow `BUILD.rst <BUILD.rst>`_ to freeze the source revisions and build the
+shared runtime. The public companion framework branch is
+`feat/m2n-rollout-replicas <https://github.com/KavinKrishnan/prime-rl/tree/feat/m2n-rollout-replicas>`_.
+
+Use the same complete runtime for both arms. Build the pinned PrimeRL source,
+its ``prime-rl-configs`` package, MX Python client, MX server, and NCCL M2N
+binding with matching CUDA major before entering a timed run. Use the exact
+dependency lock and build instructions accompanying the selected stack.
+This directory does not manufacture a new dependency lock from whatever
+packages happen to be installed.
+
+The runtime manifest contains these required fields::
+
+    {
+      "python": "/shared/runtime/venv/bin/python",
+      "server": "/shared/runtime/bin/modelexpress-server",
+      "redis": "/shared/runtime/bin/redis-server",
+      "sources": {
+        "primerl": {"revision": "<40-character source commit>"},
+        "mx": {"revision": "<40-character source commit>"},
+        "nccl_m2n": {"revision": "<40-character source commit>"}
+      },
+      "artifacts": [
+        {"path": "/shared/runtime/bin/modelexpress-server", "sha256": "<sha256>"}
+      ],
+      "environment": {
+        "PYTHONPATH": "/shared/runtime/primerl:/shared/runtime/mx:/shared/runtime/native",
+        "LD_LIBRARY_PATH": "/shared/runtime/cuda/lib:/shared/runtime/nccl/lib"
+      }
+    }
+
+This illustrates the schema; it is not a usable lock. The build owner must
+include **every overlay source file and native binary** in ``artifacts``,
+along with dependency/wheel hashes and source revisions. Both prepare and
+each node verify these hashes. Exact immutable images may provide the base
+environment, but their digest must also be recorded with the build artifacts.
+Do not place credentials in the manifest. Do not install dependencies inside
+the benchmark job.
+
+Stage this entire directory, runtime, checkpoint and conversion cache on
+storage visible at identical paths from every compute node. Run preparation
+from the staged harness: its resolved location is embedded in the Slurm
+script, and its Python files are hashed. A submit-host-only home directory
+is insufficient. A model snapshot name and config hash are recorded;
+separately retain checkpoint shard checksums in the build/deployment manifest.
+
+Prepare and launch
+------------------
+
+Set ``RUNTIME``, ``MODEL``, ``MODEL_SNAPSHOT``, ``CONVERSION_DIR``, ``OUT`` and
+``SLURM_ACCOUNT`` to the staged local deployment. From the staged harness::
+
+    python campaign.py prepare --runtime "$RUNTIME" --model "$MODEL" \
+      --model-snapshot "$MODEL_SNAPSHOT" --conversion-dir "$CONVERSION_DIR" \
+      --output "$OUT/m2n-r2" --account "$SLURM_ACCOUNT" \
+      --replicas 2 --smoke --transport nccl_m2n --verify
+
+    python campaign.py prepare --runtime "$RUNTIME" --model "$MODEL" \
+      --model-snapshot "$MODEL_SNAPSHOT" --conversion-dir "$CONVERSION_DIR" \
+      --output "$OUT/nixl-r2" --account "$SLURM_ACCOUNT" \
+      --replicas 2 --smoke --transport nixl --verify
+
+Inspect each ``plan.json`` and generated ``job.sbatch`` before the designated
+submission owner calls ``sbatch``. The preparation command does not submit
+anything. Each arm requires a new output directory and fresh processes.
+For the smoke, run both initialization orders and R=2 and R=4 before moving
+to Qwen3-30B-A3B. Remove ``--smoke`` for the primary placement; use
+``--trainers 16`` or ``--isolated`` only as separately declared campaigns.
+
+Jobs request exclusive H100 nodes, have a four-hour limit, and use
+``srun --kill-on-bad-exit=1`` with an additional process deadline. Cleanup
+targets only process groups spawned by this launcher. It never kills
+unrelated cluster processes or releases historical queued jobs. Coordinator
+Redis state belongs to the current arm; no existing Redis instance is flushed.
+
+The current fixture performs SGD updates with fixed inputs. ``--verify``
+records every trainer's local source checksum before the transfer, outside
+the timed interval. The collector requires identical source sequences in
+both arms and at least three distinct source versions. The immediate public
+request checks emitted tokens and their log probabilities, with a declared
+absolute tolerance. This is not an all-logit or complete installed-state proof.
+The two arms repeat SGD independently; MoE or GPU nondeterminism can therefore
+produce different sources. The checksum gate rejects that case. This is a
+pilot fixture, not yet the campaign's immutable frozen-version replay source.
+
+Collect and inspect
+-------------------
+
+After both jobs complete::
+
+    python collect.py "$OUT/m2n-r2" "$OUT/nixl-r2" --output "$OUT/comparison-r2"
+
+The collector rejects failed/incomplete arms, changed source versions between
+arms, missing replicas, differing generated tokens and out-of-tolerance sampled
+log probabilities. CPU tests include altered source, missing-replica and stale
+forward fixtures. **Those tests are not a GPU skipped-install negative control**;
+that control remains a separate gate before performance acceptance.
+
+``receiver.json`` contains each immediate oracle and the existing PrimeRL
+admin timing fields. ``trainer-<rank>.json`` contains local publication timing,
+source checksum and Torch allocation peaks. Raw server, trainer, coordinator,
+receiver and Slurm logs remain in the arm directory. ``node-<rank>.json``
+records CPU affinity and GPU inventory. Native allocations, pinned host memory,
+NIC counters, and independent-replica latency spans need separate profilers;
+the Torch figures must not be presented as total process memory.
+
+The CSV summaries compute min, median, mean, P95 and max across updates.
+Repeated fleet metrics in per-replica rows are counted once per update.
+Three-update verification runs are pilots; their quantiles are not performance
+acceptance results. Run the campaign's predeclared warmup/count/order policy
+only after the correctness and memory gates are complete.
+
+Metric glossary
+---------------
+
+``fleet_ready_s``
+    One receiver-clock interval from observing the all-trainer-ready marker
+    to return from the complete receiver update. Trainers create the marker
+    only after a trainer barrier. It includes the common refit handshake and
+    transfer lifecycle, but excludes earlier optimizer readiness skew and the
+    diagnostic forward request. This is not full framework E2E.
+
+``pause_through_resume_s``
+    PrimeRL AdminPlane's wall-clock interval covering pause, update and resume
+    of all required engines. It excludes receiver work before that lifecycle.
+
+``trainer_max_local_s``
+    Maximum local ``WeightSender.broadcast`` duration among trainers in one
+    update. It starts after this fixture's explicit readiness barrier. It
+    therefore differs from unmodified training-loop broadcast timing.
+
+``replica_pause_s``, ``replica_transfer_s``, ``replica_resume_s``
+    Existing PrimeRL per-server HTTP spans. Transfer includes installation
+    and transport/control work; it is not isolated device wire time. Their
+    individual medians must not be added to reconstruct an E2E median.
+
+``warm``
+    Whether the update index is at least the configured ``warmup`` count.
+    Failures and pilot observations are never silently discarded as outliers.
+
+Local checks
+------------
+
+The topology and collector tests require only the Python standard library::
+
+    python -m unittest -v test_campaign
+    python -m compileall -q .
+
+Validate the actual selected PrimeRL config constructors and import origins
+before GPU submission. Passing these CPU checks does not prove the new
+multi-replica transport path is correct on GPU.

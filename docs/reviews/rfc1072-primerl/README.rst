@@ -1,11 +1,18 @@
 PrimeRL NCCL M2N: code and results for RFC 1072
 ============================================
 
-This branch shares historical source patches, readable source snapshots and
-M2N-only measurements for `RFC 1072 <https://github.com/ai-dynamo/modelexpress/issues/1072>`_.
-It is a review package, not a runnable integration of these changes into current
-main. The patches are not applied to this branch's product source. No PR is open.
-No benchmark was rerun to publish these artifacts.
+This branch contains MX changes and historical measurements for
+`RFC 1072 <https://github.com/ai-dynamo/modelexpress/issues/1072>`_. The current
+product source includes reusable submission geometry, public mesh descriptors,
+one diagnostic watcher per update, and support for two source shard axes with
+the qualified upstream M2N runtime. No PR is open.
+
+The `independent-replica fixture <../../../examples/rl/primerl_multireplica/README.rst>`_
+provides build, launch and collection instructions. Its companion
+`PrimeRL branch <https://github.com/KavinKrishnan/prime-rl/tree/feat/m2n-rollout-replicas>`_
+adds explicit rollout replica topology. CPU validation passed; GPU qualification
+of this new campaign is pending. The GLM figures below remain historical results,
+not measurements of this branch's latest runtime.
 
 What overlaps the RFC
 ---------------------
@@ -14,9 +21,10 @@ What overlaps the RFC
   ordering, mesh/placement geometry and absent-side descriptors are prepared
   and reused. Current-buffer checks, streams, epochs and abort checks remain.
   Review patches 01–03 and ``snapshots/mx-measured-backend.py.txt``.
-* **One watchdog per update: not implemented.** The measured implementation
-  still starts a watchdog per group. Reuse requires preserving diagnostics,
-  idle-state behavior, exception handling and shutdown.
+* **One watchdog per update: implemented on this branch.** The historical
+  measured implementation starts a watchdog per group. The current implementation
+  reuses one watcher while preserving idle behavior, diagnostics and shutdown;
+  its latency impact has not yet been measured on GPU.
 * **Prepared native descriptors: prototype only.** Patches 04–05 add a public
   Python ``Handle.prepare_reshard()`` facility and its MX integration. They
   passed reduced GPU state checks, but are excluded from the performance
@@ -43,6 +51,8 @@ Code review entry points
 
 Each patch targets its recorded historical parent. Intervening unrelated
 commits are omitted, so this is not a sequential patch series for current main.
+The first three changes have been ported into the product source on this branch;
+patches 04–05 remain unapplied prototypes.
 The snapshots provide review context, not a complete deployment distribution.
 The full benchmark also used framework and coordinator changes identified in
 ``provenance.json``; its latency cannot be attributed to these cache patches alone.
@@ -137,14 +147,17 @@ Prepared-descriptor prototype evidence
   trials. The final native call was replaced by a test-local no-op. These are
   host preparation measurements, not GPU transfer or E2E savings.
 
-The remaining work is watchdog reuse, agreement on descriptor ownership/API,
-full-model forward qualification and matched performance measurements. The
+The remaining work is agreement on descriptor ownership/API, full-model forward
+qualification and matched performance measurements. The
 prepared-descriptor prototype must not be credited for the 2.312 s result.
 
-Next campaign proposal
-----------------------
+Current campaign
+----------------
 
 See the `two- and four-replica build and validation plan <multireplica-plan.rst>`_
 for Qwen3-30B-A3B topology, memory gates, remaining technical debt and the
-matched M2N/NIXL performance protocol. This is a proposal; no new GPU run
-was started to publish it.
+matched M2N/NIXL performance protocol. Implementation is now authorized and the
+first executable fixture is available. It uses changing SGD versions and an
+immediate public inference request after each candidate update. Immutable source
+replay, AdamW memory qualification, GPU negative controls and the full performance
+protocol remain acceptance gates; the pilot does not replace them.
