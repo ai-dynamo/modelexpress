@@ -648,14 +648,24 @@ reads, taking the address from `unsafe_buffer_pointer()`, which carries no
 dtype restriction. `local_shard()` is the counterpart of DTensor's
 `to_local()`: `addressable_shards[0].data`, with the shard's own `index`
 checked on every dim against `expected_index()`, the slice the plan's source
-mesh and placements assign that rank. The source may be split on any one tensor
-dim, over a mesh of up to two axes with the other axis replicated; the
-collective refuses a source split on two dims, and the plan rejects one when it
-is built. `plan_sharding()` builds the matching `NamedSharding`
+mesh and placements assign that rank. Source and destination meshes support
+up to two axes, with each axis either replicated or sharding a different tensor
+dimension. Sharding the same tensor dimension on both axes remains unsupported
+by this plan contract. `plan_sharding()` builds the matching `NamedSharding`
 with devices in the plan's row-major rank order, since a mesh ordered any other
 way puts each rank's bytes under another rank's name.
 `examples/rl/m2n_collective_refit/mx_m2n_e2e/jax_trainer.py` is the worked
 Publisher over it, and takes `--src-layout dim0|dim1|2d`.
+
+Two sharded source axes require the native **NCCL M2N v0.3 or newer** runtime
+and matching Python facade. This is the M2N component release, not the
+`nccl-extensions` Python distribution version or NCCL's own version. ABI 2
+alone is insufficient: M2N v0.2 used that ABI but supported one sharded axis.
+The runtime does not expose a public capability query for this distinction.
+Deployments using two source shard axes must pin and attest the native binary
+and facade before admitting workers; checking importability alone cannot
+establish this capability. The two/four-replica campaign pins M2N v0.3.1 source
+and checks artifact hashes before launch.
 
 ## 7. Lifecycle and sequencing
 

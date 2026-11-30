@@ -131,18 +131,34 @@ class TestParamPlanValidation:
                 dst_placements=(Placement.replicate(),),
             )
 
-    def test_a_source_split_on_two_tensor_dims_is_rejected(self):
-        """The collective refuses it at reshard time; the plan says so first."""
-        with pytest.raises(ValueError, match="one sharded dim per source tensor"):
+    @pytest.mark.parametrize("replicas", [1, 2, 4])
+    def test_two_source_shard_axes_can_feed_replicated_destination_shards(
+        self, replicas
+    ):
+        entry = ParamPlan(
+            name="w",
+            global_shape=(8, 4),
+            dtype="bfloat16",
+            partition_id=0,
+            src_mesh=MeshSpec(shape=(2, 4)),
+            src_placements=(Placement.shard(0), Placement.shard(1)),
+            dst_mesh=MeshSpec(shape=(replicas, 4), rank_offset=8),
+            dst_placements=(Placement.replicate(), Placement.shard(0)),
+        )
+        assert tuple(placement.dim for placement in entry.src_placements) == (0, 1)
+        assert entry.dst_mesh.shape == (replicas, 4)
+
+    def test_each_source_shard_axis_must_divide_its_tensor_dimension(self):
+        with pytest.raises(ValueError, match="does not divide evenly"):
             ParamPlan(
                 name="w",
-                global_shape=(8, 4),
+                global_shape=(8, 7),
                 dtype="bfloat16",
                 partition_id=0,
-                src_mesh=MeshSpec(shape=(2, 2)),
+                src_mesh=MeshSpec(shape=(2, 4)),
                 src_placements=(Placement.shard(0), Placement.shard(1)),
-                dst_mesh=MeshSpec(shape=(2,)),
-                dst_placements=(Placement.replicate(),),
+                dst_mesh=MeshSpec(shape=(4,), rank_offset=8),
+                dst_placements=(Placement.shard(0),),
             )
 
     def test_a_2d_source_with_one_axis_replicated_is_accepted(self):
