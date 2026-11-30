@@ -77,6 +77,10 @@ from the staged harness: its resolved location is embedded in the Slurm
 script, and its Python files are hashed. A submit-host-only home directory
 is insufficient. A model snapshot name and config hash are recorded;
 separately retain checkpoint shard checksums in the build/deployment manifest.
+The output directory and conversion cache must be writable from compute nodes;
+the runtime, harness and checkpoint only need read access. A mount writable on
+the submission host may be read-only on compute nodes. Put the batch log on a
+known writable shared mount so an early launch failure remains visible.
 
 Prepare and launch
 ------------------

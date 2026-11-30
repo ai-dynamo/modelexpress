@@ -5,6 +5,9 @@ Use Linux x86-64, Python 3.12 and CUDA 13 for this campaign. Build outside the
 Slurm allocation, then place the runtime, harness and checkpoint on storage
 available at identical paths on every node. No dependency installation runs
 inside a timed job.
+Runtime storage may be read-only on compute nodes. Keep run outputs and the
+model conversion cache on a separate shared path with verified compute-node
+write access; do not assume the build directory is a suitable output directory.
 
 Sources and dependencies
 ------------------------
