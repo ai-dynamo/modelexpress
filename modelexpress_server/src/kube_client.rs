@@ -67,8 +67,84 @@ pub fn describe_kubeconfig_error(error: &KubeconfigError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const TOKEN: &str = "test-token-0123456789abcdef";
+
+    /// Answer every request with HTTP 503 and count the requests.
+    async fn spawn_unavailable_server() -> (http::Uri, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let uri = format!("http://{}", listener.local_addr().expect("address"))
+            .parse()
+            .expect("valid URL");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let counter = Arc::clone(&counter);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut chunk = [0_u8; 4096];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(chunk.get(..n).unwrap_or_default()),
+                        }
+                    }
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+        (uri, hits)
+    }
+
+    fn write_request() -> http::Request<Vec<u8>> {
+        http::Request::post("/api/v1/namespaces")
+            .header("content-type", "application/json")
+            .body(b"{}".to_vec())
+            .expect("request")
+    }
+
+    #[tokio::test]
+    async fn configured_client_sends_a_failed_write_once() {
+        let (uri, hits) = spawn_unavailable_server().await;
+
+        // Control: with the kube 4.x defaults, the client sends the write again.
+        let default_client =
+            kube::Client::try_from(kube::Config::new(uri.clone())).expect("client");
+        let _ = tokio::time::timeout(
+            Duration::from_millis(500),
+            default_client.request::<serde_json::Value>(write_request()),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let control = hits.swap(0, Ordering::SeqCst);
+        assert!(
+            control >= 2,
+            "default client sent the write {control} time(s)"
+        );
+
+        // The server's settings send it once and return the 503 to the caller.
+        let client = kube::Client::try_from(configure(kube::Config::new(uri))).expect("client");
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.request::<serde_json::Value>(write_request()),
+        )
+        .await
+        .expect("the request does not hang");
+        assert!(result.is_err());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
 
     fn base_config() -> kube::Config {
         kube::Config::new("https://127.0.0.1:6443".parse().expect("valid URL"))
