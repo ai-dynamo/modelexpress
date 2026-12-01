@@ -23,8 +23,17 @@ FROM nvcr.io/nvidia/base/ubuntu:noble-20250619 AS runtime
 
 WORKDIR /app
 
-# Install runtime dependencies
-RUN apt-get update && \
+# Install runtime dependencies. If UBUNTU_MIRROR is set, apt uses it instead of
+# archive.ubuntu.com and security.ubuntu.com. Core CI sets it on GitHub-hosted
+# runners. Empty keeps the base image's sources.
+ARG UBUNTU_MIRROR=
+RUN if [ -n "${UBUNTU_MIRROR}" ]; then \
+        sources=/etc/apt/sources.list.d/ubuntu.sources; \
+        grep -qE 'http://(archive|security)\.ubuntu\.com/ubuntu/' "${sources}" || \
+            { echo "UBUNTU_MIRROR is set, but ${sources} has no Ubuntu archive URI to replace" >&2; exit 1; }; \
+        sed -i -E "s#http://(archive|security)\.ubuntu\.com/ubuntu/#${UBUNTU_MIRROR%/}/#" "${sources}"; \
+    fi && \
+    apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates libssl-dev gpgv && \
     rm -rf /var/lib/apt/lists/*
 
