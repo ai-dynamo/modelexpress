@@ -108,3 +108,8 @@ include = ["modelexpress*"]
 
 [tool.setuptools.package-data]
 modelexpress = ["py.typed"]
+
+[tool.uv]
+# Python 3.10 cannot install filelock 4.2.1 or later, and 3.30.0 through 4.1.0
+# add known issues that 4.2.1 fixes, so Python 3.10 keeps 3.25.0.
+constraint-dependencies = ["filelock==3.25.0 ; python_full_version < '3.11'"]
