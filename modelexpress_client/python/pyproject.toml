@@ -33,7 +33,7 @@ dependencies = [
     "torch>=2.6.0",
     # Pool registration (the default) queries cuMemGetAddressRange.
     "cuda-python>=12.4 ; sys_platform == 'linux'",
-    "runai-model-streamer[azure,gcs,s3]>=0.17.0 ; sys_platform == 'linux'",
+    "runai-model-streamer[azure,gcs,s3]>=0.18.0 ; sys_platform == 'linux'",
     "instanttensor>=0.1.9 ; sys_platform == 'linux'",
     # First release with IfNoneMatch on CompleteMultipartUpload.
     "boto3>=1.35.2",
