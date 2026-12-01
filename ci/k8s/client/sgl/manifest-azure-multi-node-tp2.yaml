@@ -48,6 +48,9 @@ spec:
         - name: worker-registry
       nodeSelector:
         agentpool: a100a
+        # SGLang rejects TP ranks whose GPU memory differs, so keep both ranks
+        # off nodes that split their GPUs into MIG slices.
+        nvidia.com/mig.config: all-disabled
       affinity:
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
