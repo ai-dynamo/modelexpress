@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 # SPDX-License-Identifier: Apache-2.0
 
+"""Checkpoint source ownership and orchestration of public vLLM reload APIs."""
+
 from types import SimpleNamespace
-from uuid import uuid4
 
 import pytest
 import torch
@@ -11,176 +12,153 @@ from modelexpress_rl.inference.engines.vllm.installer import _VllmInstaller
 from modelexpress_rl.refit.reshard.types import IncompleteRefit
 from safetensors.torch import save_file
 
+from tests.helpers.checkpoint_load_plan import install_api
 
-def installer(**kwargs):
-    return _VllmInstaller(
-        model=torch.nn.Linear(2, 2),
-        vllm_config=SimpleNamespace(quant_config=kwargs.pop("quant_config", None)),
-        model_config=SimpleNamespace(),
+
+@pytest.fixture
+def case(tmp_path, monkeypatch):
+    api = install_api(monkeypatch)
+    model = torch.nn.Linear(2, 2, bias=False)
+    model.fallbacks = ()
+
+    def native(weights):
+        api.events.append("native")
+        for name, source in weights:
+            model.get_parameter(name).copy_(source)
+            if name in model.fallbacks:
+                source.zero_()
+
+    model.load_weights = native
+    config = SimpleNamespace(
+        quant_config=None, load_config=SimpleNamespace(load_format="auto")
+    )
+    target = _VllmInstaller(
+        model=model,
+        vllm_config=config,
+        model_config=SimpleNamespace(model="original", revision="pinned"),
         device=torch.device("cpu"),
-        **kwargs,
     )
-
-
-def checkpoint(tmp_path, dtype=torch.bfloat16):
-    save_file(
-        {"q": torch.arange(4).reshape(2, 2).to(dtype)}, tmp_path / "a.safetensors"
-    )
-    save_file({"v": torch.ones(2, 2, dtype=dtype)}, tmp_path / "b.safetensors")
-    return tmp_path
-
-
-def test_replay_preserves_capture_order_repeated_sources_and_lifetimes(
-    tmp_path, monkeypatch
-):
-    import safetensors
-
-    path = checkpoint(tmp_path)
-    target = installer()
-    real_open = safetensors.safe_open
-    opened = []
-
-    class Reader:
-        def __init__(self, *args, **kwargs):
-            self.reader = real_open(*args, **kwargs)
-
-        def __enter__(self):
-            opened.append(self)
-            return self.reader.__enter__()
-
-        def __exit__(self, *args):
-            opened.remove(self)
-            return self.reader.__exit__(*args)
-
-    monkeypatch.setattr(safetensors, "safe_open", Reader)
-    copies = tuple(SimpleNamespace(src_name=n) for n in ("v", "q", "q"))
-    replay_id = uuid4()
-    manifests, applied = [], []
-
-    def capture(manifest):
-        manifests.append(manifest)
-        return SimpleNamespace(
-            copies=copies, unsupported=(), unattributed=(), replay_id=replay_id
-        ), {}
-
-    def apply(batch):
-        assert len(opened) == 2  # Remain open through install_tensors' synchronization.
-        assert batch.replay_id == replay_id
-        assert [index for index, _, _ in batch.writes] == [0, 1, 2]
-        assert [item for _, item, _ in batch.writes] == list(copies)
-        assert batch.writes[1][2] is batch.writes[2][2]
-        applied.append(batch.writes[1][2].clone())
-
-    monkeypatch.setattr(target, "capture", capture)
-    monkeypatch.setattr(target, "install_tensors", apply)
-    target.install_checkpoint_replay(path)
-    save_file(
-        {"q": torch.full((2, 2), 9, dtype=torch.bfloat16)}, path / "a.safetensors"
-    )
-    target.install_checkpoint_replay(path)
-    assert manifests[0] == manifests[1]
-    assert torch.equal(applied[0], torch.arange(4).reshape(2, 2).bfloat16())
-    assert torch.equal(applied[1], torch.full((2, 2), 9, dtype=torch.bfloat16))
-    assert opened == []
-
-
-@pytest.mark.parametrize("problem", ["unsupported", "unattributed", "empty", "missing"])
-def test_incomplete_capture_never_installs(tmp_path, monkeypatch, problem):
-    target = installer()
-    capture = SimpleNamespace(
-        copies=(SimpleNamespace(src_name="missing" if problem == "missing" else "q"),),
-        unsupported=("q",) if problem == "unsupported" else (),
-        unattributed=("weight",) if problem == "unattributed" else (),
-        replay_id=uuid4(),
-    )
-    if problem == "empty":
-        capture.copies = ()
-    monkeypatch.setattr(target, "capture", lambda _: (capture, {}))
+    monkeypatch.setattr(target, "_synchronize", api.fence)
+    # These paths must not be called by checkpoint load-plan installation.
+    monkeypatch.setattr(target, "capture", lambda _: pytest.fail("MX capture used"))
     monkeypatch.setattr(
-        target, "install_tensors", lambda _: pytest.fail("must not install")
+        target, "install_tensors", lambda _: pytest.fail("MX replay used")
     )
-    with pytest.raises(IncompleteRefit):
-        target.install_checkpoint_replay(checkpoint(tmp_path))
+    monkeypatch.setattr(
+        target, "_reload", lambda _: pytest.fail("layerwise reload used")
+    )
+    save_file({"weight": torch.full((2, 2), 3.0)}, tmp_path / "weights.safetensors")
+    return target, api, tmp_path
+
+
+def test_public_lifecycle_reuses_plan_but_reads_fresh_values(case):
+    target, api, path = case
+    ptr = target._model.weight.data_ptr()
+    target.install_checkpoint_direct(path)
+    assert api.events == ["check", "read", "start", "plan", "load", "finish", "fence"]
+    save_file({"weight": torch.full((2, 2), 7.0)}, path / "weights.safetensors")
+    target.install_checkpoint_direct(path)
+    assert api.events.count("plan") == 1
+    assert torch.equal(target._model.weight, torch.full((2, 2), 7.0))
+    assert target._model.weight.data_ptr() == ptr
+    assert target._model_config.model == "original"
+    assert target._vllm_config.load_config.load_format == "auto"
+
+
+@pytest.mark.parametrize("change", ["schema", "storage"])
+def test_plan_rebuilt_when_schema_or_storage_changes(case, change):
+    target, api, path = case
+    target.install_checkpoint_direct(path)
+    if change == "schema":
+        save_file(
+            {"weight": torch.ones(2, 2, dtype=torch.bfloat16)},
+            path / "weights.safetensors",
+        )
+    else:
+        target._model.weight = torch.nn.Parameter(torch.empty(2, 2))
+    target.install_checkpoint_direct(path)
+    assert api.events.count("plan") == 2
+    assert torch.equal(
+        target._model.weight, torch.full((2, 2), 1.0 if change == "schema" else 3.0)
+    )
+
+
+@pytest.mark.parametrize("planned", [False, True])
+def test_fallback_mutation_does_not_touch_checkpoint_sources(case, planned):
+    target, api, path = case
+    target._model.fallbacks = ("weight",)
+    target.install_checkpoint_direct(path, use_plan=planned)
+    assert torch.equal(api.sources[-1], torch.full((2, 2), 3.0))
+    assert torch.equal(target._model.weight, torch.full((2, 2), 3.0))
+    assert "native" in api.events
+    assert ("load" in api.events) == planned
+
+
+def test_loader_names_are_used_for_plan(case):
+    target, api, path = case
+    target._model.rename = {"raw_weight": "weight"}
+    save_file({"raw_weight": torch.ones(2, 2)}, path / "weights.safetensors")
+    target.install_checkpoint_direct(path)
+    assert [m.name for m in api.schema[0]] == ["weight"]
+
+
+@pytest.mark.parametrize("failure", ["start", "plan", "load", "finish", "fence"])
+def test_failure_is_not_finalized_or_retried_and_retains_sources(
+    case, failure, monkeypatch
+):
+    target, api, path = case
+    api.fail = failure
+    with pytest.raises(RuntimeError, match="injected"):
+        target.install_checkpoint_direct(path)
+    state = target._checkpoint_load_plan
+    assert state._failed_sources[0][0][1] is api.sources[0]
+    events = list(api.events)
+    if failure in ("start", "plan", "load"):
+        assert "finish" not in events
+    monkeypatch.setenv("MX_REFIT_CHECKPOINT_LOAD_PLAN", "false")
+    for retry in (
+        lambda: target.install_checkpoint_direct(path),
+        lambda: target.install_checkpoint(path),
+        lambda: target.install(object()),
+    ):
+        with pytest.raises(IncompleteRefit, match="recreate the engine"):
+            retry()
+    assert api.events == events
 
 
 @pytest.mark.parametrize(
-    "options", [{"quant_config": object()}, {"convert_native_to_hf": lambda x: x}]
+    "unsupported",
+    ["layerwise", "quantized", "converter", "secondary", "integer", "empty"],
 )
-def test_unsupported_engine_rejected_before_opening_files(tmp_path, options):
-    with pytest.raises(IncompleteRefit, match="unquantized HF"):
-        installer(**options).install_checkpoint_replay(tmp_path / "nonexistent")
-
-
-def test_integer_sources_rejected_before_capture(tmp_path, monkeypatch):
-    target = installer()
-    monkeypatch.setattr(target, "capture", lambda _: pytest.fail("must not capture"))
-    with pytest.raises(IncompleteRefit, match="floating-point"):
-        target.install_checkpoint_replay(checkpoint(tmp_path, torch.int64))
-
-
-def test_capture_and_install_failures_propagate_without_retry(tmp_path, monkeypatch):
-    target = installer()
-    path = checkpoint(tmp_path)
-    for stage in ("capture", "install_tensors"):
-        calls = []
-        result = SimpleNamespace(
-            copies=(SimpleNamespace(src_name="q"),),
-            unsupported=(),
-            unattributed=(),
-            replay_id=uuid4(),
+def test_unsupported_inputs_rejected_before_reload(case, unsupported):
+    target, api, path = case
+    if unsupported == "layerwise":
+        target._model.reload_mode = "layerwise"
+    elif unsupported == "quantized":
+        target._vllm_config.quant_config = object()
+    elif unsupported == "converter":
+        target._convert_native_to_hf = lambda x: x
+    elif unsupported == "secondary":
+        target._model.secondary_weights = [object()]
+    else:
+        save_file(
+            {"weight": torch.ones(2, 2, dtype=torch.int64)}
+            if unsupported == "integer"
+            else {},
+            path / "weights.safetensors",
         )
-        monkeypatch.setattr(target, "capture", lambda _, result=result: (result, {}))
-        monkeypatch.setattr(target, "install_tensors", lambda _: None)
-
-        def fail(_, calls=calls, stage=stage):
-            calls.append(stage)
-            raise RuntimeError("injected failure")
-
-        monkeypatch.setattr(target, stage, fail)
-        with pytest.raises(RuntimeError, match="injected failure"):
-            target.install_checkpoint_replay(path)
-        assert calls == [stage]
+    with pytest.raises((IncompleteRefit, RuntimeError)):
+        target.install_checkpoint_direct(path)
+    assert "start" not in api.events
 
 
-def test_checkpoint_replay_flag_is_opt_in_and_routes_without_native_loader(
-    tmp_path, monkeypatch
-):
-    monkeypatch.delenv("MX_REFIT_CHECKPOINT_SOURCE_REPLAY", raising=False)
-    assert envs.MX_REFIT_CHECKPOINT_SOURCE_REPLAY is False
-    monkeypatch.setenv("MX_REFIT_CHECKPOINT_SOURCE_REPLAY", "true")
-    target = installer()
-    calls = []
-    monkeypatch.setattr(target, "install_checkpoint_replay", calls.append)
-    target.install_checkpoint(tmp_path)
-    assert calls == [tmp_path]
-    monkeypatch.setenv("MX_REFIT_CHECKPOINT_SOURCE_REPLAY", "invalid")
+def test_opt_in_routes_to_direct_install(case, monkeypatch):
+    target, api, path = case
+    monkeypatch.delenv("MX_REFIT_CHECKPOINT_LOAD_PLAN", raising=False)
+    assert envs.MX_REFIT_CHECKPOINT_LOAD_PLAN is False
+    monkeypatch.setenv("MX_REFIT_CHECKPOINT_LOAD_PLAN", "true")
+    target.install_checkpoint(path)
+    assert "load" in api.events
+    monkeypatch.setenv("MX_REFIT_CHECKPOINT_LOAD_PLAN", "invalid")
     with pytest.raises(ValueError):
-        target.install_checkpoint(tmp_path)
-
-
-def test_failed_replay_retains_sources_and_refuses_retry(tmp_path, monkeypatch):
-    target = installer()
-    path = checkpoint(tmp_path)
-    result = SimpleNamespace(
-        copies=(SimpleNamespace(src_name="q"),),
-        unsupported=(),
-        unattributed=(),
-        replay_id=uuid4(),
-    )
-    monkeypatch.setattr(target, "capture", lambda _, result=result: (result, {}))
-
-    def fail(_):
-        raise RuntimeError("device fence failed")
-
-    monkeypatch.setattr(target, "install_tensors", fail)
-    with pytest.raises(RuntimeError, match="device fence"):
-        target.install_checkpoint_replay(path)
-    sources, handles = target._failed_checkpoint_replay
-    assert sources["q"].shape == (2, 2)
-    assert len(handles._exit_callbacks) == 2
-    with pytest.raises(IncompleteRefit, match="recreate the engine"):
-        target.install_checkpoint_replay(path)
-    monkeypatch.setenv("MX_REFIT_CHECKPOINT_SOURCE_REPLAY", "false")
-    with pytest.raises(IncompleteRefit, match="recreate the engine"):
         target.install_checkpoint(path)
-    handles.close()  # CPU-only test has no outstanding device work.

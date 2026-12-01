@@ -24,7 +24,8 @@ PROMPTS = [
 
 
 async def main(args):
-    os.environ["MX_REFIT_CHECKPOINT_SOURCE_REPLAY"] = "false"
+    os.environ["MX_REFIT_CHECKPOINT_LOAD_PLAN"] = "false"
+    os.environ["VLLM_RELOAD_MODE"] = "direct"
     from vllm import SamplingParams
     from vllm.engine.arg_utils import AsyncEngineArgs
     from vllm.v1.engine.async_llm import AsyncLLM
@@ -189,7 +190,9 @@ async def main(args):
     try:
         seed = await rpc("hash")
         await llm.pause_generation(mode="wait", clear_cache=True)
+        t = time.perf_counter()
         await rpc("ordinary", args.target)
+        first_install_s = time.perf_counter() - t
         reference = await rpc("hash")
         if reference == seed:
             raise RuntimeError("target did not change runtime")
@@ -197,11 +200,6 @@ async def main(args):
         expected = await generate_short()
         await reset_seed()
         await llm.pause_generation(mode="wait", clear_cache=True)
-        t = time.perf_counter()
-        capture = await rpc("capture")
-        capture_s = time.perf_counter() - t
-        if await rpc("hash") != seed:
-            raise RuntimeError("capture changed seed state/storage")
         await rpc("mapped", args.target)
         await llm.resume_generation()
         await verify(reference, expected)
@@ -209,8 +207,7 @@ async def main(args):
             {
                 "kind": "qualification",
                 "result": "PASS",
-                "capture_s": capture_s,
-                "capture": capture,
+                "first_install_s": first_install_s,
                 "reference_hashes": [
                     {k: v for k, v in h.items() if k != "pointers"} for h in reference
                 ],
