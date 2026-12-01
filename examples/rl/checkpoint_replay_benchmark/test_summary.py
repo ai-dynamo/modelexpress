@@ -19,7 +19,7 @@ class SummaryTests(unittest.TestCase):
                 {
                     "kind": "qualification",
                     "result": "PASS",
-                    "capture_s": 10,
+                    "first_install_s": 10,
                     "reference_hashes": [{"rank": 0, "sha256": "fixture"}],
                 }
             ]

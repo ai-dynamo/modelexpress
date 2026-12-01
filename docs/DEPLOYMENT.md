@@ -1780,39 +1780,56 @@ RL background preparation and prepared-target priority retain their existing
 `MX_REFIT_PREFETCH`, `MX_REFIT_PREFETCH_S3_WATCH`, `MX_REFIT_PREFETCH_WORKERS`,
 and `MX_REFIT_PREFER_PREPARED` controls; see [RL configuration](rl/CONFIGURATION.md).
 
-### Experimental vLLM checkpoint source replay
+### Experimental vLLM checkpoint load plans
 
-Set `MX_REFIT_CHECKPOINT_SOURCE_REPLAY=true` on the vLLM receiver to route
-materialized, full checkpoint installations through captured source writes. The
-default is `false`, retaining the native checkpoint loader. This option does not
-change streamed-checkpoint or surgical changed-tensor installation.
+Set `VLLM_RELOAD_MODE=direct` before engine cold start and
+`MX_REFIT_CHECKPOINT_LOAD_PLAN=true` on the receiver to install materialized full
+checkpoints using vLLM's public load plans. The MX option defaults to `false`.
+The implementation targets the APIs inspected at vLLM commit
+`811325430da023b4b18761a04c99ad9f9353db7f`: `check_plannable`, `start_reload`,
+`plan_loads`, `load_planned`, and `finish_reload`. An older vLLM without these APIs
+cannot use the option. API inspection and CPU contract tests are not GPU runtime
+qualification of that revision.
 
-Use only with unquantized floating-point HF safetensors and no native-to-HF
-converter. The checkpoint must remain immutable for the duration of installation,
-and inference must be paused by the normal refit coordinator. Capture occurs at
-that safe point on the first update and is reused only while the source schema
-and live generator layout match. Its first-use cost is part of that update.
+Use immutable, unquantized BF16/FP16/FP32 HF safetensors, no native-to-HF converter
+or secondary weight sources. vLLM also rejects online quantization and EPLB for
+load plans. `check_plannable` checks the mode recorded at cold start; changing the
+environment after startup does not make an existing engine compatible.
 
-Both paths retain native PWAL, finalization and the device fence. Replay copies
-all recorded source writes; it does not skip unchanged weights or bypass GPU
-postprocessing. Unsupported inputs or incomplete captures fail the update; an
-error after replay starts must not trigger a second installation or resume
-inference into uncertain weights. A failed replay retains its source views and
-requires engine recreation before retrying; do not retry by toggling the option.
-Disable the option before starting the engine to use ordinary reload.
+Inference must be paused through plan construction, loading, postprocessing and
+the final device fence. A plan is built on first installation and reused only while
+the source schema and live model layout match. Native fallback loaders receive
+private source copies. Post-load processing still runs; this option does not skip
+unchanged weights. An error after reload begins requires engine recreation, not
+retrying via the ordinary path or resuming inference into uncertain weights.
 
-Receiver-only Qwen3-30B-A3B BF16 experiments measured warm pause reductions with
-this replay strategy, but do not qualify quantization, S3 reconstruction, or
-end-to-end trainer publication. Independent cold-start output variation remains
-unresolved. Keep this option experimental pending integrated GPU qualification.
+For child-process staging of materialized checkpoints, configure object storage
+as the only refit source and use:
+
+```bash
+export VLLM_RELOAD_MODE=direct
+export MX_REFIT_STAGE_PROCESS=true
+export MX_REFIT_CHECKPOINT_LOAD_PLAN=true
+export MX_REFIT_FULL_STREAMING=false
+export MX_REFIT_DELTA_SURGICAL=false
+```
+
+Streaming and surgical installation use separate routes. Disable both for this
+experiment. A full materialized checkpoint install reports
+`installation_checkpoint_load_plan` as 1 for planned installation or 0 for the
+ordinary loader. Child staging time remains `perf/mx_stage_process_time`.
 
 #### Reproduce receiver installation pause
 
-`examples/rl/checkpoint_replay_benchmark` compares the ordinary loader with the
-experimental checkpoint adapter on four GPUs (TP4), using four active AsyncLLM
-streams with 384 output tokens each. Supply a local, unquantized BF16
-Qwen3-30B-A3B checkpoint and an empty, separate scratch destination. The fixture
-flips low mantissa bits; it is synthetic, not a trainer update.
+`examples/rl/checkpoint_replay_benchmark` compares native `model.load_weights`
+with upstream `load_planned` inside the same direct-reload lifecycle. Both arms
+use the default loader and the same fallback-copy policy. The reference arm also
+builds a plan to identify fallback inputs; it is not an unmodified production
+baseline. The harness sets the MX routing option off and invokes each arm explicitly.
+
+Supply a local BF16 Qwen3-30B-A3B checkpoint, four GPUs (TP4), and an empty,
+separate scratch destination. The fixture flips low mantissa bits; it is synthetic,
+not a trainer update. Four concurrent AsyncLLM streams each request 384 tokens.
 
 ```bash
 BENCH=examples/rl/checkpoint_replay_benchmark
@@ -1827,54 +1844,30 @@ done
 python "$BENCH/summarize_pause.py" /local/results
 ```
 
-Proceed to measured runs only after the pilot succeeds. Use the same pinned
-vLLM/MX source and checkpoint revision for both arms. Record GPU model, driver,
-CPU architecture, package versions and the filesystem backing the checkpoints.
-The harness forces the environment option off so its ordinary arm remains the
-native loader, and calls the adapter explicitly for the mapped arm. It validates
-registered bytes/storage and fresh-request output outside each timed interval.
-Keep mode allows in-flight responses to span weight versions; their contents are
-not a cold-target correctness oracle.
+Proceed to measured runs only after the pilot succeeds. Pin the same MX/vLLM
+source and checkpoint revision for both arms; record GPU, driver, architecture,
+package versions and checkpoint filesystem. Report `first_install_s` (including
+plan construction) separately from warm paired measurements. The summary excludes
+pilot/control/warmup records and requires complete pairs.
 
-The summary excludes pilot, controls and warmups, requires complete pairs, and
-reports median paired savings separately from arm medians. Failures stop the
-engine rather than resuming into uncertain weights. These scripts test the new
-adapter, whereas the earlier Nscale (7.91 s to 6.52 s) and GB200 (13.10 s to
-9.14 s) results exercised a benchmark-local bridge into the same replay engine.
-Those results must not be presented as GPU qualification of this adapter.
+The harness checks bytes/storage and fresh-request output outside timed intervals.
+Keep mode permits in-flight requests to span versions, so those outputs are not
+a cold-target correctness oracle. Independent cold-start output parity still needs
+qualification. Failures stop the engine rather than resuming uncertain weights.
 
-#### Combining checkpoint replay with child-process staging
+The standalone harness isolates installation. Qualify the combined child-staging
+path separately through MX `stage_weight`/`apply_weight`, comparing stage process
+off/on and planned installation off/on on the same node and checkpoint sequence.
+Include full checkpoints, consecutive deltas, skipped versions, cancellation and
+failed updates. Report staging, install RPC, actual pause/resume and token gaps.
 
-Checkpoint replay uses the generator stage process merged in PR #1063.
-Configure object storage as the only refit source and use:
+CPU tests use real checkpoint files and child-process reconstruction with stubbed
+vLLM public APIs. They check source ownership, plan cache invalidation, failure
+retention, unchanged weights during staging and lease cleanup. They do not qualify
+upstream tracing, CUDA graphs, PWAL kernels or serving performance. Earlier Nscale
+and GB200 replay measurements are historical results from a different implementation
+and must not be attributed to this direct-load-plan adapter.
 
-```bash
-export MX_REFIT_STAGE_PROCESS=true
-export MX_REFIT_CHECKPOINT_SOURCE_REPLAY=true
-export MX_REFIT_FULL_STREAMING=false
-export MX_REFIT_DELTA_SURGICAL=false
-```
-
-Full-checkpoint streaming and surgical delta installation use separate installer
-routes; disable both for a controlled ordinary-versus-mapped checkpoint comparison.
-A successful non-streaming, non-surgical checkpoint install reports
-`installation_checkpoint_source_replay` as 1 for mapped or 0 for ordinary.
-Child staging time remains available as `perf/mx_stage_process_time`.
-
-Qualification should compare all four combinations of stage process off/on and
-checkpoint source replay off/on on the same node, seed, target sequence and warm
-cache. Use Qwen3-30B-A3B BF16, TP4, four concurrent generation streams, alternating
-paired arms, three engine starts and five pairs per start. Include full checkpoints,
-consecutive deltas and skipped-version replay. Report staging, installation RPC,
-actual pause/resume interval and token gaps separately; exclude first capture from
-warm measurements and report it separately. The standalone checkpoint benchmark
-above isolates installation and does not exercise the child process: use the MX
-`stage_weight`/`apply_weight` path for the combined qualification.
-
-CPU integration tests exercise real child staging, checkpoint reconstruction and
-source-write replay with stubbed vLLM reload hooks. They verify staging leaves live
-weights unchanged, application matches each target, addresses remain stable, the
-parent performs no object-storage reads with child staging, and leases release.
-These tests do not qualify CUDA graphs, PWAL kernels or serving pause performance.
-The earlier B200 and GB200 performance results must not be attributed to this
-combined revision until it has been measured on GPUs.
+The upstream async staging hook and distributed fault-tolerance RFC remain follow-up
+work. The local failed-install guard does not provide eviction/rejoin, idempotent
+version retries, or a scheduler-level resume guard.

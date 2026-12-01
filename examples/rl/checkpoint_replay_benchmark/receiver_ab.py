@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Receiver-only Qwen30B loader versus captured replay qualification and timings.
+"""Receiver-only Qwen30B native loader versus upstream load plan qualification and timings.
 
-All source tensors are replayed; this isolates mapping, not unchanged-tensor skipping.
+All source tensors are loaded; this isolates mapping, not unchanged-tensor skipping.
 The caller measures serving pause; this worker reports synchronized install time.
 """
 
@@ -14,7 +14,6 @@ import time
 def worker_call(worker, action, checkpoint="/work/model"):
     import torch
     from modelexpress_rl.inference.engines.vllm.installer import _VllmInstaller
-    from modelexpress_rl.utils import index_checkpoint_tensors
 
     model = worker.model_runner.model
     device = worker.device
@@ -50,40 +49,13 @@ def worker_call(worker, action, checkpoint="/work/model"):
             "bytes": count,
             "pointers": pointers,
         }
-    if action == "capture":
-        _, _, metadata = index_checkpoint_tensors(checkpoint)
-        dtypes = {"BF16": torch.bfloat16, "F32": torch.float32}
-        manifest = [
-            (name, dtypes[info["dtype"]], tuple(info["shape"]))
-            for name, info in metadata.items()
-        ]
-        torch.cuda.synchronize()
-        start = time.perf_counter()
-        capture, _ = installer.capture(manifest)
-        torch.cuda.synchronize()
-        if (
-            capture.unsupported
-            or capture.unattributed
-            or installer.source_install_plan is None
-        ):
-            raise RuntimeError(
-                f"Incomplete mapping: unsupported={capture.unsupported}, unattributed={capture.unattributed}"
-            )
-        worker.winter_capture = capture
-        return {
-            "rank": rank,
-            "capture_s": time.perf_counter() - start,
-            "copies": len(capture.copies),
-            "mapped_sources": len({c.src_name for c in capture.copies}),
-            "schema_sources": len(manifest),
-        }
     torch.distributed.barrier()
     torch.cuda.synchronize()
     start = time.perf_counter()
     if action == "ordinary":
-        installer.install_checkpoint(checkpoint)
+        installer.install_checkpoint_direct(checkpoint, use_plan=False)
     elif action == "mapped":
-        installer.install_checkpoint_replay(checkpoint)
+        installer.install_checkpoint_direct(checkpoint)
     else:
         raise ValueError(action)
     torch.cuda.synchronize()
