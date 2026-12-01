@@ -8,7 +8,9 @@ from __future__ import annotations
 import io
 import json
 import logging
+import os
 import re
+import stat
 import tarfile
 import threading
 import time
@@ -966,6 +968,76 @@ def test_tarred_artifact_transfer_keeps_empty_directories(tmp_path):
 
     assert (target / "cached_ops" / "tmp").is_dir()
     assert (target / "cached_ops" / "kernel.so").read_bytes() == b"compiled"
+
+
+def test_tarred_artifact_transfer_does_not_need_a_tar_executable(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    (source / "triton" / "abc").mkdir(parents=True)
+    (source / "triton" / "abc" / "kernel.cubin").write_bytes(b"cubin")
+    (source / "empty").mkdir()
+    target = tmp_path / "target"
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    monkeypatch.setenv("PATH", str(empty_bin))
+
+    _prepare_and_install(source, target, tmp_path / "bundle")
+
+    assert (target / "triton" / "abc" / "kernel.cubin").read_bytes() == b"cubin"
+    assert (target / "empty").is_dir()
+
+
+def test_tarred_artifact_install_keeps_file_mode_and_mtime(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    launcher = source / "launcher.so"
+    launcher.write_bytes(b"elf")
+    launcher.chmod(0o775)
+    os.utime(launcher, (1_700_000_000, 1_700_000_000))
+    target = tmp_path / "target"
+
+    _prepare_and_install(source, target, tmp_path / "bundle")
+
+    installed = (target / "launcher.so").stat()
+    assert stat.S_IMODE(installed.st_mode) == 0o755
+    assert installed.st_mtime == 1_700_000_000
+
+
+def test_tarred_artifact_install_replaces_existing_files_atomically(tmp_path):
+    source = tmp_path / "source"
+    (source / "cache").mkdir(parents=True)
+    (source / "cache" / "entry.bin").write_bytes(b"new contents")
+    target = tmp_path / "target"
+    (target / "cache").mkdir(parents=True)
+    existing = target / "cache" / "entry.bin"
+    existing.write_bytes(b"old")
+    old_inode = existing.stat().st_ino
+
+    with existing.open("rb") as reader:
+        _prepare_and_install(source, target, tmp_path / "bundle")
+        assert reader.read() == b"old"
+
+    assert existing.read_bytes() == b"new contents"
+    assert existing.stat().st_ino != old_inode
+    assert sorted(path.name for path in (target / "cache").iterdir()) == ["entry.bin"]
+
+
+def test_tarred_artifact_install_removes_partial_file_on_failure(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "entry.bin").write_bytes(b"new contents")
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "entry.bin").write_bytes(b"old")
+
+    def fail_replace(src, dst):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(artifact_transfer_module.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        _prepare_and_install(source, target, tmp_path / "bundle")
+
+    assert (target / "entry.bin").read_bytes() == b"old"
+    assert sorted(path.name for path in target.iterdir()) == ["entry.bin"]
 
 
 def test_install_records_validate_and_extract_per_archive(tmp_path, monkeypatch):

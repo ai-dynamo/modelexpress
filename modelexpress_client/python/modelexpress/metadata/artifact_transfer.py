@@ -5,9 +5,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
-import subprocess
+import shutil
 import tarfile
 import tempfile
 import threading
@@ -272,15 +273,16 @@ class TarredArtifactTransfer(ArtifactTransfer):
             archive_bytes = tar_file.stat().st_size
             # The two steps are timed separately because they fail differently:
             # validate is a Python walk over the member list and scales with
-            # file count; extract is `tar -xf` and scales with bytes and with
-            # the target filesystem. One number could not say which is slow.
+            # file count; extract writes the file contents and scales with
+            # bytes and with the target filesystem. One number could not say
+            # which is slow.
             step_start = time.perf_counter()
             with install_metrics.time_artifact_install_step(self.name, root.name, "validate"):
                 _validate_tar_members(tar_file)
             validate_seconds = time.perf_counter() - step_start
             step_start = time.perf_counter()
             with install_metrics.time_artifact_install_step(self.name, root.name, "extract"):
-                _run_tar(["-xf", str(tar_file), "-C", str(output_path)])
+                _extract_tar_members(tar_file, output_path)
             extract_seconds = time.perf_counter() - step_start
             install_metrics.record_artifact_install_bytes(self.name, root.name, archive_bytes)
             validate_total += validate_seconds
@@ -1009,17 +1011,17 @@ class _SkippedEntry:
     detail: str
 
 
-def _tar_source_entries(source_root: Path) -> tuple[bytes, list[_SkippedEntry]]:
-    """Enumerate the archive members under source_root for tar --null -T.
+def _tar_source_entries(source_root: Path) -> tuple[list[str], list[_SkippedEntry]]:
+    """Enumerate the archive members under source_root.
 
     Only regular files and directories are listed, which keeps the
     file-or-directory invariant that _validate_tar_members enforces on the
     receiving side. Anything else is reported back so the caller can log it.
 
     Symlinks are left out rather than followed or copied verbatim: in the JIT
-    caches this packs they are derived state that the engine rebuilds. Both
-    this walk and tar stop at a symlinked directory, so dropping one costs the
-    link entry alone, never a subtree tar would otherwise have archived.
+    caches this packs they are derived state that the engine rebuilds. The
+    walk does not descend into a symlinked directory and members are added
+    without recursion, so dropping one costs the link entry alone.
     """
     names: list[str] = []
     skipped: list[_SkippedEntry] = []
@@ -1040,7 +1042,7 @@ def _tar_source_entries(source_root: Path) -> tuple[bytes, list[_SkippedEntry]]:
                 skipped.append(_classify_skipped_entry(path, source_root))
                 continue
             names.append(_tar_member_name(path, source_root))
-    return b"\0".join(name.encode() for name in names) + b"\0", skipped
+    return names, skipped
 
 
 def _tar_member_name(path: Path, source_root: Path) -> str:
@@ -1097,30 +1099,14 @@ def _log_skipped_entries(archive_name: str, skipped: list[_SkippedEntry]) -> Non
 def _write_tar_from_entries(
     tar_path: Path,
     source_root: Path,
-    entries: bytes,
+    entries: list[str],
 ) -> None:
-    with tempfile.NamedTemporaryFile(
-        prefix="mx-artifact-",
-        suffix=".members",
-        delete=False,
-    ) as handle:
-        handle.write(entries)
-        member_list = Path(handle.name)
-    try:
-        _run_tar(
-            [
-                "-cf",
-                str(tar_path),
-                "-C",
-                str(source_root),
-                "--null",
-                "--no-recursion",
-                "-T",
-                str(member_list),
-            ]
-        )
-    finally:
-        member_list.unlink(missing_ok=True)
+    # GNU format matches what `tar -cf` wrote before and, unlike the PAX
+    # default, does not add an extended header to every member for its
+    # sub-second mtime.
+    with tarfile.open(tar_path, "w", format=tarfile.GNU_FORMAT) as archive:
+        for name in entries:
+            archive.add(source_root / name, arcname=name, recursive=False)
 
 
 def _validate_tar_members(tar_path: Path) -> None:
@@ -1136,20 +1122,63 @@ def _validate_tar_members(tar_path: Path) -> None:
                 raise ValueError(f"unsupported tar member type: {member.name}")
 
 
-def _run_tar(args: list[str]) -> None:
-    command = ["tar", *args]
+def _tar_member_parts(name: str) -> list[str]:
+    return [part for part in name.split("/") if part and part != "."]
+
+
+def _extract_tar_members(tar_path: Path, output_path: Path) -> None:
+    """Extract an archive that passed _validate_tar_members into output_path.
+
+    Each regular file is written to a temporary file in its destination
+    directory and then published with os.replace(), so a process that already
+    has the old file open keeps reading it and a later open sees the complete
+    new file, never a partly written one.
+    """
+    root = str(output_path)
+    created: set[str] = set()
+    with tarfile.open(tar_path, mode="r:") as archive:
+        for member in archive:
+            destination = os.path.join(root, *_tar_member_parts(member.name))
+            if member.isdir():
+                directory = destination
+            elif member.isfile():
+                directory = os.path.dirname(destination)
+            else:
+                raise ValueError(f"unsupported tar member type: {member.name}")
+            if directory not in created:
+                os.makedirs(directory, exist_ok=True)
+                created.add(directory)
+            if member.isfile():
+                _publish_tar_member(archive, member, directory, destination)
+
+
+def _publish_tar_member(
+    archive: tarfile.TarFile,
+    member: tarfile.TarInfo,
+    directory: str,
+    destination: str,
+) -> None:
+    fd, temp_path = tempfile.mkstemp(
+        prefix=f".{os.path.basename(destination)}.",
+        suffix=".mx-partial",
+        dir=directory,
+    )
     try:
-        subprocess.run(
-            command,
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-    except FileNotFoundError as exc:
-        raise RuntimeError("tar executable not found") from exc
-    except subprocess.CalledProcessError as exc:
-        stderr = exc.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"tar command failed: {stderr}") from exc
+        with os.fdopen(fd, "wb") as handle:
+            source = archive.extractfile(member)
+            if source is None:
+                raise ValueError(f"tar member has no file data: {member.name}")
+            with source:
+                shutil.copyfileobj(source, handle)
+        # Same permission rule as tarfile's "data" extraction filter: keep the
+        # archived mode but never make the file group or world writable.
+        os.chmod(temp_path, member.mode & 0o755)
+        os.utime(temp_path, (member.mtime, member.mtime))
+        os.replace(temp_path, destination)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temp_path)
+        raise
 
 
 def _nixl_metadata_endpoint(host: str, nixl_manager: NixlTransferManager) -> str:
