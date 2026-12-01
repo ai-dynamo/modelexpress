@@ -1492,6 +1492,6 @@ checkpoint source replay adapter.
 The combined path does not itself overlap staging with inference: the current
 vLLM adapter stages inside the paused update. A future engine staging hook can
 call `stage_weight` earlier and pass its exact handle to `apply_weight` at the
-safe point. That requires the stage-process lease recovery and shutdown issues
-to be resolved before enabling long-lived staged handles. A new stage request
-must not replace a checkpoint still being installed.
+safe point. Qualify lease recovery and shutdown with the combined installer
+before enabling long-lived staged handles. A new stage request must not replace
+a checkpoint still being installed.

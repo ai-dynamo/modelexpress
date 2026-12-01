@@ -1824,9 +1824,8 @@ Those results must not be presented as GPU qualification of this adapter.
 
 #### Combining checkpoint replay with child-process staging
 
-The local integration draft is based on PR #1063 at
-`4d1678ca657f1ba44bb0b1b3da22da85ec67eded`. Configure object storage as the only
-refit source and use:
+Checkpoint replay uses the generator stage process merged in PR #1063.
+Configure object storage as the only refit source and use:
 
 ```bash
 export MX_REFIT_STAGE_PROCESS=true
