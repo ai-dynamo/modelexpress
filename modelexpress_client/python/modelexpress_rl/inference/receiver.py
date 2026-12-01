@@ -997,6 +997,11 @@ class _LocalCheckpoint:
         )
         if registered is not None:
             self.store.rename_version(state.version, registered.version_id)
+            pending_path = self.store.cache / "prefetched-base.json"
+            pending = self.store._read_json(pending_path)
+            if pending is not None and pending.get("prepared_version") == state.version:
+                pending["prepared_version"] = registered.version_id
+                self.store._write_json(pending_path, pending)
             record = state.to_dict()
             record.update(
                 version=registered.version_id, source=_source_identity(registered)

@@ -225,7 +225,9 @@ def test_prefer_prepared_keeps_configured_order_for_other_updates(monkeypatch):
     assert session.source_order == (WeightSource.GENERATOR, WeightSource.OBJECT_STORAGE)
 
 
-def test_s3_watch_adopts_registered_source(scene, monkeypatch):
+@pytest.mark.parametrize("sibling_update", [False, True])
+def test_s3_watch_adopts_registered_source(scene, monkeypatch, sibling_update):
+    """Adoption retains the serving base for a subsequent sibling request."""
     adapter, storage, worker = scene
     worker._settings = dataclasses.replace(worker._settings, s3_watch=True)
     registry = worker._service
@@ -259,6 +261,32 @@ def test_s3_watch_adopts_registered_source(scene, monkeypatch):
     assert worker.poll_once() == "target-a"
     assert adapter._checkpoint.store.speculation() is None
     assert adapter._checkpoint.store.state().version == "target-a"
+    assert adapter._checkpoint.store.active_version() == "base-a"
+    if not sibling_update:
+        return
+    from tests.test_refit_s3_receiver import _artifact, _inputs
+
+    storage.objects.update(
+        _artifact(
+            torch.tensor([1.0, 2.0]).view(torch.uint8).numpy(),
+            torch.tensor([8.0, 2.0]).view(torch.uint8).numpy(),
+            version="sibling",
+            version_label=3,
+            base_version="base-a",
+        )
+    )
+    prepared = adapter.stage_weight(
+        _inputs(None, version="sibling", version_label=3, base_version="base-a")
+    )
+    try:
+        assert prepared.target_version == "sibling"
+        assert torch.equal(
+            load_file(prepared.path / "model.safetensors")["weight"],
+            torch.tensor([8.0, 2.0]),
+        )
+        assert adapter._checkpoint.store.active_version() == "base-a"
+    finally:
+        adapter.release_staged_weight(prepared)
 
 
 def test_prefetch_worker_limit_honors_existing_settings(monkeypatch):

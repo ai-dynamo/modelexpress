@@ -1762,6 +1762,8 @@ has isolated server/Redis state and empty worker volumes.
 it has no separate subprocess or control-plane connection. Idle workers check
 explicit commands before polling, and the cache owner stages registered targets
 through the existing generator client. S3 speculation uses the same canonical
-checkpoint preparer before registration. Preparation, install and cache-head locks
+checkpoint preparer before registration. Adoption also renames the prepared target
+in the preserved-base record, so a sibling request can restore the still-serving
+base before activation. Preparation, install and cache-head locks
 protect the served base; a background target never advances again before activation.
 The shared stage-process supervisor handles startup, replacement, and shutdown.
