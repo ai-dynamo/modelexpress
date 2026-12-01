@@ -154,6 +154,7 @@ class SglangAdapter(EngineAdapter):
         tensors = collect_module_tensors(
             result.model,
             self.accelerator_backend,
+            preserve_local=_humming_runtime_locks(result.model),
             include_host_parameters=self.discovers_host_parameters(),
         )
         if is_sglang_draft_model(self.model_config):
@@ -375,6 +376,17 @@ class SglangAdapter(EngineAdapter):
             and self.is_cuda_alike()
             and envs.MX_MS_DISTRIBUTED
         )
+
+
+def _humming_runtime_locks(model: torch.nn.Module) -> Iterator[torch.Tensor]:
+    """Find Stream-K barriers owned by layers prepared by Humming."""
+    for layer in model.modules():
+        if not getattr(layer, "humming_metas", None):
+            continue
+        for name, buffer in layer.named_buffers(recurse=False):
+            if name == "locks":
+                yield buffer
+                break
 
 
 def _set_load_config_attr(obj, name: str, value) -> None:
