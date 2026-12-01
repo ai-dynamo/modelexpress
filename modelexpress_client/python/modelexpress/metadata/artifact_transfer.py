@@ -1126,30 +1126,65 @@ def _tar_member_parts(name: str) -> list[str]:
     return [part for part in name.split("/") if part and part != "."]
 
 
+def _current_umask() -> int:
+    mask = os.umask(0)
+    os.umask(mask)
+    return mask
+
+
+def _ensure_extract_dir(root: str, directory: str, created_dirs: list[str]) -> None:
+    """Create directory below root, one level at a time, never following a symlink.
+
+    New directories start owner-only (0700) so files published into them are
+    not reachable by other users before the archived mode is restored.
+    """
+    relative = os.path.relpath(directory, root)
+    current = root
+    for part in [p for p in relative.split(os.sep) if p and p != "."]:
+        current = os.path.join(current, part)
+        if os.path.islink(current):
+            raise ValueError(f"refusing to extract through symlink: {current}")
+        if not os.path.isdir(current):
+            os.mkdir(current, 0o700)
+            created_dirs.append(current)
+
+
 def _extract_tar_members(tar_path: Path, output_path: Path) -> None:
     """Extract an archive that passed _validate_tar_members into output_path.
 
     Each regular file is written to a temporary file in its destination
     directory and then published with os.replace(), so a process that already
     has the old file open keeps reading it and a later open sees the complete
-    new file, never a partly written one.
+    new file, never a partly written one. Directories this call creates get
+    their archived mode (minus the process umask) once their contents are in
+    place.
     """
     root = str(output_path)
-    created: set[str] = set()
+    umask = _current_umask()
+    ensured: set[str] = set()
+    created_dirs: list[str] = []
+    dir_modes: dict[str, int] = {}
     with tarfile.open(tar_path, mode="r:") as archive:
         for member in archive:
             destination = os.path.join(root, *_tar_member_parts(member.name))
             if member.isdir():
                 directory = destination
+                dir_modes[directory] = member.mode
             elif member.isfile():
                 directory = os.path.dirname(destination)
             else:
                 raise ValueError(f"unsupported tar member type: {member.name}")
-            if directory not in created:
-                os.makedirs(directory, exist_ok=True)
-                created.add(directory)
+            if directory not in ensured:
+                _ensure_extract_dir(root, directory, created_dirs)
+                ensured.add(directory)
             if member.isfile():
-                _publish_tar_member(archive, member, directory, destination)
+                _publish_tar_member(archive, member, directory, destination, umask)
+    # Deepest first so a read-only parent never blocks a child.
+    for directory in sorted(created_dirs, key=len, reverse=True):
+        mode = dir_modes.get(directory)
+        if mode is None:
+            mode = 0o777
+        os.chmod(directory, mode & 0o755 & ~umask)
 
 
 def _publish_tar_member(
@@ -1157,10 +1192,13 @@ def _publish_tar_member(
     member: tarfile.TarInfo,
     directory: str,
     destination: str,
+    umask: int,
 ) -> None:
+    # Short fixed prefix: a destination basename near NAME_MAX would otherwise
+    # make the temporary name too long for the filesystem.
     fd, temp_path = tempfile.mkstemp(
-        prefix=f".{os.path.basename(destination)}.",
-        suffix=".mx-partial",
+        prefix=".mx-",
+        suffix=".partial",
         dir=directory,
     )
     try:
@@ -1170,9 +1208,9 @@ def _publish_tar_member(
                 raise ValueError(f"tar member has no file data: {member.name}")
             with source:
                 shutil.copyfileobj(source, handle)
-        # Same permission rule as tarfile's "data" extraction filter: keep the
-        # archived mode but never make the file group or world writable.
-        os.chmod(temp_path, member.mode & 0o755)
+        # Archived mode, never group or world writable, and never wider than
+        # the receiver's umask allows (what tar does for a non-root user).
+        os.chmod(temp_path, member.mode & 0o755 & ~umask)
         os.utime(temp_path, (member.mtime, member.mtime))
         os.replace(temp_path, destination)
     except BaseException:
