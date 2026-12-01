@@ -285,6 +285,24 @@ def test_load_blend_unset_source_load_is_unknown_not_idle(monkeypatch):
     assert sel.score(light, ctx) > sel.score(unknown, ctx)
 
 
+
+def test_load_blend_orders_unset_source_load_like_load_aware(monkeypatch):
+    # Same rack, one source with no reading and one at 0.3. Within a tier the
+    # blend should rank them the way load_aware does, so both selectors put the
+    # unknown source first for the same share of targets.
+    _set_topology(monkeypatch, LEVELS, '{"rack":"r3"}')
+    monkeypatch.delenv("MX_P2P_TOPOLOGY_LOAD_WEIGHT", raising=False)
+    monkeypatch.setenv("MX_P2P_LOAD_WEIGHT", "1.0")
+    cands = [_blend_ref("unknown", {"rack": "r3"}, None), _blend_ref("light", {"rack": "r3"}, 0.3)]
+    topology = TopologyAwareSelector()
+    load_aware = get_selector("load_aware")
+    targets = [_ctx(worker_id=f"target-{i}") for i in range(2000)]
+
+    def unknown_first(sel):
+        return sum(sel.order(cands, ctx)[0].mx_source_id == "unknown" for ctx in targets)
+
+    assert unknown_first(topology) == unknown_first(load_aware)
+
 def test_negative_load_weight_clamped(monkeypatch):
     monkeypatch.setenv("MX_P2P_TOPOLOGY_LOAD_WEIGHT", "-2.0")
     assert TopologyAwareSelector().w_load == 0.0
