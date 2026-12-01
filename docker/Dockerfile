@@ -31,7 +31,8 @@ RUN if [ -n "${UBUNTU_MIRROR}" ]; then \
         sources=/etc/apt/sources.list.d/ubuntu.sources; \
         grep -qE 'http://(archive|security)\.ubuntu\.com/ubuntu/' "${sources}" || \
             { echo "UBUNTU_MIRROR is set, but ${sources} has no Ubuntu archive URI to replace" >&2; exit 1; }; \
-        sed -i -E "s#http://(archive|security)\.ubuntu\.com/ubuntu/#${UBUNTU_MIRROR%/}/#" "${sources}"; \
+        mirror=$(printf '%s' "${UBUNTU_MIRROR%/}" | sed -e 's/[\\&#]/\\&/g'); \
+        sed -i -E "s#http://(archive|security)\.ubuntu\.com/ubuntu/#${mirror}/#" "${sources}"; \
     fi && \
     apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates libssl-dev gpgv && \
