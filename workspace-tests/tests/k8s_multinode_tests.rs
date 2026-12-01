@@ -50,7 +50,13 @@ const TIMEOUT: Duration = Duration::from_secs(300);
 /// specified path, falling back to the default discovery chain otherwise.
 async fn kube_client() -> Result<Client> {
     if let Ok(path) = std::env::var("KUBECONFIG") {
+        // Do not quote a YAML parse error: it can show a token from the file.
         let kubeconfig = Kubeconfig::read_from(&path)
+            .map_err(|e| {
+                anyhow::Error::msg(modelexpress_server::kube_client::describe_kubeconfig_error(
+                    &e,
+                ))
+            })
             .with_context(|| format!("failed to read kubeconfig from {path}"))?;
         let config =
             kube::Config::from_custom_kubeconfig(kubeconfig, &KubeConfigOptions::default())
@@ -58,7 +64,9 @@ async fn kube_client() -> Result<Client> {
                 .with_context(|| format!("failed to build client config from {path}"))?;
         Ok(Client::try_from(config)?)
     } else {
-        Ok(Client::try_default().await?)
+        Ok(modelexpress_server::kube_client::connect()
+            .await
+            .map_err(anyhow::Error::from_boxed)?)
     }
 }
 
