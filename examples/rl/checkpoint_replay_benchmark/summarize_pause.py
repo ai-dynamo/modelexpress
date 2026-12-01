@@ -59,7 +59,7 @@ for run in range(1, a.runs + 1):
         {
             "run": run,
             "pairs": len(values),
-            "capture_s": q["capture_s"],
+            "first_install_s": q["first_install_s"],
             "ordinary_pause_median_s": median(
                 x["ordinary"]["pause_rpc_s"] for x in values
             ),
