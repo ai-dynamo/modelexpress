@@ -295,6 +295,17 @@ def test_vllm_qwen_graph_batches_fit_scheduler(name):
     assert "--enforce-eager" not in args
 
 
+@pytest.mark.parametrize("framework", ["sgl", "vllm"])
+def test_multi_node_tp_runs_on_full_gpus(framework):
+    # A MIG slice also counts as one nvidia.com/gpu, so the TP pods must select non-MIG nodes.
+    manifest = next(
+        doc for doc in documents(f"ci/k8s/client/{framework}/manifest-azure-multi-node-tp2.yaml")
+        if doc["kind"] == "StatefulSet"
+    )
+    selector = manifest["spec"]["template"]["spec"]["nodeSelector"]
+    assert selector.get("nvidia.com/mig.config") == "all-disabled"
+
+
 @pytest.mark.parametrize("component", ["VllmPrefillWorker", "VllmDecodeWorker"])
 def test_vllm_disaggregated_hybrid_state_layout(component):
     manifest = documents("ci/k8s/client/vllm/dynamo/manifest-azure-disaggregated.yaml")[0]
