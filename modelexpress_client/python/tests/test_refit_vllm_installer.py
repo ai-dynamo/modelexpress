@@ -3259,6 +3259,20 @@ def test_reload_keeps_a_plain_attribute_that_holds_another_modules_parameter(
         model_config=object(),
         device=torch.device("cpu"),
     )
-    installer._reload(lambda _aliases: None)
-    assert model.experts.hash_indices_table is model.gate.table
-    assert dict(model.experts.named_parameters()) == {}
+    original = model.gate.table
+    pointer = original.data_ptr()
+    parameter_names = set(dict(model.named_parameters()))
+    for version in range(3):
+        expected = torch.tensor([2**53 + version + 1, version], dtype=torch.long)
+
+        def load(_aliases):
+            model.gate.table.data.copy_(expected)
+
+        installer._reload(load)
+        assert model.gate.table is original
+        assert model.gate.table.data_ptr() == pointer
+        assert model.experts.hash_indices_table is original
+        assert torch.equal(model.experts.hash_indices_table, expected)
+        assert set(dict(model.named_parameters())) == parameter_names
+        assert dict(model.experts.named_parameters()) == {}
+        assert dict(model.experts.named_buffers()) == {}

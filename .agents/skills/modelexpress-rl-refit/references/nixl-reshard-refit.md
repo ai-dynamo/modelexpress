@@ -82,7 +82,8 @@ assert control.get_weight_version(version.version_id).state is WeightVersionStat
 Engine contexts:
 
 - `FSDPTrainerContext(wire_dtype_overrides=...)`: `bind_tensors` takes the FSDP
-  `state_dict()` (`dict[str, Tensor]`). Tensors not overridden go on the wire as BF16.
+  `state_dict()` (`dict[str, Tensor]`). Floating-point tensors without an override
+  go on the wire as BF16; non-floating tensors retain their source dtype.
 - `MegatronTrainerContext()`: `bind_tensors` takes a list of `MegatronTensorSpec`;
   build it from Megatron-Bridge conversion tasks with
   `modelexpress_rl.train.engines.megatron.build_megatron_tensor_specs`.

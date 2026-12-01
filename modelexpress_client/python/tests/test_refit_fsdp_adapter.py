@@ -116,22 +116,62 @@ def test_multiple_dtype_overrides_include_fp16_and_scalar(dist_ready, monkeypatc
     assert staged.metadata.total_bytes == 6 * 2 + 4 + 4 * 2
 
 
-def test_copy_serves_integer_tensors_in_their_own_dtype(dist_ready, monkeypatch):
-    monkeypatch.setattr(f"{ADAPTER}.classic_cuda_alloc", nullcontext)
-    manager = _Manager()
-    table = torch.tensor([[3, 1], [0, 2]], dtype=torch.long)
-    staged = _stage(
-        _adapter(manager),
-        {"weights": torch.ones(4), "table": table},
+@pytest.mark.parametrize(
+    "mode",
+    [
+        TrainerStagingMode.IN_PLACE,
+        TrainerStagingMode.COPY_TO_HOST,
         TrainerStagingMode.COPY_TO_DEVICE,
+    ],
+)
+@pytest.mark.parametrize(
+    "dtype,values",
+    [
+        (torch.int64, [2**53 + 1, -(2**53 + 3)]),
+        (torch.int32, [2**24 + 1, -(2**24 + 3)]),
+        (torch.int16, [32767, -32768]),
+        (torch.int8, [127, -128]),
+        (torch.uint8, [255, 0]),
+        (torch.bool, [True, False]),
+    ],
+)
+@pytest.mark.parametrize("scalar", [False, True])
+def test_copy_serves_integer_tensors_in_their_own_dtype(
+    dist_ready, monkeypatch, mode, dtype, values, scalar
+):
+    monkeypatch.setattr(f"{ADAPTER}.classic_cuda_alloc", nullcontext)
+    if mode is TrainerStagingMode.COPY_TO_HOST:
+        _mock_host_allocation_without_cuda(monkeypatch)
+    manager = _Manager()
+    adapter = _adapter(manager)
+    table = torch.tensor(values[0] if scalar else values, dtype=dtype)
+    weight_dtype = (
+        torch.bfloat16 if mode is TrainerStagingMode.IN_PLACE else torch.float32
     )
-    served = {
-        key.split("__", 3)[-1]: value for key, value in manager.registered[0].items()
-    }
-    assert served["weights"].dtype == torch.bfloat16
-    assert served["table"].dtype == torch.long
-    assert torch.equal(served["table"], table)
-    assert staged.metadata.total_bytes == 4 * 2 + 4 * 8
+    state = {"weights": torch.ones(4, dtype=weight_dtype), "table": table}
+    addresses = None
+    for version in range(3):
+        table.fill_(values[version % 2])
+        staged = _stage(adapter, state, mode)
+        staged.publish_ready.wait()
+        served = {
+            key.split("__", 3)[-1]: value
+            for key, value in manager.registered[0].items()
+        }
+        assert served["weights"].dtype == torch.bfloat16
+        assert served["table"].dtype == dtype
+        assert torch.equal(served["table"], table)
+        assert staged.metadata.total_bytes == 8 + table.numel() * table.element_size()
+        published = {
+            t.name: t for t in unwrap_rendezvous_blob(staged.metadata.data).tensors
+        }
+        assert published["table"].dtype == str(dtype)
+        assert published["table"].elsize == table.element_size()
+        current = {name: value.data_ptr() for name, value in served.items()}
+        if addresses is not None:
+            assert current == addresses
+        addresses = current
+    assert len(manager.registered) == 1
 
 
 def test_copy_rejects_source_dtype_change_before_writing(dist_ready, monkeypatch):
