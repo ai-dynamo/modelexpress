@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -138,6 +139,11 @@ def environment(plan):
     # Torch and vLLM own separate communicators; MX configures its own explicitly.
     env.pop("NCCL_COMM_BLOCKING", None)
     env.update(plan["runtime"].get("environment", {}))
+    # Invoking the interpreter by absolute path does not activate its tool scripts.
+    tool_paths = [str(Path(plan["runtime"]["python"]).parent)]
+    if env.get("CUDA_HOME"):
+        tool_paths.append(str(Path(env["CUDA_HOME"]) / "bin"))
+    env["PATH"] = os.pathsep.join([*tool_paths, env.get("PATH", os.defpath)])
     env.update(
         OMP_NUM_THREADS="4",
         PYTHONUNBUFFERED="1",
@@ -146,6 +152,26 @@ def environment(plan):
         HF_HUB_OFFLINE="1",
     )
     return env
+
+
+def runtime_tools(env):
+    inventory = {}
+    for name in ("ninja", "c++", "nvcc"):
+        executable = shutil.which(name, path=env["PATH"])
+        if executable is None:
+            raise ValueError(f"Missing vLLM JIT build tool on runtime PATH: {name}")
+        result = subprocess.run(
+            [executable, "--version"],
+            env=env,
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=30,
+        )
+        inventory[name] = dict(
+            path=executable, sha256=sha256(executable), version=result.stdout.strip()
+        )
+    return inventory
 
 
 def wait_port(host, port, process=None, timeout=120):
@@ -221,6 +247,7 @@ def node(plan_path):
                 host=socket.gethostname(),
                 cpu_affinity=sorted(os.sched_getaffinity(0)),
                 gpu_inventory=inventory.stdout,
+                build_tools=runtime_tools(env),
             ),
         )
         if node_rank == 0:

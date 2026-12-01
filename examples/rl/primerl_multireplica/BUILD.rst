@@ -47,6 +47,15 @@ A global override also affects Torch and vLLM; forcing nonblocking mode can
 fail the trainer's first barrier before any refit starts. The launcher removes
 an inherited override and rejects it in the runtime manifest.
 
+vLLM also compiles its own kernels during engine initialization. Install
+``ninja`` in the pinned Python environment and provide a compatible system
+C++ compiler and CUDA toolkit. The launcher puts that environment's ``bin``
+and ``CUDA_HOME/bin`` first on ``PATH``. It checks ``ninja``, ``c++`` and
+``nvcc`` on each compute node before starting workers and records their paths,
+versions and executable hashes in ``node-<rank>.json``. These are vLLM's
+existing runtime build tools, not additional MX native code. JIT cache output
+uses node-local writable storage.
+
 Build
 -----
 

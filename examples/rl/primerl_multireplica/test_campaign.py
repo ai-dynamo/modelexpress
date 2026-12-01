@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from campaign import environment
+from campaign import environment, runtime_tools
 from collect import compare, quantile, report
 from topology import topology
 
@@ -18,10 +18,32 @@ class EnvironmentTest(unittest.TestCase):
     def test_global_nonblocking_setting_does_not_reach_framework(self):
         with patch.dict(os.environ, {"NCCL_COMM_BLOCKING": "0"}):
             result = environment(
-                {"runtime": {"environment": {"MX_NCCL_REFIT_PIPELINE_DEPTH": "1"}}}
+                {
+                    "runtime": {
+                        "python": "/env/bin/python",
+                        "environment": {"MX_NCCL_REFIT_PIPELINE_DEPTH": "1"},
+                    }
+                }
             )
         self.assertNotIn("NCCL_COMM_BLOCKING", result)
         self.assertEqual(result["MX_NCCL_REFIT_PIPELINE_DEPTH"], "1")
+
+    def test_runtime_tools_take_precedence_over_submitter_path(self):
+        with patch.dict(os.environ, {"PATH": "/usr/bin"}, clear=True):
+            result = environment(
+                {
+                    "runtime": {
+                        "python": "/env/bin/python",
+                        "environment": {"CUDA_HOME": "/cuda"},
+                    }
+                }
+            )
+        self.assertEqual(result["PATH"], "/env/bin:/cuda/bin:/usr/bin")
+
+    def test_missing_runtime_tool_fails_before_worker_launch(self):
+        with tempfile.TemporaryDirectory() as empty:
+            with self.assertRaisesRegex(ValueError, "ninja"):
+                runtime_tools({"PATH": empty})
 
 
 class TopologyTest(unittest.TestCase):
