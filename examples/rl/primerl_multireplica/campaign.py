@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Prepare and run explicit PrimeRL replica placements inside a Slurm allocation."""
+"""Prepare explicit replica placements and supervise each node's processes."""
 
 import argparse
 import hashlib
@@ -65,6 +65,7 @@ def prepare(args):
         tp,
         smoke=args.smoke,
         isolated=args.isolated,
+        gpus_per_node=args.gpus_per_node,
     )
     output = args.output.resolve()
     if output.exists():
@@ -74,12 +75,17 @@ def prepare(args):
     model = args.model.resolve()
     if not (model / "config.json").is_file() or not list(model.glob("*.safetensors")):
         raise ValueError("Model must be a staged local safetensors checkpoint")
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+", args.account):
-        raise ValueError("Invalid Slurm account")
+    if args.scheduler == "slurm" and not re.fullmatch(
+        r"[A-Za-z0-9_.-]+", args.account or ""
+    ):
+        raise ValueError("Slurm requires a valid account")
+    if args.scheduler == "kubernetes":
+        validate_hosts(args.hosts, places["nodes"])
     output.mkdir(parents=True)
     plan = dict(
         schema_version=1,
         scope="refit-only",
+        scheduler=args.scheduler,
         transport=args.transport,
         topology=places,
         runtime=runtime,
@@ -102,6 +108,19 @@ def prepare(args):
         conversion_dir=str(args.conversion_dir.resolve()),
         harness_sha256={p.name: sha256(p) for p in ROOT.glob("*.py")},
     )
+    if args.scheduler == "kubernetes":
+        plan["hosts"] = args.hosts
+        write(output / "plan.json", plan)
+        write(output / "resolved-plan.json", plan)
+        print(
+            json.dumps(
+                {
+                    "plan": str(output / "resolved-plan.json"),
+                    "allocated_gpus": places["allocated_gpus"],
+                }
+            )
+        )
+        return
     write(output / "plan.json", plan)
     command = shlex.join(
         [
@@ -205,7 +224,25 @@ def stop(processes):
             process.wait(timeout=10)
 
 
-def node(plan_path):
+def validate_hosts(hosts, expected):
+    if not hosts or len(hosts) != expected or len(set(hosts)) != expected:
+        raise ValueError("Provide one distinct ordered host per topology node")
+    if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]*", host) for host in hosts):
+        raise ValueError("Invalid node host")
+
+
+def validate_node(plan, node_rank, run_id):
+    validate_hosts(plan.get("hosts"), plan["topology"]["nodes"])
+    if not 0 <= node_rank < plan["topology"]["nodes"]:
+        raise ValueError("Node rank outside topology")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", run_id):
+        raise ValueError("Invalid run ID")
+    for filename, expected in plan["harness_sha256"].items():
+        if sha256(ROOT / filename) != expected:
+            raise ValueError(f"Harness changed after preparation: {filename}")
+
+
+def node(plan_path, node_rank, run_id):
     def interrupted(signum, frame):
         raise InterruptedError(f"Node launcher received signal {signum}")
 
@@ -213,7 +250,7 @@ def node(plan_path):
     signal.signal(signal.SIGINT, interrupted)
     plan = json.loads(plan_path.read_text())
     runtime_check(plan["runtime"])
-    node_rank = int(os.environ["SLURM_PROCID"])
+    validate_node(plan, node_rank, run_id)
     output, env = Path(plan["output"]), environment(plan)
     python = plan["runtime"]["python"]
     processes = []
@@ -296,9 +333,9 @@ def node(plan_path):
                 weight_broadcast=dict(type=plan["transport"]),
                 env_vars=dict(
                     OMP_NUM_THREADS="4",
-                    TRITON_CACHE_DIR=f"/tmp/mx-refit-{os.environ['SLURM_JOB_ID']}-{index}/triton",
-                    VLLM_CACHE_ROOT=f"/tmp/mx-refit-{os.environ['SLURM_JOB_ID']}-{index}/vllm",
-                    FLASHINFER_WORKSPACE_BASE=f"/tmp/mx-refit-{os.environ['SLURM_JOB_ID']}-{index}/flashinfer",
+                    TRITON_CACHE_DIR=f"/tmp/mx-refit-{run_id}-{index}/triton",
+                    VLLM_CACHE_ROOT=f"/tmp/mx-refit-{run_id}-{index}/vllm",
+                    FLASHINFER_WORKSPACE_BASE=f"/tmp/mx-refit-{run_id}-{index}/flashinfer",
                 ),
                 vllm=dict(
                     model=plan["model"],
@@ -321,7 +358,7 @@ def node(plan_path):
                 [python, "-m", "prime_rl.entrypoints.inference", "@", str(config_path)],
                 dict(
                     CUDA_VISIBLE_DEVICES=",".join(map(str, replica["gpus"])),
-                    VLLM_RPC_BASE_PATH=f"/tmp/mx-refit-{os.environ['SLURM_JOB_ID']}-{index}",
+                    VLLM_RPC_BASE_PATH=f"/tmp/mx-refit-{run_id}-{index}",
                 ),
             )
         for trainer in plan["topology"]["trainer_processes"]:
@@ -353,6 +390,9 @@ def node(plan_path):
                 terminal_component=True,
             )
         while True:
+            failures = list(output.glob("failed-node-*.json"))
+            if failures:
+                raise RuntimeError(f"A peer node failed: {failures}")
             for process, name in processes:
                 if process.poll() is not None and (
                     process.returncode != 0 or (process, name) not in terminal
@@ -360,7 +400,11 @@ def node(plan_path):
                     raise RuntimeError(
                         f"{name} exited unexpectedly: {process.returncode}"
                     )
-            if terminal and all(process.poll() == 0 for process, _ in terminal):
+            if (
+                terminal
+                and all(process.poll() == 0 for process, _ in terminal)
+                and not (output / f"done-node-{node_rank}.json").exists()
+            ):
                 write(output / f"done-node-{node_rank}.json", {"status": "COMPLETED"})
             trainer_done = all(
                 (output / f"done-node-{t['node']}.json").exists()
@@ -368,9 +412,15 @@ def node(plan_path):
             )
             if trainer_done:
                 break
-            if time.monotonic() - started > 3.8 * 3600:
+            if time.monotonic() - started > plan["timeout_s"]:
                 raise TimeoutError("External process deadline reached")
             time.sleep(1)
+    except Exception as error:
+        write(
+            output / f"failed-node-{node_rank}.json",
+            {"error": str(error), "type": type(error).__name__},
+        )
+        raise
     finally:
         stop(processes)
 
@@ -401,6 +451,8 @@ def launch(path):
         str(ROOT / "campaign.py"),
         "node",
         str(resolved),
+        "--run-id",
+        os.environ["SLURM_JOB_ID"],
     ]
     result = subprocess.run(command, env=environment(plan))
     write(
@@ -424,7 +476,10 @@ def main():
     prep.add_argument("--model-snapshot", required=True)
     prep.add_argument("--conversion-dir", type=Path, required=True)
     prep.add_argument("--output", type=Path, required=True)
-    prep.add_argument("--account", required=True)
+    prep.add_argument("--scheduler", choices=["slurm", "kubernetes"], default="slurm")
+    prep.add_argument("--gpus-per-node", type=int, choices=[4, 8], default=8)
+    prep.add_argument("--hosts", nargs="+")
+    prep.add_argument("--account")
     prep.add_argument("--partition", default="batch", choices=["batch"])
     prep.add_argument("--replicas", type=int, choices=[1, 2, 4], required=True)
     prep.add_argument("--trainers", type=int, choices=[8, 16], default=8)
@@ -436,7 +491,11 @@ def main():
     prep.add_argument("--verify", action="store_true")
     prep.add_argument("--timeout", type=int, default=900)
     for command in ("launch", "node"):
-        commands.add_parser(command).add_argument("plan", type=Path)
+        sub = commands.add_parser(command)
+        sub.add_argument("plan", type=Path)
+        if command == "node":
+            sub.add_argument("--node-rank", type=int)
+            sub.add_argument("--run-id", required=True)
     args = parser.parse_args()
     if args.command == "prepare":
         if args.updates < 1 or not 0 <= args.warmup < args.updates:
@@ -451,7 +510,12 @@ def main():
     elif args.command == "launch":
         launch(args.plan)
     else:
-        node(args.plan)
+        rank = args.node_rank
+        if rank is None:
+            if "SLURM_PROCID" not in os.environ:
+                parser.error("node requires --node-rank outside Slurm")
+            rank = int(os.environ["SLURM_PROCID"])
+        node(args.plan, rank, args.run_id)
 
 
 if __name__ == "__main__":

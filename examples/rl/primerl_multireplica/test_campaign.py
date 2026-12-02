@@ -9,9 +9,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from campaign import environment, runtime_tools
+from campaign import environment, runtime_tools, validate_hosts, validate_node
 from collect import compare, quantile, report
 from topology import topology
+from kubernetes import manifests
 
 
 class EnvironmentTest(unittest.TestCase):
@@ -71,6 +72,127 @@ class TopologyTest(unittest.TestCase):
     def test_reject_overcommitted_smoke(self):
         with self.assertRaises(ValueError):
             topology(4, 4, 2, smoke=True)
+
+    def test_four_gpu_nodes_have_disjoint_in_range_assignments(self):
+        for replicas in (1, 2, 4):
+            for trainers in (8, 16):
+                t = topology(replicas, trainers, gpus_per_node=4)
+                self.assertEqual(t["nodes"], trainers // 4 + replicas)
+                self.assertEqual(t["allocated_gpus"], trainers + 4 * replicas)
+                rows = t["trainer_processes"] + t["replica_processes"]
+                slots = [(r["node"], g) for r in rows for g in r["gpus"]]
+                self.assertEqual(len(slots), len(set(slots)))
+                self.assertTrue(all(0 <= g < 4 for _, g in slots))
+
+    def test_four_gpu_smoke_separates_trainers_and_replicas(self):
+        for replicas in (2, 4):
+            t = topology(replicas, 4, 4 // replicas, smoke=True, gpus_per_node=4)
+            self.assertEqual(t["nodes"], 2)
+            self.assertEqual(t["allocated_gpus"], 8)
+            self.assertEqual(t["trainer_processes"][0]["node"], 0)
+            self.assertTrue(all(r["node"] == 1 for r in t["replica_processes"]))
+            self.assertEqual(
+                sorted(g for r in t["replica_processes"] for g in r["gpus"]),
+                [0, 1, 2, 3],
+            )
+
+    def test_reject_unsupported_node_size(self):
+        with self.assertRaisesRegex(ValueError, "gpus_per_node"):
+            topology(2, gpus_per_node=2)
+
+
+class NodeIdentityTest(unittest.TestCase):
+    def test_bad_host_list_fails_before_launch(self):
+        for hosts in (None, [], ["a"], ["a", "a"], ["a", "bad host"]):
+            with self.subTest(hosts=hosts), self.assertRaises(ValueError):
+                validate_hosts(hosts, 2)
+
+    def test_rank_and_run_id_must_be_valid(self):
+        plan = dict(
+            hosts=["trainer", "rollout"], topology={"nodes": 2}, harness_sha256={}
+        )
+        validate_node(plan, 1, "smoke-r2-001")
+        for rank, run_id in ((-1, "run"), (2, "run"), (0, "../run")):
+            with self.subTest(rank=rank, run_id=run_id), self.assertRaises(ValueError):
+                validate_node(plan, rank, run_id)
+
+    def test_changed_harness_is_rejected(self):
+        plan = dict(
+            hosts=["node"], topology={"nodes": 1}, harness_sha256={"driver.py": "wrong"}
+        )
+        with self.assertRaisesRegex(ValueError, "Harness changed"):
+            validate_node(plan, 0, "test")
+
+
+class KubernetesTest(unittest.TestCase):
+    def setUp(self):
+        self.options = dict(
+            image="registry/image@sha256:" + "a" * 64,
+            run_id="test-r2",
+            namespace="kavin",
+            shared_pvc="owned-runs",
+            model_pvc="shared-model-cache",
+            campaign_root="/shared/test",
+        )
+        self.plan = dict(
+            scheduler="kubernetes",
+            topology=topology(2, 4, 2, smoke=True, gpus_per_node=4),
+            output="/shared/test/runs/arm1",
+            conversion_dir="/shared/test/conversion/qwen",
+            model="/models-cache/qwen",
+            runtime={"python": "/shared/test/runtime/venv/bin/python"},
+            hosts=[
+                "test-r2-0.test-r2.kavin.svc.cluster.local",
+                "test-r2-1.test-r2.kavin.svc.cluster.local",
+            ],
+            coordinator_port=18080,
+            timeout_s=900,
+        )
+
+    def test_pods_use_distinct_ranks_and_protected_mounts(self):
+        result = manifests(self.plan, **self.options)
+        pods = result["items"][1:]
+        self.assertEqual(len(pods), 2)
+        for rank, pod in enumerate(pods):
+            spec = pod["spec"]
+            worker = spec["containers"][0]
+            self.assertIn(str(rank), worker["command"])
+            self.assertEqual(worker["resources"]["requests"]["nvidia.com/gpu"], "4")
+            self.assertEqual(
+                spec["nodeSelector"]["cloud.google.com/gke-nodepool"],
+                "customer-gpu-o7v",
+            )
+            self.assertEqual(
+                len(
+                    spec["affinity"]["podAntiAffinity"][
+                        "requiredDuringSchedulingIgnoredDuringExecution"
+                    ]
+                ),
+                1,
+            )
+            mounts = {m["mountPath"]: m for m in worker["volumeMounts"]}
+            self.assertTrue(mounts["/models-cache"]["readOnly"])
+            self.assertTrue(mounts["/shared/test/runtime"]["readOnly"])
+            self.assertFalse(mounts["/shared/test/runs"]["readOnly"])
+            self.assertFalse(spec["automountServiceAccountToken"])
+            self.assertEqual(spec["restartPolicy"], "Never")
+
+    def test_mutable_image_and_wrong_identity_are_rejected(self):
+        for change in (
+            {"image": "registry/image:latest"},
+            {"run_id": "../bad"},
+            {"run_id": "different"},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                manifests(self.plan, **dict(self.options, **change))
+
+    def test_writable_paths_cannot_escape_campaign(self):
+        for field, value in (
+            ("output", "/shared/other/run"),
+            ("conversion_dir", "/shared/test/conversion/../../other"),
+        ):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                manifests(dict(self.plan, **{field: value}), **self.options)
 
 
 class CollectionTest(unittest.TestCase):

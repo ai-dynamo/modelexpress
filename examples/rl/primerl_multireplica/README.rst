@@ -192,3 +192,31 @@ The topology and collector tests require only the Python standard library::
 Validate the actual selected PrimeRL config constructors and import origins
 before GPU submission. Passing these CPU checks does not prove the new
 multi-replica transport path is correct on GPU.
+
+Four-GPU Kubernetes nodes
+-------------------------
+
+Use ``prepare --scheduler kubernetes --gpus-per-node 4 --hosts ...`` with
+ordered pod DNS names. The smoke placement uses two nodes: four trainers on
+node zero and independent replicas on node one. Larger placements use complete
+four-GPU nodes for trainers and one node per TP4 replica. Each node process
+receives ``--node-rank`` and ``--run-id`` explicitly; Slurm remains the default.
+
+``kubernetes.py`` renders a headless service and one pod per topology node.
+Provide an image digest, dedicated campaign directory under ``/shared``, a
+shared output PVC, and a read-only model PVC. Create ``runtime``, ``runs`` and
+``conversion`` subdirectories before submitting. The runtime contains the
+committed sources at ``runtime/source/mx``. Runtime and models mount read-only;
+outputs and conversion caches have separate writable mounts. Pods request four
+GPUs and one RDMA rail, require distinct physical nodes, and expire after the
+configured run timeout plus scheduling allowance. The renderer targets the
+GB200 ``customer-gpu-o7v`` pool without other tenants' reservation tolerations.
+
+Render manifests before creating resources. Always pass an explicit context to
+``kubectl``. Use a fresh run ID and output directory for every arm; record actual
+pod image IDs and node assignments. The external supervisor must collect all
+pod exit codes, write ``execution.json`` with ``status=COMPLETED`` only after
+all nodes succeed, and delete only resources created for that run. A peer
+failure marker aborts the other node supervisors and terminates their process
+groups. CPU tests validate placement and deployment contracts; GPU transfer and
+correctness gates remain mandatory before reporting performance.
