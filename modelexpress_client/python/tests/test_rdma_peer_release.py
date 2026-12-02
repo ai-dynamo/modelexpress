@@ -200,6 +200,23 @@ class TestReleaseOnTheLoadPath:
 
 
 class TestReleaseOnFailure:
+    @pytest.mark.parametrize("p2p", [False, True])
+    def test_pending_read_keeps_source_connection_and_lease(self, p2p):
+        mgr = _manager()
+        mgr.receive_cleanup_pending = True
+        mgr.receive_from_source.side_effect = TimeoutError("Transfer timed out")
+        mgr._tensor_lease_release = MagicMock()
+
+        with pytest.raises(SourceTransferError):
+            _receive(mgr, p2p=p2p)
+
+        mgr.remove_remote_agent.assert_not_called()
+        mgr._tensor_lease_release.assert_not_called()
+        if p2p:
+            release = mgr.receive_from_source.call_args.kwargs["release_source"]
+            release()
+            mgr._tensor_lease_release.assert_called_once()
+
     def test_a_failed_transfer_still_releases_the_source(self):
         """The wedged-source case. A reader that times out and moves to the next
         candidate must not leave connection state behind on the way out."""

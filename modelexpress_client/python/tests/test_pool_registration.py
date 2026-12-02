@@ -777,7 +777,7 @@ class TestHostMemoryRegistration:
         mgr._agent.transfer.assert_not_called()
         mgr._agent.release_xfer_handle.assert_called_once_with("vram-handle")
 
-    def test_receive_release_failure_keeps_releasing_and_original_error(
+    def test_receive_failure_retains_requests_and_original_error(
         self, monkeypatch
     ):
         gpu = self._gpu_stand_in()
@@ -799,9 +799,16 @@ class TestHostMemoryRegistration:
                 remote_agent_name="source",
             )
 
-        assert mgr._agent.release_xfer_handle.call_args_list == [
-            call("vram-handle"),
-            call("dram-handle"),
+        mgr._agent.release_xfer_handle.assert_not_called()
+        mgr._agent.check_xfer_state.return_value = "DONE"
+        with pytest.raises(RuntimeError, match="busy"):
+            mgr.shutdown()
+        assert mgr.receive_cleanup_pending
+        mgr._agent.release_xfer_handle.side_effect = None
+        agent = mgr._agent
+        mgr.shutdown()
+        assert agent.release_xfer_handle.call_args_list == [
+            call("vram-handle"), call("vram-handle"), call("dram-handle"),
         ]
 
     def test_descriptors_record_memory_type_and_host_device(self):
@@ -1719,6 +1726,8 @@ class TestReceiveOutcomeLabelsAtTheCallSite:
 
         assert spy.errors == ["timeout"]
         assert spy.receives == []
+        mgr._agent.check_xfer_state.return_value = "DONE"
+        mgr.shutdown()
 
     def test_an_err_status_counts_a_status_error_and_no_receive(self, monkeypatch):
         local = torch.zeros(4, dtype=torch.float32)
@@ -1735,6 +1744,8 @@ class TestReceiveOutcomeLabelsAtTheCallSite:
 
         assert spy.errors == ["status_error"]
         assert spy.receives == []
+        mgr._agent.check_xfer_state.return_value = "DONE"
+        mgr.shutdown()
 
     # The batched reshard path (`await_read_batches` -> `_wait_for_xfers`) has its
     # own copy of the two failure classifications. Driving the wait directly keeps
