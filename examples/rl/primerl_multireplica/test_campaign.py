@@ -175,6 +175,9 @@ class KubernetesTest(unittest.TestCase):
             self.assertTrue(mounts["/shared/test/runtime"]["readOnly"])
             self.assertFalse(mounts["/shared/test/runs"]["readOnly"])
             self.assertFalse(spec["automountServiceAccountToken"])
+            self.assertTrue(worker["securityContext"]["readOnlyRootFilesystem"])
+            self.assertIn("/tmp", mounts)
+            self.assertIn("/root/.cache", mounts)
             self.assertEqual(spec["restartPolicy"], "Never")
 
     def test_mutable_image_and_wrong_identity_are_rejected(self):

@@ -81,6 +81,8 @@ def manifests(plan, *, image, run_id, namespace, shared_pvc, model_pvc, campaign
             [
                 {"name": "models", "mountPath": "/models-cache", "readOnly": True},
                 {"name": "shm", "mountPath": "/dev/shm"},
+                {"name": "tmp", "mountPath": "/tmp"},
+                {"name": "cache", "mountPath": "/root/.cache"},
             ]
         )
         resources = {
@@ -161,7 +163,10 @@ def manifests(plan, *, image, run_id, namespace, shared_pvc, model_pvc, campaign
                                 run_id,
                             ],
                             "env": [{"name": "PYTHONUNBUFFERED", "value": "1"}],
-                            "securityContext": {"capabilities": {"add": ["IPC_LOCK"]}},
+                            "securityContext": {
+                                "capabilities": {"add": ["IPC_LOCK"]},
+                                "readOnlyRootFilesystem": True,
+                            },
                             "resources": {
                                 "requests": dict(resources, cpu="32", memory="256Gi"),
                                 "limits": dict(resources, cpu="96", memory="600Gi"),
@@ -185,6 +190,8 @@ def manifests(plan, *, image, run_id, namespace, shared_pvc, model_pvc, campaign
                             "name": "shm",
                             "emptyDir": {"medium": "Memory", "sizeLimit": "64Gi"},
                         },
+                        {"name": "tmp", "emptyDir": {"sizeLimit": "40Gi"}},
+                        {"name": "cache", "emptyDir": {"sizeLimit": "40Gi"}},
                     ],
                 },
             }
