@@ -323,7 +323,7 @@ class MxModelLoader(BaseModelLoader):
         is_speculative_draft = _is_speculative_draft(vllm_config, model_config)
         self._validate_load_policy(is_speculative_draft=is_speculative_draft)
 
-        ctx = build_vllm_load_context(vllm_config, model_config)
+        ctx = build_vllm_load_context(vllm_config, model_config, prefix)
         ctx.p2p_role = "draft" if is_speculative_draft else "main"
         ctx.is_reload = model is not None
         if not is_speculative_draft:
