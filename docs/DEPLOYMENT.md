@@ -972,6 +972,12 @@ environment is restored afterward. Sources must already enable UCX TCP, advertis
 reachable network addresses, and support GPU reads over TCP with their UCX build.
 Enabling the target policy cannot add TCP support to an RDMA-only source.
 
+Temporary receivers using an OS-assigned metadata port require **NIXL >=1.2.0**.
+Earlier NIXL versions interpret `listen_port=0` as the fixed port 8888, which
+collides across ranks. MX rejects those versions before creating the receiver;
+upgrade the CUDA-matching NIXL wheel to enable this path. Fixed-port automatic
+receivers keep their existing version requirements.
+
 This release enables `adaptive` for main-model first loads with CUDA and direct
 worker discovery. With `MX_NIXL_BACKEND=LIBFABRIC`, the target retains P2P through
 LIBFABRIC, restricted to the domain when configured, and skips the UCX-only TCP
