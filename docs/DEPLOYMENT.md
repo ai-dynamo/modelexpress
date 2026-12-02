@@ -791,13 +791,12 @@ Same-family transfer is unaffected. Quantized transfer remains allowed for:
 
 because source and target are expected to use the same accelerator-family post-processing layout.
 
-Cross-family transfers also require the source manifest and the target's
-registered tensors to name the exact same set. A tensor-name mismatch (a
-local-only or source-only name) or a zero-match transfer fails closed with a
-`ManifestMismatchError` rather than transferring a subset. This prevents a
-vendor-specific hidden or derived tensor from leaving part of the target at
-dummy values while RDMA reports success. Same-family transfers keep tolerating
-subset transfers (unmatched names are warned, not fatal).
+Every transfer fails closed with a `ManifestMismatchError` when the target
+registers a tensor the source manifest does not name, since that tensor would
+keep its dummy values while RDMA reports success. Cross-family transfers also
+require the reverse: a source-only name or a zero-match transfer fails closed,
+because it can be a vendor-specific hidden or derived tensor. Same-family
+transfers warn on source-only names and continue.
 
 Future work may validate specific quantized CUDA/XPU combinations on hardware. If a specific pair is proven inference-correct after RDMA, ModelExpress may add an explicit allowlist for that quantization/layout pair. ModelExpress does not currently dequantize, requantize, or convert post-processed tensor layouts during transfer. See the accelerator-compatibility rule in [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
@@ -862,7 +861,7 @@ Plugins execute inside the worker without sandboxing. Deploy trusted artifacts a
 | `MX_METRICS_SOURCE_ID_LABEL` | `0` | Restore the per-peer `source_worker_id` label on `mx_p2p_source_selections_total`, for comparing source-selection policies; it likewise gates the label on `mx_p2p_source_load`. **Benchmark runs only:** the id is `uuid4().hex[:8]` minted per process, so its label domain grows with process count over time rather than with cluster size. Point such a run at a throwaway Prometheus. |
 | `MX_METRICS_SCHEME` | `""` | Optional run/scheme label, so multiple runs compare on one dashboard. On the client it is a label on `mx_build_info` **and** on every `mx_p2p_*` family; on the server it is on `mx_build_info` only. |
 | `MX_POOL_REG` | `1` (`0` with `MX_VMM_ARENA=1`) | Allocation-level NIXL registration via `cuMemGetAddressRange`. Registers each unique cudaMalloc block instead of each tensor, typically 80-99% fewer registrations, without changing transfer semantics. `MX_VMM_ARENA=1` uses direct arena registration and does not require pool-reg. |
-| `MX_VMM_ARENA` | `0` | Route weight allocations into a CUDA VMM arena via PyTorch's `CUDAPluggableAllocator`, then register the used arena range as one NIXL MR with dmabuf at end-of-load. Reserves 16.0 TiB of VA by default, with no physical commit until allocations are mapped. Requires the `modelexpress.vmm._alloc_ext` C extension to have built at install time; if it did not, this flag is a no-op with a warning and the loader falls back to the pool-reg path. See [VMM Arena](#vmm-arena-single-mr-registration). |
+| `MX_VMM_ARENA` | `0` | Route weight allocations into a CUDA VMM arena via PyTorch's `CUDAPluggableAllocator`, then register the used arena range as one NIXL MR with dmabuf at end-of-load. Reserves 16.0 TiB of VA by default, with no physical commit until allocations are mapped. Requires torch >= 2.8 (older torch can free arena memory with `cudaFree` on `empty_cache()`) and the `modelexpress.vmm._alloc_ext` C extension to have built at install time; if either is missing, this flag is a no-op with a warning and the loader falls back to the pool-reg path. See [VMM Arena](#vmm-arena-single-mr-registration). |
 | `MX_ARENA_SINGLE_MR` | `0` | Keep single-MR arena registration even when the arena spans several `cuMemCreate` handles. Only safe on transports that can register across handles (dmabuf/IB); cuda_ipc cannot, so the default falls back to per-tensor registration. See [VMM Arena](#vmm-arena-single-mr-registration). |
 | `UCX_CUDA_COPY_REG_WHOLE_ALLOC` | (UCX default) | Set to `off` with `MX_VMM_ARENA=1` on any UCX predating the `cuda_copy_md` length-truncation fix (openucx/ucx#11461). Scoped to the `cuda_copy` transport; it does not affect `cuda_ipc`. |
 | `MX_NIXL_BACKEND` | `UCX` | NIXL backend for GPU-to-GPU RDMA. `UCX` (default) for InfiniBand / RoCE. `LIBFABRIC` for AWS EFA — see [NIXL Backend Selection](#nixl-backend-selection). |
@@ -889,6 +888,7 @@ Plugins execute inside the worker without sandboxing. Deploy trusted artifacts a
 | `MX_ARTIFACT_READY_TIMEOUT_SECS` | `1800` | Maximum time to wait for readiness and successful artifact publication before giving up. |
 | `MX_ARTIFACT_COMPILE_CONFIG_DIGEST` | `""` (unset) | Adds compile configuration as a partitioning dimension for the torch compile and kernel JIT cache (Triton, DeepGEMM, TileLang, CuTe DSL, FlashInfer; SGLang also TVM-FFI) artifact source pools. Workers that share a value discover each other's caches; workers with different values do not. Unset removes **only this dimension** — the pool is still partitioned by every other `SourceIdentity` field (model, tensor/pipeline/expert parallel size, dtype, quantization, revision, vLLM/torch/CUDA/Triton versions, GPU arch), so workers matching on all of those share one pool even when their compile configurations differ. See [Pairing workers by compile configuration](#pairing-workers-by-compile-configuration). |
 | `MX_MODEL_REVISION` | (from engine config) | Override for `SourceIdentity.revision`, used to distinguish checkpoint versions in the P2P source identity. Use the exact HF commit SHA or an immutable checkpoint version matching the weights actually loaded. This value only labels the identity: it does not pin downloads or verify weight contents. Pin the checkpoint through the engine's revision setting or an immutable storage location. Required for decentralized backends; SGLang draft P2P also requires a non-empty revision. |
+| `MX_COLD_START_FORMAT` | `auto` | Load format of the engine-native disk fallback, the last strategy in the load chain (and the vLLM loader's `download_model`/`load_weights`). `auto` keeps the engine's default, which for vLLM also accepts `.bin` and `.pt` checkpoints and loads them with `torch.load`. `safetensors` refuses those, so a checkpoint without safetensors fails with vLLM's `Cannot find any model weights` instead of being unpickled. Must be a vLLM `DefaultModelLoader` format (`auto`, `hf`, `safetensors`, `fastsafetensors`, `instanttensor`, `mistral`, `pt`, `npcache`); any other value fails at startup. vLLM only: the SGLang and TensorRT-LLM fallbacks ignore it. |
 | `MX_K8S_SERVICE_PATTERN` | `mx-sources` | DNS template for the `k8s-service` backend. `{rank}` is substituted with the worker's own rank. If the resolved pattern has no `:port`, the client auto-appends `:{MX_WORKER_GRPC_PORT + rank}` (multi-GPU-per-pod shape); if it has an explicit port, that port is used verbatim (1-GPU-per-pod shape). |
 | `MX_K8S_SOURCE_RETRIES` | `5` | `k8s-service` backend: max retries on `FAILED_PRECONDITION` (revision mismatch during rolling updates). Each retry opens a fresh gRPC channel so kube-proxy re-picks a backend. |
 | `MX_K8S_SOURCE_BACKOFF_SECONDS` | `0.5` | `k8s-service` backend: sleep between retry attempts. |
@@ -1445,6 +1445,8 @@ The strategy is enabled by default. The `instanttensor` package is a core depend
 | `MX_INSTANT_TENSOR` | `1` | Enable the InstantTensor strategy. Set to `0` to disable it and fall through to ModelStreamer/GDS/native loading after any eligible server-cache path. |
 
 InstantTensor also honors its own `INSTANTTENSOR_BACKEND` environment variable (`URING`, `AIO`, `CUFILE` for GDS, `MMAP`) for selecting the I/O backend; ModelExpress passes it through unchanged.
+
+When a vLLM image sets `max_split_size_mb=20` during loading, ModelExpress temporarily uses 21 MiB while consuming InstantTensor weights and restores all runtime allocator settings afterward. Images already using 21 MiB are unchanged. This avoids accumulation of unused 20 MiB blocks during InstantTensor loading without requiring an updated vLLM image.
 
 ### ModelStreamer (Object Storage & Local Disk)
 
