@@ -34,6 +34,11 @@ dependencies = [
     # Pool registration (the default) queries cuMemGetAddressRange.
     "cuda-python>=12.4 ; sys_platform == 'linux'",
     "runai-model-streamer[azure,gcs,s3]>=0.17.0 ; sys_platform == 'linux'",
+    # runai-model-streamer[azure] sets no floor for the Azure SDK, and the
+    # resolver can fall back to azure-identity 1.4.1, which has no close() and
+    # no context manager. The floors match the [azure] extra.
+    "azure-identity>=1.25.3 ; sys_platform == 'linux'",
+    "azure-storage-blob>=12.31.0 ; sys_platform == 'linux'",
     "instanttensor>=0.1.9 ; sys_platform == 'linux'",
     # First release with IfNoneMatch on CompleteMultipartUpload.
     "boto3>=1.35.2",
@@ -108,3 +113,8 @@ include = ["modelexpress*"]
 
 [tool.setuptools.package-data]
 modelexpress = ["py.typed"]
+
+[tool.uv]
+# Python 3.10 cannot install filelock 4.2.1 or later, and 3.30.0 through 4.1.0
+# add known issues that 4.2.1 fixes, so Python 3.10 keeps 3.25.0.
+constraint-dependencies = ["filelock==3.25.0 ; python_full_version < '3.11'"]
