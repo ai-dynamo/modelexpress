@@ -234,6 +234,9 @@ mod tests {
         );
         let path = write_kubeconfig(&dir, &yaml);
         let _kubeconfig = EnvVarGuard::set(&env_lock, "KUBECONFIG", &path);
+        // No in-cluster fallback, also when the tests run in a pod.
+        let _host = EnvVarGuard::remove(&env_lock, "KUBERNETES_SERVICE_HOST");
+        let _port = EnvVarGuard::remove(&env_lock, "KUBERNETES_SERVICE_PORT");
         let config = block_on(infer_config()).expect("kubeconfig loads");
         assert_eq!(config.cluster_url, override_url);
         assert_eq!(config.read_timeout, Some(READ_TIMEOUT));
