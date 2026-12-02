@@ -11,14 +11,13 @@ version = "0.8.0"
 description = "Python client for ModelExpress P2P GPU transfer service"
 readme = "README.md"
 license = "Apache-2.0"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [{ name = "NVIDIA Corporation", email = "sw-dl-dynamo@nvidia.com" }]
 keywords = ["llm", "gpu", "transfer", "rdma", "nixl", "vllm"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
@@ -54,8 +53,8 @@ dev = [
     # tests/test_collective_jax_real.py checks the JAX adapter against a real
     # jax on forced host devices; without this CI skips it. 0.7.0 is the first
     # release where Array.format.layout is the Layout carrying major_to_minor,
-    # which JaxDeviceBuffer reads; jax itself needs Python 3.11.
-    "jax>=0.7.0 ; python_version >= '3.11'",
+    # which JaxDeviceBuffer reads.
+    "jax>=0.7.0",
     "pytest>=7.0.0",
     "pytest-asyncio>=0.21.0",
     "requests>=2.34.2",
@@ -108,8 +107,3 @@ include = ["modelexpress*"]
 
 [tool.setuptools.package-data]
 modelexpress = ["py.typed"]
-
-[tool.uv]
-# Python 3.10 cannot install filelock 4.2.1 or later, and 3.30.0 through 4.1.0
-# add known issues that 4.2.1 fixes, so Python 3.10 keeps 3.25.0.
-constraint-dependencies = ["filelock==3.25.0 ; python_full_version < '3.11'"]
