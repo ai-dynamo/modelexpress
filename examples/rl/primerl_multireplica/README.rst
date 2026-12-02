@@ -222,5 +222,6 @@ groups. CPU tests validate placement and deployment contracts; GPU transfer and
 correctness gates remain mandatory before reporting performance.
 
 For a diagnostic run, set ``MX_REFIT_TRACEBACK_SECONDS=60`` in the frozen
-runtime environment to emit periodic trainer and receiver Python stacks.
+runtime environment to emit periodic trainer and receiver Python stacks
+in separate per-rank files.
 The default disables this diagnostic. Retain this setting in paired runs.

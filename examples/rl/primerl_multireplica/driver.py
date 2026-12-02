@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import time
+import traceback
 
 
 def write(path, value):
@@ -155,7 +156,10 @@ def trainer(plan):
             # Keep this source version unchanged through the immediate forward.
             wait_file(output / f"probed-{step}.json", plan["timeout_s"])
             dist.barrier()
-    finally:
+    except BaseException:
+        traceback.print_exc()
+        raise
+    else:
         dist.destroy_process_group()
 
 
@@ -247,8 +251,11 @@ def main():
     args = parser.parse_args()
     plan = json.loads(args.plan.read_text())
     traceback_seconds = float(os.environ.get("MX_REFIT_TRACEBACK_SECONDS", "0"))
+    trace_file = None
     if traceback_seconds > 0:
-        faulthandler.dump_traceback_later(traceback_seconds, repeat=True)
+        rank = os.environ.get("RANK", "0")
+        trace_file = (Path(plan["output"]) / f"{args.role}-{rank}-stacks.log").open("x")
+        faulthandler.dump_traceback_later(traceback_seconds, repeat=True, file=trace_file)
     try:
         if args.role == "trainer":
             trainer(plan)
@@ -256,6 +263,8 @@ def main():
             asyncio.run(receiver(plan))
     finally:
         faulthandler.cancel_dump_traceback_later()
+        if trace_file is not None:
+            trace_file.close()
 
 
 if __name__ == "__main__":
