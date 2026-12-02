@@ -9,6 +9,7 @@ This is not a continual-training or AdamW memory qualification workload.
 
 import argparse
 import asyncio
+import faulthandler
 import hashlib
 import json
 import os
@@ -245,10 +246,16 @@ def main():
     parser.add_argument("plan", type=Path)
     args = parser.parse_args()
     plan = json.loads(args.plan.read_text())
-    if args.role == "trainer":
-        trainer(plan)
-    else:
-        asyncio.run(receiver(plan))
+    traceback_seconds = float(os.environ.get("MX_REFIT_TRACEBACK_SECONDS", "0"))
+    if traceback_seconds > 0:
+        faulthandler.dump_traceback_later(traceback_seconds, repeat=True)
+    try:
+        if args.role == "trainer":
+            trainer(plan)
+        else:
+            asyncio.run(receiver(plan))
+    finally:
+        faulthandler.cancel_dump_traceback_later()
 
 
 if __name__ == "__main__":
