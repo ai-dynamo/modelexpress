@@ -62,7 +62,9 @@ async fn kube_client() -> Result<Client> {
             kube::Config::from_custom_kubeconfig(kubeconfig, &KubeConfigOptions::default())
                 .await
                 .with_context(|| format!("failed to build client config from {path}"))?;
-        Ok(Client::try_from(config)?)
+        Ok(Client::try_from(
+            modelexpress_server::kube_client::configure(config),
+        )?)
     } else {
         Ok(modelexpress_server::kube_client::connect()
             .await
