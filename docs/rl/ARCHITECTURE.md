@@ -893,7 +893,7 @@ requires an engine restart.
 
 ### Experimental streamed full refit
 
-Streamed refit requires `runai-model-streamer>=0.18.0`, the client's minimum; ranged window reads need 0.17.0 or newer.
+Streamed refit requires `runai-model-streamer>=0.17.0` for ranged window reads. 0.18.0 or newer is recommended.
 For S3-compatible storage, configure matching `AWS_ENDPOINT_URL` and
 `AWS_DEFAULT_REGION` on every generator worker. The generator's
 `object_storage_endpoint_url` and `object_storage_region_name` configure the
