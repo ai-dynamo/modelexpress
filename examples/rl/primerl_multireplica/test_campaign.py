@@ -176,6 +176,7 @@ class KubernetesTest(unittest.TestCase):
             self.assertFalse(mounts["/shared/test/runs"]["readOnly"])
             self.assertFalse(spec["automountServiceAccountToken"])
             self.assertTrue(worker["securityContext"]["readOnlyRootFilesystem"])
+            self.assertEqual(worker["workingDir"], self.plan["output"])
             self.assertIn("/tmp", mounts)
             self.assertIn("/root/.cache", mounts)
             self.assertEqual(spec["restartPolicy"], "Never")

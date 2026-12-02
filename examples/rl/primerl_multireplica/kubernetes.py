@@ -147,6 +147,7 @@ def manifests(plan, *, image, run_id, namespace, shared_pvc, model_pvc, campaign
                         {
                             "name": "campaign",
                             "image": image,
+                            "workingDir": plan["output"],
                             "command": [
                                 plan["runtime"]["python"],
                                 str(
