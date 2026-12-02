@@ -34,7 +34,7 @@ from . import envs
 from . import p2p_pb2
 from . import ucx_utils
 from .metrics import metrics as transfer_metrics
-from ._nixl import load_nixl_api
+from ._nixl import load_nixl_api, require_ephemeral_listener
 from .accelerators import (
     AcceleratorBackend,
     CudaAcceleratorBackend,
@@ -333,6 +333,9 @@ class NixlTransferManager:
 
         if self._agent is not None:
             return
+
+        if self._listen_port == 0:
+            require_ephemeral_listener(_nixl_api)
 
         self._accelerator_backend.set_device(self._device_id)
 

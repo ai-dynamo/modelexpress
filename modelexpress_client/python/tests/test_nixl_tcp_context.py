@@ -2,11 +2,57 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+from types import ModuleType
 from unittest.mock import MagicMock
 
 import pytest
 
 from modelexpress import nixl_transfer as nt
+from modelexpress import _nixl
+
+
+@pytest.fixture(autouse=True)
+def nixl_version(monkeypatch):
+    monkeypatch.setattr(nt, '_nixl_api', ModuleType('nixl_cu12._api'))
+    monkeypatch.setattr(_nixl, 'package_version', lambda package: '1.2.0')
+
+
+@pytest.mark.parametrize('version,port,supported', [
+    ('0.9.0', 0, False),
+    ('1.1.0', 0, False),
+    ('1.2.0rc1', 0, False),
+    ('1.2.0', 0, True),
+    ('1.5.0', 0, True),
+    ('0.9.0', None, True),
+    ('0.9.0', 6000, True),
+])
+def test_ephemeral_listener_requires_nixl_1_2(monkeypatch, version, port, supported):
+    monkeypatch.setattr(nt, 'NIXL_AVAILABLE', True)
+    monkeypatch.setattr(nt, 'nixl_agent_config', MagicMock())
+    create = MagicMock()
+    monkeypatch.setattr(nt, 'NixlAgent', create)
+    monkeypatch.setattr(nt.ucx_utils, 'apply_nic_pin_for_device', MagicMock())
+    queried = []
+
+    def installed(package):
+        queried.append(package)
+        return version
+
+    monkeypatch.setattr(_nixl, 'package_version', installed)
+    manager = nt.NixlTransferManager('receiver', 0, listen_port=port,
+                                    accelerator_backend=MagicMock())
+    try:
+        if not supported:
+            with pytest.raises(RuntimeError, match='NIXL >=1.2.0'):
+                manager.initialize()
+            create.assert_not_called()
+            manager._accelerator_backend.set_device.assert_not_called()
+        else:
+            manager.initialize()
+            create.assert_called_once()
+        assert queried == (['nixl_cu12'] if port == 0 else [])
+    finally:
+        manager.shutdown()
 
 
 @pytest.mark.parametrize('original', [None, 'rc,cuda'])
