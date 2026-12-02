@@ -434,7 +434,8 @@ class TestAbstractMethodCompleteness:
             loader.load_weights(model, cfg)
             mock_cls.return_value.load_weights.assert_called_once_with(model, cfg)
 
-    def test_load_model_clears_stale_nixl_manager_when_none_registered(self):
+    @pytest.mark.parametrize("prefix", ["", "draft"])
+    def test_load_model_clears_stale_nixl_manager_when_none_registered(self, prefix):
         from modelexpress.engines.vllm import loader as loader_mod
 
         loader = _make_loader()
@@ -449,15 +450,17 @@ class TestAbstractMethodCompleteness:
             with patch(
                 "modelexpress.engines.vllm.loader.build_vllm_load_context",
                 return_value=ctx,
-            ), patch(
+            ) as build_context, patch(
                 "modelexpress.engines.vllm.loader.initialize_model",
                 return_value=model,
             ), patch(
                 "modelexpress.engines.vllm.loader.run_load_strategy_chain",
                 return_value=model,
             ):
-                loaded = loader.load_model(MagicMock(), MagicMock(dtype=torch.float32))
+                vllm_config, model_config = MagicMock(), MagicMock(dtype=torch.float32)
+                loaded = loader.load_model(vllm_config, model_config, prefix=prefix)
 
+            build_context.assert_called_once_with(vllm_config, model_config, prefix)
             assert loaded is model.eval.return_value
             assert loader_mod._loader_registry[3] is loader
             assert loader_mod._tensor_registry[3] == ctx.tensors
@@ -3524,6 +3527,7 @@ def _initialize_model(cc, prefix):
 
     adapter = object.__new__(VllmAdapter)  # __init__ touches devices
     adapter.vllm_config = SimpleNamespace(compilation_config=cc)
+    adapter.prefix = prefix
     return model, adapter
 
 
@@ -3557,6 +3561,31 @@ def test_unregister_releases_the_discarded_model():
     gc.collect()
 
     assert layer_ref() is None
+
+
+def test_draft_retry_preserves_initialization_prefix(
+    monkeypatch, mock_accelerator_backend_cls,
+):
+    import sys
+
+    cc = _make_compilation_config()
+    main, _ = _initialize_model(cc, "")
+    draft, adapter = _initialize_model(cc, "draft")
+    adapter.target_device = torch.device("cpu")
+    adapter.model_config = object()
+    adapter.accelerator_backend = mock_accelerator_backend_cls()
+
+    def initialize_model(*, prefix="", **kwargs):
+        return _initialize_model(cc, prefix)[0]
+
+    monkeypatch.setattr(
+        sys.modules["vllm.model_executor.model_loader.utils"],
+        "initialize_model", initialize_model,
+    )
+    rebuilt = adapter.reinit_for_retry(LoadResult(value=draft, model=draft))
+
+    assert rebuilt.model.self_attn.layer_name == "draft.layers.0.self_attn"
+    assert cc.static_forward_context[".layers.0.self_attn"] is main.self_attn
 
 
 @pytest.mark.parametrize("native_scale_alias", [False, True])
