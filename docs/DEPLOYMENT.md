@@ -370,6 +370,19 @@ docker compose -f docker/docker-compose.yml up --build
 
 ### Python Client Distributions
 
+The client requires Python 3.11+ and `filelock>=4.3.2` to protect model-cache
+locking against the filelock advisories fixed in 4.2.1. The lockfile alone does
+not enforce this for wheel installs, so the requirement is also in package
+metadata. Worker images that install MX with `--no-deps` explicitly install
+the same filelock requirement while preserving their engine dependencies.
+Rebuild existing images to pick up this fix; updating the MX source alone does
+not update a running image's packages.
+
+The Filelock security CI jobs check the built wheel's requirement, upgrade an
+older filelock, test process exclusion and release, and audit both the installed
+and locked filelock versions on Python 3.11–3.13. They complement the Rust
+security audit; they do not scan every Python dependency or base-image package.
+
 `docker/Dockerfile.client-wheel` builds the publishable artifacts for the
 Python client on top of `quay.io/pypa/manylinux_2_28_${arch}`. Per target
 platform it produces:

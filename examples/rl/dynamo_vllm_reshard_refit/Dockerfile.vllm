@@ -7,4 +7,4 @@ ARG VLLM_IMAGE=vllm/vllm-openai@sha256:3578c1fa6a9676e1de068b9d75c777cc865d251fa
 FROM ${VLLM_IMAGE}
 
 COPY modelexpress_client/python /opt/modelexpress
-RUN python3 -m pip install --no-cache-dir --no-deps /opt/modelexpress
+RUN python3 -m pip install --no-cache-dir --no-deps "filelock>=4.3.2" /opt/modelexpress

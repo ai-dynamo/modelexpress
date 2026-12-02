@@ -18,6 +18,6 @@ COPY modelexpress_client/python /opt/modelexpress/client
 WORKDIR /opt/modelexpress/client
 RUN python3 -m pip uninstall -y modelexpress 2>/dev/null || true && \
     rm -rf "$(python3 -c 'import site; print(site.getsitepackages()[0])')"/modelexpress* && \
-    python3 -m pip install --no-cache-dir --no-deps .
+    python3 -m pip install --no-cache-dir --no-deps "filelock>=4.3.2" .
 
 WORKDIR /sgl-workspace

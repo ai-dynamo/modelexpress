@@ -18,7 +18,7 @@ FROM nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.5.1
 USER root
 COPY --chown=dynamo:dynamo modelexpress_client/python /opt/modelexpress/client
 WORKDIR /opt/modelexpress/client
-RUN uv pip install --system --no-deps --reinstall .
+RUN uv pip install --system --no-deps "filelock>=4.3.2" --reinstall .
 RUN python3 -c "from modelexpress.engines.vllm.loader import MxModelLoader; from modelexpress.metadata.artifact_manifest import build_artifact_manifest"
 COPY ci/k8s/client/launch_dynamo.py /opt/mx-ci/launch_dynamo.py
 

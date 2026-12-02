@@ -10,7 +10,7 @@ COPY modelexpress_client/python /opt/modelexpress/client
 WORKDIR /opt/modelexpress/client
 RUN pip uninstall -y modelexpress 2>/dev/null || true && \
     rm -rf "$(python3 -c 'import site; print(site.getsitepackages()[0])')"/modelexpress* && \
-    pip install --no-cache-dir --no-deps .
+    pip install --no-cache-dir --no-deps "filelock>=4.3.2" .
 
 RUN python3 -c "from modelexpress.engines.sglang import MxModelLoader" && \
     python3 -c "import runai_model_streamer"

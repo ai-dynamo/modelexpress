@@ -16,7 +16,7 @@ RUN cargo build --release --locked --bin modelexpress-server
 
 FROM vllm/vllm-openai@sha256:3578c1fa6a9676e1de068b9d75c777cc865d251fadfbe6175ae82278739c6674 AS worker
 RUN --mount=type=bind,source=modelexpress_client/python,target=/opt/modelexpress,rw \
-    python3 -m pip install --no-cache-dir --no-compile --no-deps --no-build-isolation \
+    python3 -m pip install --no-cache-dir --no-compile --no-deps "filelock>=4.3.2" --no-build-isolation \
       "zstandard>=0.22.0" /opt/modelexpress
 COPY --from=rust-builder /src/dynamo/target/release/dynamo-vllm-sidecar /usr/local/bin/
 COPY --from=rust-builder /src/modelexpress/target/release/modelexpress-server /usr/local/bin/
@@ -28,7 +28,7 @@ RUN rm -rf /root/vime
 ADD https://github.com/nv-hwoo/vime.git#ff2c1a0363d40222b2db398b4bd6876f2756a426 /root/vime
 ENV PYTHONPATH=/root/vime:/root/Megatron-LM
 RUN --mount=type=bind,source=modelexpress_client/python,target=/opt/modelexpress,rw \
-    MX_SKIP_EXT=1 python3 -m pip install --no-cache-dir --no-compile --no-deps \
+    MX_SKIP_EXT=1 python3 -m pip install --no-cache-dir --no-compile --no-deps "filelock>=4.3.2" \
       --no-build-isolation /opt/modelexpress
 RUN python3 -B -c \
     "import modelexpress_rl, torch, vime, vllm; from megatron.training.arguments import parse_args; from vllm.entrypoints.launchers.cli_args import FrontendArgs; from vime.backends.megatron_utils.update_weight.update_weight_from_modelexpress import UpdateWeightFromModelExpress; from vime.backends.vllm_utils.external import discover_dynamo_engine"

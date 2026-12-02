@@ -16,7 +16,7 @@ RUN cargo build --release --locked --bin modelexpress-server
 
 FROM vllm/vllm-openai@sha256:3578c1fa6a9676e1de068b9d75c777cc865d251fadfbe6175ae82278739c6674
 RUN --mount=type=bind,source=modelexpress_client/python,target=/opt/modelexpress,rw \
-    python3 -m pip install --no-cache-dir --no-compile --no-deps \
+    python3 -m pip install --no-cache-dir --no-compile --no-deps "filelock>=4.3.2" \
       --no-build-isolation "zstandard>=0.22.0" /opt/modelexpress
 COPY --from=rust-builder /src/dynamo/target/release/dynamo-vllm-sidecar /usr/local/bin/
 COPY --from=rust-builder /src/modelexpress/target/release/modelexpress-server /usr/local/bin/

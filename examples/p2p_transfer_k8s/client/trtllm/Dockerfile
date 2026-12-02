@@ -21,6 +21,6 @@ RUN printf '%s\n' \
 COPY modelexpress_client/python /opt/modelexpress/client
 WORKDIR /opt/modelexpress/client
 RUN python3 -m pip uninstall -y modelexpress 2>/dev/null || true
-RUN python3 -m pip install --no-cache-dir --no-deps .
+RUN python3 -m pip install --no-cache-dir --no-deps "filelock>=4.3.2" .
 
 WORKDIR /workspace
