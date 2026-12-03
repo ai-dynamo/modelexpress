@@ -1782,6 +1782,47 @@ def test_discovery_keeps_exact_k3_collective_state_local(
     assert op.collective.workspace is workspace
 
 
+@pytest.mark.parametrize(
+    "class_module,subclass,excluded",
+    [
+        ("vllm.distributed.parallel_state", False, True),
+        ("vllm.distributed.device_communicators.cuda_communicator", False, True),
+        ("vllm.distributed.device_communicators.custom_all_reduce", False, True),
+        ("torch.distributed.distributed_c10d", False, True),
+        ("torch.distributed", False, True),
+        ("vllm.distributed.parallel_state", True, True),
+        ("vllm.distributed_extra", False, False),
+        ("vllm.model_executor.layers.quantization.fp8", False, False),
+    ],
+)
+def test_discovery_keeps_distributed_state_local(
+    mock_accelerator_backend_cls, class_module, subclass, excluded,
+):
+    """TP all-reduce state behind GroupCoordinator stays local; quant tensors transfer."""
+    adapter = VllmAdapter(_context_config(load_device="cpu"), _model_config())
+    adapter.accelerator_backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+    model = nn.Module()
+    model.quant = SimpleNamespace(scale=torch.ones(4))
+    group_cls = type("GroupCoordinator", (), {"__module__": class_module})
+    if subclass:
+        group_cls = type("CustomGroup", (group_cls,), {"__module__": "my_plugin"})
+    group = group_cls()
+    buffer_t = torch.zeros(8)
+    epochs = torch.zeros(4, dtype=torch.int32)
+    rank_data = torch.zeros(16)
+    group.device_communicator = SimpleNamespace(
+        ca_comm=SimpleNamespace(mnnvl_buffer_t=buffer_t, epochs=epochs),
+        symm_mem=[rank_data],
+    )
+    model.tp_group = group
+    registered = adapter.discover_tensors(LoadResult(value=model, model=model))
+    registered_ptrs = {t.data_ptr() for t in registered.values()}
+    assert model.quant.scale.data_ptr() in registered_ptrs
+    for tensor in (buffer_t, epochs, rank_data):
+        assert (tensor.data_ptr() in registered_ptrs) is not excluded
+    assert group.device_communicator.ca_comm.mnnvl_buffer_t is buffer_t
+
+
 def test_apply_weight_iter_rejects_pairs_left_pending_after_replay():
     """A loader that strands a complete pair after replay must fail explicitly."""
     prefix = "model.layers.0.self_attn.indexer"
