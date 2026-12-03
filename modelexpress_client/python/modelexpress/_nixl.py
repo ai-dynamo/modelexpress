@@ -6,7 +6,28 @@
 from __future__ import annotations
 
 import importlib
+from importlib.metadata import PackageNotFoundError, version as package_version
 from types import ModuleType
+
+from packaging.version import InvalidVersion, Version
+
+
+def require_ephemeral_listener(api: ModuleType) -> None:
+    """Reject older NIXL wheels where listen_port=0 means the fixed port 8888."""
+    package = api.__name__.split(".", 1)[0]
+    try:
+        installed = package_version(package)
+        supported = Version(installed) >= Version("1.2.0")
+    except (PackageNotFoundError, InvalidVersion) as exc:
+        raise RuntimeError(
+            f"Cannot verify {package}: an ephemeral metadata listener requires NIXL >=1.2.0"
+        ) from exc
+    if not supported:
+        raise RuntimeError(
+            f"An ephemeral metadata listener requires NIXL >=1.2.0; "
+            f"loaded {package}=={installed}. Upgrade the NIXL wheel before using "
+            "TCP or an independent draft receiver."
+        )
 
 
 def load_nixl_api() -> ModuleType | None:
