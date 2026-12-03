@@ -962,7 +962,8 @@ list and failure classification for this load. Under `adaptive`, each rank calls
 same-domain candidates and TCP uses all candidates with same-domain sources
 first. Without a domain, both strategies use all compatible sources in the
 selector's order. LIBFABRIC skips the UCX-only `TcpStrategy`. Each strategy has
-its own retry limit. Model preparation, tensor discovery or post-processing failures
+its own retry limit. Metadata is checked for READY status again before receiving.
+Model preparation, tensor discovery, device synchronization or post-processing failures
 skip TCP; with UCX, source failures and automatic-context initialization or
 backend registration failures allow it. Receive registration propagates errors
 to strategy recovery;
