@@ -1755,6 +1755,9 @@ def test_discovery_includes_host_parameters(mock_accelerator_backend_cls):
         ("vllm.models.kimi_k3.nvidia.ops.latent_moe_tail", "KimiK3LatentMoETailOp", True),
         ("other_engine", "KimiK3LatentMoETailOp", False),
         ("vllm.models.kimi_k3.nvidia.ops.latent_moe_tail", "OtherOp", False),
+        ("vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar", "GemmRsAr", True),
+        ("vllm.models.common.ops.gemm_rs_ar", "GemmRsAr", True),
+        ("other_engine", "GemmRsAr", False),
     ],
 )
 def test_discovery_keeps_exact_k3_collective_state_local(
@@ -1780,6 +1783,31 @@ def test_discovery_keeps_exact_k3_collective_state_local(
     assert op.collective.peer_ptrs is pointers
     assert op.collective.flags is flags
     assert op.collective.workspace is workspace
+
+
+def test_discovery_keeps_shared_gemm_rs_ar_local_on_every_holder(
+    mock_accelerator_backend_cls,
+):
+    adapter = VllmAdapter(_context_config(load_device="cpu"), _model_config())
+    adapter.accelerator_backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+    op_cls = type(
+        "GemmRsAr", (), {"__module__": "vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar"}
+    )
+    shared = op_cls()
+    shared.flags = torch.zeros(16, dtype=torch.int32)
+    shared.partial = torch.zeros(8, 4)
+    model = nn.Module()
+    for name in ("mlp", "self_attn", "kda"):
+        child = nn.Module()
+        child.gemm_rs_ar = shared
+        model.add_module(name, child)
+    model.mlp.quant = SimpleNamespace(scale=torch.ones(4))
+    registered = adapter.discover_tensors(LoadResult(value=model, model=model))
+    registered_ptrs = {t.data_ptr() for t in registered.values()}
+    assert model.mlp.quant.scale.data_ptr() in registered_ptrs
+    assert shared.flags.data_ptr() not in registered_ptrs
+    assert shared.partial.data_ptr() not in registered_ptrs
+    assert not any("gemm_rs_ar" in name for name in registered)
 
 
 def test_apply_weight_iter_rejects_pairs_left_pending_after_replay():

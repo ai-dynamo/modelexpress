@@ -79,6 +79,15 @@ def cold_start_expected_workers(vllm_config) -> int:
         expected *= getattr(parallel, name, 1) or 1
     return expected
 
+_PROCESS_LOCAL_HIDDEN_CLASSES = frozenset(
+    {
+        ("vllm.models.kimi_k3.nvidia.ops.latent_moe_tail", "KimiK3LatentMoETailOp"),
+        ("vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar", "GemmRsAr"),
+        ("vllm.models.common.ops.gemm_rs_ar", "GemmRsAr"),
+    }
+)
+
+
 def _local_runtime_tensors(model: torch.nn.Module) -> list[torch.Tensor]:
     """Identify local state through the attention layer's declared backend."""
     tensors = []
@@ -507,10 +516,7 @@ class VllmAdapter(EngineAdapter):
     def _exclude_hidden_tensor_object(obj: object) -> bool:
         """Keep K3 peer pointers, barriers, and collective workspaces local."""
         cls = type(obj)
-        return (
-            cls.__module__ == "vllm.models.kimi_k3.nvidia.ops.latent_moe_tail"
-            and cls.__name__ == "KimiK3LatentMoETailOp"
-        )
+        return (cls.__module__, cls.__name__) in _PROCESS_LOCAL_HIDDEN_CLASSES
 
     def discovers_host_parameters(self) -> bool:
         return True
