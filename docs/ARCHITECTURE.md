@@ -965,7 +965,7 @@ Auto-detects the best loading strategy with a prioritized chain. Each strategy i
 | Priority | Strategy | `is_available()` | Behavior |
 |---|---|---|---|
 | p0 | `RdmaStrategy` | NIXL available | `ListSources(READY)`, filter by `worker_rank` and runtime `accelerator`, order the survivors via the configured `SourceSelector` (`MX_P2P_SOURCE_SELECTOR`: `random` default, `rendezvous_hash`, `load_aware`, or `topology_aware`), then try candidates (max 3). Filtering before the retry slice prevents incompatible sources from exhausting the retry budget; a post-`GetMetadata` accelerator check remains as defense-in-depth. Before preparing target tensors, P2P sources must serve a manifest for the selected runtime `worker_id`; generation mismatches and transfer failures retry the next candidate, reinitializing the target first when it may have been mutated. |
-| p1 | `TcpStrategy` | `adaptive` topology policy + main-model first load + CUDA/UCX + direct worker discovery | Forced TCP using the complete compatible list, same-domain first. Shares receive and recovery with `RdmaStrategy`; after successful receive, closes the temporary context and registers the final tensors with the normal publication agent. |
+| p1 | `TcpStrategy` | `adaptive` topology policy + adapter opts in + main-model first load + CUDA/UCX + NIXL >=1.2.0 + direct worker discovery | Forced TCP using the complete compatible list, same-domain first. Shares receive and recovery with `RdmaStrategy`; after successful receive, closes the temporary context and registers the final tensors with the normal publication agent. |
 | p2 | `ServerCacheStrategy` | `MODEL_EXPRESS_NO_SHARED_STORAGE` enabled + server address configured + adapter implements `load_via_native` | Stream the model's weight files from ModelExpress Server into the snapshot the engine already resolved, then hand off to the engine's native loader. The cold-miss path for workers with no route to Hugging Face: the server downloads and caches the model once, and every later worker is served from that cache. Non-weight files arrive earlier, before the engine starts — see [Server-Backed Model Cache](#server-backed-model-cache). Falls through on failure. |
 | p3 | `InstantTensorStrategy` | `MX_INSTANT_TENSOR` enabled (default) + `MX_MODEL_URI` unset + `instanttensor` installed + CUDA device + adapter implements `build_instanttensor_weight_iter` (and `apply_weight_iter`) | Load the model's own safetensors directly onto CUDA via the `instanttensor` library (distributed loading, pipelined prefetch, direct I/O, GDS when available). Reuses vLLM's built-in `--load-format instanttensor` path, so the engine resolves and (if needed) downloads the weight files. Any `MX_MODEL_URI`, object store or local path, skips this strategy and proceeds to ModelStreamer. Falls through on other failures. |
 | p4 | `ModelStreamerStrategy` | `MX_MODEL_URI` or a per-model session URI + `runai_model_streamer` installed | Stream safetensors to GPU via CPU staging buffer. `MX_MODEL_URI` accepts remote URIs (`s3://`, `gs://`, `az://`), absolute local paths, or HF model IDs (resolved via `HF_HUB_CACHE`). All storage backends (S3, GCS, Azure) included by default. |
@@ -973,13 +973,17 @@ Auto-detects the best loading strategy with a prioritized chain. Each strategy i
 | p6 | `DefaultStrategy` | Engine native fallback loader available | Native loader fallback (for vLLM, `DefaultModelLoader`, CPU-staged, auto-downloads from HF Hub). |
 
 `RdmaStrategy` and `TcpStrategy` inherit the common `NixlP2PStrategy` lifecycle.
+Under `adaptive`, both require the adapter's `supports_adaptive_p2p` opt-in,
+enabled for SGLang and vLLM. TCP listener support is checked during strategy
+eligibility, before preparing model tensors.
 `LoadContext.p2p_state` retains the resolved topology, complete compatible source
 list and failure classification for this load. Under `adaptive`, each rank calls
 `list_sources` at most once. With a configured domain, the NIXL backend uses
 same-domain candidates and TCP uses all candidates with same-domain sources
 first. Without a domain, both strategies use all compatible sources in the
 selector's order. LIBFABRIC skips the UCX-only `TcpStrategy`. Each strategy has
-its own retry limit. Model preparation, tensor discovery or post-processing failures
+its own retry limit. Metadata is checked for READY status again before receiving.
+Model preparation, tensor discovery, device synchronization or post-processing failures
 skip TCP; with UCX, source failures and automatic-context initialization or
 backend registration failures allow it. Receive registration propagates errors
 to strategy recovery;

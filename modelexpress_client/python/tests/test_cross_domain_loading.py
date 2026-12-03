@@ -1,13 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from types import SimpleNamespace
+from importlib.metadata import PackageNotFoundError
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 import torch
 
-from modelexpress import p2p_pb2
+from modelexpress import _nixl, nixl_transfer, p2p_pb2
 from modelexpress.adapter import EngineAdapter, StrategyRecoveryError
 from modelexpress.load_strategy.context import LoadContext, LoadResult
 from modelexpress.load_strategy.rdma_strategy import RdmaStrategy
@@ -25,6 +26,9 @@ def adaptive(monkeypatch):
     monkeypatch.setenv("MX_P2P_TOPOLOGY_DOMAIN", "fabric")
     monkeypatch.setenv("MX_P2P_TOPOLOGY", '{"fabric":"a"}')
     monkeypatch.setenv("MX_NIXL_BACKEND", "UCX")
+    monkeypatch.setattr(nixl_transfer, "NIXL_AVAILABLE", True)
+    monkeypatch.setattr(nixl_transfer, "_nixl_api", ModuleType("nixl_cu12._api"))
+    monkeypatch.setattr(_nixl, "package_version", lambda package: "1.2.0")
     monkeypatch.setattr(
         p2p,
         "get_configured_selector",
@@ -108,6 +112,8 @@ def test_tcp_releases_receiver_then_registers_for_publication(adaptive, monkeypa
 
 
 class Adapter(EngineAdapter):
+    supports_adaptive_p2p = True
+
     def discover_tensors(self, result):
         return dict(result.model.named_parameters())
 
@@ -166,13 +172,14 @@ def loading(adaptive, monkeypatch):
         return p2p_pb2.GetMetadataResponse(
             found=True,
             worker=p2p_pb2.WorkerMetadata(
+                status=p2p_pb2.SOURCE_STATUS_READY,
                 accelerator="cuda",
                 topology=source.topology,
                 nixl_metadata=worker_id.encode(),
                 tensor_source=p2p_pb2.TensorSourceMetadata(
                     tensors=[
                         p2p_pb2.TensorDescriptor(
-                            name="weight", addr=1, size=16, dtype="float32"
+                            name="weight", addr=1, size=16, dtype=str(torch.float32)
                         )
                     ]
                 ),
@@ -245,6 +252,57 @@ def run_loading(case):
         case.ctx,
         [RdmaStrategy(), TcpStrategy(), Storage()],
     )
+
+
+@pytest.mark.parametrize("engine", ["sglang", "vllm", "trtllm"])
+@pytest.mark.parametrize("enforcement", ["adaptive", "required", "preferred"])
+def test_adaptive_requires_engine_opt_in(loading, monkeypatch, engine, enforcement):
+    from modelexpress.engines.sglang.adapter import SglangAdapter
+    from modelexpress.engines.trtllm.adapter import TrtllmAdapter
+    from modelexpress.engines.vllm.adapter import VllmAdapter
+
+    adapters = {"sglang": SglangAdapter, "vllm": VllmAdapter, "trtllm": TrtllmAdapter}
+    loading.ctx.adapter = object.__new__(adapters[engine])
+    monkeypatch.setenv("MX_P2P_TOPOLOGY_ENFORCEMENT", enforcement)
+
+    supported = engine != "trtllm"
+    assert RdmaStrategy().is_available(loading.ctx) is (supported or enforcement != "adaptive")
+    assert TcpStrategy().is_available(loading.ctx) is (supported and enforcement == "adaptive")
+    if engine == "trtllm" and enforcement == "adaptive":
+        assert torch.all(run_loading(loading).weight == 9)
+        loading.ctx.mx_client.list_sources.assert_not_called()
+        assert not loading.managers
+
+
+@pytest.mark.parametrize("version,supported", [
+    ("0.9.0", False), ("1.2.0", True), ("invalid", False), (None, False),
+])
+def test_tcp_checks_listener_support_before_target_preparation(
+    loading, monkeypatch, version, supported,
+):
+    def installed(package):
+        assert package == "nixl_cu12"
+        if version is None:
+            raise PackageNotFoundError(package)
+        return version
+
+    monkeypatch.setattr(_nixl, "package_version", installed)
+    loading.ctx.mx_client.list_sources.return_value = p2p_pb2.ListSourcesResponse(
+        instances=[loading.sources[1]],
+    )
+    prepare = MagicMock(wraps=loading.ctx.adapter.prepare_rdma_target)
+    monkeypatch.setattr(loading.ctx.adapter, "prepare_rdma_target", prepare)
+
+    assert nixl_transfer.is_nixl_available()
+    assert RdmaStrategy().is_available(loading.ctx)
+    assert torch.all(run_loading(loading).weight == (7 if supported else 9))
+    if supported:
+        prepare.assert_called_once()
+        assert ("read", "tcp", "cross") in loading.events
+    else:
+        prepare.assert_not_called()
+        assert not loading.managers
+    assert ("rebuild",) not in loading.events
 
 
 @pytest.mark.parametrize("domain", [None, " \t"])
@@ -412,16 +470,74 @@ def test_model_failure_retry_depends_on_policy(loading, monkeypatch, hook, error
     assert loading.events.count(("rebuild",)) == (1 if policy == "adaptive" else 2)
 
 
+@pytest.mark.parametrize("sync_in_manager", [False, True])
+@pytest.mark.parametrize("policy", ["adaptive", "required", "preferred"])
+def test_target_sync_failure_uses_storage(loading, monkeypatch, sync_in_manager, policy):
+    from modelexpress.nixl_transfer import NixlTransferManager
+
+    monkeypatch.setenv("MX_P2P_TOPOLOGY_ENFORCEMENT", policy)
+    loading.sources[1].topology["fabric"] = "a"
+    loading.ctx.mx_client.list_sources.return_value = p2p_pb2.ListSourcesResponse(
+        instances=loading.sources
+    )
+    loading.ctx.accelerator_backend.synchronize.side_effect = RuntimeError("device sync failed")
+    if sync_in_manager:
+        create = p2p._init_nixl_manager
+
+        def create_receiver(*args, **kwargs):
+            manager = create(*args, **kwargs)
+
+            def receive(**kwargs):
+                receiver = NixlTransferManager(
+                    "target", 0, accelerator_backend=loading.ctx.accelerator_backend
+                )
+                receiver._agent = MagicMock()
+                receiver._agent.check_xfer_state.return_value = "DONE"
+                receiver._tensors = loading.ctx.tensors.copy()
+                try:
+                    return receiver.receive_from_source(**kwargs)
+                finally:
+                    receiver.shutdown()
+
+            manager.receive_from_source.side_effect = receive
+            return manager
+
+        monkeypatch.setattr(p2p, "_init_nixl_manager", create_receiver)
+        monkeypatch.setattr(base, "_init_nixl_manager", create_receiver)
+
+    assert torch.all(run_loading(loading).weight == 9)
+    assert ("create", "tcp") not in loading.events
+    assert loading.events.count(("rebuild",)) == (1 if policy == "adaptive" else 2)
+
+
 @pytest.mark.parametrize("arena", [False, True])
-def test_backend_registration_failure_allows_tcp(loading, arena):
+def test_backend_registration_failure_allows_tcp(loading, monkeypatch, arena):
+    record = MagicMock()
+    monkeypatch.setattr(p2p.selection_metrics, "record_attempt", record)
     if arena:
         loading.ctx.vmm_arena = object()
     loading.failures.add(("auto", "register"))
 
     assert torch.all(run_loading(loading).weight == 7)
+    assert any(call.args[1] == "transfer_fallback" for call in record.call_args_list)
     assert [e for e in loading.events if e[0] == "read"] == [("read", "tcp", "same")]
     assert loading.events.index(("close", "auto")) < loading.events.index(("create", "tcp"))
     assert ("rebuild",) in loading.events
+    loading.ctx.mx_client.list_sources.assert_called_once()
+
+
+def test_stale_source_is_skipped_by_both_channels(loading):
+    metadata = loading.ctx.mx_client.get_metadata.side_effect
+
+    def get_metadata(**kwargs):
+        response = metadata(**kwargs)
+        if kwargs["worker_id"] == "same":
+            response.worker.status = p2p_pb2.SOURCE_STATUS_STALE
+        return response
+
+    loading.ctx.mx_client.get_metadata.side_effect = get_metadata
+    assert torch.all(run_loading(loading).weight == 7)
+    assert [e for e in loading.events if e[0] == "read"] == [("read", "tcp", "cross")]
     loading.ctx.mx_client.list_sources.assert_called_once()
 
 

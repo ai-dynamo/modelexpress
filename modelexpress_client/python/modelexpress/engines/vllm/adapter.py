@@ -485,6 +485,8 @@ _DISTRIBUTED_MODULE_PREFIXES = (
 class VllmAdapter(EngineAdapter):
     """Adapter that maps strategy hooks onto vLLM's native loader APIs."""
 
+    supports_adaptive_p2p = True
+
     def __init__(self, vllm_config, model_config, prefix=""):
         self.vllm_config = vllm_config
         self.model_config = model_config

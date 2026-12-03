@@ -131,7 +131,9 @@ def _make_worker(rank=0, n_tensors=3):
         p2p_pb2.TensorDescriptor(name=f"t{i}", addr=0x1000 + i, size=1024, device_id=rank, dtype="bfloat16")
         for i in range(n_tensors)
     ]
-    return p2p_pb2.WorkerMetadata(worker_rank=rank, tensors=tensors)
+    return p2p_pb2.WorkerMetadata(
+        worker_rank=rank, tensors=tensors, status=p2p_pb2.SOURCE_STATUS_READY
+    )
 
 
 def _make_instance_ref(mx_source_id="abc123def456abcd", worker_id="inst-1", model_name="test-model", worker_rank=0):
@@ -2962,7 +2964,9 @@ class TestFetchWorkerMetadata:
     def test_returns_none_when_worker_has_no_tensors(self):
         strategy = self._make_strategy()
         ctx = _make_load_context()
-        empty_worker = p2p_pb2.WorkerMetadata(worker_rank=0, tensors=[])
+        empty_worker = p2p_pb2.WorkerMetadata(
+            worker_rank=0, tensors=[], status=p2p_pb2.SOURCE_STATUS_READY
+        )
         ctx.mx_client.get_metadata.return_value = p2p_pb2.GetMetadataResponse(
             found=True, worker=empty_worker,
         )

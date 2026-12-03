@@ -5,6 +5,7 @@
 
 from .. import envs
 from ..adapter import StrategyFailed
+from ..nixl_transfer import is_nixl_available
 from ..topology import adaptive_enabled
 from .base import register_tensors
 from .context import LoadContext, LoadResult, P2PFailure
@@ -23,6 +24,7 @@ class TcpStrategy(NixlP2PStrategy):
             adaptive_enabled()
             and envs.MX_NIXL_BACKEND == "UCX"
             and super().is_available(ctx)
+            and is_nixl_available(ephemeral_listener=True)
         )
 
     def prepare(self, result: LoadResult, ctx: LoadContext) -> None:

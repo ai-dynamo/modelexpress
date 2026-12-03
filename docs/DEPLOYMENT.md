@@ -974,12 +974,15 @@ Enabling the target policy cannot add TCP support to an RDMA-only source.
 
 Temporary receivers using an OS-assigned metadata port require **NIXL >=1.2.0**.
 Earlier NIXL versions interpret `listen_port=0` as the fixed port 8888, which
-collides across ranks. MX rejects those versions before creating the receiver;
-upgrade the CUDA-matching NIXL wheel to enable this path. Fixed-port automatic
+collides across ranks. MX skips forced TCP before preparing the target model
+when the loaded NIXL wheel is older or its version cannot be verified; upgrade
+the CUDA-matching NIXL wheel to enable this path. Fixed-port automatic
 receivers keep their existing version requirements.
 
-This release enables `adaptive` for main-model first loads with CUDA and direct
-worker discovery. With `MX_NIXL_BACKEND=LIBFABRIC`, the target retains P2P through
+This release enables `adaptive` for SGLang and vLLM main-model first loads with
+CUDA and direct worker discovery. Adapters must explicitly opt in; TRT-LLM
+skips P2P under `adaptive` and uses storage loading.
+With `MX_NIXL_BACKEND=LIBFABRIC`, the target retains P2P through
 LIBFABRIC, restricted to the domain when configured, and skips the UCX-only TCP
 strategy. If no eligible source succeeds, it continues to storage loading. Draft, reload, and Service discovery
 skip P2P under `adaptive` and retain storage loading. SGLang `transfer_engine`

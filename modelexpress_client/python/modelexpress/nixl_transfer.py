@@ -68,6 +68,10 @@ _TENSOR_MEM_TYPES = frozenset(
 )
 
 
+class DeviceSynchronizationError(RuntimeError):
+    """The local accelerator failed to synchronize after a completed READ."""
+
+
 def _resolve_metadata_host(host: str, port: int) -> str:
     """Resolve a worker host to the numeric address required by NIXL's socket API."""
     if host.startswith("[") and host.endswith("]"):
@@ -96,9 +100,17 @@ def _resolve_metadata_host(host: str, port: int) -> str:
     raise RuntimeError(f"No IPv4 or IPv6 address found for NIXL metadata host {host!r}")
 
 
-def is_nixl_available() -> bool:
-    """Check if NIXL is available."""
-    return NIXL_AVAILABLE
+def is_nixl_available(*, ephemeral_listener: bool = False) -> bool:
+    """Check NIXL availability and, when requested, random-port listener support."""
+    if not NIXL_AVAILABLE:
+        return False
+    if ephemeral_listener:
+        try:
+            require_ephemeral_listener(_nixl_api)
+        except RuntimeError as error:
+            logger.info("Skipping NIXL ephemeral receiver: %s", error)
+            return False
+    return True
 
 
 def _resolve_nixl_backend() -> str:
@@ -1496,7 +1508,10 @@ class NixlTransferManager:
 
         # CRITICAL: Synchronize the device to ensure RDMA writes are visible.
         # GPUDirect RDMA writes bypass torch streams, so we must sync.
-        self._accelerator_backend.synchronize(self._device_id)
+        try:
+            self._accelerator_backend.synchronize(self._device_id)
+        except Exception as error:
+            raise DeviceSynchronizationError(str(error)) from error
 
         duration = time.perf_counter() - start_time
         bandwidth_gbps = (total_bytes * 8) / (duration * 1e9) if duration > 0 else 0.0
