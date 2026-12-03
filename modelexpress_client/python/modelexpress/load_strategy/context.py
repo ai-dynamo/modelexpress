@@ -79,9 +79,6 @@ class LoadContext:
     identity: p2p_pb2.SourceIdentity
     mx_client: MxClientBase
     worker_id: str
-    # Immutable identity of the configured checkpoint. Strategies may rewrite
-    # identity.revision to the version actually loaded and published.
-    checkpoint_identity: p2p_pb2.SourceIdentity | None = None
     mx_server_url: str | None = None
     donor_lease: Any = None
     node_rank: int = 0
@@ -138,3 +135,10 @@ class LoadContext:
     # Reload only: refuse a peer catalog that does not name every target
     # tensor before any write, instead of warning and refilling a subset.
     require_exact_tensor_catalog: bool = False
+    # Immutable identity of the configured checkpoint. Strategies may rewrite
+    # identity.revision to the version actually loaded and published.
+    checkpoint_identity: p2p_pb2.SourceIdentity | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
