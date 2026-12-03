@@ -995,6 +995,9 @@ def build_vllm_load_context(vllm_config, model_config) -> LoadContext:
     adapter = VllmAdapter(vllm_config, model_config)
     global_rank = adapter.get_global_rank()
     worker_rank = adapter.get_worker_rank()
+    identity = adapter.build_identity()
+    checkpoint_identity = type(identity)()
+    checkpoint_identity.CopyFrom(identity)
     ctx = LoadContext(
         model_config=model_config,
         load_config=vllm_config.load_config,
@@ -1003,9 +1006,10 @@ def build_vllm_load_context(vllm_config, model_config) -> LoadContext:
         worker_rank=worker_rank,
         local_rank=int(get_world_group().local_rank),
         device_id=adapter.get_device_id(),
-        identity=adapter.build_identity(),
+        identity=identity,
         mx_client=create_metadata_client(worker_rank=worker_rank),
         worker_id=uuid.uuid4().hex[:8],
+        checkpoint_identity=checkpoint_identity,
         node_rank=int(getattr(vllm_config.parallel_config, "node_rank", 0)),
         head_addr=getattr(vllm_config.parallel_config, "master_addr", None),
         adapter=adapter,
