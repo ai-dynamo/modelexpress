@@ -602,21 +602,62 @@ class VllmAdapter(EngineAdapter):
         if result.model is None:
             raise RuntimeError("vLLM streaming reload requires result.model")
 
-        from vllm.model_executor.model_loader.reload import (
-            initialize_layerwise_reload,
-        )
+        from vllm.config import set_current_vllm_config
 
-        initialize_layerwise_reload(result.model)
+        try:
+            from vllm.model_executor.model_loader.reload import start_reload
+        except ImportError:
+            from vllm.model_executor.model_loader.reload import (
+                initialize_layerwise_reload,
+            )
+
+            with set_current_vllm_config(self.vllm_config):
+                initialize_layerwise_reload(result.model)
+            return
+
+        with set_current_vllm_config(self.vllm_config):
+            start_reload(result.model)
 
     def end_streaming_reload(self, result: LoadResult) -> None:
         if result.model is None:
             return
 
-        from vllm.model_executor.model_loader.reload import (
-            finalize_layerwise_reload,
-        )
+        from vllm.config import set_current_vllm_config
 
-        finalize_layerwise_reload(result.model, self.model_config)
+        try:
+            from vllm.model_executor.model_loader.reload import finish_reload
+        except ImportError:
+            from vllm.model_executor.model_loader.reload import (
+                finalize_layerwise_reload,
+            )
+
+            with set_current_vllm_config(self.vllm_config):
+                finalize_layerwise_reload(result.model, self.model_config)
+            return
+
+        with set_current_vllm_config(self.vllm_config):
+            finish_reload(result.model, self.model_config, self.target_device)
+
+    def abort_streaming_reload(self, result: LoadResult) -> None:
+        if result.model is None:
+            return
+
+        try:
+            from vllm.model_executor.model_loader.reload import lifecycle
+            from vllm.model_executor.model_loader.reload.direct import (
+                direct_reload_active,
+            )
+        except ImportError:
+            self.end_streaming_reload(result)
+            return
+
+        if callable(direct_reload_active) and direct_reload_active(result.model) is True:
+            result.model.__dict__.pop("_direct_reload_begun", None)
+            result.model.__dict__.pop("_loaded_params", None)
+            lifecycle._weight_update_active = False
+            return
+
+        self.end_streaming_reload(result)
 
     def prepare_rdma_target(self, result: LoadResult) -> LoadResult:
         if result.model is None:

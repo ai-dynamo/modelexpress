@@ -151,7 +151,10 @@ class LoadStrategy(ABC):
         """
         if ctx.is_reload:
             with mutates_model():
-                ctx.adapter.end_streaming_reload(result)
+                if isinstance(ctx.adapter, EngineAdapter):
+                    ctx.adapter.abort_streaming_reload(result)
+                else:
+                    ctx.adapter.end_streaming_reload(result)
 
     def post_process(self, result: LoadResult, ctx: LoadContext) -> None:
         """Convert the raw weights a cold load delivered into their runtime layout.
