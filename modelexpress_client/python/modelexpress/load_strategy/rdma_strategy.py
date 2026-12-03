@@ -50,6 +50,10 @@ MAX_SOURCE_RETRIES = 3
 MAX_DRAFT_SOURCE_METADATA_LOOKUPS = 10
 
 
+class _ManifestIdentityMismatchError(RuntimeError):
+    """The manifest and discovery describe different source connections."""
+
+
 def _matches_draft_namespace(ctx: LoadContext, name: str) -> bool:
     namespace = ctx.draft_tensor_namespace
     if not name.startswith(namespace):
@@ -288,7 +292,12 @@ class RdmaStrategy(LoadStrategy):
                     f"Trying next candidate."
                 )
                 selection_metrics.record_metadata_failure(policy)
-                selection_metrics.record_attempt(policy, "metadata_miss")
+                selection_metrics.record_attempt(
+                    policy,
+                    "identity_mismatch"
+                    if isinstance(e, _ManifestIdentityMismatchError)
+                    else "metadata_miss",
+                )
                 continue
 
             if source_worker is None:
@@ -650,7 +659,11 @@ class RdmaStrategy(LoadStrategy):
         )
         for field in ("agent_name", "metadata_endpoint"):
             if getattr(manifest, field) != getattr(source_worker, field):
-                raise RuntimeError(f"Tensor manifest {field} mismatch")
+                raise _ManifestIdentityMismatchError(
+                    f"Tensor manifest {field} mismatch: "
+                    f"manifest={getattr(manifest, field)!r} "
+                    f"discovery={getattr(source_worker, field)!r}"
+                )
         # Store the validated descriptors on the metadata object so the
         # transfer can reuse them without a second manifest RPC.
         source_worker.tensor_source.ClearField("tensors")
