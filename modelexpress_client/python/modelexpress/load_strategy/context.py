@@ -79,6 +79,9 @@ class LoadContext:
     identity: p2p_pb2.SourceIdentity
     mx_client: MxClientBase
     worker_id: str
+    # Immutable identity of the configured checkpoint. Strategies may rewrite
+    # identity.revision to the version actually loaded and published.
+    checkpoint_identity: p2p_pb2.SourceIdentity | None = None
     mx_server_url: str | None = None
     donor_lease: Any = None
     node_rank: int = 0

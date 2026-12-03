@@ -288,8 +288,13 @@ class MxModelLoader(BaseModelLoader):
             )
             if not same_checkpoint:
                 ctx.model_streamer_uri = _model_weights_path(ctx.model_config)
+            target_identity = (
+                main_ctx.checkpoint_identity or main_ctx.identity
+                if main_ctx is not None
+                else None
+            )
             separate_draft = (
-                main_ctx is None or main_ctx.identity != ctx.identity or not same_checkpoint
+                main_ctx is None or target_identity != ctx.identity or not same_checkpoint
             )
             namespace = _draft_namespace(ctx, vllm_config) if separate_draft else None
             if (
