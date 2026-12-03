@@ -41,6 +41,7 @@ RL-specific settings are registered in `modelexpress_rl/envs.py` and imported th
 | `MX_REFIT_DEBUG_VALIDATE_REPLICAS` | `0` | Check that replicas in each logical-shard group have equivalent canonical coverage. |
 | `MX_REFIT_FULL_STREAMING` | `false` | Experimental vLLM full-HF refit: use ModelStreamer once and tee tensors to a bounded background disk writer. Requires distributed ModelStreamer for TP greater than one. Requires `runai-model-streamer>=0.17.0`. Checksummed artifacts and delta replay retain canonical preparation. For S3-compatible storage, set matching `AWS_ENDPOINT_URL` and `AWS_DEFAULT_REGION` on all generator workers; `object_storage_endpoint_url` / `object_storage_region_name` configure only the index reader, not streamed shard reads. See the architecture section on streamed full refit. |
 | `MX_REFIT_STREAM_WINDOW_LAYERS` | `2` | Decoder layers per ranged ModelStreamer request during streamed full refit. Bounds GPU memory held by partially loaded layers; `0` streams the whole checkpoint in one request. |
+| `MX_REFIT_STAGE_PROCESS` | `true` | Run the generator client's staging step in a child process of the engine process, one per rank. Applies only when object storage is the client's only source; other source orders stage in the engine process. The client itself stages a streamed full checkpoint (`MX_REFIT_FULL_STREAMING`). Set `false`, or `stage_process: false` in the generator configuration, to stage in the engine process. |
 
 The selected download worker count must be a positive integer. An invalid
 `MX_REFIT_DOWNLOAD_WORKERS` value fails validation without falling back.
@@ -147,7 +148,8 @@ for setup and eviction behavior.
 ## FSDP precision and trainer staging
 
 
-The FSDP publisher transfers floating tensors in BF16 by default. Frameworks
+The FSDP publisher transfers floating tensors in BF16 by default; tensors of
+other dtypes, such as integer lookup tables, travel unchanged. Frameworks
 whose models require higher precision for selected tensors can provide exact
 state-dict names through the trainer context:
 
@@ -167,10 +169,11 @@ config = ModelExpressTrainerConfig(
 
 Model-specific name selection belongs to the framework. Overrides accept
 `torch.float16`, `torch.bfloat16`, and `torch.float32`; these are unquantized
-tensor dtypes, not packed FP8/FP4 format support. Other tensors retain the BF16
-default. An unknown name or non-floating tensor is rejected rather than silently
-ignoring a precision exception. Names must match the state dict supplied by that
-trainer, including any wrapper prefixes.
+tensor dtypes, not packed FP8/FP4 format support. Other floating-point tensors
+retain the BF16 default; non-floating tensors retain their source dtype. An
+override for an unknown name or non-floating tensor is rejected rather than
+silently ignoring a precision exception. Names must match the state dict supplied
+by that trainer, including any wrapper prefixes.
 
 `COPY_TO_HOST` and `COPY_TO_DEVICE` register persistent buffers in each selected
 dtype and copy subsequent versions into those buffers. `IN_PLACE` requires the source dtype to

@@ -49,10 +49,12 @@ values exactly, including case. Compatibility labels such as `dtype` and
 For example, `s3://weights/ModelA` and `s3://weights/modela`, or `Release-A` and
 `release-a`, identify separate source pools.
 
-The Rust server and Python clients must use the same canonicalization. Identities
-whose opaque fields are already lowercase retain their existing IDs; identities
-affected by case preservation must be republished under their new IDs. The
-existing `mx_version` field remains part of the hash.
+The Rust server and Python clients must use the same canonicalization. Before
+enabling transfers, verify that both deployed versions produce identical IDs for
+the case-sensitive cross-check vectors in `test_source_id.py` and
+`source_identity.rs`, then republish affected sources under their new IDs.
+Identities whose opaque fields are already lowercase retain their existing IDs.
+The existing `mx_version` field remains part of the hash.
 
 Runtime accelerator compatibility is deliberately not part of `SourceIdentity` or `mx_source_id`. The source worker's active accelerator backend is stored as runtime `WorkerMetadata.accelerator` so rolling upgrades and existing pinned source-ID hash tests remain stable.
 
