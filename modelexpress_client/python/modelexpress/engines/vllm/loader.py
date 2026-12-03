@@ -206,6 +206,8 @@ class MxModelLoader(BaseModelLoader):
         model: nn.Module,
         prefix: str = "",
         restore: bool = False,
+        *,
+        is_checkpoint_format: bool = True,
     ) -> nn.Module:
         """Reload weights into an already-initialized model.
 
@@ -229,6 +231,10 @@ class MxModelLoader(BaseModelLoader):
         reload comes from storage. After a level-2 sleep, map the weight storage
         back before calling.
         """
+        if not is_checkpoint_format:
+            raise ValueError(
+                "MxModelLoader.reload_model does not support is_checkpoint_format=False"
+            )
         if envs.MX_P2P_COLD_START:
             raise RuntimeError("MX cold start does not support model reload")
         if self._last_sleep_level is None:
