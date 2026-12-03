@@ -81,6 +81,73 @@ _nixl_managers: dict[int, NixlTransferManager] = {}
 _loader_registry: dict[int, MxModelLoader] = {}
 # Main-pass publication gates awaiting this device's speculative draft pass.
 _draft_publication_gates: dict[int, DraftPublicationGate] = {}
+# Set once the sleep-hook guard has explained itself in this process.
+_sleep_hook_guard_warned = False
+
+
+def _sleep_hook_gap(load_format) -> str | None:
+    """Why vLLM's worker will not call this loader's sleep hooks, or None if it will.
+
+    vllm-project/vllm#57011 added `on_sleep`/`on_wake_up`/`reload_model` to
+    vLLM's own BaseModelLoader and made `Worker.sleep()`/`wake_up()` call them
+    on the loader bound to the model. Before it, MX's overrides are dead code.
+    Probed by capability rather than version so nightlies and backports count.
+
+    Binding happens in BaseModelLoader.load_model or in vLLM's in-tree
+    ModelExpressModelLoader wrapper, which also forwards the hooks to MX.
+    MxModelLoader overrides load_model and does not bind itself, so a load
+    format MX registered as a plugin (mapped straight to MxModelLoader) never
+    gets the hooks called, even on a vLLM that has them.
+    """
+    if "on_sleep" not in vars(BaseModelLoader):
+        return (
+            "the installed vLLM does not call model loader sleep hooks "
+            "(needs a vLLM release containing vllm-project/vllm#57011)"
+        )
+    import vllm.model_executor.model_loader as model_loader
+
+    registry = getattr(model_loader, "_LOAD_FORMAT_TO_MODEL_LOADER", None)
+    registered = registry.get(load_format) if isinstance(registry, dict) else None
+    if (
+        not isinstance(registered, type)
+        or issubclass(registered, MxModelLoader)
+        or "on_sleep" not in vars(registered)
+    ):
+        return (
+            f"load format {load_format!r} is not served by vLLM's in-tree "
+            "ModelExpress loader, the only path that forwards sleep hooks to MX "
+            "(use --load-format modelexpress)"
+        )
+    return None
+
+
+def _guard_sleep_without_hooks(load_config, model_config, ctx: LoadContext) -> None:
+    """Keep a sleep-mode engine from serving as a P2P source when vLLM won't
+    tell MX it is going to sleep.
+
+    Without on_sleep() the publication stays READY while sleep() unmaps the
+    registered weights, and a peer reading them crashes. Receiving weights is
+    unaffected: only publication is withheld.
+    """
+    global _sleep_hook_guard_warned
+    # `is True`: vLLM's flag is a bool; a mocked config must not trip this.
+    if getattr(model_config, "enable_sleep_mode", False) is not True:
+        return
+    gap = _sleep_hook_gap(getattr(load_config, "load_format", None))
+    if gap is None:
+        return
+    ctx.serve_p2p_source = False
+    if not _sleep_hook_guard_warned:
+        _sleep_hook_guard_warned = True
+        logger.warning(
+            f"[Worker {ctx.global_rank}] vLLM sleep mode is enabled but {gap}. "
+            "A sleeping source would stay published while its GPU weights are "
+            "unmapped, crashing peers that read it, so this engine will NOT "
+            "serve as a ModelExpress P2P source; it can still load weights from "
+            "peers. To serve, upgrade vLLM to a release containing "
+            "vllm-project/vllm#57011 and load with --load-format modelexpress, "
+            "or disable sleep mode."
+        )
 
 
 def _checkpoint_config(model_config) -> tuple[str, str]:
@@ -259,6 +326,7 @@ class MxModelLoader(BaseModelLoader):
         ctx = build_vllm_load_context(vllm_config, model_config)
         ctx.p2p_role = "draft" if is_speculative_draft else "main"
         ctx.is_reload = model is not None
+        _guard_sleep_without_hooks(self.load_config, model_config, ctx)
         if ctx.is_reload and self._ctx is not None:
             # Snapshot: a refit rewrites the live identity's revision in place.
             ctx.loaded_identity = p2p_pb2.SourceIdentity()
