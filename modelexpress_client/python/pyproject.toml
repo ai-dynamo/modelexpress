@@ -33,7 +33,7 @@ dependencies = [
     "torch>=2.6.0",
     # Pool registration (the default) queries cuMemGetAddressRange.
     "cuda-python>=12.4 ; sys_platform == 'linux'",
-    "runai-model-streamer[azure,gcs,s3]>=0.17.0 ; sys_platform == 'linux'",
+    "runai-model-streamer[azure,gcs,s3]>=0.18.0 ; sys_platform == 'linux'",
     # runai-model-streamer[azure] sets no floor for the Azure SDK, and the
     # resolver can fall back to azure-identity 1.4.1, which has no close() and
     # no context manager. The floors match the [azure] extra.
