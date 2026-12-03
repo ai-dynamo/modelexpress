@@ -985,6 +985,11 @@ The collective refit environment variables are documented in the [RL configurati
 
 ### NIXL Backend Selection
 
+Independent draft receivers require **NIXL >=1.2.0** for an OS-assigned metadata
+port. Earlier versions map `listen_port=0` to the fixed port 8888, which collides
+across ranks. MX rejects these versions before creating the receiver; upgrade the
+CUDA-matching NIXL wheel to use independent draft receives.
+
 `MX_NIXL_BACKEND` selects the NIXL plugin used for GPU-to-GPU RDMA.
 The default `UCX` covers InfiniBand and RoCE clusters. Set
 `MX_NIXL_BACKEND=LIBFABRIC` on AWS EFA, where the UCX backend can
