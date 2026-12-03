@@ -1960,3 +1960,74 @@ def test_load_via_native_uses_cold_start_format(monkeypatch, fmt, expected):
     assert loader.call_args.args[0].load_format == expected
     assert loader.call_args.args[0] is not adapter.load_config
     assert getattr(adapter.load_config, "load_format", None) == original
+
+
+def test_streaming_reload_prefers_start_and_finish_reload(monkeypatch):
+    model_config = _model_config()
+    vllm_config = _context_config(load_device="cpu")
+    adapter = VllmAdapter(vllm_config, model_config)
+    model = nn.Linear(2, 2)
+    result = LoadResult(value=model, model=model)
+
+    reload_mod = ModuleType("vllm.model_executor.model_loader.reload")
+    start_mock = MagicMock()
+    finish_mock = MagicMock()
+    reload_mod.start_reload = start_mock
+    reload_mod.finish_reload = finish_mock
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.reload", reload_mod)
+
+    adapter.begin_streaming_reload(result)
+    adapter.end_streaming_reload(result)
+
+    start_mock.assert_called_once_with(model)
+    finish_mock.assert_called_once_with(model, model_config, adapter.target_device)
+
+
+def test_streaming_reload_falls_back_to_layerwise_when_start_reload_absent(monkeypatch):
+    model_config = _model_config()
+    vllm_config = _context_config(load_device="cpu")
+    adapter = VllmAdapter(vllm_config, model_config)
+    model = nn.Linear(2, 2)
+    result = LoadResult(value=model, model=model)
+
+    reload_mod = ModuleType("vllm.model_executor.model_loader.reload")
+    init_lw = MagicMock()
+    fin_lw = MagicMock()
+    reload_mod.initialize_layerwise_reload = init_lw
+    reload_mod.finalize_layerwise_reload = fin_lw
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.reload", reload_mod)
+
+    adapter.begin_streaming_reload(result)
+    adapter.end_streaming_reload(result)
+
+    init_lw.assert_called_once_with(model)
+    fin_lw.assert_called_once_with(model, model_config)
+
+
+def test_abort_streaming_reload_resets_direct_reload_without_finishing(monkeypatch):
+    model_config = _model_config()
+    vllm_config = _context_config(load_device="cpu")
+    adapter = VllmAdapter(vllm_config, model_config)
+    model = nn.Linear(2, 2)
+    model._direct_reload_begun = True
+    model._loaded_params = {"weight"}
+    result = LoadResult(value=model, model=model)
+
+    reload_mod = ModuleType("vllm.model_executor.model_loader.reload")
+    finish_mock = MagicMock()
+    lifecycle_mod = SimpleNamespace(_weight_update_active=True)
+    direct_mod = ModuleType("vllm.model_executor.model_loader.reload.direct")
+    direct_mod.direct_reload_active = lambda m: getattr(m, "_direct_reload_begun", False)
+    reload_mod.finish_reload = finish_mock
+    reload_mod.lifecycle = lifecycle_mod
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.reload", reload_mod)
+    monkeypatch.setitem(
+        sys.modules, "vllm.model_executor.model_loader.reload.direct", direct_mod
+    )
+
+    adapter.abort_streaming_reload(result)
+
+    finish_mock.assert_not_called()
+    assert "_direct_reload_begun" not in model.__dict__
+    assert "_loaded_params" not in model.__dict__
+    assert lifecycle_mod._weight_update_active is False
