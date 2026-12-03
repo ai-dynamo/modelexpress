@@ -207,6 +207,11 @@ Feature branches use `<username>/feature-name` format, forked from `main`.
 
 ## Python CI prerequisites
 
+The `dev` extra includes the supported Azure SDK versions used by the real-SDK
+refit tests. The protobuf CI matrix and local `pip install -e
+"modelexpress_client/python[dev]"` installs therefore exercise these tests with
+supported dependencies, rather than incidental transitive SDK versions.
+
 The Python protobuf matrix builds and imports `modelexpress.vmm._alloc_ext` before
 running tests. Self-hosted builder images should include `g++`; missing compilers
 use a five-minute, bounded apt setup step with recommended packages disabled.

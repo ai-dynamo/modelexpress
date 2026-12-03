@@ -25,7 +25,10 @@ class FSDPTrainerContext(TrainerEngineContext):
     wire_dtype_overrides: Mapping[str, torch.dtype] = field(
         default_factory=lambda: MappingProxyType({})
     )
-    """Exact state-dict names to transfer as FP16, BF16 or FP32; other tensors use BF16."""
+    """Exact floating state-dict names to transfer as FP16, BF16 or FP32.
+
+    Other floating tensors use BF16; non-floating tensors retain their dtype.
+    """
 
 
 @dataclass(frozen=True)
