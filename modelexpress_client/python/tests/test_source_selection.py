@@ -774,9 +774,12 @@ def test_load_generation_mismatch_tries_next_candidate(monkeypatch, caplog, mism
     cands = _sources(2)
     strat._find_source_instances = MagicMock(return_value=cands)
     workers = [
-        p2p_pb2.WorkerMetadata(worker_grpc_endpoint="source:6555"),
+        p2p_pb2.WorkerMetadata(
+            worker_grpc_endpoint="source:6555", status=p2p_pb2.SOURCE_STATUS_READY
+        ),
         p2p_pb2.WorkerMetadata(
             worker_grpc_endpoint="source:6556",
+            status=p2p_pb2.SOURCE_STATUS_READY,
             tensor_source=p2p_pb2.TensorSourceMetadata(
                 tensors=[p2p_pb2.TensorDescriptor(name="stale")],
             ),
@@ -841,7 +844,9 @@ def test_load_generation_mismatch_tries_next_candidate(monkeypatch, caplog, mism
 
 def test_fetch_worker_metadata_fetches_missing_manifest(monkeypatch):
     strat = RdmaStrategy()
-    worker = p2p_pb2.WorkerMetadata(worker_grpc_endpoint="source:6555")
+    worker = p2p_pb2.WorkerMetadata(
+        worker_grpc_endpoint="source:6555", status=p2p_pb2.SOURCE_STATUS_READY
+    )
     ctx = MagicMock(global_rank=0)
     ctx.mx_client.get_metadata.return_value = p2p_pb2.GetMetadataResponse(
         found=True,
@@ -867,6 +872,7 @@ def test_fetch_worker_metadata_reuses_empty_worker_id_manifest(monkeypatch):
     strat = RdmaStrategy()
     worker = p2p_pb2.WorkerMetadata(
         worker_grpc_endpoint="service:6555",
+        status=p2p_pb2.SOURCE_STATUS_READY,
         tensor_source=p2p_pb2.TensorSourceMetadata(
             tensors=[p2p_pb2.TensorDescriptor(name="weight")],
         ),

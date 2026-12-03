@@ -20,7 +20,7 @@ from ..metadata.payload import (
 )
 from ..metadata.source_id import compute_mx_source_id
 from ..metrics import metrics as selection_metrics
-from ..nixl_transfer import is_nixl_available
+from ..nixl_transfer import DeviceSynchronizationError, is_nixl_available
 from ..source_selection import (
     configured_policy_label,
     get_configured_selector,
@@ -355,10 +355,9 @@ class NixlP2PStrategy(LoadStrategy):
                     worker_id,
                 )
             except StrategyFailed as e:
-                if adaptive_enabled() and state.last_failure is not P2PFailure.SOURCE:
-                    raise
                 has_next_candidate = (
-                    transfer_attempts < MAX_SOURCE_RETRIES
+                    (not adaptive_enabled() or state.last_failure is P2PFailure.SOURCE)
+                    and transfer_attempts < MAX_SOURCE_RETRIES
                     and attempt_index + 1 < len(attempts)
                 )
                 selection_metrics.observe_transfer_seconds(
@@ -654,6 +653,8 @@ class NixlP2PStrategy(LoadStrategy):
             )
             return None
         worker = metadata_resp.worker
+        if worker.status != p2p_pb2.SOURCE_STATUS_READY:
+            return None
         has_tensor_descriptors = bool(worker_tensor_descriptors(worker))
         if not has_tensor_descriptors and not worker.worker_grpc_endpoint:
             logger.debug(
@@ -974,6 +975,9 @@ class NixlP2PStrategy(LoadStrategy):
                                 ctx.tensors if _is_draft_pass(ctx) else None
                             ),
                         )
+                except DeviceSynchronizationError:
+                    state.last_failure = P2PFailure.MODEL
+                    raise
                 except Exception as e:
                     raise SourceTransferError(
                         f"P2P receive failed (channel={self.channel}): {e}"
@@ -992,6 +996,7 @@ class NixlP2PStrategy(LoadStrategy):
                     f"{transfer_time:.3f}s, {bandwidth_gbps:.1f} Gbps"
                 )
 
+                state.last_failure = P2PFailure.MODEL
                 ctx.accelerator_backend.synchronize()
             finally:
                 # A weight load is one-shot, so release the source here instead of at

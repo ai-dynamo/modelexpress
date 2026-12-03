@@ -166,13 +166,14 @@ def loading(adaptive, monkeypatch):
         return p2p_pb2.GetMetadataResponse(
             found=True,
             worker=p2p_pb2.WorkerMetadata(
+                status=p2p_pb2.SOURCE_STATUS_READY,
                 accelerator="cuda",
                 topology=source.topology,
                 nixl_metadata=worker_id.encode(),
                 tensor_source=p2p_pb2.TensorSourceMetadata(
                     tensors=[
                         p2p_pb2.TensorDescriptor(
-                            name="weight", addr=1, size=16, dtype="float32"
+                            name="weight", addr=1, size=16, dtype=str(torch.float32)
                         )
                     ]
                 ),
@@ -412,16 +413,74 @@ def test_model_failure_retry_depends_on_policy(loading, monkeypatch, hook, error
     assert loading.events.count(("rebuild",)) == (1 if policy == "adaptive" else 2)
 
 
+@pytest.mark.parametrize("sync_in_manager", [False, True])
+@pytest.mark.parametrize("policy", ["adaptive", "required", "preferred"])
+def test_target_sync_failure_uses_storage(loading, monkeypatch, sync_in_manager, policy):
+    from modelexpress.nixl_transfer import NixlTransferManager
+
+    monkeypatch.setenv("MX_P2P_TOPOLOGY_ENFORCEMENT", policy)
+    loading.sources[1].topology["fabric"] = "a"
+    loading.ctx.mx_client.list_sources.return_value = p2p_pb2.ListSourcesResponse(
+        instances=loading.sources
+    )
+    loading.ctx.accelerator_backend.synchronize.side_effect = RuntimeError("device sync failed")
+    if sync_in_manager:
+        create = p2p._init_nixl_manager
+
+        def create_receiver(*args, **kwargs):
+            manager = create(*args, **kwargs)
+
+            def receive(**kwargs):
+                receiver = NixlTransferManager(
+                    "target", 0, accelerator_backend=loading.ctx.accelerator_backend
+                )
+                receiver._agent = MagicMock()
+                receiver._agent.check_xfer_state.return_value = "DONE"
+                receiver._tensors = loading.ctx.tensors.copy()
+                try:
+                    return receiver.receive_from_source(**kwargs)
+                finally:
+                    receiver.shutdown()
+
+            manager.receive_from_source.side_effect = receive
+            return manager
+
+        monkeypatch.setattr(p2p, "_init_nixl_manager", create_receiver)
+        monkeypatch.setattr(base, "_init_nixl_manager", create_receiver)
+
+    assert torch.all(run_loading(loading).weight == 9)
+    assert ("create", "tcp") not in loading.events
+    assert loading.events.count(("rebuild",)) == (1 if policy == "adaptive" else 2)
+
+
 @pytest.mark.parametrize("arena", [False, True])
-def test_backend_registration_failure_allows_tcp(loading, arena):
+def test_backend_registration_failure_allows_tcp(loading, monkeypatch, arena):
+    record = MagicMock()
+    monkeypatch.setattr(p2p.selection_metrics, "record_attempt", record)
     if arena:
         loading.ctx.vmm_arena = object()
     loading.failures.add(("auto", "register"))
 
     assert torch.all(run_loading(loading).weight == 7)
+    assert any(call.args[1] == "transfer_fallback" for call in record.call_args_list)
     assert [e for e in loading.events if e[0] == "read"] == [("read", "tcp", "same")]
     assert loading.events.index(("close", "auto")) < loading.events.index(("create", "tcp"))
     assert ("rebuild",) in loading.events
+    loading.ctx.mx_client.list_sources.assert_called_once()
+
+
+def test_stale_source_is_skipped_by_both_channels(loading):
+    metadata = loading.ctx.mx_client.get_metadata.side_effect
+
+    def get_metadata(**kwargs):
+        response = metadata(**kwargs)
+        if kwargs["worker_id"] == "same":
+            response.worker.status = p2p_pb2.SOURCE_STATUS_STALE
+        return response
+
+    loading.ctx.mx_client.get_metadata.side_effect = get_metadata
+    assert torch.all(run_loading(loading).weight == 7)
+    assert [e for e in loading.events if e[0] == "read"] == [("read", "tcp", "cross")]
     loading.ctx.mx_client.list_sources.assert_called_once()
 
 

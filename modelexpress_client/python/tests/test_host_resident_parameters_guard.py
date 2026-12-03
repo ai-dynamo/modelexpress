@@ -30,6 +30,7 @@ def _ctx(backend, *, discovers_host_parameters=False):
     return SimpleNamespace(
         p2p_enabled=True,
         p2p_role="main",
+        p2p_state=None,
         shared_nixl_manager=None,
         global_rank=0,
         worker_rank=0,
