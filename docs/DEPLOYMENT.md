@@ -374,8 +374,8 @@ docker compose -f docker/docker-compose.yml up --build
 Python client on top of `quay.io/pypa/manylinux_2_28_${arch}`. Per target
 platform it produces:
 
-- `manylinux_2_28_x86_64` or `manylinux_2_28_aarch64` wheels for cp310,
-  cp311, cp312, cp313 (each compiles the `modelexpress.vmm._alloc_ext` shim
+- `manylinux_2_28_x86_64` or `manylinux_2_28_aarch64` wheels for cp311,
+  cp312, cp313 (each compiles the `modelexpress.vmm._alloc_ext` shim
   against the matching CPython ABI and is hardened with `auditwheel repair`)
 - `py3-none-any` pure-Python wheel built with `MX_SKIP_EXT=1` (no compiled
   extension; runtime falls back to the pool-reg path)
@@ -507,7 +507,7 @@ artifact. Both use Dynamo's OSRB CSV columns
 | Artifact | Contents | OSRB bug |
 |---|---|---|
 | `compliance-<sha>-modelexpress-server` | `linux_<arch>/osrb-modelexpress-server-<arch>-<sha8>.csv`: the dpkg and Python packages the image adds on top of its base image, plus the Rust crates compiled into its binaries. `.diff.csv`: what changed since the previous scheduled nightly, with a `change` column. `baseline/`: the baseline's provenance and CSV. | container |
-| `license-<sha>-modelexpress` | `osrb-modelexpress-deps-<sha8>.csv`: the crate closure of the published crates with all features, and the Python closure of the wheel with its user-facing extras on Python 3.10 to 3.13. `.diff.csv` and `baseline/BASELINE.md` as above. | source and crates |
+| `license-<sha>-modelexpress` | `osrb-modelexpress-deps-<sha8>.csv`: the crate closure of the published crates with all features, and the Python closure of the wheel with its user-facing extras on Python 3.11 to 3.13. `.diff.csv` and `baseline/BASELINE.md` as above. | source and crates |
 
 The diff baseline is the newest earlier scheduled `nightly-ci.yml` run on
 `main` whose GitLab trigger succeeded and that still has the same artifact
