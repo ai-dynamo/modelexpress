@@ -449,7 +449,7 @@ class NixlTransferManager:
         return self._accelerator_backend.nixl_mem_type
 
     def _register_dram_descriptors(self, descriptors: list[TensorDescriptor]) -> Any:
-        """Register host-memory tensors as NIXL DRAM, one region per tensor."""
+        """Register host-memory tensors as NIXL DRAM, one region per outermost range."""
         not_dram = [
             d.name for d in descriptors if d.mem_type != p2p_pb2.TENSOR_MEMORY_TYPE_DRAM
         ]
