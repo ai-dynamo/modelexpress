@@ -6,6 +6,7 @@
 import logging
 import logging.handlers
 import os
+import sys
 from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, patch, call
 
@@ -794,6 +795,11 @@ class TestSleepHookGuard:
         monkeypatch.setenv("MX_SERVER_ADDRESS", "localhost:8001")
         # Start from a vLLM without the hooks even if a real one is installed.
         monkeypatch.delattr(loader_mod.BaseModelLoader, "on_sleep", raising=False)
+        monkeypatch.delattr(
+            sys.modules["vllm.model_executor.model_loader.base_loader"],
+            "bind_model_loader",
+            raising=False,
+        )
         yield
         for registry in (
             loader_mod._loader_registry,
@@ -804,9 +810,10 @@ class TestSleepHookGuard:
             registry.pop(0, None)
 
     @staticmethod
-    def _vllm_with_hooks(monkeypatch, load_format="modelexpress"):
+    def _vllm_with_hooks(monkeypatch, load_format="modelexpress", *, bind=False):
         """Make the stubbed vLLM look like one containing vllm#57011, serving
-        `load_format` through a hook-forwarding in-tree wrapper."""
+        `load_format` through a hook-forwarding in-tree wrapper. With `bind`,
+        also expose base_loader.bind_model_loader and return its mock."""
         import vllm.model_executor.model_loader as model_loader
         from modelexpress.engines.vllm import loader as loader_mod
 
@@ -814,6 +821,15 @@ class TestSleepHookGuard:
             loader_mod.BaseModelLoader, "on_sleep", lambda self, level: None,
             raising=False,
         )
+        bind_model_loader = None
+        if bind:
+            bind_model_loader = MagicMock()
+            monkeypatch.setattr(
+                sys.modules["vllm.model_executor.model_loader.base_loader"],
+                "bind_model_loader",
+                bind_model_loader,
+                raising=False,
+            )
 
         class InTreeWrapper(loader_mod.BaseModelLoader):
             def on_sleep(self, level):
@@ -822,6 +838,7 @@ class TestSleepHookGuard:
         monkeypatch.setitem(
             model_loader._LOAD_FORMAT_TO_MODEL_LOADER, load_format, InTreeWrapper
         )
+        return bind_model_loader
 
     @staticmethod
     def _load(load_format, enable_sleep_mode, *, draft=False, mocks=None):
@@ -918,9 +935,12 @@ class TestSleepHookGuard:
         assert ctx.serve_p2p_source is True
         assert not [r for r in caplog.records if r.levelno == logging.WARNING]
 
-    def test_plugin_format_on_hooked_vllm_is_not_published(self, monkeypatch, caplog):
-        """vLLM has the hooks, but `mx` maps straight to MxModelLoader, which
-        never binds itself to the model, so the worker still won't call it."""
+    def test_plugin_format_without_binding_api_is_not_published(
+        self, monkeypatch, caplog
+    ):
+        """vLLM has the hooks but no bind_model_loader: `mx` maps straight to
+        MxModelLoader, which then cannot bind itself to the model, so the
+        worker still won't call it."""
         import vllm.model_executor.model_loader as model_loader
         from modelexpress.engines.vllm.loader import MxModelLoader
 
@@ -931,7 +951,25 @@ class TestSleepHookGuard:
 
         publish.assert_not_called()
         assert ctx.serve_p2p_source is False
+        assert "bind_model_loader" in caplog.text
         assert "--load-format modelexpress" in caplog.text
+
+    def test_plugin_format_with_binding_api_is_published(self, monkeypatch, caplog):
+        """With bind_model_loader, MxModelLoader binds itself for `mx`, so the
+        worker calls its hooks and the source may be published."""
+        import vllm.model_executor.model_loader as model_loader
+        from modelexpress.engines.vllm.loader import MxModelLoader
+
+        bind_model_loader = self._vllm_with_hooks(monkeypatch, bind=True)
+        monkeypatch.setitem(model_loader._LOAD_FORMAT_TO_MODEL_LOADER, "mx", MxModelLoader)
+        with caplog.at_level(logging.WARNING, logger="modelexpress"):
+            loader, ctx, publish = self._load("mx", True)
+
+        publish.assert_called_once()
+        assert ctx.serve_p2p_source is True
+        assert not [r for r in caplog.records if r.levelno == logging.WARNING]
+        bind_model_loader.assert_called_once()
+        assert bind_model_loader.call_args.args[1] is loader
 
     @pytest.mark.parametrize("hooks", [False, True])
     def test_sleep_mode_off_is_published(self, monkeypatch, caplog, hooks):
