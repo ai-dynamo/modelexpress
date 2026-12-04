@@ -33,7 +33,7 @@ pub struct KubernetesBackend {
 impl KubernetesBackend {
     /// Create a new Kubernetes backend
     pub async fn new(namespace: &str) -> MetadataResult<Self> {
-        let client = Client::try_default().await?;
+        let client = crate::kube_client::connect().await?;
         Ok(Self {
             client,
             namespace: namespace.to_string(),
