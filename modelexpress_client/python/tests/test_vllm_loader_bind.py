@@ -77,15 +77,83 @@ def test_bound_loader_receives_worker_sleep_wake_reload(binding_registry):
         assert load.call_count == 1
 
 
-def test_reload_model_accepts_is_checkpoint_format_false():
+def test_reload_model_rejects_is_checkpoint_format_false():
+    """MX reloads from its own sources in checkpoint format: a caller saying
+    the weights are already in kernel format is refused before anything is
+    touched."""
     loader = _make_loader()
     model = nn.Linear(1, 1)
-    with patch.object(loader, "_stop_serving"), patch.object(
+    with patch.object(loader, "_stop_serving") as stop, patch.object(
         loader, "_load_or_reload_model", return_value=model
-    ):
-        assert loader.reload_model(
+    ) as load, pytest.raises(ValueError, match="is_checkpoint_format=False"):
+        loader.reload_model(
             MagicMock(), MagicMock(), model, is_checkpoint_format=False
-        ) is model
+        )
+    stop.assert_not_called()
+    load.assert_not_called()
+
+
+@pytest.fixture
+def mx_format_registered(monkeypatch):
+    """Register `mx` straight to MxModelLoader, as the plugin does."""
+    import vllm.model_executor.model_loader as model_loader
+
+    monkeypatch.setitem(
+        model_loader._LOAD_FORMAT_TO_MODEL_LOADER, "mx", loader_mod.MxModelLoader
+    )
+
+
+def test_fresh_loader_reload_rebinds_model(binding_registry, mx_format_registered):
+    """vLLM's reload_weights() builds a fresh loader when the bound one is not
+    of the registered class. The fresh MxModelLoader publishes the reloaded
+    source, so it must receive the next on_sleep."""
+    model = nn.Linear(1, 1)
+    previous = object()
+    binding_registry[model] = previous
+    fresh = _make_loader()
+    with patch.object(fresh, "_stop_serving"), patch.object(
+        fresh, "_load_or_reload_model", return_value=model
+    ):
+        fresh.reload_model(MagicMock(), MagicMock(), model, is_checkpoint_format=True)
+    assert binding_registry.get(model) is fresh
+
+
+def test_second_mx_loader_reload_replaces_first(binding_registry, mx_format_registered):
+    first, second = _make_loader(), _make_loader()
+    model = nn.Linear(1, 1)
+    with patch.object(first, "_load_or_reload_model", return_value=model):
+        first.load_model(MagicMock(), MagicMock())
+    assert binding_registry.get(model) is first
+    with patch.object(second, "_stop_serving"), patch.object(
+        second, "_load_or_reload_model", return_value=model
+    ):
+        second.reload_model(MagicMock(), MagicMock(), model)
+    assert binding_registry.get(model) is second
+
+
+def test_reload_under_in_tree_wrapper_keeps_wrapper_bound(
+    binding_registry, monkeypatch
+):
+    """With `modelexpress` registered to vLLM's in-tree wrapper, the wrapper
+    forwards reload_model to MX and must stay the bound loader."""
+    import vllm.model_executor.model_loader as model_loader
+
+    class InTreeWrapper(loader_mod.BaseModelLoader):
+        pass
+
+    monkeypatch.setitem(
+        model_loader._LOAD_FORMAT_TO_MODEL_LOADER, "modelexpress", InTreeWrapper
+    )
+    model = nn.Linear(1, 1)
+    wrapper = object()
+    binding_registry[model] = wrapper
+    inner = _make_loader()
+    inner.load_config.load_format = "modelexpress"
+    with patch.object(inner, "_stop_serving"), patch.object(
+        inner, "_load_or_reload_model", return_value=model
+    ):
+        inner.reload_model(MagicMock(), MagicMock(), model)
+    assert binding_registry.get(model) is wrapper
 
 
 def test_bind_is_noop_when_vllm_has_no_binding_api():
