@@ -446,7 +446,7 @@ def collect_module_tensors(
     transferred only once.
 
     Deduplication is by start address and byte length. Entries that start at
-    the same address keep only the longest range, whichever is visited first:
+    the same address keep only the longest range, regardless of which is visited first:
     a shorter range at that address is covered by it, while keeping the
     shorter one would leave the rest of the longer one untransferred.
 
