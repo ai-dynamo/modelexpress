@@ -792,6 +792,8 @@ class TestSleepHookGuard:
 
         monkeypatch.setattr(loader_mod, "_sleep_hook_guard_warned", False)
         monkeypatch.setenv("MX_SERVER_ADDRESS", "localhost:8001")
+        # Start from a vLLM without the hooks even if a real one is installed.
+        monkeypatch.delattr(loader_mod.BaseModelLoader, "on_sleep", raising=False)
         yield
         for registry in (
             loader_mod._loader_registry,
@@ -822,18 +824,22 @@ class TestSleepHookGuard:
         )
 
     @staticmethod
-    def _load(load_format, enable_sleep_mode):
-        """Run a main load whose strategy chain publishes like the real one,
-        and return (ctx, publish_metadata_and_ready mock)."""
+    def _load(load_format, enable_sleep_mode, *, draft=False, mocks=None):
+        """Run a main (or draft) load whose strategy chain publishes like the
+        real one, and return (loader, ctx, publish_metadata_and_ready mock).
+        A `mocks` dict receives the artifact-publish and cold-start mocks."""
         from modelexpress.load_strategy.base import publish_metadata
 
         loader = _make_loader()
         loader.load_config.load_format = load_format
         ctx = _make_load_context(device_id=0)
         ctx.nixl_manager = MagicMock()
-        model_config = _model_config(enable_sleep_mode=enable_sleep_mode)
+        model_config = _model_config(
+            enable_sleep_mode=enable_sleep_mode,
+            runner_type="draft" if draft else "generate",
+        )
         vllm_config = MagicMock()
-        vllm_config.speculative_config = None
+        vllm_config.speculative_config = MagicMock() if draft else None
 
         def chain(model, chain_ctx):
             publish_metadata(chain_ctx)
@@ -852,14 +858,22 @@ class TestSleepHookGuard:
             side_effect=chain,
         ) as run_chain, patch(
             "modelexpress.engines.vllm.loader.schedule_vllm_cache_artifact_publish",
-        ), patch(
+        ) as schedule_artifacts, patch(
             "modelexpress.vmm.hook.pool_release_safe_in_pool_scope",
             return_value=True,
+        ), patch(
+            "modelexpress.cold_start.coordinate",
+        ) as coordinate, patch(
+            "modelexpress.engines.vllm.loader.cold_start_expected_workers",
+            return_value=1,
         ), patch(
             "modelexpress.load_strategy.base.publish_metadata_and_ready",
         ) as publish:
             loader.load_model(vllm_config, model_config)
         run_chain.assert_called_once()
+        if mocks is not None:
+            mocks["schedule_artifacts"] = schedule_artifacts
+            mocks["coordinate"] = coordinate
         return loader, ctx, publish
 
     def test_sleep_mode_without_hooks_is_not_published(self, caplog):
@@ -929,6 +943,69 @@ class TestSleepHookGuard:
         publish.assert_called_once()
         assert ctx.serve_p2p_source is True
         assert not [r for r in caplog.records if r.levelno == logging.WARNING]
+
+    @pytest.mark.parametrize("hooks", [False, True])
+    def test_cold_start_election_skipped_when_not_published(self, monkeypatch, hooks):
+        """A replica that will never publish must not win the donor lease,
+        or the replicas waiting on its source wait for nothing."""
+        if hooks:
+            self._vllm_with_hooks(monkeypatch)
+        monkeypatch.setenv("MX_P2P_COLD_START", "1")
+        mocks = {}
+        _, ctx, _ = self._load("modelexpress", True, mocks=mocks)
+
+        assert ctx.serve_p2p_source is hooks
+        assert mocks["coordinate"].called is hooks
+
+    @pytest.mark.parametrize(
+        ("backend", "hooks", "scheduled"),
+        [
+            ("nixl", False, False),
+            ("nixl", True, True),
+            ("mooncake", False, True),
+        ],
+    )
+    def test_nixl_artifacts_not_scheduled_when_not_published(
+        self, monkeypatch, backend, hooks, scheduled
+    ):
+        """NIXL artifacts are served from the worker gRPC server, which a
+        guarded replica never starts, so publishing them could only fail."""
+        if hooks:
+            self._vllm_with_hooks(monkeypatch)
+        monkeypatch.setenv("MX_ARTIFACT_BACKEND", backend)
+        mocks = {}
+        _, ctx, _ = self._load("modelexpress", True, mocks=mocks)
+
+        assert ctx.serve_p2p_source is hooks
+        assert mocks["schedule_artifacts"].called is scheduled
+
+    @pytest.mark.parametrize(
+        ("main_format", "draft_format", "served"),
+        [
+            # The draft's own format would pass; the main model's does not.
+            ("mx", "modelexpress", False),
+            # The draft's own format would fail; the main model's passes.
+            ("modelexpress", "mx", True),
+        ],
+    )
+    def test_draft_follows_main_model_guard(
+        self, monkeypatch, main_format, draft_format, served
+    ):
+        """The draft's tensors join the main model's source, so whether it
+        serves is decided by the main model, not the draft's load format."""
+        import vllm.model_executor.model_loader as model_loader
+        from modelexpress.engines.vllm.loader import MxModelLoader
+
+        self._vllm_with_hooks(monkeypatch)
+        monkeypatch.setitem(model_loader._LOAD_FORMAT_TO_MODEL_LOADER, "mx", MxModelLoader)
+        _, main_ctx, _ = self._load(main_format, True)
+        assert main_ctx.serve_p2p_source is served
+
+        _, ctx, _ = self._load(draft_format, True, draft=True)
+
+        assert ctx.p2p_role == "draft"
+        assert ctx.p2p_enabled is True
+        assert ctx.serve_p2p_source is served
 
 
 class TestRdmaReloadIdentityGate:
