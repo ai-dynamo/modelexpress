@@ -84,6 +84,8 @@ _PROCESS_LOCAL_HIDDEN_CLASSES = frozenset(
         ("vllm.models.kimi_k3.nvidia.ops.latent_moe_tail", "KimiK3LatentMoETailOp"),
         ("vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar", "GemmRsAr"),
         ("vllm.models.common.ops.gemm_rs_ar", "GemmRsAr"),
+        ("vllm.v1.attention.ops.dcp", "MLADCPManager"),
+        ("vllm.v1.attention.ops.cp_common", "DirectCPWorkspace"),
     }
 )
 
@@ -515,8 +517,10 @@ class VllmAdapter(EngineAdapter):
     @staticmethod
     def _exclude_hidden_tensor_object(obj: object) -> bool:
         """Keep K3 peer pointers, barriers, and collective workspaces local."""
-        cls = type(obj)
-        return (cls.__module__, cls.__name__) in _PROCESS_LOCAL_HIDDEN_CLASSES
+        return any(
+            (cls.__module__, cls.__name__) in _PROCESS_LOCAL_HIDDEN_CLASSES
+            for cls in type(obj).__mro__
+        )
 
     def discovers_host_parameters(self) -> bool:
         return True

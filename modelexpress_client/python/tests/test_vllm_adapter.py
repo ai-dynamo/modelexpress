@@ -1758,6 +1758,9 @@ def test_discovery_includes_host_parameters(mock_accelerator_backend_cls):
         ("vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar", "GemmRsAr", True),
         ("vllm.models.common.ops.gemm_rs_ar", "GemmRsAr", True),
         ("other_engine", "GemmRsAr", False),
+        ("vllm.v1.attention.ops.dcp", "MLADCPManager", True),
+        ("vllm.v1.attention.ops.cp_common", "DirectCPWorkspace", True),
+        ("other_engine", "DirectCPWorkspace", False),
     ],
 )
 def test_discovery_keeps_exact_k3_collective_state_local(
@@ -1808,6 +1811,34 @@ def test_discovery_keeps_shared_gemm_rs_ar_local_on_every_holder(
     assert shared.flags.data_ptr() not in registered_ptrs
     assert shared.partial.data_ptr() not in registered_ptrs
     assert not any("gemm_rs_ar" in name for name in registered)
+
+
+def test_discovery_keeps_direct_dcp_workspaces_local(mock_accelerator_backend_cls):
+    adapter = VllmAdapter(_context_config(load_device="cpu"), _model_config())
+    adapter.accelerator_backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+    base = type("DirectCPWorkspace", (), {"__module__": "vllm.v1.attention.ops.cp_common"})
+    a2a_cls = type("DirectDCPA2AWorkspace", (base,), {"__module__": "vllm.v1.attention.ops.dcp"})
+    a2a = a2a_cls()
+    a2a.received_output = torch.zeros(8, 4)
+    a2a.peer_output_ptrs = torch.tensor([1234, 5678], dtype=torch.int64)
+    a2a.epoch = torch.zeros(1, dtype=torch.int64)
+    manager_cls = type("MLADCPManager", (), {"__module__": "vllm.v1.attention.ops.dcp"})
+    manager = manager_cls()
+    manager.direct_a2a = a2a
+    manager.lse_scratch = torch.zeros(4)
+    attn = nn.Module()
+    attn.dcp_manager = manager
+    attn.quant = SimpleNamespace(scale=torch.ones(4))
+    other = nn.Module()
+    other.workspace = SimpleNamespace(ws=a2a)
+    model = nn.Module()
+    model.add_module("attn", attn)
+    model.add_module("other", other)
+    registered = adapter.discover_tensors(LoadResult(value=model, model=model))
+    registered_ptrs = {t.data_ptr() for t in registered.values()}
+    assert attn.quant.scale.data_ptr() in registered_ptrs
+    for tensor in (a2a.received_output, a2a.peer_output_ptrs, a2a.epoch, manager.lse_scratch):
+        assert tensor.data_ptr() not in registered_ptrs
 
 
 def test_apply_weight_iter_rejects_pairs_left_pending_after_replay():
