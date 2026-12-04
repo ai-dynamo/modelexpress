@@ -152,6 +152,32 @@ def _has_memory_range(size: int, addr: int) -> bool:
     return size > 0 and addr != 0
 
 
+def _outermost_descriptors(
+    descriptors: list[TensorDescriptor],
+) -> list[TensorDescriptor]:
+    """Descriptors whose range is not inside another descriptor's range.
+
+    Tied weights and views reach per-tensor registration as several names for
+    the same bytes. NIXL rejects agent metadata that describes one region more
+    than once, so only the outermost range of each nested group is registered;
+    a contained tensor is still reachable through it. Exact duplicates keep the
+    first entry. Partially overlapping ranges are both kept. Input order is
+    preserved.
+    """
+    keep: set[int] = set()
+    max_end = -1
+    order = sorted(
+        range(len(descriptors)),
+        key=lambda i: (descriptors[i].addr, -descriptors[i].size, i),
+    )
+    for i in order:
+        end = descriptors[i].addr + descriptors[i].size
+        if end > max_end:
+            keep.add(i)
+            max_end = end
+    return [d for i, d in enumerate(descriptors) if i in keep]
+
+
 def _spanning_descriptors(
     descriptors: list[TensorDescriptor],
     allocations: list[tuple[int, int]],
@@ -485,12 +511,7 @@ class NixlTransferManager:
             if _has_memory_range(descriptor.size, descriptor.addr)
             and descriptor.mem_type == p2p_pb2.TENSOR_MEMORY_TYPE_DRAM
         ]
-        vram_names = {descriptor.name for descriptor in vram_descriptors}
-        vram_tensors = [
-            tensor
-            for name, tensor in self._tensors.items()
-            if name in vram_names
-        ]
+        vram_tensors = [self._tensors[d.name] for d in vram_descriptors]
 
         # Phase 1: Discover CUDA allocation boundaries (if pool reg enabled)
         alloc_discovery_start = time.perf_counter()
@@ -549,25 +570,30 @@ class NixlTransferManager:
                 (base, base + size) for base, size in allocations
             ]
         elif vram_tensors:
+            outermost = _outermost_descriptors(vram_descriptors)
             self._registered_memory.append(
                 self._agent.register_memory(
-                    vram_tensors, backends=self._backends
+                    [self._tensors[d.name] for d in outermost],
+                    backends=self._backends,
                 )
             )
-            reg_count = len(vram_tensors)
+            reg_count = len(outermost)
             self._base_registration_ranges = [
-                (d.addr, d.addr + d.size) for d in vram_descriptors
+                (d.addr, d.addr + d.size) for d in outermost
             ]
         else:
             reg_count = 0
             self._base_registration_ranges = []
+        dram_reg_count = 0
         if dram_descriptors:
+            dram_outermost = _outermost_descriptors(dram_descriptors)
             self._registered_memory.append(
-                self._register_dram_descriptors(dram_descriptors)
+                self._register_dram_descriptors(dram_outermost)
             )
-            reg_count += len(dram_descriptors)
+            dram_reg_count = len(dram_outermost)
+            reg_count += dram_reg_count
             self._base_registration_ranges += [
-                (d.addr, d.addr + d.size) for d in dram_descriptors
+                (d.addr, d.addr + d.size) for d in dram_outermost
             ]
         nixl_reg_time = time.perf_counter() - nixl_reg_start
 
@@ -590,7 +616,7 @@ class NixlTransferManager:
         )
         logger.info(
             f"Registered {reg_count} regions "
-            f"({reg_count - len(dram_descriptors)} VRAM, {len(dram_descriptors)} DRAM) "
+            f"({reg_count - dram_reg_count} VRAM, {dram_reg_count} DRAM) "
             f"from {len(tensor_descriptors)} tensors "
             f"({reduction:.1f}% reduction), {total_bytes / 1e9:.2f} GB total"
         )
@@ -914,11 +940,12 @@ class NixlTransferManager:
         )
         self._base_registration_ranges = [(base, base + used)]
         if dram_descriptors:
+            dram_outermost = _outermost_descriptors(dram_descriptors)
             self._registered_memory.append(
-                self._register_dram_descriptors(dram_descriptors)
+                self._register_dram_descriptors(dram_outermost)
             )
             self._base_registration_ranges += [
-                (d.addr, d.addr + d.size) for d in dram_descriptors
+                (d.addr, d.addr + d.size) for d in dram_outermost
             ]
         nixl_reg_time = time.perf_counter() - nixl_reg_start
 
