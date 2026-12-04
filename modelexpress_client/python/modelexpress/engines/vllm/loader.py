@@ -326,7 +326,9 @@ class MxModelLoader(BaseModelLoader):
         ctx = build_vllm_load_context(vllm_config, model_config)
         ctx.p2p_role = "draft" if is_speculative_draft else "main"
         ctx.is_reload = model is not None
-        _guard_sleep_without_hooks(self.load_config, model_config, ctx)
+        if not is_speculative_draft:
+            # A draft follows its main model, judged below once main_ctx is known.
+            _guard_sleep_without_hooks(self.load_config, model_config, ctx)
         if ctx.is_reload and self._ctx is not None:
             # Snapshot: a refit rewrites the live identity's revision in place.
             ctx.loaded_identity = p2p_pb2.SourceIdentity()
@@ -346,6 +348,10 @@ class MxModelLoader(BaseModelLoader):
         if is_speculative_draft:
             main_loader = _loader_registry.get(ctx.device_id)
             main_ctx = main_loader._ctx if main_loader is not None else None
+            if main_ctx is not None:
+                # The draft's tensors join the main source, so it serves only
+                # when the main model does.
+                ctx.serve_p2p_source = main_ctx.serve_p2p_source
             target_config = (
                 main_ctx.model_config
                 if main_ctx is not None
@@ -462,7 +468,13 @@ class MxModelLoader(BaseModelLoader):
                                     prefix=prefix,
                                 )
 
-                    if envs.MX_P2P_COLD_START and ctx.p2p_role == "main":
+                    if (
+                        envs.MX_P2P_COLD_START
+                        and ctx.p2p_role == "main"
+                        and ctx.serve_p2p_source
+                    ):
+                        # A replica that will not publish must not take the
+                        # donor lease that others wait on for its source.
                         from ...cold_start import coordinate
 
                         coordinate(ctx, cold_start_expected_workers(vllm_config))
@@ -488,7 +500,13 @@ class MxModelLoader(BaseModelLoader):
                         # handed to a background thread, so this phase measures
                         # the handoff and never the upload.
                         with metrics.time_load_phase("vllm", model_id, "publish"):
-                            schedule_vllm_cache_artifact_publish(ctx)
+                            # NIXL artifacts are served by the worker gRPC
+                            # server, which only a P2P source starts.
+                            if (
+                                ctx.serve_p2p_source
+                                or envs.MX_ARTIFACT_BACKEND.strip().lower() != "nixl"
+                            ):
+                                schedule_vllm_cache_artifact_publish(ctx)
 
             log_arena_post_load(ctx)
 
