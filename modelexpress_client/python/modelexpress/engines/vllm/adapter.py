@@ -90,6 +90,7 @@ _PROCESS_LOCAL_HIDDEN_CLASSES = frozenset(
         ("vllm.models.kimi_k3.nvidia.ops.latent_moe_tail", "KimiK3LatentMoETailOp"),
         ("vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar", "GemmRsAr"),
         ("vllm.models.common.ops.gemm_rs_ar", "GemmRsAr"),
+        ("vllm.v1.attention.ops.dcp", "MLADCPManager"),
         ("vllm.v1.attention.ops.cp_common", "DirectCPWorkspace"),
     }
 )
@@ -563,14 +564,16 @@ class VllmAdapter(EngineAdapter):
         """Keep K3 peer pointers, barriers, and collective workspaces local.
 
         Classes listed in _PROCESS_LOCAL_HIDDEN_CLASSES (K3 latent-MoE tail,
-        GEMM-RS/AR, direct CP workspaces) are matched by exact module and
-        name anywhere in the MRO. Also keeps distributed process-group and
-        communicator state local (GroupCoordinator, device communicators,
-        custom all-reduce, symm_mem): their buffers hold peer-GPU memory,
-        epochs, and rank-local pointers. Matches classes defined under
-        vllm.distributed, torch.distributed.distributed_c10d,
-        torch._C._distributed_c10d, or torch.distributed._symmetric_memory,
-        with an MRO walk so subclasses defined outside those modules match too.
+        GEMM-RS/AR, MLA DCP manager, direct CP workspaces) are matched by
+        exact module and name anywhere in the MRO.
+
+        Also keeps distributed process-group and communicator state local
+        (GroupCoordinator, device communicators, custom all-reduce, symm_mem):
+        their buffers hold peer-GPU memory, epochs, and rank-local pointers.
+        Matches classes defined under vllm.distributed,
+        torch.distributed.distributed_c10d, torch._C._distributed_c10d, or
+        torch.distributed._symmetric_memory, with an MRO walk so subclasses
+        defined outside those modules match too.
         """
         mro = type(obj).__mro__
         if any(
