@@ -1790,6 +1790,7 @@ def test_discovery_keeps_exact_k3_collective_state_local(
         ("vllm.distributed.device_communicators.custom_all_reduce", False, True),
         ("torch.distributed.distributed_c10d", False, True),
         ("torch.distributed", False, True),
+        ("torch._C._distributed_c10d", False, True),
         ("vllm.distributed.parallel_state", True, True),
         ("vllm.distributed_extra", False, False),
         ("vllm.model_executor.layers.quantization.fp8", False, False),
@@ -2001,3 +2002,14 @@ def test_load_via_native_uses_cold_start_format(monkeypatch, fmt, expected):
     assert loader.call_args.args[0].load_format == expected
     assert loader.call_args.args[0] is not adapter.load_config
     assert getattr(adapter.load_config, "load_format", None) == original
+
+
+def test_exclude_predicate_tolerates_non_string_module():
+    """A class exposing __module__ as a property (e.g. wrapt 1.x ObjectProxy) must not raise."""
+
+    class Proxy:
+        @property
+        def __module__(self):  # noqa: PLW3201
+            return "proxied"
+
+    assert VllmAdapter._exclude_hidden_tensor_object(Proxy()) is False

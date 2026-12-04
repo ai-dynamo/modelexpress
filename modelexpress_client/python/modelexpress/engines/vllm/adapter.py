@@ -443,7 +443,11 @@ def cold_start_load_config(load_config):
 
 
 # Classes defined under these packages hold process-local communicator state.
-_DISTRIBUTED_MODULE_PREFIXES = ("vllm.distributed.", "torch.distributed.")
+_DISTRIBUTED_MODULE_PREFIXES = (
+    "vllm.distributed.",
+    "torch.distributed.",
+    "torch._C._distributed_c10d.",
+)
 
 
 class VllmAdapter(EngineAdapter):
@@ -517,7 +521,8 @@ class VllmAdapter(EngineAdapter):
         ):
             return True
         return any(
-            ((base.__module__ or "") + ".").startswith(_DISTRIBUTED_MODULE_PREFIXES)
+            isinstance(module := getattr(base, "__module__", None), str)
+            and (module + ".").startswith(_DISTRIBUTED_MODULE_PREFIXES)
             for base in cls.__mro__
         )
 
