@@ -735,13 +735,16 @@ class TestPerTensorAliasedRegistration:
 
     def test_force_per_tensor_dedupes_aliases(self, monkeypatch):
         monkeypatch.setenv("MX_POOL_REG", "1")
-        weight = torch.arange(16, dtype=torch.float32)
+        weight = MagicMock(wraps=torch.arange(16, dtype=torch.float32))
+        weight.is_cuda = True
         mgr = self._make_manager()
+        mgr._find_cuda_allocations = MagicMock()
 
         mgr.register_tensors(
             {"first": weight, "second": weight}, force_per_tensor=True
         )
 
+        mgr._find_cuda_allocations.assert_not_called()
         mgr._agent.register_memory.assert_called_once_with(
             [weight], backends=["UCX"]
         )
@@ -980,6 +983,29 @@ class TestHostMemoryRegistration:
             call([(gpu.data_ptr(), 16, 3, "")], mem_type="VRAM", backends=["UCX"]),
             call([(host.data_ptr(), 8, 0, "")], mem_type="DRAM", backends=["UCX"]),
         ]
+
+    def test_arena_host_aliases_register_one_dram_range(self):
+        gpu = self._gpu_stand_in()
+        host = torch.zeros(2, dtype=torch.float32)
+
+        class FakeArena:
+            live_allocation_count = 1
+
+            def registered_range(self):
+                return gpu.data_ptr(), 16
+
+        mgr = self._make_manager()
+        mgr.register_arena(FakeArena(), {"gpu": gpu, "h1": host, "h2": host})
+
+        dram_calls = [
+            c
+            for c in mgr._agent.register_memory.call_args_list
+            if c.kwargs.get("mem_type") == "DRAM"
+        ]
+        assert len(dram_calls) == 1
+        assert dram_calls[0].args[0] == [(host.data_ptr(), host.nbytes, 0, "")]
+        names = {d.name for d in mgr._tensor_descriptors}
+        assert {"gpu", "h1", "h2"} <= names
 
     def test_appended_host_tensor_registers_and_deregisters_as_dram(self, monkeypatch):
         monkeypatch.setenv("MX_POOL_REG", "0")
