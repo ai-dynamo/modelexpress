@@ -939,6 +939,7 @@ class NixlTransferManager:
             )
         )
         self._base_registration_ranges = [(base, base + used)]
+        dram_outermost = []
         if dram_descriptors:
             dram_outermost = _outermost_descriptors(dram_descriptors)
             self._registered_memory.append(
@@ -958,11 +959,11 @@ class NixlTransferManager:
         logger.info(
             f"[TIMING] register_arena: {nixl_reg_time + metadata_time:.3f}s total "
             f"(nixl_register={nixl_reg_time:.3f}s "
-            f"[1 arena region, {used / 1e9:.2f} GB, {len(dram_descriptors)} DRAM], "
+            f"[1 arena region, {used / 1e9:.2f} GB, {len(dram_outermost)} DRAM], "
             f"get_metadata={metadata_time:.3f}s [{len(self._metadata)} bytes])"
         )
         logger.info(
-            f"Registered arena as 1 region ({len(dram_descriptors)} DRAM regions "
+            f"Registered arena as 1 region ({len(dram_outermost)} DRAM regions "
             f"beside it) from {len(tensor_descriptors)} tensors "
             f"({reduction:.1f}% reduction), {total_bytes / 1e9:.2f} GB live in "
             f"{used / 1e9:.2f} GB arena bump range"
