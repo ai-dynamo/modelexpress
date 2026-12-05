@@ -415,6 +415,118 @@ def test_sglang_discovery_keeps_aliased_communicator_state_local(
     assert workspace.counter is counter
 
 
+@pytest.mark.parametrize(
+    "workspace_module,workspace_name,derived",
+    [
+        ("sglang.kernels.jit.hc_comm_utils", "HcIpcWorkspace", False),
+        ("sglang.kernels.jit.hc_comm_utils", "HcIpcWorkspace", True),
+        ("sglang.kernels.jit.hc_collectives", "_NvlinkCollective", False),
+        ("sglang.srt.layers.hc_combine_tp2", "Sm90HcAllReduceCombine", False),
+    ],
+)
+@pytest.mark.parametrize("previously_adopted", [False, True])
+def test_sglang_discovery_preserves_hc_runtime_state_during_transfer(
+    mock_accelerator_backend_cls,
+    workspace_module,
+    workspace_name,
+    derived,
+    previously_adopted,
+):
+    from modelexpress.tensor_utils import adopt_hidden_tensors
+
+    backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+    workspace_type = type(workspace_name, (), {"__module__": workspace_module})
+    if derived:
+        workspace_type = type(
+            "CustomWorkspace", (workspace_type,), {"__module__": "custom_hc_backend"}
+        )
+
+    def make_model(pointer, epoch, weight):
+        model = nn.Module()
+        model.weight = nn.Parameter(torch.tensor([weight], dtype=torch.float32))
+        model.register_buffer(
+            "derived_indices",
+            torch.tensor([weight], dtype=torch.int64),
+            persistent=False,
+        )
+        workspace = workspace_type()
+        workspace.ptrs = torch.tensor([pointer, pointer + 1], dtype=torch.int64)
+        workspace.epochs = torch.tensor([epoch], dtype=torch.int64)
+        # Expose an alias before the workspace to exercise discovery order.
+        model.other_cache = SimpleNamespace(peer_addresses=workspace.ptrs[1:])
+        model.hc_communication = (workspace,)
+        if previously_adopted:
+            adopt_hidden_tensors(model, backend)
+        return model, workspace
+
+    source, source_workspace = make_model(1000, 11, 7)
+    target, target_workspace = make_model(2000, 22, 0)
+    adapter = SglangAdapter(_load_config(), _model_config(), _device_config())
+    adapter.accelerator_backend = backend
+    source_tensors = adapter.discover_tensors(LoadResult(value=source, model=source))
+    target_tensors = adapter.discover_tensors(LoadResult(value=target, model=target))
+
+    assert set(source_tensors) == {"weight", "derived_indices"}
+    assert set(target_tensors) == {"weight", "derived_indices"}
+    with torch.no_grad():
+        for name, tensor in source_tensors.items():
+            target_tensors[name].copy_(tensor)
+
+    assert target.weight.tolist() == [7.0]
+    assert target.derived_indices.tolist() == [7]
+    assert target_workspace.ptrs.tolist() == [2000, 2001]
+    assert target_workspace.epochs.tolist() == [22]
+    assert source_workspace.ptrs.tolist() == [1000, 1001]
+
+
+def test_sglang_discovery_rejects_weight_overlapping_hc_runtime_state(
+    mock_accelerator_backend_cls,
+):
+    adapter = SglangAdapter(_load_config(), _model_config(), _device_config())
+    adapter.accelerator_backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+    workspace = type(
+        "HcIpcWorkspace", (), {"__module__": "sglang.kernels.jit.hc_comm_utils"}
+    )()
+    workspace.ptrs = torch.tensor([2000, 2001])
+    model = nn.Module()
+    model.weight = nn.Parameter(workspace.ptrs, requires_grad=False)
+    model.hc_communication = (workspace,)
+
+    with pytest.raises(ValueError, match="overlaps local runtime state"):
+        adapter.discover_tensors(LoadResult(value=model, model=model))
+
+
+def test_sglang_discovery_preserves_hc_state_owned_only_by_tp_group(
+    mock_accelerator_backend_cls,
+):
+    adapter = SglangAdapter(_load_config(), _model_config(), _device_config())
+    adapter.accelerator_backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+    workspace = type(
+        "HcIpcWorkspace", (), {"__module__": "sglang.kernels.jit.hc_comm_utils"}
+    )()
+    workspace.ptrs = torch.tensor([2000, 2001])
+    workspace.epochs = torch.tensor([22])
+    resources = type(
+        "HcGroupResources", (), {"__module__": "sglang.srt.layers.hc_communication"}
+    )()
+    resources.backends = {("bf16", "ag"): workspace}
+    group = type(
+        "GroupCoordinator", (), {"__module__": "sglang.srt.distributed.parallel_state"}
+    )()
+    group._hc_resources = resources
+    model = nn.Module()
+    model.weight = nn.Parameter(torch.ones(4))
+    model.tp_group = group
+    model.register_buffer("_mx_previous_hc_ptrs", workspace.ptrs, persistent=False)
+    model.other_cache = SimpleNamespace(addresses=workspace.ptrs[1:])
+
+    tensors = adapter.discover_tensors(LoadResult(value=model, model=model))
+
+    assert set(tensors) == {"weight"}
+    assert workspace.ptrs.tolist() == [2000, 2001]
+    assert workspace.epochs.tolist() == [22]
+
+
 def test_sglang_adapter_post_load_delegates_to_child_module():
     adapter = SglangAdapter(_load_config(), _model_config(), _device_config())
 
