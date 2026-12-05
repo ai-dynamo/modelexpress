@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     MX_REFIT_CHECKPOINT_MAX_SIZE_GB: int
     MX_REFIT_CHECKPOINT_DIR: str | None
     MX_REFIT_DELTA_BUCKET_BYTES: int
+    MX_REFIT_CHECKPOINT_LOAD_PLAN: bool
     MX_REFIT_DELTA_SURGICAL: bool
     MX_REFIT_DEBUG_VALIDATE_PLAN: bool
     MX_REFIT_DEBUG_VALIDATE_GENERATOR_LAYOUT: bool
@@ -269,7 +270,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("MX_S3_TCP_KEEPALIVE", "true"),
         "MX_S3_TCP_KEEPALIVE",
     ),
-    # Install a delta by reloading only the modules it changes.
+    # Install materialized checkpoints through the upstream vLLM load plan.
+    "MX_REFIT_CHECKPOINT_LOAD_PLAN": lambda: parse_bool(
+        os.environ.get("MX_REFIT_CHECKPOINT_LOAD_PLAN", "false"),
+        "MX_REFIT_CHECKPOINT_LOAD_PLAN",
+    ),
     "MX_REFIT_DELTA_SURGICAL": lambda: parse_bool(
         os.environ.get("MX_REFIT_DELTA_SURGICAL", "false"),
         "MX_REFIT_DELTA_SURGICAL",

@@ -1460,3 +1460,40 @@ for qualification limits.
 ## RL refit CI harness
 
 The RL refit CI harness and its scenario lifecycle are described in the [RL refit architecture](rl/ARCHITECTURE.md#rl-refit-ci-harness).
+
+### Materialized checkpoints through vLLM load plans
+
+The experimental `CheckpointLoadPlanInstaller` uses vLLM's public direct-reload
+and load-plan APIs. It takes names and CPU tensors from `DefaultModelLoader`,
+then calls `start_reload`, `plan_loads` (on first use or cache invalidation),
+`load_planned`, and `finish_reload`. It does not use MX's captured source replay
+for this checkpoint path. The existing tensor-transfer installers remain separate.
+See `MX_REFIT_CHECKPOINT_LOAD_PLAN` in [deployment](DEPLOYMENT.md).
+
+The engine must cold-start in direct reload mode. Plan construction and application
+run in the engine process while inference is paused: tracing is data-free but can
+change loader state. The cached plan is invalidated by source name/dtype/shape
+changes or changes to registered parameter/buffer identity, storage, shape, stride,
+dtype or device. vLLM owns load mapping, fallback dispatch, completeness tracking,
+and post-load processing. This adapter currently accepts only unquantized floating
+point HF checkpoints without converters or secondary weight sources.
+
+The adapter holds source tensors through a device fence and clones inputs assigned
+to native fallback loaders, which may mutate their inputs. Any error after entering
+the reload lifecycle retains those sources and refuses further installation through
+this installer until the engine is recreated. This is a local failure guard, not
+a distributed recovery protocol or a scheduler-level permission to resume inference.
+
+### Checkpoint load plans with a stage process
+
+The child stage process from PR #1063 owns object-storage download, XOR
+reconstruction and version leases. The parent adopts its result through
+`stage_weight`, then consumes `PreparedCheckpointArtifact` through `apply_weight`.
+The installation context protects the checkpoint until installation synchronizes;
+no plan or GPU pointer crosses the stage-process IPC boundary.
+
+This integration does not itself overlap staging with inference. The current
+vLLM adapter stages inside the paused update. Adopting the upstream asynchronous
+`stage_weights` hook and qualifying handle lifetime, cancellation and shutdown are
+separate work. Likewise, worker eviction/rejoin, version-aware retries and typed
+commit outcomes from the fault-tolerance RFC are not implemented by this adapter.
