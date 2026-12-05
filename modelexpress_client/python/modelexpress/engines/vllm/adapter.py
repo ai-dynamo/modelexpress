@@ -449,6 +449,14 @@ def cold_start_load_config(load_config):
     return disk_config
 
 
+# Classes defined under these packages hold process-local communicator state.
+_DISTRIBUTED_MODULE_PREFIXES = (
+    "vllm.distributed.",
+    "torch.distributed.",
+    "torch._C._distributed_c10d.",
+)
+
+
 class VllmAdapter(EngineAdapter):
     """Adapter that maps strategy hooks onto vLLM's native loader APIs."""
 
@@ -505,11 +513,24 @@ class VllmAdapter(EngineAdapter):
 
     @staticmethod
     def _exclude_hidden_tensor_object(obj: object) -> bool:
-        """Keep K3 peer pointers, barriers, and collective workspaces local."""
+        """Keep K3 peer pointers, barriers, and collective workspaces local.
+
+        Also keeps distributed process-group and communicator state local
+        (GroupCoordinator, device communicators, custom all-reduce, symm_mem):
+        their buffers hold peer-GPU memory, epochs, and rank-local pointers.
+        Same module-prefix rule as the SGLang adapter predicate, plus an MRO
+        walk so subclasses defined outside the distributed packages match too.
+        """
         cls = type(obj)
-        return (
+        if (
             cls.__module__ == "vllm.models.kimi_k3.nvidia.ops.latent_moe_tail"
             and cls.__name__ == "KimiK3LatentMoETailOp"
+        ):
+            return True
+        return any(
+            isinstance(module := getattr(base, "__module__", None), str)
+            and (module + ".").startswith(_DISTRIBUTED_MODULE_PREFIXES)
+            for base in cls.__mro__
         )
 
     def discovers_host_parameters(self) -> bool:
