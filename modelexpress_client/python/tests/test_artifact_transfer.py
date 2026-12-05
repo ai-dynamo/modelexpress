@@ -8,7 +8,9 @@ from __future__ import annotations
 import io
 import json
 import logging
+import os
 import re
+import stat
 import tarfile
 import threading
 import time
@@ -966,6 +968,76 @@ def test_tarred_artifact_transfer_keeps_empty_directories(tmp_path):
 
     assert (target / "cached_ops" / "tmp").is_dir()
     assert (target / "cached_ops" / "kernel.so").read_bytes() == b"compiled"
+
+
+def test_tarred_artifact_transfer_does_not_need_a_tar_executable(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    (source / "triton" / "abc").mkdir(parents=True)
+    (source / "triton" / "abc" / "kernel.cubin").write_bytes(b"cubin")
+    (source / "empty").mkdir()
+    target = tmp_path / "target"
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    monkeypatch.setenv("PATH", str(empty_bin))
+
+    _prepare_and_install(source, target, tmp_path / "bundle")
+
+    assert (target / "triton" / "abc" / "kernel.cubin").read_bytes() == b"cubin"
+    assert (target / "empty").is_dir()
+
+
+def test_tarred_artifact_install_keeps_file_mode_and_mtime(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    launcher = source / "launcher.so"
+    launcher.write_bytes(b"elf")
+    launcher.chmod(0o775)
+    os.utime(launcher, (1_700_000_000, 1_700_000_000))
+    target = tmp_path / "target"
+
+    _prepare_and_install(source, target, tmp_path / "bundle")
+
+    installed = (target / "launcher.so").stat()
+    assert stat.S_IMODE(installed.st_mode) == 0o755
+    assert installed.st_mtime == 1_700_000_000
+
+
+def test_tarred_artifact_install_replaces_existing_files_atomically(tmp_path):
+    source = tmp_path / "source"
+    (source / "cache").mkdir(parents=True)
+    (source / "cache" / "entry.bin").write_bytes(b"new contents")
+    target = tmp_path / "target"
+    (target / "cache").mkdir(parents=True)
+    existing = target / "cache" / "entry.bin"
+    existing.write_bytes(b"old")
+    old_inode = existing.stat().st_ino
+
+    with existing.open("rb") as reader:
+        _prepare_and_install(source, target, tmp_path / "bundle")
+        assert reader.read() == b"old"
+
+    assert existing.read_bytes() == b"new contents"
+    assert existing.stat().st_ino != old_inode
+    assert sorted(path.name for path in (target / "cache").iterdir()) == ["entry.bin"]
+
+
+def test_tarred_artifact_install_removes_partial_file_on_failure(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "entry.bin").write_bytes(b"new contents")
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "entry.bin").write_bytes(b"old")
+
+    def fail_replace(src, dst):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(artifact_transfer_module.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        _prepare_and_install(source, target, tmp_path / "bundle")
+
+    assert (target / "entry.bin").read_bytes() == b"old"
+    assert sorted(path.name for path in target.iterdir()) == ["entry.bin"]
 
 
 def test_install_records_validate_and_extract_per_archive(tmp_path, monkeypatch):
@@ -2113,3 +2185,67 @@ class _FakeWorkerGrpcServer:
     def stop(self, grace: float = 5.0):
         del grace
         self.stopped = True
+
+
+def _make_tar(tar_path, members):
+    with tarfile.open(tar_path, "w") as archive:
+        for name, mode, data in members:
+            info = tarfile.TarInfo(name)
+            info.mode = mode
+            info.mtime = 1_700_000_000
+            if data is None:
+                info.type = tarfile.DIRTYPE
+                archive.addfile(info)
+            else:
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+
+
+def test_tar_extract_keeps_private_directory_restrictive(tmp_path):
+    tar_path = tmp_path / "a.tar"
+    _make_tar(tar_path, [("secret", 0o700, None), ("secret/key.bin", 0o644, b"k")])
+    out = tmp_path / "out"
+    out.mkdir()
+    old = os.umask(0o022)
+    try:
+        artifact_transfer_module._extract_tar_members(tar_path, out)
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE((out / "secret").stat().st_mode) == 0o700
+    assert (out / "secret" / "key.bin").read_bytes() == b"k"
+
+
+def test_tar_extract_honors_restrictive_umask(tmp_path):
+    tar_path = tmp_path / "a.tar"
+    _make_tar(tar_path, [("f.bin", 0o644, b"x")])
+    out = tmp_path / "out"
+    out.mkdir()
+    old = os.umask(0o077)
+    try:
+        artifact_transfer_module._extract_tar_members(tar_path, out)
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE((out / "f.bin").stat().st_mode) == 0o600
+
+
+def test_tar_extract_uses_short_temp_prefix_for_long_names(tmp_path):
+    tar_path = tmp_path / "a.tar"
+    name = "n" * 255
+    _make_tar(tar_path, [(name, 0o644, b"x")])
+    out = tmp_path / "out"
+    out.mkdir()
+    artifact_transfer_module._extract_tar_members(tar_path, out)
+    assert (out / name).read_bytes() == b"x"
+
+
+def test_tar_extract_rejects_symlinked_directory(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "d").symlink_to(outside, target_is_directory=True)
+    tar_path = tmp_path / "a.tar"
+    _make_tar(tar_path, [("d/f.bin", 0o644, b"x")])
+    with pytest.raises(ValueError, match="symlink"):
+        artifact_transfer_module._extract_tar_members(tar_path, out)
+    assert list(outside.iterdir()) == []

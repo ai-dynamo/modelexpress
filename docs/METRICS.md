@@ -551,7 +551,7 @@ are the only part the target does by itself. That is what
 | Step | What runs | Scales with |
 | --- | --- | --- |
 | `validate` | A Python walk over every tar member, rejecting unsafe paths | file count |
-| `extract` | `tar -xf` into `target_root` | bytes, and the target filesystem |
+| `extract` | Python `tarfile` extraction into `target_root`, each file published with `os.replace()` | bytes, and the target filesystem |
 
 One observation per step per archive, recorded from `install()` and nowhere
 else. The steps are **not** load phases and must not be added to
