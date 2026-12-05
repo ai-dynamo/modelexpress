@@ -474,6 +474,17 @@ class TestAcceleratorCapabilityGates:
             with pytest.raises(NotImplementedError, match="rocm"):
                 registered_buffer_alloc_scope(backend)
 
+    @pytest.mark.parametrize("device", ["cpu", "xpu:1"])
+    def test_classic_cuda_alloc_rejects_a_non_cuda_device(self, device):
+        from modelexpress_rl.refit.reshard import classic_cuda_alloc, cuda_pool
+
+        with patch.object(cuda_pool, "_get_pool") as get_pool:
+            with pytest.raises(ValueError, match="needs a CUDA device"):
+                with classic_cuda_alloc(device):
+                    pass
+
+        get_pool.assert_not_called()
+
     def test_vmm_runtime_noops_when_backend_does_not_support_arena(
         self,
         monkeypatch,

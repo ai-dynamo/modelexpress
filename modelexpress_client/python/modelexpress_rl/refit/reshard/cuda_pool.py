@@ -116,10 +116,14 @@ def _get_pool(device_index: int) -> "torch.cuda.MemPool":
 
 def _device_index(device: "torch.device | str | int | None") -> int:
     """Resolve ``device`` to the CUDA device index an allocation on it lands on."""
+    if device is None:
+        return torch.cuda.current_device()
     if isinstance(device, int):
         return device
-    index = None if device is None else torch.device(device).index
-    return torch.cuda.current_device() if index is None else index
+    device = torch.device(device)
+    if device.type != "cuda":
+        raise ValueError(f"classic_cuda_alloc needs a CUDA device, got {device}")
+    return torch.cuda.current_device() if device.index is None else device.index
 
 
 @contextmanager
