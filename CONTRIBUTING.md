@@ -14,7 +14,7 @@ For technical architecture, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). 
 - **Rust**: Latest stable version (recommended: 1.90+)
 - **Cargo**: Rust's package manager (included with Rust)
 - **protoc**: Protocol Buffers compiler
-- **Python 3.10+** (optional): For the P2P client library
+- **Python 3.11+** (optional): For the P2P client library
 - **C++ compiler** (optional, `g++` or any compiler in `$CXX`): To build the `modelexpress.vmm._alloc_ext` extension that enables the `MX_VMM_ARENA=1` fast path. Without a working compiler the Python install still succeeds and `MX_VMM_ARENA=1` falls back to the pool-reg path at runtime with a warning
 - **Docker** (optional): For containerized deployment
 - **Redis** (optional): For P2P metadata coordination
@@ -145,7 +145,7 @@ Cache directory resolution order: `MODEL_EXPRESS_CACHE_DIRECTORY` -> `HF_HUB_CAC
 |----------|---------|-------------|
 | `MX_SERVER_ADDRESS` | `localhost:8001` | gRPC server address (recommended) |
 | `MODEL_EXPRESS_URL` | `localhost:8001` | Deprecated in favor of `MX_SERVER_ADDRESS`. Still read by all client paths and still takes precedence when both are set, because the TRT-LLM live-transfer integration reads only this name. It is removed once that path reads `MX_SERVER_ADDRESS`; until then set both to the same value. |
-| `MX_POOL_REG` | `0` | Allocation-level NIXL registration (registers cudaMalloc blocks instead of individual tensors) |
+| `MX_POOL_REG` | `1` (`0` with `MX_VMM_ARENA=1`) | Allocation-level NIXL registration (registers cudaMalloc blocks instead of individual tensors) |
 | `MX_EXPECTED_WORKERS` | `8` | Number of GPU workers to wait for |
 | `MX_SYNC_PUBLISH` | `1` | Source: wait for all workers before publishing |
 | `MX_SYNC_START` | `1` | Target: wait for all workers before transferring |
@@ -204,6 +204,19 @@ Contributions intended to add significant new functionality must follow a more c
 ## Git Workflow
 
 Feature branches use `<username>/feature-name` format, forked from `main`.
+
+## Python CI prerequisites
+
+The `dev` extra includes the supported Azure SDK versions used by the real-SDK
+refit tests. The protobuf CI matrix and local `pip install -e
+"modelexpress_client/python[dev]"` installs therefore exercise these tests with
+supported dependencies, rather than incidental transitive SDK versions.
+
+The Python protobuf matrix builds and imports `modelexpress.vmm._alloc_ext` before
+running tests. Self-hosted builder images should include `g++`; missing compilers
+use a five-minute, bounded apt setup step with recommended packages disabled.
+An unavailable compiler or failed extension build fails CI rather than silently
+reducing allocator coverage. The complete job retains its 20-minute deadline.
 
 ## Running GitHub Actions Locally
 

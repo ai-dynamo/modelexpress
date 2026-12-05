@@ -52,6 +52,15 @@ class MockAcceleratorBackend:
     def is_accel_tensor(self, tensor: torch.Tensor) -> bool:
         return tensor.device.type == self.torch_device_type
 
+    def tensor_mem_type(self, tensor: torch.Tensor) -> int:
+        from modelexpress import p2p_pb2
+
+        if self.is_accel_tensor(tensor):
+            return p2p_pb2.TENSOR_MEMORY_TYPE_VRAM
+        if tensor.device.type == "cpu":
+            return p2p_pb2.TENSOR_MEMORY_TYPE_DRAM
+        raise ValueError(f"Cannot register a tensor on {tensor.device} for transfer")
+
     def supports_rdma_p2p(self) -> bool:
         return self.rdma_p2p
 
@@ -181,11 +190,6 @@ def _maybe_mock_vllm():
     vllm_mods["vllm.model_executor.model_loader.base_loader"].BaseModelLoader = BaseModelLoader
     vllm_mods["vllm.model_executor.model_loader"].register_model_loader = register_model_loader
     vllm_mods["vllm.model_executor.model_loader"].BaseModelLoader = BaseModelLoader
-    vllm_mods["vllm"].model_executor = vllm_mods["vllm.model_executor"]
-    vllm_mods["vllm.model_executor"].model_loader = vllm_mods["vllm.model_executor.model_loader"]
-    vllm_mods["vllm.model_executor.model_loader"]._LOAD_FORMAT_TO_MODEL_LOADER = {}
-    vllm_mods["vllm.model_executor.model_loader.default_loader"].DefaultModelLoader = MagicMock()
-    vllm_mods["vllm.model_executor.model_loader.utils"].initialize_model = MagicMock()
     vllm_mods["vllm.distributed.weight_transfer"].WeightTransferEngine = (
         WeightTransferEngine
     )
