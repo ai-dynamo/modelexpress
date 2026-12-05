@@ -63,6 +63,110 @@ def _manager(agent=None, metadata=b"md", accelerator=None):
     return mgr
 
 
+@pytest.mark.parametrize("state", ["PROC", "ERR"])
+@pytest.mark.parametrize("submit_fails", [False, True])
+def test_timed_out_model_read_keeps_resources_until_completed(
+    mock_accelerator_backend_cls, state, submit_fails,
+):
+    import gc
+    import weakref
+    from unittest.mock import MagicMock
+
+    import torch
+
+    from modelexpress.load_strategy.base import clear_exception_tracebacks
+    from modelexpress.types import TensorDescriptor
+
+    agent = MagicMock()
+    agent.check_xfer_state.return_value = state
+    if submit_fails:
+        agent.transfer.side_effect = RuntimeError("partial submission")
+    manager = _manager(agent, accelerator=mock_accelerator_backend_cls())
+    tensor = torch.empty(4)
+    tensor_ref = weakref.ref(tensor)
+    manager._tensors = {"weight": tensor}
+    manager._registered_memory = [object()]
+    manager._remote_agents = {"source": None}
+    source = TensorDescriptor("weight", 1234, 16, 0, "torch.float32")
+    release_source = MagicMock()
+
+    with pytest.raises(RuntimeError if submit_fails else TimeoutError) as failure:
+        manager.receive_from_source(
+            b"", [source], timeout_seconds=0, remote_agent_name="source",
+            release_source=release_source,
+        )
+    clear_exception_tracebacks(failure.value)
+    del tensor
+    gc.collect()
+
+    agent.release_xfer_handle.assert_not_called()
+    with pytest.raises(RuntimeError, match="READ cleanup"):
+        manager.shutdown()
+    assert tensor_ref() is not None
+    assert manager._agent is agent
+    agent.deregister_memory.assert_not_called()
+    agent.remove_remote_agent.assert_not_called()
+    release_source.assert_not_called()
+
+    agent.check_xfer_state.return_value = "DONE"
+    manager.shutdown()
+    agent.release_xfer_handle.assert_called_once()
+    agent.deregister_memory.assert_called_once()
+    agent.remove_remote_agent.assert_called_once_with("source")
+    release_source.assert_called_once()
+    gc.collect()
+    assert tensor_ref() is None
+
+
+def test_failed_submission_can_release_a_confirmed_unposted_read(
+    monkeypatch, mock_accelerator_backend_cls,
+):
+    from unittest.mock import MagicMock
+
+    import torch
+
+    import modelexpress.nixl_transfer as transfer
+    from modelexpress.types import TensorDescriptor
+
+    class NotPostedError(Exception):
+        pass
+
+    monkeypatch.setattr(transfer, "_NIXL_NOT_POSTED_ERRORS", (NotPostedError,))
+    agent = MagicMock()
+    agent.transfer.side_effect = RuntimeError("submission failed")
+    agent.check_xfer_state.side_effect = NotPostedError()
+    manager = _manager(agent, accelerator=mock_accelerator_backend_cls())
+    manager._tensors = {"weight": torch.empty(4)}
+
+    with pytest.raises(RuntimeError, match="submission failed"):
+        manager.receive_from_source(
+            b"", [TensorDescriptor("weight", 1234, 16, 0, "torch.float32")],
+            remote_agent_name="source",
+        )
+
+    agent.release_xfer_handle.assert_called_once()
+    assert not manager.receive_cleanup_pending
+    manager.shutdown()
+
+
+def test_source_release_failure_does_not_retain_a_completed_read():
+    from unittest.mock import MagicMock
+
+    from modelexpress.nixl_transfer import _PendingWeightRead
+
+    release_source = MagicMock(side_effect=RuntimeError("lease expired"))
+    manager = _manager()
+    manager._pending_weight_read = _PendingWeightRead(
+        {}, completed=True, release_source=release_source,
+    )
+
+    with pytest.raises(RuntimeError, match="lease expired"):
+        manager.shutdown()
+    assert not manager.receive_cleanup_pending
+    manager.shutdown()
+    release_source.assert_called_once()
+
+
 class TestTracksLoadedPeers:
     def test_a_fetched_source_is_tracked_with_its_endpoint(self):
         """The endpoint is retained because it identifies the peer we connected to."""
