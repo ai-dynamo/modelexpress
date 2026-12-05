@@ -297,6 +297,40 @@ def test_collect_sglang_tensors_includes_named_buffers(
     assert "w_kc" in tensors
 
 
+@pytest.mark.parametrize("is_draft_model", [False, True])
+def test_sglang_discovery_keeps_humming_stream_k_locks_local(
+    mock_accelerator_backend_cls, is_draft_model,
+):
+    adapter = SglangAdapter(
+        _load_config(), _model_config(is_draft_model=is_draft_model), _device_config()
+    )
+    adapter.accelerator_backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+
+    def make_model(lock_value: int) -> nn.Module:
+        model = nn.Module()
+        model.experts = nn.Module()
+        model.experts.humming_metas = {"w13": object(), "w2": object()}
+        model.experts.weight = nn.Parameter(torch.ones(4))
+        locks = torch.full((1024,), lock_value, dtype=torch.int32)
+        model.experts.register_buffer("locks", locks)
+        model.experts.register_buffer("lock_view", locks[1:])
+        model.experts.register_buffer("weight_scale", torch.ones(4))
+        model.other = nn.Module()
+        model.other.register_buffer("locks", torch.zeros_like(locks))
+        return model
+
+    donor = make_model(-2)
+    receiver = make_model(0)
+    donor_catalog = adapter.discover_tensors(SimpleNamespace(model=donor))
+    receiver_catalog = adapter.discover_tensors(SimpleNamespace(model=receiver))
+
+    assert set(donor_catalog) == set(receiver_catalog) == {
+        "experts.weight", "experts.weight_scale", "other.locks",
+    }
+    assert torch.all(donor.experts.locks == -2)
+    assert torch.all(receiver.experts.locks == 0)
+
+
 def test_capture_then_collect_registers_bare_tensor_assign(
     mock_accelerator_backend_cls,
 ):
