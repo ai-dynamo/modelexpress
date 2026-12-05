@@ -46,8 +46,13 @@ spec:
       restartPolicy: Always
       imagePullSecrets:
         - name: worker-registry
+      # Full GPUs only. On a MIG node, one nvidia.com/gpu is a MIG slice. A TP
+      # rank on a slice next to a rank on a full GPU fails SGLang's startup
+      # check that TP ranks have similar GPU memory ("The memory capacity is
+      # unbalanced").
       nodeSelector:
         agentpool: a100a
+        nvidia.com/mig.config: all-disabled
       affinity:
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
