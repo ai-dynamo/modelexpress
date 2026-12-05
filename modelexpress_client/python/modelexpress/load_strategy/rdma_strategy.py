@@ -50,6 +50,10 @@ MAX_SOURCE_RETRIES = 3
 MAX_DRAFT_SOURCE_METADATA_LOOKUPS = 10
 
 
+class _ManifestIdentityMismatchError(RuntimeError):
+    """The manifest and discovery describe different source connections."""
+
+
 def _matches_draft_namespace(ctx: LoadContext, name: str) -> bool:
     namespace = ctx.draft_tensor_namespace
     if not name.startswith(namespace):
@@ -288,7 +292,12 @@ class RdmaStrategy(LoadStrategy):
                     f"Trying next candidate."
                 )
                 selection_metrics.record_metadata_failure(policy)
-                selection_metrics.record_attempt(policy, "metadata_miss")
+                selection_metrics.record_attempt(
+                    policy,
+                    "identity_mismatch"
+                    if isinstance(e, _ManifestIdentityMismatchError)
+                    else "metadata_miss",
+                )
                 continue
 
             if source_worker is None:
@@ -643,20 +652,27 @@ class RdmaStrategy(LoadStrategy):
         from ..metadata.worker_server import fetch_tensor_manifest
 
         manifest_start = time.perf_counter()
-        tensor_protos, manifest_bytes = fetch_tensor_manifest(
+        manifest = fetch_tensor_manifest(
             endpoint=source_worker.worker_grpc_endpoint,
             mx_source_id=mx_source_id,
             worker_id=worker_id,
         )
+        for field in ("agent_name", "metadata_endpoint"):
+            if getattr(manifest, field) != getattr(source_worker, field):
+                raise _ManifestIdentityMismatchError(
+                    f"Tensor manifest {field} mismatch: "
+                    f"manifest={getattr(manifest, field)!r} "
+                    f"discovery={getattr(source_worker, field)!r}"
+                )
         # Store the validated descriptors on the metadata object so the
         # transfer can reuse them without a second manifest RPC.
         source_worker.tensor_source.ClearField("tensors")
-        source_worker.tensor_source.tensors.extend(tensor_protos)
+        source_worker.tensor_source.tensors.extend(manifest.tensors)
         manifest_time = time.perf_counter() - manifest_start
         logger.info(
             f"[Worker {ctx.global_rank}] [TIMING] P2P tensor manifest: "
-            f"{manifest_time:.3f}s ({len(tensor_protos)} tensors, "
-            f"{manifest_bytes} bytes)"
+            f"{manifest_time:.3f}s ({len(manifest.tensors)} tensors, "
+            f"{manifest.ByteSize()} bytes)"
         )
 
     @staticmethod

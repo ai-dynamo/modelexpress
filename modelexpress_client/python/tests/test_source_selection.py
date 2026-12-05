@@ -15,7 +15,7 @@ import json
 import logging
 import weakref
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 
@@ -766,7 +766,9 @@ def test_load_metadata_miss_tries_next_candidate():
     assert cands[1].worker_id in args
 
 
-def test_load_generation_mismatch_tries_next_candidate(monkeypatch):
+@pytest.mark.parametrize("mismatch", ["worker_id", "agent_name", "metadata_endpoint"])
+def test_load_generation_mismatch_tries_next_candidate(monkeypatch, caplog, mismatch):
+    metrics = _patched_metrics(monkeypatch)
     strat = RdmaStrategy()
     cands = _sources(2)
     strat._find_source_instances = MagicMock(return_value=cands)
@@ -780,22 +782,25 @@ def test_load_generation_mismatch_tries_next_candidate(monkeypatch):
         ),
     ]
     strat._load_as_target = MagicMock(return_value="loaded")
-    manifest = [p2p_pb2.TensorDescriptor(name="weight")]
+    manifest = p2p_pb2.GetTensorManifestResponse(
+        tensors=[p2p_pb2.TensorDescriptor(name="weight")],
+    )
+    rejected_manifest = RuntimeError("worker_id mismatch")
+    if mismatch != "worker_id":
+        rejected_manifest = p2p_pb2.GetTensorManifestResponse(
+            worker_id=cands[0].worker_id,
+            **{mismatch: "replacement"},
+        )
     fetch_manifest = MagicMock(
         side_effect=[
-            RuntimeError("worker_id mismatch"),
-            (manifest, 10),
+            rejected_manifest,
+            manifest,
         ],
     )
     monkeypatch.setattr(
         "modelexpress.metadata.worker_server.fetch_tensor_manifest",
         fetch_manifest,
     )
-    monkeypatch.setattr(
-        "modelexpress.load_strategy.rdma_strategy.worker_tensor_count",
-        lambda worker: 1,
-    )
-
     ctx = MagicMock(global_rank=0)
     ctx.mx_client.get_metadata.side_effect = [
         p2p_pb2.GetMetadataResponse(found=True, worker=worker)
@@ -805,6 +810,16 @@ def test_load_generation_mismatch_tries_next_candidate(monkeypatch):
     result = strat.load(MagicMock(), ctx)
 
     assert result == "loaded"
+    reason = "metadata_miss" if mismatch == "worker_id" else "identity_mismatch"
+    assert metrics.record_attempt.call_args_list == [
+        call("random", reason),
+        call("random", "success"),
+    ]
+    if mismatch != "worker_id":
+        assert (
+            f"Tensor manifest {mismatch} mismatch: "
+            "manifest='replacement' discovery=''"
+        ) in caplog.text
     assert fetch_manifest.call_args_list[0].kwargs == {
         "endpoint": "source:6555",
         "mx_source_id": cands[0].mx_source_id,
@@ -831,7 +846,7 @@ def test_fetch_worker_metadata_fetches_missing_manifest(monkeypatch):
         found=True,
         worker=worker,
     )
-    fetch_manifest = MagicMock(return_value=([], 0))
+    fetch_manifest = MagicMock(return_value=p2p_pb2.GetTensorManifestResponse())
     monkeypatch.setattr(
         "modelexpress.metadata.worker_server.fetch_tensor_manifest",
         fetch_manifest,
