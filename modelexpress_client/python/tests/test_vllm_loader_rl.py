@@ -4,11 +4,16 @@
 """RL policy selection for the shared vLLM loader."""
 
 import logging
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 
+from modelexpress import p2p_pb2
+from modelexpress.load_strategy.context import DRAFT_TENSOR_PREFIX, LoadContext
 from modelexpress_rl.inference.engines.vllm.loader import RLMxModelLoader
+from modelexpress_rl.inference.load_strategy import RLLoadStrategyChain
 
 
 def test_rl_loader_runs_rl_chain():
@@ -31,22 +36,121 @@ def test_rl_loader_defers_download():
     default.assert_not_called()
 
 
-def test_rl_drafter_is_rejected_before_initialization():
+def test_rl_drafter_loads_through_the_shared_draft_pass():
     loader = object.__new__(RLMxModelLoader)
+    vllm_config = MagicMock()
     model_config = MagicMock(dtype=MagicMock(), runner_type="draft")
 
-    with patch(
-        "modelexpress.engines.vllm.loader.build_vllm_load_context"
-    ) as build_context, patch(
-        "modelexpress.engines.vllm.loader.initialize_model"
-    ) as initialize, pytest.raises(
-        ValueError,
-        match="RL initial loading does not support speculative draft models",
-    ):
-        loader.load_model(MagicMock(), model_config)
+    class _Stop(Exception):
+        pass
 
-    build_context.assert_not_called()
-    initialize.assert_not_called()
+    with patch(
+        "modelexpress.engines.vllm.loader.build_vllm_load_context",
+        side_effect=_Stop,
+    ) as build_context, pytest.raises(_Stop):
+        loader.load_model(vllm_config, model_config)
+
+    build_context.assert_called_once_with(vllm_config, model_config)
+
+
+def test_rl_mtp_draft_keeps_same_checkpoint_p2p_after_desired_version_load(
+    monkeypatch,
+):
+    from modelexpress.engines.vllm import loader as loader_mod
+
+    monkeypatch.delenv("MX_ENABLE_SEPARATE_DRAFT_P2P", raising=False)
+    target_config = SimpleNamespace(
+        model="test-model",
+        model_weights=None,
+        dtype=torch.float32,
+        quantization=None,
+        revision="checkpoint-revision",
+        runner_type="generate",
+        enable_sleep_mode=False,
+    )
+    draft_values = vars(target_config).copy()
+    draft_values["runner_type"] = "draft"
+    draft_config = SimpleNamespace(**draft_values)
+    vllm_config = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            target_model_config=target_config,
+            draft_model_config=draft_config,
+            draft_load_config=None,
+        )
+    )
+
+    checkpoint_identity = p2p_pb2.SourceIdentity(
+        model_name="test-model",
+        revision="checkpoint-revision",
+        dtype="float32",
+    )
+
+    def context(model_config):
+        identity = p2p_pb2.SourceIdentity()
+        identity.CopyFrom(checkpoint_identity)
+        stable_identity = p2p_pb2.SourceIdentity()
+        stable_identity.CopyFrom(checkpoint_identity)
+        return LoadContext(
+            model_config=model_config,
+            load_config=MagicMock(),
+            target_device=torch.device("cpu"),
+            global_rank=0,
+            worker_rank=0,
+            local_rank=0,
+            device_id=0,
+            identity=identity,
+            checkpoint_identity=stable_identity,
+            mx_client=MagicMock(),
+            worker_id="test-worker",
+            adapter=MagicMock(),
+        )
+
+    main_ctx = context(target_config)
+    main_ctx.nixl_manager = MagicMock()
+    draft_ctx = context(draft_config)
+    main_loader = object.__new__(RLMxModelLoader)
+    main_loader._ctx = None
+    draft_loader = object.__new__(RLMxModelLoader)
+    draft_loader._ctx = None
+
+    def run_chain(model, ctx):
+        if ctx.p2p_role == "main":
+            ctx.identity.revision = "desired-version"
+        return model
+
+    try:
+        with patch(
+            "modelexpress.engines.vllm.loader.build_vllm_load_context",
+            side_effect=[main_ctx, draft_ctx],
+        ), patch(
+            "modelexpress.engines.vllm.loader._expects_draft_pass",
+            return_value=False,
+        ), patch(
+            "modelexpress.engines.vllm.loader.install_vllm_cache_artifacts",
+        ), patch(
+            "modelexpress.engines.vllm.loader.initialize_model",
+            return_value=MagicMock(),
+        ), patch.object(
+            RLLoadStrategyChain,
+            "run",
+            side_effect=run_chain,
+        ), patch(
+            "modelexpress.engines.vllm.loader.schedule_vllm_cache_artifact_publish",
+        ):
+            main_loader.load_model(vllm_config, target_config)
+            draft_loader.load_model(vllm_config, draft_config)
+
+        assert main_ctx.identity.revision == "desired-version"
+        assert main_ctx.checkpoint_identity.revision == "checkpoint-revision"
+        assert draft_ctx.p2p_enabled is True
+        assert draft_ctx.p2p_source_identity is None
+        assert draft_ctx.draft_tensor_namespace == DRAFT_TENSOR_PREFIX
+        assert draft_ctx.shared_nixl_manager is main_ctx.nixl_manager
+    finally:
+        loader_mod._draft_publication_gates.pop(0, None)
+        loader_mod._tensor_registry.pop(0, None)
+        loader_mod._nixl_managers.pop(0, None)
+        loader_mod._loader_registry.pop(0, None)
 
 
 def test_rl_log_emits_once_when_vllm_handler_arrives_late(monkeypatch):
