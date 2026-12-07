@@ -846,6 +846,9 @@ def test_generator_handles_mesh_change_with_configured_peer_fallback(
         class Transfer:
             bounded_staging = True
 
+            def release_staging(self):
+                pass
+
             def prepare(self, **_kwargs) -> SimpleNamespace:
                 return SimpleNamespace(
                     metrics={},
@@ -1938,6 +1941,9 @@ def test_streaming_client_holds_lease_and_fences_partial_install(
     class Transfer:
         bounded_staging = True
 
+        def release_staging(self):
+            pass
+
         def prepare(self, **kwargs) -> SimpleNamespace:
             assert service.active_leases
             prepare_calls.append(kwargs)
@@ -2652,6 +2658,9 @@ def test_generic_streaming_client_preserves_ownership_and_guard_scope(
     class Transfer:
         bounded_staging = True
 
+        def release_staging(self):
+            pass
+
         def __init__(self):
             self.arena = arena
 
@@ -2871,6 +2880,9 @@ def test_streaming_creates_and_emits_one_timing_cycle(
 
     class Transfer:
         bounded_staging = True
+
+        def release_staging(self):
+            pass
 
         def prepare(self, **kwargs) -> SimpleNamespace:
             observe_cycle()

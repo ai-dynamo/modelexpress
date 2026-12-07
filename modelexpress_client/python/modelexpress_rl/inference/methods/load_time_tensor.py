@@ -116,6 +116,7 @@ class LoadTimeTensorNixlUpdateMethod(UpdateMethod):
             raise RuntimeError("update is no longer active")
         self.validate_release(prepared)
         self._active = None
+        self._transfer.release_staging()
 
     def validate_close(self) -> None:
         if self._active is not None:

@@ -53,6 +53,9 @@ def setup_method(monkeypatch, *, staging_device="cuda", staging_buffers=1) -> tu
         def reset_workspace(self):
             events.append(("reset", None))
 
+        def release_staging(self):
+            events.append(("release_staging", None))
+
         def close(self):
             events.append(("close", None))
             self.arena = None
@@ -118,7 +121,9 @@ def test_streaming_prepare_is_lazy_and_keeps_receive_options(
             consume_stream(prepared, install)
         method.release(prepared)
         assert method._active is None
-        assert [name for name, _ in events] == ["prepare", "read", "drained"]
+        assert [name for name, _ in events] == [
+            "prepare", "read", "drained", "release_staging"
+        ]
         previous = prepared
 
 
@@ -168,6 +173,7 @@ def test_uncertain_stream_retains_iterator_and_receive_workspace(monkeypatch, fa
         assert method._active is prepared
         assert prepared._iterator is iterator
         assert method._transfer.arena is arena
+    assert ("release_staging", None) not in events
     with pytest.raises(RuntimeError, match="active update"):
         prepare(method, source)
     with pytest.raises(RuntimeError, match="reset the process"):
@@ -213,7 +219,7 @@ def test_failed_unread_preparation_preserves_workspace_and_allows_retry(
     prepared = prepare(method, source)
     assert method._active is prepared
     method.release(prepared)
-    assert [name for name, _ in events] == ["prepare", "prepare"]
+    assert [name for name, _ in events] == ["prepare", "prepare", "release_staging"]
 
 
 @pytest.mark.parametrize("failure", [None, "consumer", "drain"])

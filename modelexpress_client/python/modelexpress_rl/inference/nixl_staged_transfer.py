@@ -173,6 +173,10 @@ class _PreparedBoundedTransfer:
         return self.batches[0].transfer_plan.replay_id
 
 
+def _arena_name(index: int) -> str:
+    return f"__bounded_arena_{index}__"
+
+
 def _required_agent_metadata(
     plan: LogicalTransferPlan,
     resolved: _ResolvedSources,
@@ -333,6 +337,25 @@ class _NixlStagedTransfer:
             )
         with self._registered_alloc_scope():
             return torch.empty(nbytes, dtype=torch.uint8, device=self._device)
+
+    def release_staging(self) -> None:
+        """Free device arenas after an update when release_after_update is set.
+
+        The agent, its source connections and the compiled plan stay; the next
+        update allocates the arenas again and rebuilds the descriptors.
+        """
+        if self._streaming is None or not self._streaming.release_after_update:
+            return
+        if not self._staging_arenas:
+            return
+        self._synchronize()
+        self._invalidate_descriptors()
+        self._manager.deregister_tensors(
+            [_arena_name(index) for index in range(len(self._staging_arenas))]
+        )
+        self._full_buffers.clear()
+        self._staging_arenas.clear()
+        self._staging_device = None
 
     def reset_workspace(self) -> None:
         """Discard released or failed preparation after disconnecting its agent."""
@@ -667,10 +690,13 @@ class _NixlStagedTransfer:
                     self._staging_registrations.append(
                         self._manager.register_dram_buffer(arena)
                     )
-                else:
-                    self._manager.register_tensors(
-                        {f"__bounded_arena_{index}__": arena}
+                elif streaming.release_after_update:
+                    # Appended registrations can be released without the agent.
+                    self._manager.register_additional_tensors(
+                        {_arena_name(index): arena}
                     )
+                else:
+                    self._manager.register_tensors({_arena_name(index): arena})
 
     @staticmethod
     def _carve_bounded(
