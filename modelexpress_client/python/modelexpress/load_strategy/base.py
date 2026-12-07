@@ -430,6 +430,12 @@ def register_tensors(
 
 def publish_metadata(ctx: LoadContext) -> None:
     """Publish metadata to the MX server. Failures are logged but do not raise."""
+    if getattr(ctx, "serve_p2p_source", True) is False:
+        logger.info(
+            f"[Worker {ctx.global_rank}] P2P source-serving disabled for this "
+            "load, skipping metadata publish"
+        )
+        return
     if ctx.nixl_manager is None:
         logger.info(
             f"[Worker {ctx.global_rank}] No NIXL manager, skipping metadata publish"
