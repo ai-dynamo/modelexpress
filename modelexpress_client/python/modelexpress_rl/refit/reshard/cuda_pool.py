@@ -83,19 +83,31 @@ def _get_pool() -> "torch.cuda.MemPool":
     global _pool, _allocator_wrapper
     if _pool is not None:
         return _pool
-    module = load_inline(
-        name="mx_classic_cuda_alloc",
-        cpp_sources=[_SOURCE],
-        functions=[],
-        extra_cflags=["-O2"],
-        with_cuda=True,
-    )
-    so_path = Path(module.__file__)
-    _allocator_wrapper = torch.cuda.memory.CUDAPluggableAllocator(
-        str(so_path), "mx_classic_alloc", "mx_classic_free"
-    )
+    if _allocator_wrapper is None:
+        module = load_inline(
+            name="mx_classic_cuda_alloc",
+            cpp_sources=[_SOURCE],
+            functions=[],
+            extra_cflags=["-O2"],
+            with_cuda=True,
+        )
+        so_path = Path(module.__file__)
+        _allocator_wrapper = torch.cuda.memory.CUDAPluggableAllocator(
+            str(so_path), "mx_classic_alloc", "mx_classic_free"
+        )
     _pool = torch.cuda.MemPool(_allocator_wrapper.allocator())
     return _pool
+
+
+def release_pool() -> None:
+    """Drop the pool so its idle segments go back to the device.
+
+    ``torch.cuda.empty_cache()`` never releases the cached segments of a pool that
+    is still referenced. Segments holding live tensors stay allocated. The next
+    :func:`classic_cuda_alloc` creates a new pool on the same allocator.
+    """
+    global _pool
+    _pool = None
 
 
 @contextmanager

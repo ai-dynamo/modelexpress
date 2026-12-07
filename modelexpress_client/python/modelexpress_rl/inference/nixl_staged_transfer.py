@@ -30,7 +30,10 @@ from modelexpress.nixl_transfer import (
     NixlTransferManager,
 )
 from modelexpress_rl.refit.reshard import throughput
-from modelexpress_rl.refit.reshard.alloc_scope import registered_buffer_alloc_scope
+from modelexpress_rl.refit.reshard.alloc_scope import (
+    registered_buffer_alloc_scope,
+    release_registered_buffer_pool,
+)
 from modelexpress_rl.refit.reshard.rendezvous import (
     build_sources,
     merge_shard_tables,
@@ -356,6 +359,10 @@ class _NixlStagedTransfer:
         self._full_buffers.clear()
         self._staging_arenas.clear()
         self._staging_device = None
+        # The freed arenas stay cached in the pool they came from until it's dropped.
+        backend = self._backend
+        if backend is not None:
+            release_registered_buffer_pool(backend)
 
     def reset_workspace(self) -> None:
         """Discard released or failed preparation after disconnecting its agent."""

@@ -299,10 +299,16 @@ def test_warm_descriptors_still_transfer_new_values(
     indirect=True,
 )
 def test_released_device_arenas_are_allocated_again_for_the_next_update(
-    harness,
+    harness, monkeypatch
 ) -> None:
     transfer = harness.transfer
     release = harness.streaming.release_after_update
+    pools_released = []
+    monkeypatch.setattr(
+        module,
+        "release_registered_buffer_pool",
+        lambda backend: pools_released.append(backend.name),
+    )
     _, installed = harness.collect(harness.prepare())
     _check_values(harness, installed)
     arenas = len(transfer._staging_arenas)
@@ -310,6 +316,7 @@ def test_released_device_arenas_are_allocated_again_for_the_next_update(
     transfer.release_staging()
     kept = 0 if release else arenas
     assert len(transfer._staging_arenas) == len(transfer._manager.registered) == kept
+    assert pools_released == (["cuda"] if release else [])
 
     for values in harness.sources.values():
         values.add_(3)

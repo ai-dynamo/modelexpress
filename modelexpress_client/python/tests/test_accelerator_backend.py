@@ -434,6 +434,44 @@ class TestAcceleratorCapabilityGates:
             with pytest.raises(NotImplementedError, match="rocm"):
                 registered_buffer_alloc_scope(backend)
 
+    @pytest.mark.parametrize("classic_alloc_pool", [False, True])
+    def test_registered_buffer_pool_release_drops_only_the_classic_pool(
+        self,
+        mock_accelerator_backend_cls,
+        classic_alloc_pool,
+    ):
+        from modelexpress_rl.refit.reshard import cuda_pool
+        from modelexpress_rl.refit.reshard.alloc_scope import (
+            release_registered_buffer_pool,
+        )
+
+        backend = mock_accelerator_backend_cls(
+            name="cuda",
+            classic_alloc_pool=classic_alloc_pool,
+        )
+
+        with patch.object(cuda_pool, "_pool", "pool"):
+            release_registered_buffer_pool(backend)
+            assert cuda_pool._pool == (None if classic_alloc_pool else "pool")
+
+    def test_released_classic_pool_is_recreated_on_the_same_allocator(self):
+        from modelexpress_rl.refit.reshard import cuda_pool
+
+        allocator = SimpleNamespace(allocator=lambda: "allocator")
+        with (
+            patch.object(cuda_pool, "_pool", "pool"),
+            patch.object(cuda_pool, "_allocator_wrapper", allocator),
+            patch.object(
+                cuda_pool,
+                "load_inline",
+                side_effect=AssertionError("allocator should not be rebuilt"),
+            ),
+            patch.object(torch.cuda, "MemPool", lambda allocator: ("pool", allocator)),
+        ):
+            cuda_pool.release_pool()
+            assert cuda_pool._pool is None
+            assert cuda_pool._get_pool() == ("pool", "allocator")
+
     def test_vmm_runtime_noops_when_backend_does_not_support_arena(
         self,
         monkeypatch,
