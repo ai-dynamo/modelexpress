@@ -279,7 +279,7 @@ jobs:
       working-directory: modelexpress_client/python
       run: |
         uv venv .venv --python 3.12
-        uv pip install -e ".[dev]" '${{ matrix.protobuf_spec }}'
+        uv pip install -e ".[dev,azure]" '${{ matrix.protobuf_spec }}'
         .venv/bin/python -c 'from modelexpress.vmm import _alloc_ext; print(_alloc_ext.__file__)'
 
     - name: Run tests
