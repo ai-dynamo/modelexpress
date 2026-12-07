@@ -1460,3 +1460,13 @@ for qualification limits.
 ## RL refit CI harness
 
 The RL refit CI harness and its scenario lifecycle are described in the [RL refit architecture](rl/ARCHITECTURE.md#rl-refit-ci-harness).
+
+## M2N submission diagnostics
+
+Each collective half reuses one diagnostic watcher across a weight update. The
+thread starts lazily on the first nonempty submission, reports only while a
+submission holds the host, and remains silent between layer groups. Finish,
+abort, close, failed submissions and receive-wait errors stop and join it. The next update creates a
+new watcher. This reduces thread creation without changing collective ordering,
+source retention, completion waits or communicator teardown. The watcher logs
+blocked host calls; it cannot interrupt NCCL and is not a transfer deadline.
