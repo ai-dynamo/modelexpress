@@ -173,13 +173,50 @@ class KubernetesTest(unittest.TestCase):
             mounts = {m["mountPath"]: m for m in worker["volumeMounts"]}
             self.assertTrue(mounts["/models-cache"]["readOnly"])
             self.assertTrue(mounts["/shared/test/runtime"]["readOnly"])
-            self.assertFalse(mounts["/shared/test/runs"]["readOnly"])
+            self.assertFalse(mounts[self.plan["output"]]["readOnly"])
             self.assertFalse(spec["automountServiceAccountToken"])
             self.assertTrue(worker["securityContext"]["readOnlyRootFilesystem"])
             self.assertEqual(worker["workingDir"], self.plan["output"])
             self.assertIn("/tmp", mounts)
             self.assertIn("/root/.cache", mounts)
             self.assertEqual(spec["restartPolicy"], "Never")
+
+    def test_private_checkpoint_uses_one_volume_with_read_only_bind_mount(self):
+        options = dict(
+            self.options, model_pvc="owned-runs", model_subpath="test/runs/models/qwen"
+        )
+        for pod in manifests(self.plan, **options)["items"][1:]:
+            spec = pod["spec"]
+            claims = [v for v in spec["volumes"] if "persistentVolumeClaim" in v]
+            self.assertEqual(len(claims), 1)
+            self.assertFalse(claims[0]["persistentVolumeClaim"].get("readOnly", False))
+            mounts = {m["mountPath"]: m for m in spec["containers"][0]["volumeMounts"]}
+            self.assertEqual(mounts["/models-cache"]["name"], "shared")
+            self.assertEqual(
+                mounts["/models-cache"]["subPath"], "test/runs/models/qwen"
+            )
+            self.assertTrue(mounts["/models-cache"]["readOnly"])
+            self.assertEqual(mounts[self.plan["output"]]["subPath"], "test/runs/arm1")
+            self.assertFalse(mounts[self.plan["output"]]["readOnly"])
+            self.assertNotIn("/shared/test/runs", mounts)
+
+    def test_private_checkpoint_must_be_scoped_to_its_campaign(self):
+        for subpath in (
+            None,
+            "test/runs",
+            "other/models/qwen",
+            "test/runs/models/../../arm1",
+            "/test/models/qwen",
+        ):
+            with self.subTest(subpath=subpath), self.assertRaises(ValueError):
+                manifests(
+                    self.plan,
+                    **dict(self.options, model_pvc="owned-runs", model_subpath=subpath),
+                )
+        with self.assertRaises(ValueError):
+            manifests(self.plan, **dict(self.options, model_subpath="test/models/qwen"))
+        with self.assertRaises(ValueError):
+            manifests(dict(self.plan, model="/models-cache/../private"), **self.options)
 
     def test_mutable_image_and_wrong_identity_are_rejected(self):
         for change in (

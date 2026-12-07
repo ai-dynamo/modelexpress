@@ -10,7 +10,17 @@ import re
 from campaign import validate_hosts
 
 
-def manifests(plan, *, image, run_id, namespace, shared_pvc, model_pvc, campaign_root):
+def manifests(
+    plan,
+    *,
+    image,
+    run_id,
+    namespace,
+    shared_pvc,
+    model_pvc,
+    campaign_root,
+    model_subpath=None,
+):
     if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?", run_id):
         raise ValueError("Use a DNS-safe run ID of at most 40 characters")
     if not re.fullmatch(r"[^\s]+@sha256:[a-f0-9]{64}", image):
@@ -32,8 +42,37 @@ def manifests(plan, *, image, run_id, namespace, shared_pvc, model_pvc, campaign
         path = PurePosixPath(value)
         if ".." in path.parts or not path.is_relative_to(parent) or path == parent:
             raise ValueError(f"Path must be below {parent}: {path}")
-    if not PurePosixPath(plan["model"]).is_relative_to("/models-cache"):
+    model_path = PurePosixPath(plan["model"])
+    if ".." in model_path.parts or not model_path.is_relative_to("/models-cache"):
         raise ValueError("Model must use the read-only model cache mount")
+    model_mount = {"name": "models", "mountPath": "/models-cache", "readOnly": True}
+    volumes = [{"name": "shared", "persistentVolumeClaim": {"claimName": shared_pvc}}]
+    if model_pvc == shared_pvc:
+        if model_subpath is None:
+            raise ValueError("A checkpoint on the output PVC requires --model-subpath")
+        path = PurePosixPath(model_subpath)
+        parents = (
+            PurePosixPath(root.name) / "models",
+            PurePosixPath(root.name) / "runs/models",
+        )
+        if ".." in path.parts or not any(
+            path.is_relative_to(parent) and path != parent for parent in parents
+        ):
+            raise ValueError(
+                "Model subpath must name a checkpoint below the campaign's models directory"
+            )
+        model_mount.update(name="shared", subPath=str(path))
+    else:
+        if model_subpath is not None:
+            raise ValueError(
+                "--model-subpath is only supported for a checkpoint on the output PVC"
+            )
+        volumes.append(
+            {
+                "name": "models",
+                "persistentVolumeClaim": {"claimName": model_pvc, "readOnly": True},
+            }
+        )
     hosts = [
         f"{run_id}-{n}.{run_id}.{namespace}.svc.cluster.local"
         for n in range(plan["topology"]["nodes"])
@@ -64,22 +103,22 @@ def manifests(plan, *, image, run_id, namespace, shared_pvc, model_pvc, campaign
     for rank in range(len(hosts)):
         name = f"{run_id}-{rank}"
         mounts = []
-        for directory, readonly in (
-            ("runtime", True),
-            ("runs", False),
-            ("conversion", False),
+        for path, readonly in (
+            (root / "runtime", True),
+            (PurePosixPath(plan["output"]), False),
+            (PurePosixPath(plan["conversion_dir"]), False),
         ):
             mounts.append(
                 {
                     "name": "shared",
-                    "mountPath": str(root / directory),
-                    "subPath": f"{root.name}/{directory}",
+                    "mountPath": str(path),
+                    "subPath": str(path.relative_to("/shared")),
                     "readOnly": readonly,
                 }
             )
         mounts.extend(
             [
-                {"name": "models", "mountPath": "/models-cache", "readOnly": True},
+                model_mount,
                 {"name": "shm", "mountPath": "/dev/shm"},
                 {"name": "tmp", "mountPath": "/tmp"},
                 {"name": "cache", "mountPath": "/root/.cache"},
@@ -176,17 +215,7 @@ def manifests(plan, *, image, run_id, namespace, shared_pvc, model_pvc, campaign
                         }
                     ],
                     "volumes": [
-                        {
-                            "name": "shared",
-                            "persistentVolumeClaim": {"claimName": shared_pvc},
-                        },
-                        {
-                            "name": "models",
-                            "persistentVolumeClaim": {
-                                "claimName": model_pvc,
-                                "readOnly": True,
-                            },
-                        },
+                        *volumes,
                         {
                             "name": "shm",
                             "emptyDir": {"medium": "Memory", "sizeLimit": "64Gi"},
@@ -212,6 +241,10 @@ def main():
         "campaign-root",
     ):
         parser.add_argument(f"--{name}", required=True)
+    parser.add_argument(
+        "--model-subpath",
+        help="Private checkpoint subpath when model and output PVC are the same",
+    )
     args = parser.parse_args()
     values = vars(args)
     plan = json.loads(values.pop("plan").read_text())
