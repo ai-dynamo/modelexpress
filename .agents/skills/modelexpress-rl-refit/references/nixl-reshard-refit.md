@@ -160,6 +160,7 @@ generator = ModelExpressGeneratorClient.initialize(
         staging_buffer_bytes=4 * 1024**3,     # enables bounded staging
         staging_buffers_count=2,
         staging_device="cuda",                # or "cpu" for pinned host arenas
+        release_staging_after_update=False,   # True frees device arenas between updates
     )
 )
 staged = generator.stage_weight(version=WeightVersionRef(version_uid))
