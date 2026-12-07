@@ -53,6 +53,59 @@ def test_rl_drafter_loads_through_the_shared_draft_pass():
     build_context.assert_called_once_with(vllm_config, model_config)
 
 
+def _speculative_vllm_config(pp_size, draft_load_format=None):
+    return SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(runner_type="draft"),
+            draft_load_config=(
+                None
+                if draft_load_format is None
+                else SimpleNamespace(load_format=draft_load_format)
+            ),
+        ),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=pp_size),
+    )
+
+
+@pytest.mark.parametrize("runner_type", ["generate", "draft"])
+@pytest.mark.parametrize("draft_load_format", [None, "mx"])
+def test_rl_loader_rejects_mx_draft_with_pipeline_parallelism(
+    runner_type, draft_load_format
+):
+    loader = object.__new__(RLMxModelLoader)
+    vllm_config = _speculative_vllm_config(2, draft_load_format)
+    model_config = MagicMock(runner_type=runner_type)
+
+    with patch(
+        "modelexpress.engines.vllm.loader.build_vllm_load_context"
+    ) as build_context, pytest.raises(ValueError, match="pipeline_parallel_size=2"):
+        loader.load_model(vllm_config, model_config)
+
+    build_context.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("pp_size", "draft_load_format"), [(1, None), (2, "dummy")]
+)
+def test_rl_loader_allows_draft_without_pipeline_parallel_mx_pass(
+    pp_size, draft_load_format
+):
+    loader = object.__new__(RLMxModelLoader)
+    vllm_config = _speculative_vllm_config(pp_size, draft_load_format)
+    model_config = MagicMock(runner_type="generate")
+
+    class _Stop(Exception):
+        pass
+
+    with patch(
+        "modelexpress.engines.vllm.loader.build_vllm_load_context",
+        side_effect=_Stop,
+    ) as build_context, pytest.raises(_Stop):
+        loader.load_model(vllm_config, model_config)
+
+    build_context.assert_called_once_with(vllm_config, model_config)
+
+
 def test_rl_mtp_draft_keeps_same_checkpoint_p2p_after_desired_version_load(
     monkeypatch,
 ):
