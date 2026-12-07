@@ -35,17 +35,6 @@ else:
 
 T = TypeVar("T")
 
-# Namespace for speculative-draft tensors in the main load's shared manifest.
-# Draft module names (e.g. Qwen3.5 MTP "model.layers.0.*", or the draft's own
-# "model.embed_tokens.weight") can collide with the target's, and a duplicate
-# name in one manifest would make a peer RDMA-read two different sources into
-# the same destination tensor.
-DRAFT_TENSOR_PREFIX = "mx_draft::"
-
-
-def is_draft_tensor_name(name: str) -> bool:
-    return name.startswith(DRAFT_TENSOR_PREFIX)
-
 
 @dataclass
 class LoadResult(Generic[T]):
@@ -92,16 +81,12 @@ class LoadContext:
     )
     # "main" for the primary load; "draft" for a speculative model load.
     p2p_role: str = "main"
-    # A separate draft is advertised within its main model's publication.
-    p2p_source_identity: p2p_pb2.SourceIdentity | None = None
-    # Independent drafts must not inherit the main checkpoint's MX_MODEL_URI.
+    # Optional per-load storage override.
     model_streamer_uri: str | None = None
     # Independent models on the same rank own separate serving resources.
-    # Empty retains the primary/legacy shared-draft publication.
+    # The main session uses the default ports and an empty namespace.
     publication_namespace: str = ""
     port_offset: int = 0
-    # Draft manifests can refine this to a compatibility-digested namespace.
-    draft_tensor_namespace: str = DRAFT_TENSOR_PREFIX
     # False keeps a load out of P2P entirely (no registration, no RDMA).
     p2p_enabled: bool = True
     # Replica-wide cold-start fallback skips peer reads but still publishes.
@@ -109,12 +94,6 @@ class LoadContext:
     # False still lets this load receive weights over P2P but keeps it from
     # being advertised as a source: publish_metadata() becomes a no-op.
     serve_p2p_source: bool = True
-    # Legacy shared draft only: the main load's initialized NIXL manager. The
-    # draft registers into it instead of binding MX_METADATA_PORT + device_id
-    # a second time.
-    shared_nixl_manager: NixlTransferManager | None = None
-    # Set only after the draft's descriptors have extended the main publication.
-    draft_published: bool = False
     # RL cold start snapshots this once after distributed rank agreement.
     desired_version_uid: str | None = None
     # A draft's control-plane weight version belongs to its target model.
@@ -149,10 +128,6 @@ class LoadContext:
         repr=False,
         compare=False,
     )
-
-    @property
-    def shares_main_publication(self) -> bool:
-        return self.p2p_role == "draft" and not self.publication_namespace
 
 
 def versioned_source_identity(ctx: LoadContext, version_id: str) -> p2p_pb2.SourceIdentity:

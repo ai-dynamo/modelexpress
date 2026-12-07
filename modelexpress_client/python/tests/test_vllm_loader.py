@@ -7,7 +7,7 @@ import logging
 import logging.handlers
 import os
 from types import SimpleNamespace
-from unittest.mock import ANY, MagicMock, patch, call
+from unittest.mock import MagicMock, patch, call
 
 import grpc
 import pytest
@@ -20,7 +20,6 @@ from modelexpress.adapter import EngineAdapter, StrategyFailed, StrategyRecovery
 from modelexpress.load_strategy import _strategy_phases
 from modelexpress.load_strategy.context import LoadResult
 from modelexpress.nixl_transfer import NixlTransferManager
-from modelexpress.types import TensorDescriptor
 
 
 # ---------------------------------------------------------------------------
@@ -1178,16 +1177,6 @@ class TestRdmaReloadIdentityGate:
 
 
 class TestDraftP2P:
-    def test_main_publication_opens_when_no_draft_arrives(self):
-        """A target whose expected draft never reaches this loader still
-        publishes once the grace period after its own load expires."""
-        from modelexpress.load_strategy.draft_gate import DraftPublicationGate
-
-        gate = DraftPublicationGate(grace_secs=0.0)
-        assert gate.is_open() is False  # not armed until the main pass ends
-        gate.arm()
-        assert gate.is_open() is True
-
     def test_is_speculative_draft(self):
         from modelexpress.engines.vllm.loader import _is_speculative_draft
 
@@ -1226,108 +1215,6 @@ class TestDraftP2P:
         ctx.p2p_enabled = False
         with patch.dict("os.environ", {"MX_SERVER_ADDRESS": "server:8001"}):
             assert RdmaStrategy().is_available(ctx) is False
-
-    @staticmethod
-    def _draft_ctx(shared_manager=None, **overrides):
-        ctx = _make_load_context(**overrides)
-        ctx.p2p_role = "draft"
-        ctx.shared_nixl_manager = shared_manager
-        return ctx
-
-    @staticmethod
-    def _populated_manager():
-        manager = MagicMock()
-        manager.tensor_descriptors = [MagicMock(name="target.weight")]
-        return manager
-
-    @patch("modelexpress.load_strategy.base.is_nixl_available", return_value=True)
-    @patch("modelexpress.load_strategy.base._init_nixl_manager")
-    def test_draft_register_adopts_shared_manager(self, mock_init, _avail):
-        """The draft registers into the target's agent: no second
-        _init_nixl_manager (no second MX_METADATA_PORT bind), an append even
-        though tensor_descriptors is populated, and never register_arena."""
-        from modelexpress.load_strategy.base import register_tensors
-
-        shared = self._populated_manager()
-        ctx = self._draft_ctx(shared)
-        ctx.vmm_arena = MagicMock()  # must not steer the draft to the arena
-        draft_weight = torch.zeros(4)
-        ctx.adapter.discover_tensors = MagicMock(
-            return_value={"model.layers.0.w": draft_weight}
-        )
-        with patch.dict(os.environ, {"MX_SERVER_ADDRESS": "localhost:8001"}):
-            register_tensors(MagicMock(), ctx)
-
-        mock_init.assert_not_called()
-        assert ctx.nixl_manager is shared
-        assert ctx.tensors == {"mx_draft::model.layers.0.w": draft_weight}
-        shared.register_additional_tensors.assert_called_once_with(ctx.tensors)
-        shared.register_tensors.assert_not_called()
-        shared.register_arena.assert_not_called()
-
-    @patch("modelexpress.load_strategy.base.is_nixl_available", return_value=True)
-    @patch("modelexpress.load_strategy.base._init_nixl_manager")
-    def test_draft_register_without_main_agent_skips(self, mock_init, _avail):
-        from modelexpress.load_strategy.base import register_tensors
-
-        ctx = self._draft_ctx(None)
-        ctx.adapter.discover_tensors = MagicMock(return_value={"w": torch.zeros(4)})
-        with patch.dict(os.environ, {"MX_SERVER_ADDRESS": "localhost:8001"}):
-            register_tensors(MagicMock(), ctx)
-
-        mock_init.assert_not_called()
-        assert ctx.nixl_manager is None
-
-    @patch("modelexpress.load_strategy.base.is_nixl_available", return_value=True)
-    def test_draft_register_failure_does_not_keep_shared_manager(self, _avail):
-        from modelexpress.load_strategy.base import register_tensors
-
-        shared = self._populated_manager()
-        shared.register_additional_tensors.side_effect = RuntimeError("reg failed")
-        ctx = self._draft_ctx(shared)
-        ctx.adapter.discover_tensors = MagicMock(return_value={"w": torch.zeros(4)})
-        with patch.dict(os.environ, {"MX_SERVER_ADDRESS": "localhost:8001"}):
-            register_tensors(MagicMock(), ctx)
-
-        assert ctx.nixl_manager is None
-        shared.shutdown.assert_not_called()
-
-    def test_draft_publish_extends_main_publication(self):
-        from modelexpress.load_strategy.base import publish_metadata
-
-        ctx = self._draft_ctx(self._populated_manager(), device_id=2, worker_rank=5)
-        ctx.nixl_manager = ctx.shared_nixl_manager
-        ctx.tensors = {"mx_draft::w": MagicMock()}
-        with patch.dict(os.environ, {"MX_SERVER_ADDRESS": "localhost:8001"}), patch(
-            "modelexpress.load_strategy.base.extend_published_tensors",
-            return_value=True,
-        ) as extend, patch(
-            "modelexpress.load_strategy.base.publish_metadata_and_ready"
-        ) as publish:
-            publish_metadata(ctx)
-
-        extend.assert_called_once_with(
-            ctx.tensors,
-            device_id=2,
-            worker_rank=5,
-            accelerator_backend=ctx.accelerator_backend,
-        )
-        publish.assert_not_called()
-        assert ctx.draft_published is True
-
-    def test_draft_publication_flag_stays_false_without_main_publication(self):
-        from modelexpress.load_strategy.base import publish_metadata
-
-        ctx = self._draft_ctx(self._populated_manager(), device_id=2, worker_rank=5)
-        ctx.nixl_manager = ctx.shared_nixl_manager
-        ctx.tensors = {"mx_draft::w": MagicMock()}
-        with patch.dict(os.environ, {"MX_SERVER_ADDRESS": "localhost:8001"}), patch(
-            "modelexpress.load_strategy.base.extend_published_tensors",
-            return_value=False,
-        ):
-            publish_metadata(ctx)
-
-        assert ctx.draft_published is False
 
 
 # ---------------------------------------------------------------------------
@@ -1553,161 +1440,8 @@ class TestNixlTransferManagerDictOwnership:
         assert mgr._tensor_descriptors == []
 
 
-class TestNixlTransferManagerAppend:
-    """register_additional_tensors / deregister_tensors on a shared agent."""
-
-    def _make_manager(self):
-        mgr = NixlTransferManager(agent_name="test", device_id=0)
-        mgr._agent = MagicMock()
-        mgr._agent.get_agent_metadata.side_effect = [b"md-1", b"md-2", b"md-3"]
-        return mgr
-
-    @staticmethod
-    def _tensor(ptr, numel=4):
-        t = MagicMock()
-        t.is_contiguous.return_value = True
-        t.data_ptr.return_value = ptr
-        t.numel.return_value = numel
-        t.element_size.return_value = 2
-        t.dtype = torch.bfloat16
-        return t
-
-    def test_append_keeps_existing_catalog(self):
-        mgr = self._make_manager()
-        target = self._tensor(0x1000)
-        mgr._tensors = {"target.w": target}
-        mgr._tensor_descriptors = [
-            TensorDescriptor("target.w", 0x1000, 8, 0, "torch.bfloat16")
-        ]
-
-        draft = self._tensor(0x9000)
-        metadata = mgr.register_additional_tensors({"mx_draft::w": draft})
-
-        assert metadata == b"md-1"
-        assert mgr.nixl_metadata == b"md-1"
-        assert set(mgr._tensors) == {"target.w", "mx_draft::w"}
-        assert [d.name for d in mgr.tensor_descriptors] == ["target.w", "mx_draft::w"]
-        mgr._agent.register_memory.assert_called_once_with([draft], backends=ANY)
-
-    def test_append_rejects_name_at_different_address(self):
-        mgr = self._make_manager()
-        mgr._tensors = {"w": self._tensor(0x1000)}
-        with pytest.raises(ValueError, match="different address"):
-            mgr.register_additional_tensors({"w": self._tensor(0x2000)})
-        mgr._agent.register_memory.assert_not_called()
-
-    def test_append_skips_already_registered_tensor(self):
-        mgr = self._make_manager()
-        same = self._tensor(0x1000)
-        mgr._tensors = {"w": same}
-        mgr.register_additional_tensors({"w": same})
-        mgr._agent.register_memory.assert_not_called()
-
-    def test_append_alias_keeps_both_names_without_reregistering_memory(self):
-        mgr = self._make_manager()
-        main = self._tensor(0x1000)
-        alias = self._tensor(0x1000)
-        draft = self._tensor(0x9000)
-        mgr.register_tensors(
-            {"_mx_pp_group_active_ranks_t": main}, force_per_tensor=True
-        )
-        mgr._agent.register_memory.reset_mock(return_value=True)
-
-        mgr.register_additional_tensors(
-            {
-                "mx_draft::_mx_pp_group_active_ranks_t": alias,
-                "mx_draft::weight": draft,
-            }
-        )
-
-        assert [d.name for d in mgr.tensor_descriptors] == [
-            "_mx_pp_group_active_ranks_t",
-            "mx_draft::_mx_pp_group_active_ranks_t",
-            "mx_draft::weight",
-        ]
-        mgr._agent.register_memory.assert_called_once_with([draft], backends=ANY)
-
-        handle = mgr._agent.register_memory.return_value
-        mgr.deregister_tensors(["mx_draft::weight"])
-        mgr._agent.deregister_memory.assert_called_once_with(handle)
-        assert "mx_draft::_mx_pp_group_active_ranks_t" in mgr._tensors
-
-    def test_later_alias_keeps_registration_until_last_name_is_removed(self):
-        mgr = self._make_manager()
-        mgr._agent.get_agent_metadata.side_effect = None
-        mgr._agent.get_agent_metadata.return_value = b"metadata"
-        tensor = self._tensor(0x9000)
-        alias = self._tensor(0x9000)
-
-        mgr.register_additional_tensors({"draft.weight": tensor})
-        mgr.register_additional_tensors({"draft.alias": alias})
-        mgr._agent.register_memory.assert_called_once_with([tensor], backends=ANY)
-
-        mgr.deregister_tensors(["draft.weight"])
-        mgr._agent.deregister_memory.assert_not_called()
-        assert "draft.alias" in mgr._tensors
-
-        mgr.deregister_tensors(["draft.alias"])
-        mgr._agent.deregister_memory.assert_called_once_with(
-            mgr._agent.register_memory.return_value
-        )
-
-    def test_failed_metadata_refresh_rolls_back_draft_registration(self):
-        mgr = self._make_manager()
-        target = self._tensor(0x1000)
-        mgr._tensors = {"target.w": target}
-        mgr._tensor_descriptors = [
-            TensorDescriptor("target.w", 0x1000, 8, 0, "torch.bfloat16")
-        ]
-        mgr._metadata = b"main-metadata"
-        handle = MagicMock()
-        mgr._agent.register_memory.return_value = handle
-        mgr._agent.get_agent_metadata.side_effect = RuntimeError("metadata failed")
-
-        with pytest.raises(RuntimeError, match="metadata failed"):
-            mgr.register_additional_tensors({"mx_draft::w": self._tensor(0x9000)})
-
-        assert list(mgr._tensors) == ["target.w"]
-        assert [d.name for d in mgr.tensor_descriptors] == ["target.w"]
-        assert mgr.nixl_metadata == b"main-metadata"
-        assert mgr._appended_registrations == {}
-        assert mgr._registered_memory == []
-        mgr._agent.deregister_memory.assert_called_once_with(handle)
-
-    def test_deregister_releases_only_appended_tensors(self):
-        mgr = self._make_manager()
-        target = self._tensor(0x1000)
-        mgr._tensors = {"target.w": target}
-        mgr._tensor_descriptors = [
-            TensorDescriptor("target.w", 0x1000, 8, 0, "torch.bfloat16")
-        ]
-        handle = MagicMock()
-        mgr._agent.register_memory.return_value = handle
-        mgr.register_additional_tensors(
-            {"mx_draft::a": self._tensor(0x9000), "mx_draft::b": self._tensor(0xA000)}
-        )
-        assert handle in mgr._registered_memory
-
-        mgr.deregister_tensors(["target.w", "mx_draft::a"])
-        mgr._agent.deregister_memory.assert_not_called()  # b still uses it
-        assert set(mgr._tensors) == {"target.w", "mx_draft::b"}
-
-        mgr.deregister_tensors(["mx_draft::b"])
-        mgr._agent.deregister_memory.assert_called_once_with(handle)
-        assert handle not in mgr._registered_memory
-        assert set(mgr._tensors) == {"target.w"}
-        assert [d.name for d in mgr.tensor_descriptors] == ["target.w"]
-
-
-class TestExtendPublishedTensors:
-    @staticmethod
-    def _tensors(prefix):
-        t = MagicMock(spec=torch.Tensor)
-        t.data_ptr.return_value = 0x5000
-        t.numel.return_value = 8
-        t.element_size.return_value = 2
-        t.dtype = torch.bfloat16
-        return {f"{prefix}.weight": t}
+class TestPublishMetadataErrorHandling:
+    """Verify publish_metadata never raises."""
 
     def test_protos_carry_tensor_memory_type(self):
         from modelexpress.metadata.publish import build_tensor_protos
@@ -1720,107 +1454,6 @@ class TestExtendPublishedTensors:
         )
         assert protos[0].mem_type == p2p_pb2.TENSOR_MEMORY_TYPE_DRAM
         assert protos[0].device_id == 0
-
-    def test_returns_false_without_publication(self):
-        from modelexpress.metadata.publish import extend_published_tensors
-
-        assert extend_published_tensors(
-            self._tensors("x"),
-            device_id=7,
-            worker_rank=7,
-            accelerator_backend=CudaAcceleratorBackend(),
-        ) is False
-
-    def test_p2p_mode_extends_running_worker_server(self):
-        from modelexpress.metadata import publish as publish_mod
-
-        server = MagicMock()
-        publish_mod._worker_servers[3] = server
-        try:
-            assert publish_mod.extend_published_tensors(
-                self._tensors("mx_draft::mtp"),
-                device_id=3,
-                worker_rank=3,
-                accelerator_backend=CudaAcceleratorBackend(),
-            ) is True
-        finally:
-            publish_mod._worker_servers.pop(3, None)
-
-        (protos,), _ = server.extend_tensors.call_args
-        assert [p.name for p in protos] == ["mx_draft::mtp.weight"]
-
-    def test_worker_server_serves_extended_manifest(self):
-        from modelexpress.metadata.worker_server import WorkerGrpcServer
-
-        server = WorkerGrpcServer(
-            tensor_protos=[p2p_pb2.TensorDescriptor(name="target.w")],
-            mx_source_id="src",
-        )
-        servicer = MagicMock()
-        server._servicer = servicer
-        extra = [p2p_pb2.TensorDescriptor(name="mx_draft::w")]
-        server.extend_tensors(extra)
-
-        assert [p.name for p in server._tensor_protos] == ["target.w", "mx_draft::w"]
-        servicer.extend_tensors.assert_called_once_with(extra)
-
-    def test_servicer_manifest_includes_extended_tensors(self):
-        from modelexpress.metadata.worker_server import WorkerServiceServicer
-
-        original = [p2p_pb2.TensorDescriptor(name="target.w")]
-        servicer = WorkerServiceServicer(tensor_protos=original, mx_source_id="src")
-        servicer.extend_tensors([p2p_pb2.TensorDescriptor(name="mx_draft::w")])
-
-        response = servicer._tensor_manifest_response()
-        assert [t.name for t in response.tensors] == ["target.w", "mx_draft::w"]
-        assert [p.name for p in original] == ["target.w"]
-
-    def test_central_mode_republishes_with_fresh_manifest_and_metadata(self):
-        from modelexpress.metadata import publish as publish_mod
-
-        mx_client = MagicMock()
-        mx_client.publish_metadata.return_value = "src-id"
-        nixl_manager = MagicMock()
-        nixl_manager.nixl_metadata = b"target-only"
-        publisher = MagicMock()
-        publisher.mx_source_id = "src-id"
-        try:
-            with patch.dict(os.environ, {"MX_P2P_METADATA": "0"}), patch(
-                "modelexpress.metadata.publish.PublisherThread", return_value=publisher
-            ) as publisher_cls:
-                publish_mod.publish_metadata_and_ready(
-                    mx_client,
-                    nixl_manager,
-                    self._tensors("target"),
-                    worker_rank=4,
-                    device_id=4,
-                    identity=_make_identity("my-model"),
-                    worker_id="inst",
-                    accelerator_backend=CudaAcceleratorBackend(),
-                )
-                publish_fn = publisher_cls.call_args.kwargs["publish_fn"]
-
-                nixl_manager.nixl_metadata = b"target-and-draft"
-                assert publish_mod.extend_published_tensors(
-                    self._tensors("mx_draft::mtp"),
-                    device_id=4,
-                    worker_rank=4,
-                    accelerator_backend=CudaAcceleratorBackend(),
-                ) is True
-                publisher.republish.assert_called_once()
-
-                publish_fn()
-        finally:
-            publish_mod._central_manifests.pop(4, None)
-            publish_mod._heartbeat_threads.pop(4, None)
-
-        worker = mx_client.publish_metadata.call_args.args[1]
-        assert [t.name for t in worker.tensors] == ["target.weight", "mx_draft::mtp.weight"]
-        assert worker.nixl_metadata == b"target-and-draft"
-
-
-class TestPublishMetadataErrorHandling:
-    """Verify publish_metadata never raises."""
 
     def test_skips_when_no_nixl_manager(self):
         from modelexpress.load_strategy.base import publish_metadata

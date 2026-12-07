@@ -39,7 +39,6 @@ def _ctx(backend, *, draft=False, discovers_host_parameters=False):
         p2p_role="draft" if draft else "main",
         publication_namespace="draft-0" if draft else "",
         port_offset=10000 if draft else 0,
-        shared_nixl_manager=None,
         global_rank=0,
         worker_rank=0,
         device_id=0,
@@ -106,21 +105,6 @@ def test_source_releases_a_manager_created_before_registration(patched, backend)
     artifact_manager.register_tensors.assert_not_called()
     assert ctx.nixl_manager is None
     publish.assert_not_called()
-
-
-def test_draft_with_host_parameters_keeps_the_shared_manager(patched, backend):
-    """The main load still serves from the agent a draft pass shares."""
-    ctx = _ctx(backend)
-    ctx.p2p_role = "draft"
-    shared = MagicMock()
-    ctx.shared_nixl_manager = shared
-    model = _model(host_table=True)
-
-    base.register_tensors(LoadResult(value=model, model=model), ctx)
-
-    shared.shutdown.assert_not_called()
-    shared.register_additional_tensors.assert_not_called()
-    assert ctx.nixl_manager is None
 
 
 def test_source_with_accelerator_parameters_registers(patched, backend):
