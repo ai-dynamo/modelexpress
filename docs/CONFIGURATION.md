@@ -103,7 +103,7 @@ ModelExpress does not let callers define an arbitrary order. LoadStrategyChain c
 1. rdma: P2P from a compatible serving peer.
 2. server-cache: server-backed weight snapshot for no-shared-storage deployments.
 3. instant_tensor: local safetensor loading when the package, CUDA-like device, and adapter capability are available.
-4. model_streamer: ModelStreamer when MX_MODEL_URI is set and the adapter/package support it.
+4. model_streamer: ModelStreamer when `MX_MODEL_URI` is set or a draft URI or checkpoint path is available, and the adapter/package support it.
 5. gds: GPUDirect Storage when the accelerator and adapter support it.
 6. default: the engine's native loader.
 
@@ -117,9 +117,9 @@ An eligible strategy can still fail and allow the next strategy to run. If a str
 | MX_SERVER_ADDRESS | unset | Preferred client address; the Python client falls back to localhost:8001 when neither address is set |
 | MODEL_EXPRESS_NO_SHARED_STORAGE | false | Enables server-backed repository-file and weight fetching when an address is configured |
 | MX_P2P_METADATA | 1 | Enables on-demand P2P metadata exchange; set 0 for full metadata through a central coordinator |
-| MX_MODEL_URI | unset | Enables ModelStreamer for s3://, gs://, az://, or absolute local paths; setting it also makes InstantTensor ineligible |
+| MX_MODEL_URI | unset | Enables ModelStreamer for s3://, gs://, az://, or absolute local paths. InstantTensor is skipped for models using this URI. |
 | MX_MS_DISTRIBUTED | 1 | Distributes ModelStreamer reads across CUDA TP ranks when TP > 1 |
-| MX_INSTANT_TENSOR | 1 | Enables the InstantTensor eligibility gate when `MX_MODEL_URI` is unset |
+| MX_INSTANT_TENSOR | 1 | Enables InstantTensor for models without a configured ModelStreamer URI |
 | MX_DISABLE_PATCHES | false | Disables ModelExpress runtime compatibility patches |
 | MODEL_EXPRESS_LOG_LEVEL | runtime-dependent | Use DEBUG to inspect Eligible loaders and Trying strategy |
 
@@ -144,7 +144,7 @@ MX_P2P_METADATA=0 only changes the central-coordinator metadata representation; 
 | MX_K8S_SOURCE_RETRIES | 5 | Fresh-channel retries for k8s-service revision mismatches |
 | MX_K8S_SOURCE_BACKOFF_SECONDS | 0.5 | Backoff between k8s-service retries |
 
-For the main model, MX_METADATA_PORT and MX_WORKER_GRPC_PORT each reserve base..base+num_local_devices-1 (5555-5562 for the default NIXL port on an 8-GPU node). Each SGLang NIXL draft shifts both ranges by `(draft_model_idx + 1) * MX_DRAFT_PORT_OFFSET`. Keep all ranges clear of each other and of other services in the pod.
+For the main model, MX_METADATA_PORT and MX_WORKER_GRPC_PORT each reserve base..base+num_local_devices-1 (5555-5562 for the default NIXL port on an 8-GPU node). A vLLM draft shifts both ranges by `MX_DRAFT_PORT_OFFSET`. Each SGLang NIXL draft shifts them by `(draft_model_idx + 1) * MX_DRAFT_PORT_OFFSET`. Keep all ranges clear of each other and of other services in the pod.
 
 Use a central backend for mixed revisions, live updates, or per-worker addressability. Use k8s-service only for stable, interchangeable source pods; see [Kubernetes Service backend](K8S_SERVICE_BACKEND.md).
 

@@ -78,13 +78,14 @@ def _source_worker(p2p: bool):
     )
 
 
-def _receive(manager, p2p=True, ctx=None, leased=True, register=None):
+def _receive(manager, p2p=True, ctx=None, leased=True, register=None, descriptors=None):
     strategy = RdmaStrategy()
     strategy.requires_tensor_read_lease = leased
+    tensors = [_descriptor()] if descriptors is None else descriptors
 
     class _Lease:
         manifest = SimpleNamespace(
-            tensors=[_descriptor()],
+            tensors=tensors,
             metadata_endpoint="10.0.18.37:5555",
             agent_name=P2P_AGENT,
         )
@@ -109,7 +110,7 @@ def _receive(manager, p2p=True, ctx=None, leased=True, register=None):
         ) as prepare_read,
         patch(
             "modelexpress.load_strategy.rdma_strategy.worker_tensor_descriptors",
-            return_value=[_descriptor()],
+            return_value=tensors,
         ),
     ):
         strategy._receive_from_peer(
@@ -311,20 +312,29 @@ def test_source_memory_type_reaches_receive(p2p):
     assert source_tensors[0].mem_type == p2p_pb2.TENSOR_MEMORY_TYPE_DRAM
 
 
-def test_draft_preparation_uses_model_names_before_namespaced_registration():
+def test_draft_receives_into_its_own_catalog():
     manager = _manager()
     ctx = _ctx(manager)
     ctx.p2p_role = "draft"
-    ctx.draft_tensor_namespace = "__draft__/test/"
-    ctx.tensors = {}
-    name = ctx.draft_tensor_namespace + "w0"
-    desc = _descriptor(name)
-    with patch(__name__ + "._descriptor", return_value=desc):
-        _receive(manager, ctx=ctx,
-                 register=lambda *args: ctx.tensors.update({name: object()}))
-    args = ctx.adapter.prepare_rdma_target_from_manifest.call_args.args
-    assert [t.name for t in args[1]] == ["w0"]
-    assert manager.receive_from_source.call_args.kwargs["source_tensors"][0].name == name
+    _receive(manager, ctx=ctx)
+    tensors = ctx.adapter.prepare_rdma_target_from_manifest.call_args.args[1]
+    assert [t.name for t in tensors] == ["w0"]
+    assert manager.receive_from_source.call_args.kwargs["source_tensors"] == tensors
+
+
+@pytest.mark.parametrize("p2p", [False, True], ids=["centralized", "p2p"])
+@pytest.mark.parametrize("restore", [False, True], ids=["cold", "exact-restore"])
+def test_main_passes_the_full_source_catalog_to_nixl(p2p, restore):
+    manager = _manager()
+    ctx = _ctx(manager)
+    ctx.p2p_role = "main"
+    ctx.is_reload = restore
+    ctx.require_exact_tensor_catalog = restore
+    descriptors = [_descriptor(), _descriptor("mx_draft::w0")]
+    _receive(manager, p2p=p2p, ctx=ctx, leased=False, descriptors=descriptors)
+    receive = manager.receive_from_source.call_args.kwargs
+    assert [t.name for t in receive["source_tensors"]] == [t.name for t in descriptors]
+    assert receive["require_exact_match"] is restore
 
 
 def test_prepare_failure_releases_lease_without_handshake():

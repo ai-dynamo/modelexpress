@@ -403,11 +403,9 @@ match TP × PP × DP, with contiguous global worker ranks; prefill and decode
 context parallelism greater than one, elastic EP and larger external-DP groups
 are rejected by the opt-in path. The opt-in source
 identity includes DP and prefill/decode context parallelism, so it does not reuse
-sources published without the opt-in. Speculative drafts do not run election:
-same-checkpoint drafts use the existing publication gate. With vLLM,
-separate-checkpoint drafts can join the main publication and use P2P when
-`MX_ENABLE_SEPARATE_DRAFT_P2P=1`; otherwise they use the ordinary storage
-fallback. This opt-in has no effect on SGLang. TP, DP, and PP have been validated
+sources published without the opt-in. Only the main model participates in
+election. Drafts discover READY peers using their own identity and fall back to
+storage on a miss. TP, DP, and PP have been validated
 on GPUs; expert parallelism has not been validated end to end on GPUs.
 
 ### RL refit service
@@ -716,30 +714,59 @@ The resolved endpoint is retained with the loaded peer for lifecycle tracking.
 
 **MxModelLoader** (extends `BaseModelLoader`, registered as `--load-format modelexpress`; `mx` alias):
 
-Thin orchestration layer that delegates to `LoadStrategyChain.run()`. Builds a `LoadContext` from vLLM config, initializes the model, runs the strategy chain, and updates global registries.
+Thin orchestration layer that delegates to `LoadStrategyChain.run()`. Builds a `LoadContext` from vLLM config, initializes the model, runs the strategy chain, and retains each loader by device and model role.
 
 After successful RDMA receive and target-local finalization, the vLLM adapter
 synchronizes the accelerator and clears unused allocator cache before subsequent
 initialization. Live model tensors remain allocated.
 
-**MTP two-pass load.** vLLM loads the main model and then the speculative draft on the same worker. The main pass owns one NIXL agent, metadata listener, and source publication. A draft from the same checkpoint reuses that agent and appends its tensors under the `mx_draft::` namespace; it does not bind a second listener or replace the main tensor registry. With `MX_ENABLE_SEPARATE_DRAFT_P2P=1`, a separate-checkpoint draft discovers peers through the main source identity and uses a compatibility-digested tensor namespace. It falls back to storage if its identity is incomplete or no compatible source is available. The receiving main pass ignores draft descriptors, while the receiving draft pass requires complete coverage of its own descriptors. The main publication waits for the draft pass (or the engine health endpoint) so a peer does not discover a half-populated source. Failed draft registration rolls back only draft tensors, not the live main agent.
+**Speculative model sessions.** The target and draft each own a source identity,
+NIXL agent, pair of listener ports, tensor catalog and heartbeat. This also
+applies to MTP weights stored in the target checkpoint. The draft adds
+`model_role=draft` to its source identity. The speculative method and storage
+URI have no separate identity fields. Use distinct model names or revisions
+for incompatible draft weights or layouts. Each identity uses the parallel
+configuration passed to that model's loader, including the expert-parallel
+layout of MTP weights. Each model looks up peers with its own identity and
+uses ordinary model-relative tensor names.
+Both receivers pass the full source catalog to NIXL for tensor matching.
+Each can publish as soon as its load completes. An explicit `MX_ARTIFACT_READY_URL`
+gates both publications on engine health. Cold-start election and compilation
+artifact transfer belong to the target.
 
-For a cold MTP source, ModelStreamer asks the initialized vLLM model for `is_unused_checkpoint_weight`, when available, and selects **complete shard files** before reading them. A RunAI loader that accepts the predicate handles selection itself; otherwise MX uses vLLM's local safetensors filter or a generic checkpoint-index selector. The model-owned hook always takes precedence. For older engines without the hook, MX has a bounded draft-only fallback for the Qwen3.5, Qwen3-Next, DeepSeek MTP, GLM4-MoE MTP and GLM4-MoE-Lite MTP loader classes. Qwen's legacy rule retains `mtp.*`, embedding and head weights; the DeepSeek/GLM paths reuse the installed loader's layer-selection helper with its runtime config. Unsupported classes, missing helpers/configuration or unusable optional index metadata retain full-file loading. Main models without a hook also retain full-file loading. Mixed shards may be read twice. This is not tensor-range filtering; vLLM still performs tensor mapping and `load_weights`. A draft that lacks a compatible main agent or READY peer can use the usual storage strategies. For P2P, Step3.5 keeps its per-layer `shared_head.head` tensors: unlike the base MTP proposer, its proposer does not replace them with the target head.
+The vLLM adapter records the target model name in the draft's load context
+when it builds the session. RL cold starts use this name, including any
+`MX_MODEL_NAME_OVERRIDE`, to validate the requested weight version. The
+draft keeps its own P2P identity for peer lookup.
 
-With `MX_VMM_ARENA=1`, the draft loads outside the main VMM arena and registers its tensors individually. Re-entering or replacing the arena would invalidate the already-published main weights and peer RDMA keys.
+For a cold MTP source, ModelStreamer asks the initialized vLLM model for `is_unused_checkpoint_weight`, when available, and selects **complete shard files** before reading them. A RunAI loader that accepts the predicate handles selection itself; otherwise MX uses vLLM's local safetensors filter or a generic checkpoint-index selector. The model-owned hook always takes precedence. For older engines without the hook, MX has a bounded draft-only fallback for the Qwen3.5, Qwen3-Next, DeepSeek MTP, GLM4-MoE MTP and GLM4-MoE-Lite MTP loader classes. Qwen's legacy rule retains `mtp.*`, embedding and head weights; the DeepSeek/GLM paths reuse the installed loader's layer-selection helper with its runtime config. Unsupported classes, missing helpers/configuration or unusable optional index metadata retain full-file loading. Main models without a hook also retain full-file loading. Mixed shards may be read twice. This is not tensor-range filtering; vLLM still performs tensor mapping and `load_weights`. A draft that finds no compatible READY peer uses its own storage strategies. For P2P, Step3.5 keeps its per-layer `shared_head.head` tensors: unlike the base MTP proposer, its proposer does not replace them with the target head.
+
+Every vLLM draft catalog includes a two-byte `uint8` tensor named
+`_mx_draft_ownership`. Its entries record `has_own_embed_tokens` and
+`has_own_lm_head`, in that order. Each entry encodes false as `0`, true as
+`1` and an absent attribute as `2`. A cold receiver restores both attributes
+before vLLM decides which layers to share. An RDMA reload keeps the flags
+from the original load. The tensor stays out of the model state dict.
+
+Only MTP filters target-shared weights. A missing embedding flag permits
+filtering the embedding on a single pipeline stage. A missing head flag
+permits filtering the LM head and shared layer heads except on Step3.5.
+The source and receiver filter their own catalogs before transfer. They
+must agree on which ownership attributes exist, even if the values differ.
+Other draft methods transfer their full embedding and head tensors.
+
+With `MX_VMM_ARENA=1`, the main model retains its arena. The draft allocates outside it and registers its own tensors through the ordinary NIXL path.
 
 ```mermaid
 flowchart LR
     I[Checkpoint index] --> S[Role-aware shard selection]
     S -->|main files| M[vLLM main load]
     S -->|draft files| D[vLLM draft load]
-    M --> N[One NIXL agent and source]
-    D -->|append mx_draft tensors| N
-    N -->|main descriptors| PM[Peer main load]
-    N -->|draft descriptors| PD[Peer draft load]
+    M --> T[Target NIXL source] --> PM[Peer target load]
+    D --> Q[Draft NIXL source] --> PD[Peer draft load]
 ```
 
-**Sleep/wake lifecycle hooks.** `MxModelLoader` implements vLLM's optional `BaseModelLoader.on_sleep(level)` / `on_wake_up(tags)` hooks so a sleeping replica stops advertising itself as a P2P source before `sleep()` unmaps its GPU memory.
+**Sleep/wake lifecycle hooks.** `MxModelLoader` implements vLLM's optional `BaseModelLoader.on_sleep(level)` / `on_wake_up(tags)` hooks. The worker calls the main loader, which suspends and restores both sessions as the device sleeps and wakes.
 - vLLM calls these hooks only from a release containing vllm-project/vllm#57011, and only for the in-tree loader selected by `--load-format modelexpress`. A sleep-enabled engine serves as a P2P source only under both conditions; otherwise it loads receive-only (it can still load weights from peers, but never publishes itself).
 - `on_sleep` calls `unpublish_metadata` (gates discovery) and `nixl_manager.shutdown()` (stops receiving new requests from peers).
 - `on_wake_up` recreates the NIXL agent and calls `publish_metadata` to mark the replica ready for new incoming P2P connections. It does so only after a level-1 sleep: level 2 discards the weights, so this has to happen on `reload_weights()` instead. Waking the weights clears the recorded sleep level after either level.
@@ -844,8 +871,7 @@ Both attempts use Mooncake's single-region `register_memory` API.
 **Cold-load quantization state.** A source manifest can describe buffers whose
 existence depends on checkpoint values. After placeholder post-processing and
 before registering destination memory, the receive strategy calls
-`prepare_rdma_target_from_manifest` with model-relative tensor names (stripping
-legacy shared-draft namespaces for the adapter). SGLang's `runtime_state.py` uses the
+`prepare_rdma_target_from_manifest` with model-relative tensor names. SGLang's `runtime_state.py` uses the
 presence of `weight_scale_inv_swizzled` to recover the donor's block-FP8 MXFP8
 decision for FlashInfer CuTeDSL/CUTLASS. It allocates the engine-defined scale
 layout without priming floating scales or reshuffling weights. The existing
@@ -909,8 +935,7 @@ the main. An explicitly configured health URL still gates publication.
   See [draft storage configuration](DEPLOYMENT.md#modelstreamer-object-storage--local-disk)
   for URI and revision inheritance rules.
 - `MX_DISABLE_DRAFT_P2P=1` disables draft receive/publication. The RL load chain
-  continues to reject speculative drafts. vLLM's shared-agent draft path is
-  unchanged.
+  continues to reject speculative drafts.
 - Checkpoint shard selection is an optional cold-load optimization, separate
   from P2P eligibility. `DraftSelection` rules mirror known SGLang checkpoint
   exclusions: Qwen3.5 text mains skip vision/MTP weights while vision mains
@@ -969,7 +994,7 @@ Auto-detects the best loading strategy with a prioritized chain. Each strategy i
 |---|---|---|---|
 | p0 | `RdmaStrategy` | NIXL available | `ListSources(READY)`, filter by `worker_rank` and runtime `accelerator`, order the survivors via the configured `SourceSelector` (`MX_P2P_SOURCE_SELECTOR`: `random` default, `rendezvous_hash`, `load_aware`, or `topology_aware`), then try candidates (max 3). Filtering before the retry slice prevents incompatible sources from exhausting the retry budget; a post-`GetMetadata` accelerator check remains as defense-in-depth. Before preparing target tensors, P2P sources must serve a manifest for the selected runtime `worker_id`; generation mismatches and transfer failures retry the next candidate, reinitializing the target first when it may have been mutated. |
 | p1 | `ServerCacheStrategy` | `MODEL_EXPRESS_NO_SHARED_STORAGE` enabled + server address configured + adapter implements `load_via_native` | Stream the model's weight files from ModelExpress Server into the snapshot the engine already resolved, then hand off to the engine's native loader. The cold-miss path for workers with no route to Hugging Face: the server downloads and caches the model once, and every later worker is served from that cache. Non-weight files arrive earlier, before the engine starts — see [Server-Backed Model Cache](#server-backed-model-cache). Falls through on failure. |
-| p2 | `InstantTensorStrategy` | `MX_INSTANT_TENSOR` enabled (default) + `MX_MODEL_URI` unset + `instanttensor` installed + CUDA device + adapter implements `build_instanttensor_weight_iter` (and `apply_weight_iter`) | Load the model's own safetensors directly onto CUDA via the `instanttensor` library (distributed loading, pipelined prefetch, direct I/O, GDS when available). Reuses vLLM's built-in `--load-format instanttensor` path, so the engine resolves and (if needed) downloads the weight files. Any `MX_MODEL_URI`, object store or local path, skips this strategy and proceeds to ModelStreamer. Falls through on other failures. |
+| p2 | `InstantTensorStrategy` | `MX_INSTANT_TENSOR` enabled (default) + no ModelStreamer URI configured for this model + `instanttensor` installed + CUDA device + adapter implements `build_instanttensor_weight_iter` (and `apply_weight_iter`) | Load the model's own safetensors directly onto CUDA via the `instanttensor` library (distributed loading, pipelined prefetch, direct I/O, GDS when available). Reuses vLLM's built-in `--load-format instanttensor` path, so the engine resolves and (if needed) downloads the weight files. An explicit ModelStreamer URI for the current model skips this strategy and proceeds to ModelStreamer. Falls through on other failures. |
 | p3 | `ModelStreamerStrategy` | `MX_MODEL_URI` or a per-model session URI + `runai_model_streamer` installed | Stream safetensors to GPU via CPU staging buffer. `MX_MODEL_URI` accepts remote URIs (`s3://`, `gs://`, `az://`), absolute local paths, or HF model IDs (resolved via `HF_HUB_CACHE`). All storage backends (S3, GCS, Azure) included by default. |
 | p4 | `GdsStrategy` | Active accelerator backend supports GDS and GDS hardware is available | Load via `MxGdsLoader` (direct file-to-GPU). Falls through on failure. Reads full checkpoint tensors and slices for TP downstream — see [GDS Reads Full Checkpoint Tensors Under TP](#gds-reads-full-checkpoint-tensors-under-tp). |
 | p5 | `DefaultStrategy` | Engine native fallback loader available | Native loader fallback (for vLLM, `DefaultModelLoader`, CPU-staged, auto-downloads from HF Hub). |
@@ -1306,7 +1331,7 @@ See [`metadata.md`](metadata.md) for the full storage schema and debugging guide
 | `MX_P2P_METADATA` | `1` | Enable P2P metadata exchange on source workers. Set to `0` to publish full metadata through a central-coordinator backend; ignored on decentralized backends that require P2P metadata |
 | `MX_METADATA_PORT` | `5555` | Base NIXL listen port; effective port is `MX_METADATA_PORT + device_id` |
 | `MX_WORKER_GRPC_PORT` | `6555` | Base worker gRPC port for P2P tensor and artifact manifest serving; effective port is `MX_WORKER_GRPC_PORT + device_id` |
-| `MX_DRAFT_PORT_OFFSET` | `10000` | SGLang NIXL draft port stride. Metadata/gRPC ports add `(draft_model_idx + 1) * MX_DRAFT_PORT_OFFSET` to their base plus `device_id`. Ignored by TransferEngine. |
+| `MX_DRAFT_PORT_OFFSET` | `10000` | NIXL draft port stride. vLLM adds one stride to both listener ports. SGLang adds `(draft_model_idx + 1) * stride`. |
 | `MX_WORKER_HOST` | (auto-detect) | Override worker IP/hostname for P2P endpoints |
 | `MX_ARTIFACT_TRANSFER` | `0` | Opt in to cache artifact transfer. The vLLM loader uses it for torch compile, Triton, DeepGEMM, TileLang, CuTe DSL, and FlashInfer JIT caches, including persistent autotune files when supported by vLLM. The SGLang NIXL loader uses it for compatible torch compile, Triton, TVM-FFI, DeepGEMM, TileLang, CuTe DSL, and FlashInfer caches. The default `nixl` artifact backend requires P2P metadata and is skipped when `MX_P2P_METADATA=0`; the `mooncake` backend is independent of P2P metadata. |
 | `MX_ARTIFACT_BUNDLE_ROOT` | `$TMPDIR/modelexpress-artifacts` | Staging root for tarred cache artifact bundles |
@@ -1314,7 +1339,7 @@ See [`metadata.md`](metadata.md) for the full storage schema and debugging guide
 | `MX_ARTIFACT_READY_TIMEOUT_SECS` | `1800` | Maximum time the artifact publisher waits for readiness and successful publication before giving up |
 | `MX_ARTIFACT_COMPILE_CONFIG_DIGEST` | `""` (unset) | Feeds the `SourceIdentity` of the torch compile cache and of the kernel JIT caches (Triton, DeepGEMM, TileLang, CuTe DSL, FlashInfer; SGLang also TVM-FFI), adding compile configuration as a partitioning dimension for artifact discovery. Unset leaves the field empty, which drops it from the `mx_source_id` input, so workers whose other identity fields match — model, tensor/pipeline/expert parallel size, dtype, quantization, revision, vLLM/torch/CUDA/Triton versions, GPU arch — share one pool even when their compile configurations differ. See [Pairing workers by compile configuration](DEPLOYMENT.md#pairing-workers-by-compile-configuration) |
 | `MX_MODEL_REVISION` | (from vLLM config) | Override for `SourceIdentity.revision`. Pin to the exact checkpoint identifier so `mx_source_id` is content-addressed |
-| `MX_DRAFT_MODEL_REVISION` | (conditional main override, then draft config) | Overrides the SGLang draft's `SourceIdentity.revision`; does not pin weights. See [revision inheritance](DEPLOYMENT.md#modelstreamer-object-storage--local-disk). |
+| `MX_DRAFT_MODEL_REVISION` | (conditional main override, then draft config) | Sets the draft's P2P identity revision for vLLM and SGLang. See [revision inheritance](DEPLOYMENT.md#modelstreamer-object-storage--local-disk). |
 | `MX_COLD_START_FORMAT` | `auto` | vLLM only. Load format of the native disk fallback (`DefaultStrategy`, the server-cache path, and the vLLM loader's `download_model`/`load_weights`). `safetensors` refuses `.bin`/`.pt` checkpoints |
 | `MX_K8S_SERVICE_PATTERN` | `mx-sources` | DNS template for the `k8s-service` backend; `{rank}` is substituted with the worker's own rank. Client auto-appends `:{MX_WORKER_GRPC_PORT + rank}` if the resolved pattern has no explicit port |
 | `MX_K8S_SOURCE_RETRIES` | `5` | `k8s-service` max retries on `FAILED_PRECONDITION` (rolling-update transients). Fresh gRPC channel per attempt so kube-proxy re-picks a backend |

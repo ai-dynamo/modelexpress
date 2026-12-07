@@ -22,17 +22,17 @@ spec.loader.exec_module(diagnostics)
 def test_audit_runs_after_load_and_preserves_model(monkeypatch, capsys, enabled):
     tensor = torch.arange(12, dtype=torch.bfloat16).reshape(3, 4).T
     model = object()
-    ctx = SimpleNamespace(tensors={})
+    ctx = SimpleNamespace(tensors={}, p2p_role="main")
 
     class Loader:
-        def _load_model(self, vllm_config, model_config, prefix, context, is_speculative_draft, previous_model):
+        def _load_model(self, vllm_config, model_config, prefix, context, previous_model):
             tensor.add_(1)
             context.tensors = {"weight": tensor, "scalar": tensor[0, 0]}
             return model
 
     monkeypatch.setenv("MX_CI_WEIGHT_DIGESTS", "1" if enabled else "0")
     diagnostics.instrument_loader(Loader)
-    assert Loader()._load_model(None, None, "", ctx, False) is model
+    assert Loader()._load_model(None, None, "", ctx) is model
     output = capsys.readouterr().out
     if not enabled:
         assert output == ""
@@ -43,7 +43,7 @@ def test_audit_runs_after_load_and_preserves_model(monkeypatch, capsys, enabled)
     for name, value in {"weight": tensor, "scalar": tensor[0, 0]}.items():
         raw_bytes = b"".join(struct.pack("<f", float(x))[2:] for x in value.reshape(-1))
         digest = hashlib.sha256(raw_bytes).hexdigest()
-        assert record[name] == {"shape": list(value.shape), "dtype": "torch.bfloat16", "sha256": digest}
+        assert record[f"main.{name}"] == {"shape": list(value.shape), "dtype": "torch.bfloat16", "sha256": digest}
 
 
 def test_large_catalog_uses_short_independent_log_records(monkeypatch, capsys):
@@ -55,12 +55,12 @@ def test_large_catalog_uses_short_independent_log_records(monkeypatch, capsys):
 
     monkeypatch.setenv("MX_CI_WEIGHT_DIGESTS", "1")
     diagnostics.instrument_loader(Loader)
-    Loader()._load_model(None, None, "", SimpleNamespace(tensors=tensors), False)
+    Loader()._load_model(None, None, "", SimpleNamespace(tensors=tensors, p2p_role="main"))
     lines = capsys.readouterr().out.splitlines()
     assert len(lines) == len(tensors)
     assert all(len(line.encode()) < 4096 for line in lines)
     names = [next(iter(json.loads(line.split("[MX-CI-WEIGHTS] ", 1)[1]))) for line in lines]
-    assert names == sorted(tensors)
+    assert names == [f"main.{name}" for name in sorted(tensors)]
 
 
 def test_installer_patches_the_installed_module_for_worker_subprocesses(monkeypatch, tmp_path):
@@ -81,7 +81,7 @@ def test_installer_patches_the_installed_module_for_worker_subprocesses(monkeypa
     assert (directory / "_ci_weight_diagnostics.py").read_bytes() == PROBE.read_bytes()
     assert "instrument_loader(MxModelLoader)" in loader.read_text()
     result = subprocess.run(
-        [sys.executable, "-c", "from modelexpress.engines.vllm.loader import MxModelLoader; assert MxModelLoader()._load_model(None, None, '', None, False) == 42"],
+        [sys.executable, "-c", "from modelexpress.engines.vllm.loader import MxModelLoader; assert MxModelLoader()._load_model(None, None, '', None) == 42"],
         cwd=tmp_path, env={**os.environ, "PYTHONPATH": str(tmp_path), "MX_CI_WEIGHT_DIGESTS": "0"},
         capture_output=True, text=True,
     )
@@ -90,14 +90,14 @@ def test_installer_patches_the_installed_module_for_worker_subprocesses(monkeypa
 
 def test_draft_temporary_embedding_is_not_part_of_transfer_audit(monkeypatch, capsys):
     class Loader:
-        def _load_model(self, vllm_config, model_config, prefix, ctx, is_speculative_draft, previous_model):
-            ctx.tensors = {"__mx_draft__.layer.weight": torch.tensor([1, 2], dtype=torch.bfloat16)}
+        def _load_model(self, vllm_config, model_config, prefix, ctx, previous_model):
+            ctx.tensors = {"layer.weight": torch.tensor([1, 2], dtype=torch.bfloat16)}
             return SimpleNamespace(temporary_embedding=previous_model)
 
     monkeypatch.setenv("MX_CI_WEIGHT_DIGESTS", "1")
     diagnostics.instrument_loader(Loader)
     for temporary in (torch.ones(4), torch.zeros(4)):
-        Loader()._load_model(None, None, "", SimpleNamespace(tensors={}), True, temporary)
+        Loader()._load_model(None, None, "", SimpleNamespace(tensors={}, p2p_role="draft"), temporary)
     records = [json.loads(line.split("[MX-CI-WEIGHTS] ", 1)[1]) for line in capsys.readouterr().out.splitlines()]
     assert records[0] == records[1]
-    assert list(records[0]) == ["__mx_draft__.layer.weight"]
+    assert list(records[0]) == ["draft.layer.weight"]

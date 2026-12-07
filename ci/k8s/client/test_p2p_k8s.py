@@ -34,10 +34,10 @@ Invoked by the workflow as:
   vLLM: "RDMA transfer complete" (emitted by vLLM's RdmaStrategy)
 
 With the default TP=1 and DP=1, the target connects to one agent per session.
-SGLang MTP uses separate main and draft sessions.
+vLLM and SGLang MTP use separate main and draft sessions.
 
 --dp-size default is 1 — with a single copy per rank the accepted range
-collapses to exactly tp_size, so TP-only jobs are unaffected. Set it to the
+collapses to exactly tp_size per session. Set it to the
 target's data-parallel size (e.g. 2 for the DP=2 job) so the range widens to
 [tp_size, tp_size * dp_size] for the interchangeable replicas DP publishes.
 """
@@ -308,7 +308,7 @@ def test_per_rank_source_agents(
         sglang = "] SGLang MxModelLoader starting (" in logs
         vllm = "] MxModelLoader starting (" in logs
         assert sglang != vllm, "Expected one known MTP loader in target logs"
-        sessions = 2 if sglang else 1
+        sessions = 2
     for rank in source_ranks:
         count = sum(int(agent_rank) == rank for _, agent_rank in distinct_pairs)
         assert sessions <= count <= sessions * dp_size, (

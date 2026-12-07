@@ -113,16 +113,9 @@ def maybe_enter_vmm_arena(
         return
 
     if getattr(ctx, "p2p_role", "main") == "draft":
-        # Load-bearing skip. The draft is a second load on a worker whose
-        # arena is already registered. Re-entering would grow the bump range
-        # past the MR the target published (requiring a deregister and
-        # re-register that invalidates in-flight peer rkeys), and *creating*
-        # one would hit the replace-and-close path below, unmapping the live
-        # target's weights. Let the draft allocate normally; its small head
-        # registers per-tensor, which has no range-coverage constraint.
+        # The arena belongs to the main model while its weights are live.
         logger.info(
-            "[Worker %d] MX_VMM_ARENA=1 but this is the speculative draft "
-            "pass; loading outside the arena and registering per-tensor.",
+            "[Worker %d] Loading the speculative draft outside the main VMM arena.",
             ctx.global_rank,
         )
         yield
@@ -297,7 +290,7 @@ def log_arena_post_load(ctx: "LoadContext") -> None:
     multi-allocation arena cannot be covered by one MR at all, and
     ``register_arena`` falls back to per-tensor registration.
     """
-    arena = _vmm_arenas.get(ctx.device_id)
+    arena = ctx.vmm_arena
     if arena is None:
         return
     base, used = arena.registered_range()

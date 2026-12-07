@@ -61,6 +61,64 @@ def _vllm_version() -> str:
         return ""
 
 
+def _is_speculative_draft(vllm_config, model_config) -> bool:
+    """True for the draft pass of a speculative load.
+
+    vLLM gives the draft ModelConfig runner="draft" and the target "generate".
+    Reading runner_type avoids the ngram/custom_class case where the draft
+    config aliases the target's.
+    """
+    if getattr(vllm_config, "speculative_config", None) is None:
+        return False
+    return getattr(model_config, "runner_type", None) == "draft"
+
+
+def speculative_target_config(vllm_config):
+    """Return the target ModelConfig, including from a draft-scoped VllmConfig."""
+    spec = getattr(vllm_config, "speculative_config", None)
+    target = getattr(spec, "target_model_config", None)
+    if target is None:
+        target = getattr(vllm_config, "model_config", None)
+    return None if getattr(target, "runner_type", None) == "draft" else target
+
+
+def _checkpoint_config(model_config) -> tuple[str, str]:
+    def value(name):
+        v = getattr(model_config, name, None)
+        return v if isinstance(v, str) else ""
+
+    return value("model"), value("model_weights")
+
+
+def draft_uses_main_checkpoint(vllm_config, draft) -> bool:
+    """Whether the draft can inherit the target's storage and identity overrides."""
+    target = speculative_target_config(vllm_config)
+    if target is None:
+        return False
+
+    target_model, target_weights = _checkpoint_config(target)
+    draft_model, draft_weights = _checkpoint_config(draft)
+    target_paths = {target_model, target_weights} - {""}
+
+    target_uri = envs.MX_MODEL_URI or target_weights or target_model
+    draft_uri = envs.MX_DRAFT_MODEL_URI
+
+    # Older vLLM MTP configs copy the target's local cache path without model_weights.
+    return (
+        (draft_weights or draft_model) in target_paths
+        and getattr(draft, "revision", None) == getattr(target, "revision", None)
+        and (not draft_uri or draft_uri == target_uri)
+    )
+
+
+def _revision_override(vllm_config, model_config) -> str:
+    if _is_speculative_draft(vllm_config, model_config):
+        override = envs.MX_DRAFT_MODEL_REVISION
+        if override or not draft_uses_main_checkpoint(vllm_config, model_config):
+            return override
+    return envs.MX_MODEL_REVISION
+
+
 def build_source_identity(
     vllm_config, model_config,
 ) -> p2p_pb2.SourceIdentity:
@@ -70,7 +128,18 @@ def build_source_identity(
     except Exception:
         mx_version = "0.0.0"
 
+    # Use the layout passed to the loader. MTP can keep the target's expert
+    # and data parallelism even when draft_parallel_config omits them.
     parallel = vllm_config.parallel_config
+    extra = {}
+    if _is_speculative_draft(vllm_config, model_config):
+        extra["model_role"] = "draft"
+    if envs.MX_P2P_COLD_START:
+        for name in (
+            "data_parallel_size", "prefill_context_parallel_size", "decode_context_parallel_size",
+        ):
+            extra[f"vllm_{name}"] = str(getattr(parallel, name, 1) or 1)
+
     tp_size = getattr(parallel, "tensor_parallel_size", 1)
     pp_size = getattr(parallel, "pipeline_parallel_size", 1)
     ep_size = _derive_expert_parallel_size(parallel)
@@ -89,50 +158,25 @@ def build_source_identity(
         expert_parallel_size=ep_size,
         dtype=dtype,
         quantization=quantization,
-        revision=_resolve_model_revision(model_config),
+        revision=_resolve_model_revision(vllm_config, model_config),
         # Parameter names and post-processed layouts can change between vLLM
         # releases, so workers on different versions must not share a source.
         backend_framework_version=_vllm_version(),
-        extra_parameters=(
-            {
-                f"vllm_{name}": str(getattr(parallel, name, 1) or 1)
-                for name in (
-                    "data_parallel_size",
-                    "prefill_context_parallel_size",
-                    "decode_context_parallel_size",
-                )
-            }
-            if envs.MX_P2P_COLD_START
-            else {}
-        ),
+        extra_parameters=extra,
     )
 
 
-def _resolve_model_revision(model_config) -> str:
-    """Resolve the model revision for content-addressed identity.
-
-    Priority:
-    1. MX_MODEL_REVISION env var (explicit deployer override, useful
-       for local checkpoints or non-HF sources).
-    2. model_config.revision (from vLLM's ModelConfig; typically the
-       HuggingFace commit SHA or branch/tag that was loaded).
-    3. Empty string (unknown revision; handshake relies on the other
-       identity fields only, and decentralized deployments lose the
-       bit-identical guarantee).
-    """
-    override = envs.MX_MODEL_REVISION
-    if override:
-        return override
-    revision = getattr(model_config, "revision", None)
-    return revision or ""
+def _resolve_model_revision(vllm_config, model_config) -> str:
+    """Resolve the source identity revision, preferring the override for this model."""
+    return (
+        _revision_override(vllm_config, model_config)
+        or getattr(model_config, "revision", None)
+        or ""
+    )
 
 
-def is_pinned_revision(model_config) -> bool:
-    """Whether the identity revision names one checkpoint.
-
-    A deployer override counts as pinned. A vLLM revision must be a full commit
-    hash, since a branch or tag can move under the same name.
-    """
-    if envs.MX_MODEL_REVISION:
-        return True
-    return _COMMIT_HASH.fullmatch(_resolve_model_revision(model_config)) is not None
+def is_pinned_revision(vllm_config, model_config) -> bool:
+    """An explicit revision override or a full vLLM commit hash pins a restore."""
+    return bool(_revision_override(vllm_config, model_config)) or (
+        _COMMIT_HASH.fullmatch(getattr(model_config, "revision", None) or "") is not None
+    )

@@ -994,7 +994,6 @@ def test_nixl_draft_receives_with_exact_catalog_policy_and_own_manager():
 
     received = manager.receive_from_source.call_args.kwargs
     assert received["require_exact_match"] is True
-    assert received["destination_tensors"] is None  # The manager owns only this draft.
     assert {t.name for t in received["source_tensors"]} == set(tensors)
     assert set(ctx.tensors) == set(tensors)
     manager.register_tensors.assert_called_once()

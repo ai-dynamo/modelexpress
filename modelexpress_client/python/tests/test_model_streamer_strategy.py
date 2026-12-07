@@ -143,8 +143,6 @@ class TestModelStreamerIsAvailable:
         ("draft", "sglang-draft-0", "s3://main", None, None, None, "", False),
         ("main", "", None, "s3://draft", None, "/main", "/main", False),
         ("main", "", "s3://main", "s3://draft", None, "/main", "s3://main", True),
-        ("draft", "", "s3://main", "s3://draft", None, "/shared", "s3://main", True),
-        ("draft", "", None, "s3://draft", None, "/shared", "/shared", False),
     ],
 )
 def test_role_uri_selection_matches_streamer_availability_and_loading(

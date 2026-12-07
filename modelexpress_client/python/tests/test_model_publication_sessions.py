@@ -107,6 +107,11 @@ def test_publication_and_cleanup_are_isolated_on_same_rank(p2p_metadata, monkeyp
         assert not workers
         assert not publication._worker_servers
         assert set(publication._central_manifests) == {0, (0, "draft-0")}
+        for ctx in (main, draft):
+            identity, worker, worker_id = ctx.mx_client.publish_metadata.call_args.args
+            assert identity == ctx.identity
+            assert worker_id == ctx.worker_id
+            assert [t.name for t in worker.tensors] == ["weight"]
     unpublish_metadata(draft)
     publishers[1].stop.assert_called_once()
     publishers[0].stop.assert_not_called()

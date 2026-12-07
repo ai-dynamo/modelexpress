@@ -14,10 +14,10 @@
 # Verification workflow:
 #   1. kubectl apply -f vllm-mtp.yaml
 #   2. Wait for the first replica to become ready; it loads from storage and
-#      publishes the target-model weights as a P2P source.
+#      publishes the target and draft weights as separate P2P sources.
 #   3. kubectl scale deployment/mx-vllm-mtp --replicas=2
-#   4. The second replica receives the target-model weights through P2P, while
-#      its small MTP draft head loads locally by design.
+#   4. Check the second replica logs for a completed RDMA transfer in both
+#      the main and draft model loads.
 apiVersion: v1
 kind: Service
 metadata:

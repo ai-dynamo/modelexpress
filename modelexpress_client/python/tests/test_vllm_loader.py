@@ -46,17 +46,17 @@ def test_get_model_loader_returns_completed_inference_loader():
     loader = _make_loader()
     ctx = _make_load_context(device_id=3)
     loader._ctx = ctx
-    loader_mod._loader_registry[3] = loader
+    loader_mod._loader_registry[3, "main"] = loader
     try:
         assert loader_mod.get_model_loader(3) is loader
     finally:
-        loader_mod._loader_registry.pop(3, None)
+        loader_mod._loader_registry.pop((3, "main"), None)
 
 
 def test_get_model_loader_returns_none_for_unknown_device():
     from modelexpress.engines.vllm import loader as loader_mod
 
-    loader_mod._loader_registry.pop(99, None)
+    loader_mod._loader_registry.pop((99, "main"), None)
     assert loader_mod.get_model_loader(99) is None
 
 
@@ -434,39 +434,6 @@ class TestAbstractMethodCompleteness:
             loader.load_weights(model, cfg)
             mock_cls.return_value.load_weights.assert_called_once_with(model, cfg)
 
-    def test_load_model_clears_stale_nixl_manager_when_none_registered(self):
-        from modelexpress.engines.vllm import loader as loader_mod
-
-        loader = _make_loader()
-        stale_manager = MagicMock()
-        model = MagicMock()
-        ctx = _make_load_context(device_id=3)
-        ctx.tensors = {"w": MagicMock()}
-        ctx.nixl_manager = None
-        loader_mod._nixl_managers[3] = stale_manager
-
-        try:
-            with patch(
-                "modelexpress.engines.vllm.loader.build_vllm_load_context",
-                return_value=ctx,
-            ), patch(
-                "modelexpress.engines.vllm.loader.initialize_model",
-                return_value=model,
-            ), patch(
-                "modelexpress.engines.vllm.loader.run_load_strategy_chain",
-                return_value=model,
-            ):
-                loaded = loader.load_model(MagicMock(), MagicMock(dtype=torch.float32))
-
-            assert loaded is model.eval.return_value
-            assert loader_mod._loader_registry[3] is loader
-            assert loader_mod._tensor_registry[3] == ctx.tensors
-            assert 3 not in loader_mod._nixl_managers
-        finally:
-            loader_mod._nixl_managers.pop(3, None)
-            loader_mod._tensor_registry.pop(3, None)
-            loader_mod._loader_registry.pop(3, None)
-
     @pytest.mark.parametrize(
         ("ready_url", "health_gated"),
         [("", False), ("http://127.0.0.1:8000/health", True)],
@@ -474,8 +441,6 @@ class TestAbstractMethodCompleteness:
     def test_load_model_installs_and_schedules_vllm_artifacts(
         self, ready_url, health_gated
     ):
-        from modelexpress.engines.vllm import loader as loader_mod
-
         loader = _make_loader()
         model = MagicMock()
         ctx = _make_load_context(device_id=3)
@@ -819,17 +784,10 @@ class TestSleepHookGuard:
         from modelexpress.engines.vllm import loader as loader_mod
 
         monkeypatch.setattr(loader_mod, "_sleep_hook_guard_warned", False)
+        monkeypatch.setattr(loader_mod, "_loader_registry", {})
         monkeypatch.setenv("MX_SERVER_ADDRESS", "localhost:8001")
         # Start from a vLLM without the hooks even if a real one is installed.
         monkeypatch.delattr(loader_mod.BaseModelLoader, "on_sleep", raising=False)
-        yield
-        for registry in (
-            loader_mod._loader_registry,
-            loader_mod._tensor_registry,
-            loader_mod._nixl_managers,
-            loader_mod._draft_publication_gates,
-        ):
-            registry.pop(0, None)
 
     @staticmethod
     def _vllm_with_hooks(monkeypatch, load_format="modelexpress"):
@@ -860,7 +818,10 @@ class TestSleepHookGuard:
 
         loader = _make_loader()
         loader.load_config.load_format = load_format
-        ctx = _make_load_context(device_id=0)
+        ctx = _make_load_context(
+            device_id=0, p2p_role="draft" if draft else "main",
+            publication_namespace="vllm-draft" if draft else "",
+        )
         ctx.nixl_manager = MagicMock()
         model_config = _model_config(
             enable_sleep_mode=enable_sleep_mode,
@@ -1019,8 +980,7 @@ class TestSleepHookGuard:
     def test_draft_follows_main_model_guard(
         self, monkeypatch, main_format, draft_format, served
     ):
-        """The draft's tensors join the main model's source, so whether it
-        serves is decided by the main model, not the draft's load format."""
+        """The worker calls the main loader's sleep hook for both sessions."""
         import vllm.model_executor.model_loader as model_loader
         from modelexpress.engines.vllm.loader import MxModelLoader
 
@@ -1034,6 +994,13 @@ class TestSleepHookGuard:
         assert ctx.p2p_role == "draft"
         assert ctx.p2p_enabled is True
         assert ctx.serve_p2p_source is served
+
+    def test_sleeping_worker_without_main_loader_withholds_draft(self):
+        _, ctx, publish = self._load("modelexpress", True, draft=True)
+
+        assert ctx.p2p_enabled
+        assert not ctx.serve_p2p_source
+        publish.assert_not_called()
 
 
 class TestRdmaReloadIdentityGate:
@@ -1210,488 +1177,7 @@ class TestRdmaReloadIdentityGate:
         assert ("Restore needs a revision that pins" in caplog.text) is not pinned
 
 
-class TestMtpDrafterSecondLoad:
-    """vLLM loads MTP in two passes on one worker: the target, then the drafter
-    via a second load_model whose draft ModelConfig has runner_type="draft" and
-    reuses the target's device and model name. The test drives both on device 0."""
-
-    def _load(self, loader, vllm_config, model_config, ctx):
-        with patch(
-            "modelexpress.engines.vllm.loader.build_vllm_load_context",
-            return_value=ctx,
-        ), patch(
-            "modelexpress.engines.vllm.loader.install_vllm_cache_artifacts",
-        ), patch(
-            "modelexpress.engines.vllm.loader.initialize_model",
-            return_value=MagicMock(),
-        ), patch(
-            "modelexpress.engines.vllm.loader.run_load_strategy_chain",
-            side_effect=lambda model, _ctx: model,
-        ), patch(
-            "modelexpress.engines.vllm.loader.schedule_vllm_cache_artifact_publish",
-        ) as schedule:
-            loader.load_model(vllm_config, model_config)
-        return schedule
-
-    def test_legacy_mtp_cache_path_is_same_checkpoint(self):
-        from types import SimpleNamespace
-        from modelexpress.engines.vllm.loader import _same_checkpoint
-
-        target = SimpleNamespace(
-            model="/cache/model",
-            model_weights="s3://bucket/model",
-        )
-        draft = SimpleNamespace(model="/cache/model", model_weights="")
-
-        assert _same_checkpoint(target, draft)
-
-    @pytest.mark.parametrize("different_checkpoint", [False, True])
-    def test_cold_start_elects_main_not_draft(self, monkeypatch, different_checkpoint):
-        from types import SimpleNamespace
-        from modelexpress.engines.vllm import loader as loader_mod
-
-        monkeypatch.setenv("MX_P2P_COLD_START", "1")
-        target = _make_load_context(device_id=0)
-        draft = _make_load_context(device_id=0)
-        target.model_config = SimpleNamespace(
-            model="s3://bucket/model", model_weights=""
-        )
-        draft.model_config = SimpleNamespace(
-            model="s3://bucket/model", model_weights=""
-        )
-        if different_checkpoint:
-            draft.identity.model_name = "other-checkpoint"
-        config = self._spec_vllm_config()
-        try:
-            with patch("modelexpress.cold_start.coordinate") as coordinate:
-                self._load(_make_loader(), config, _model_config(), target)
-                self._load(_make_loader(), config, _model_config(runner_type="draft"), draft)
-            coordinate.assert_called_once_with(target, 1)
-            assert draft.p2p_enabled is not different_checkpoint
-        finally:
-            loader_mod._draft_publication_gates.pop(0, None)
-            loader_mod._tensor_registry.pop(0, None)
-            loader_mod._nixl_managers.pop(0, None)
-            loader_mod._loader_registry.pop(0, None)
-
-    def test_draft_failure_stops_main_lease(self, monkeypatch):
-        from modelexpress.engines.vllm import loader as loader_mod
-
-        monkeypatch.setenv("MX_P2P_COLD_START", "1")
-        target = _make_load_context(device_id=0)
-        target.donor_lease = MagicMock()
-        draft = _make_load_context(device_id=0)
-        config = self._spec_vllm_config()
-        try:
-            with patch("modelexpress.cold_start.coordinate"):
-                self._load(_make_loader(), config,
-                           MagicMock(dtype=torch.float32, runner_type="generate"), target)
-                with patch.object(_make_loader().__class__, "_load_model",
-                                  side_effect=RuntimeError("draft failed")):
-                    with pytest.raises(RuntimeError, match="draft failed"):
-                        self._load(_make_loader(), config,
-                                   MagicMock(dtype=torch.float32, runner_type="draft"), draft)
-            target.donor_lease.stop.assert_called_once()
-        finally:
-            loader_mod._draft_publication_gates.pop(0, None)
-            loader_mod._tensor_registry.pop(0, None)
-            loader_mod._nixl_managers.pop(0, None)
-            loader_mod._loader_registry.pop(0, None)
-
-    @pytest.mark.parametrize("disable_draft_p2p", [None, "0", "1"])
-    def test_drafter_extends_target_without_clobbering(
-        self, monkeypatch, disable_draft_p2p
-    ):
-        """The drafter's second load joins the target's publication: the
-        device registry becomes the union, while the loader, NIXL manager and
-        loader context keep pointing at the main load."""
-        from types import SimpleNamespace
-        from modelexpress.engines.vllm import loader as loader_mod
-
-        if disable_draft_p2p is None:
-            monkeypatch.delenv("MX_DISABLE_DRAFT_P2P", raising=False)
-        else:
-            monkeypatch.setenv("MX_DISABLE_DRAFT_P2P", disable_draft_p2p)
-        enabled = disable_draft_p2p != "1"
-        monkeypatch.setenv("MX_MODEL_URI", "s3://shared/weights")
-        loader = _make_loader()
-        target_ctx = _make_load_context(device_id=0)
-        target_ctx.model_config = SimpleNamespace(
-            model="s3://bucket/model", model_weights=""
-        )
-        target_weight = MagicMock()
-        target_ctx.tensors = {"target.weight": target_weight}
-        target_manager = MagicMock()
-        target_ctx.nixl_manager = target_manager
-        target_config = _model_config()
-        self._load(loader, MagicMock(), target_config, target_ctx)
-
-        draft_loader = _make_loader()
-        draft_config = _model_config(runner_type="draft")
-        draft_ctx = _make_load_context(device_id=0)
-        draft_ctx.model_config = SimpleNamespace(
-            model="s3://bucket/model", model_weights=""
-        )
-        draft_weight = MagicMock()
-        draft_ctx.tensors = {"mx_draft::mtp.0.weight": draft_weight}
-        draft_ctx.nixl_manager = target_manager
-        try:
-            schedule = self._load(draft_loader, MagicMock(), draft_config, draft_ctx)
-            from modelexpress.load_strategy.model_streamer_strategy import _resolve_model_uri
-            assert _resolve_model_uri(draft_ctx) == "s3://shared/weights"
-            assert draft_ctx.p2p_role == "draft"
-            assert target_ctx.p2p_enabled is True
-            assert draft_ctx.p2p_enabled is enabled
-            assert draft_ctx.shared_nixl_manager is (target_manager if enabled else None)
-            assert loader_mod._loader_registry[0] is loader
-            assert loader.tensors is target_ctx.tensors
-            assert loader_mod._tensor_registry[0] is target_ctx.tensors
-            expected = {"target.weight": target_weight}
-            if enabled:
-                expected["mx_draft::mtp.0.weight"] = draft_weight
-            assert loader_mod._tensor_registry[0] == expected
-            assert loader_mod._nixl_managers[0] is target_manager
-            assert draft_loader._ctx is None
-            schedule.assert_not_called()
-        finally:
-            loader_mod._tensor_registry.pop(0, None)
-            loader_mod._nixl_managers.pop(0, None)
-            loader_mod._loader_registry.pop(0, None)
-
-    @pytest.mark.parametrize(
-        ("enable", "disable", "expected"),
-        [(None, None, False), ("0", None, False), ("1", None, True), ("1", "1", False)],
-    )
-    def test_separate_draft_joins_main_publication(
-        self, monkeypatch, enable, disable, expected
-    ):
-        from types import SimpleNamespace
-        from modelexpress.engines.vllm import loader as loader_mod
-
-        for name, value in (
-            ("MX_ENABLE_SEPARATE_DRAFT_P2P", enable),
-            ("MX_DISABLE_DRAFT_P2P", disable),
-        ):
-            if value is None:
-                monkeypatch.delenv(name, raising=False)
-            else:
-                monkeypatch.setenv(name, value)
-        main = _make_load_context(device_id=0)
-        main.model_config = SimpleNamespace(model="s3://bucket/main", model_weights=None)
-        main.nixl_manager = MagicMock()
-        main.tensors = {"main.weight": MagicMock()}
-        draft = _make_load_context(device_id=0, identity=_make_identity("draft"))
-        draft.model_config = SimpleNamespace(
-            model="s3://bucket/draft", model_weights=None, revision="rev-1"
-        )
-        draft.nixl_manager = main.nixl_manager
-        draft.tensors = {"mx_draft::weight": MagicMock()}
-        config = self._spec_vllm_config()
-        config.speculative_config.method = "eagle"
-        try:
-            self._load(_make_loader(), config,
-                       MagicMock(dtype=torch.float32, runner_type="generate"), main)
-            with patch.object(loader_mod, "_vllm_version", return_value="test-version"):
-                self._load(_make_loader(), config,
-                           MagicMock(dtype=torch.float32, runner_type="draft"), draft)
-            assert draft.p2p_enabled is expected
-            assert draft.shared_nixl_manager is (main.nixl_manager if expected else None)
-            assert draft.p2p_source_identity == (main.identity if expected else None)
-            if expected:
-                assert draft.draft_tensor_namespace.startswith("mx_draft::")
-                assert draft.draft_tensor_namespace != "mx_draft::"
-            assert loader_mod._tensor_registry[0] == (
-                {**main.tensors, **draft.tensors} if expected else main.tensors
-            )
-        finally:
-            loader_mod._draft_publication_gates.pop(0, None)
-            loader_mod._tensor_registry.pop(0, None)
-            loader_mod._nixl_managers.pop(0, None)
-            loader_mod._loader_registry.pop(0, None)
-
-    @pytest.mark.parametrize("missing", ["model", "revision", "version", "method"])
-    def test_separate_draft_requires_compatibility_fields(self, missing):
-        from types import SimpleNamespace
-        from modelexpress.engines.vllm import loader as loader_mod
-
-        config = SimpleNamespace(speculative_config=SimpleNamespace(method="eagle"))
-        ctx = _make_load_context()
-        ctx.model_config = SimpleNamespace(model="s3://draft", model_weights=None, revision="rev")
-        version = "1.0"
-        if missing == "version":
-            version = ""
-        elif missing == "method":
-            config.speculative_config.method = None
-        else:
-            setattr(ctx.model_config, missing, None)
-        with patch.object(loader_mod, "_vllm_version", return_value=version):
-            assert loader_mod._draft_namespace(ctx, config) is None
-
-    def test_draft_namespace_changes_with_checkpoint_revision(self):
-        from types import SimpleNamespace
-        from modelexpress.engines.vllm import loader as loader_mod
-
-        config = SimpleNamespace(speculative_config=SimpleNamespace(method="eagle"))
-        ctx = _make_load_context()
-        ctx.model_config = SimpleNamespace(model="s3://draft", model_weights=None, revision="rev-1")
-        with patch.object(loader_mod, "_vllm_version", return_value="1.0"):
-            first = loader_mod._draft_namespace(ctx, config)
-            ctx.model_config.revision = "rev-2"
-            second = loader_mod._draft_namespace(ctx, config)
-        assert first != second
-
-    @pytest.mark.parametrize("model_weights", [None, "s3://draft/weights"])
-    def test_drafter_with_another_identity_stays_out_of_p2p(
-        self, monkeypatch, model_weights
-    ):
-        """A draft from a different checkpoint (e.g. EAGLE) has its own
-        SourceIdentity; peers could never find it in the target's
-        publication, so it keeps the pre-#498 storage-only behavior."""
-        from modelexpress.engines.vllm import loader as loader_mod
-
-        monkeypatch.setenv("MX_MODEL_URI", "s3://main/weights")
-        loader = _make_loader()
-        target_ctx = _make_load_context(device_id=0)
-        target_ctx.tensors = {"target.weight": MagicMock()}
-        target_ctx.nixl_manager = MagicMock()
-        self._load(
-            loader,
-            MagicMock(),
-            _model_config(),
-            target_ctx,
-        )
-
-        draft_config = _model_config(
-            model="eagle-head", model_weights=model_weights, runner_type="draft"
-        )
-        draft_ctx = _make_load_context(
-            device_id=0, identity=_make_identity("eagle-head"), model_config=draft_config
-        )
-        draft_ctx.tensors = {"mx_draft::fc.weight": MagicMock()}
-        try:
-            self._load(_make_loader(), MagicMock(), draft_config, draft_ctx)
-            from modelexpress.load_strategy.model_streamer_strategy import _resolve_model_uri
-            assert _resolve_model_uri(draft_ctx) == (model_weights or "eagle-head")
-            assert draft_ctx.p2p_enabled is False
-            assert draft_ctx.shared_nixl_manager is None
-            assert loader_mod._tensor_registry[0] == {
-                "target.weight": target_ctx.tensors["target.weight"]
-            }
-        finally:
-            loader_mod._tensor_registry.pop(0, None)
-            loader_mod._nixl_managers.pop(0, None)
-            loader_mod._loader_registry.pop(0, None)
-
-    @staticmethod
-    def _spec_vllm_config():
-        return SimpleNamespace(
-            speculative_config=SimpleNamespace(
-                draft_model_config=_model_config(runner_type="draft"),
-                target_model_config=_model_config(),
-                draft_load_config=None,
-            ),
-            parallel_config=SimpleNamespace(
-                tensor_parallel_size=1,
-                pipeline_parallel_size=1,
-                data_parallel_size=1,
-                prefill_context_parallel_size=1,
-                decode_context_parallel_size=1,
-                enable_elastic_ep=False,
-            ),
-        )
-
-    @pytest.mark.parametrize(
-        ("draft_load_format", "model_name_override"),
-        [(None, ""), ("mx", "served-model"), ("modelexpress", "")],
-    )
-    def test_main_publication_waits_for_the_draft_pass(
-        self, monkeypatch, draft_load_format, model_name_override
-    ):
-        """Without MX_ARTIFACT_READY_URL, a main load that expects a draft
-        keeps its metadata undiscoverable until the draft's tensors have been
-        registered and added to the manifest."""
-        from modelexpress.engines.vllm import loader as loader_mod
-        from modelexpress.engines.vllm.source_identity import build_source_identity
-
-        monkeypatch.setenv("MX_MODEL_NAME_OVERRIDE", model_name_override)
-        events = []
-        target_ctx = _make_load_context(device_id=0)
-        target_ctx.nixl_manager = MagicMock()
-        draft_ctx = _make_load_context(device_id=0)
-        config = self._spec_vllm_config()
-        config.speculative_config.draft_load_config = (
-            SimpleNamespace(load_format=draft_load_format) if draft_load_format else None
-        )
-        target_ctx.identity = build_source_identity(config, target_ctx.model_config)
-        target_ctx.identity.model_name = model_name_override or target_ctx.model_config.model
-        draft_ctx.identity.CopyFrom(target_ctx.identity)
-
-        def run(model, ctx):
-            if ctx is draft_ctx:
-                # Registration and manifest extension happen inside the
-                # chain; the main publication must still be gated here.
-                assert target_ctx.source_ready_fn() is False
-                events.append("draft-registered")
-            return model
-
-        try:
-            with patch.dict(os.environ, {"MX_ARTIFACT_READY_URL": ""}), patch(
-                "modelexpress.engines.vllm.loader.install_vllm_cache_artifacts",
-            ), patch(
-                "modelexpress.engines.vllm.loader.initialize_model",
-                return_value=MagicMock(),
-            ), patch(
-                "modelexpress.engines.vllm.loader.run_load_strategy_chain",
-                side_effect=run,
-            ), patch(
-                "modelexpress.engines.vllm.loader.schedule_vllm_cache_artifact_publish",
-            ):
-                with patch(
-                    "modelexpress.engines.vllm.loader.build_vllm_load_context",
-                    return_value=target_ctx,
-                ):
-                    _make_loader().load_model(
-                        config,
-                        _model_config(),
-                    )
-                assert callable(target_ctx.source_ready_fn)
-                assert target_ctx.source_ready_fn() is False
-
-                with patch(
-                    "modelexpress.engines.vllm.loader.build_vllm_load_context",
-                    return_value=draft_ctx,
-                ):
-                    _make_loader().load_model(
-                        config,
-                        _model_config(runner_type="draft"),
-                    )
-
-            assert events == ["draft-registered"]
-            assert target_ctx.source_ready_fn() is True
-            assert 0 not in loader_mod._draft_publication_gates
-        finally:
-            loader_mod._draft_publication_gates.pop(0, None)
-            loader_mod._tensor_registry.pop(0, None)
-            loader_mod._nixl_managers.pop(0, None)
-            loader_mod._loader_registry.pop(0, None)
-
-    @pytest.mark.parametrize(
-        ("target", "draft", "same"),
-        [
-            # Local checkpoint shared by target and MTP draft.
-            (("/models/m", None), ("/models/m", None), True),
-            # vLLM >= 0.29: the draft inherits the target's object-store URI.
-            (("/cache/m", "s3://bucket/m"), ("/cache/m", "s3://bucket/m"), True),
-            # vLLM < 0.29: the draft copies the rewritten local cache dir only.
-            (("/cache/m", "s3://bucket/m"), ("/cache/m", ""), True),
-            (("/cache/m", "s3://bucket/m"), ("eagle-head", None), False),
-            (("/models/m", None), ("/models/m", "/draft/weights"), False),
-        ],
-    )
-    def test_same_checkpoint_accepts_rewritten_object_store_target(
-        self, target, draft, same
-    ):
-        from modelexpress.engines.vllm.loader import _same_checkpoint
-
-        target_config = _model_config(model=target[0], model_weights=target[1])
-        draft_config = _model_config(
-            model=draft[0], model_weights=draft[1], runner_type="draft"
-        )
-        assert _same_checkpoint(target_config, draft_config) is same
-
-    def test_mtp_draft_matches_rewritten_object_store_target(self, monkeypatch):
-        """vLLM < 0.29 gives the draft only the target's rewritten cache dir."""
-        from modelexpress.engines.vllm import loader as loader_mod
-        from modelexpress.engines.vllm.source_identity import build_source_identity
-        from modelexpress.load_strategy.model_streamer_strategy import _resolve_model_uri
-
-        monkeypatch.setenv("MX_MODEL_URI", "s3://bucket/m")
-        monkeypatch.setenv("MX_ARTIFACT_READY_URL", "")
-        config = self._spec_vllm_config()
-        target = config.speculative_config.target_model_config
-        draft = config.speculative_config.draft_model_config
-        target.model, target.model_weights = "/cache/m", "s3://bucket/m"
-        draft.model, draft.model_weights = "/cache/m", ""
-
-        target_ctx = _make_load_context(model_config=target, nixl_manager=MagicMock())
-        target_ctx.identity = build_source_identity(config, target)
-        target_ctx.identity.model_name = target.model
-        draft_ctx = _make_load_context(model_config=draft)
-        draft_ctx.identity.CopyFrom(target_ctx.identity)
-        try:
-            self._load(_make_loader(), config, target, target_ctx)
-            assert target_ctx.source_ready_fn() is False
-            self._load(_make_loader(), config, draft, draft_ctx)
-            assert draft_ctx.shared_nixl_manager is target_ctx.nixl_manager
-            assert _resolve_model_uri(draft_ctx) == "s3://bucket/m"
-            assert target_ctx.source_ready_fn() is True
-        finally:
-            loader_mod._draft_publication_gates.pop(0, None)
-            loader_mod._tensor_registry.pop(0, None)
-            loader_mod._nixl_managers.pop(0, None)
-            loader_mod._loader_registry.pop(0, None)
-
-    @pytest.mark.parametrize(
-        "case", ["independent", "weights_override", "native", "disabled", "main_disabled", "revision"]
-    )
-    def test_main_does_not_wait_for_non_p2p_draft(self, monkeypatch, case):
-        from modelexpress.engines.vllm import loader as loader_mod
-        from modelexpress.engines.vllm.source_identity import build_source_identity
-
-        config = self._spec_vllm_config()
-        draft = config.speculative_config.draft_model_config
-        ctx = _make_load_context()
-        ctx.identity = build_source_identity(config, ctx.model_config)
-        if case == "independent":
-            draft.model = "draft-model"
-        elif case == "weights_override":
-            draft.model_weights = "/draft/weights"
-        elif case == "native":
-            config.speculative_config.draft_load_config = SimpleNamespace(
-                load_format="auto"
-            )
-        elif case == "disabled":
-            monkeypatch.setenv("MX_DISABLE_DRAFT_P2P", "1")
-        elif case == "main_disabled":
-            ctx.p2p_enabled = False
-        elif case == "revision":
-            draft.revision = "other"
-        monkeypatch.setenv("MX_ARTIFACT_READY_URL", "")
-        try:
-            self._load(_make_loader(), config, ctx.model_config, ctx)
-            assert ctx.source_ready_fn is None
-            assert 0 not in loader_mod._draft_publication_gates
-        finally:
-            loader_mod._loader_registry.pop(0, None)
-            loader_mod._tensor_registry.pop(0, None)
-            loader_mod._nixl_managers.pop(0, None)
-
-    @pytest.mark.parametrize(("revision", "expected"), [("rev-1", True), (None, False)])
-    def test_main_waits_for_separate_draft_p2p(self, monkeypatch, revision, expected):
-        """With separate-draft P2P on, the main publication waits for a draft
-        that can join it, and only for one."""
-        from modelexpress.engines.vllm import loader as loader_mod
-        from modelexpress.engines.vllm.source_identity import build_source_identity
-
-        monkeypatch.setenv("MX_ENABLE_SEPARATE_DRAFT_P2P", "1")
-        monkeypatch.setenv("MX_ARTIFACT_READY_URL", "")
-        config = self._spec_vllm_config()
-        config.speculative_config.method = "eagle"
-        draft = config.speculative_config.draft_model_config
-        draft.model, draft.revision = "draft-model", revision
-        ctx = _make_load_context()
-        ctx.identity = build_source_identity(config, ctx.model_config)
-        try:
-            with patch.object(loader_mod, "_vllm_version", return_value="1.0"):
-                self._load(_make_loader(), config, ctx.model_config, ctx)
-            assert (0 in loader_mod._draft_publication_gates) is expected
-            assert (ctx.source_ready_fn is not None) is expected
-        finally:
-            loader_mod._draft_publication_gates.pop(0, None)
-            loader_mod._loader_registry.pop(0, None)
-            loader_mod._tensor_registry.pop(0, None)
-            loader_mod._nixl_managers.pop(0, None)
-
+class TestDraftP2P:
     def test_main_publication_opens_when_no_draft_arrives(self):
         """A target whose expected draft never reaches this loader still
         publishes once the grace period after its own load expires."""
@@ -1701,45 +1187,6 @@ class TestMtpDrafterSecondLoad:
         assert gate.is_open() is False  # not armed until the main pass ends
         gate.arm()
         assert gate.is_open() is True
-
-    def test_health_url_gates_main_publication_instead_of_draft_gate(self):
-        """With MX_ARTIFACT_READY_URL set, engine health (reached only after
-        the draft loads) is the gate, so no draft gate is installed."""
-        from modelexpress.engines.vllm import loader as loader_mod
-
-        target_ctx = _make_load_context(device_id=0)
-        try:
-            with patch.dict(
-                os.environ, {"MX_ARTIFACT_READY_URL": "http://127.0.0.1:8000/health"}
-            ), patch(
-                "modelexpress.engines.vllm.loader.build_vllm_load_context",
-                return_value=target_ctx,
-            ), patch(
-                "modelexpress.engines.vllm.loader.install_vllm_cache_artifacts",
-            ), patch(
-                "modelexpress.engines.vllm.loader.initialize_model",
-                return_value=MagicMock(),
-            ), patch(
-                "modelexpress.engines.vllm.loader.run_load_strategy_chain",
-                side_effect=lambda model, _ctx: model,
-            ), patch(
-                "modelexpress.engines.vllm.loader.schedule_vllm_cache_artifact_publish",
-            ), patch(
-                "modelexpress.engines.vllm.loader._vllm_health_ready",
-                return_value=False,
-            ) as health:
-                _make_loader().load_model(
-                    self._spec_vllm_config(),
-                    _model_config(),
-                )
-                assert target_ctx.source_ready_fn() is False
-                health.assert_called_once_with(target_ctx)
-            assert 0 not in loader_mod._draft_publication_gates
-        finally:
-            loader_mod._tensor_registry.pop(0, None)
-            loader_mod._nixl_managers.pop(0, None)
-            loader_mod._loader_registry.pop(0, None)
-
 
     def test_is_speculative_draft(self):
         from modelexpress.engines.vllm.loader import _is_speculative_draft
@@ -1881,147 +1328,6 @@ class TestMtpDrafterSecondLoad:
             publish_metadata(ctx)
 
         assert ctx.draft_published is False
-
-    @patch("modelexpress.load_strategy.rdma_strategy.is_nixl_available", return_value=True)
-    def test_rdma_available_for_draft(self, _mock):
-        from modelexpress.load_strategy.rdma_strategy import RdmaStrategy
-
-        ctx = self._draft_ctx(self._populated_manager())
-        ctx.accelerator_backend = MagicMock()
-        ctx.accelerator_backend.supports_rdma_p2p.return_value = True
-        with patch.dict("os.environ", {"MX_SERVER_ADDRESS": "server:8001"}), patch(
-            "modelexpress.load_strategy.rdma_strategy.check_transfer_allowed",
-            return_value=(True, ""),
-        ):
-            assert RdmaStrategy().is_available(ctx) is True
-
-    def test_draft_rollback_keeps_the_shared_agent(self):
-        from modelexpress.load_strategy.rdma_strategy import RdmaStrategy
-
-        shared = self._populated_manager()
-        ctx = self._draft_ctx(shared)
-        ctx.nixl_manager = shared
-        ctx.tensors = {"mx_draft::w": MagicMock()}
-
-        RdmaStrategy().rollback(ctx)
-
-        shared.shutdown.assert_not_called()
-        shared.deregister_tensors.assert_called_once_with({"mx_draft::w": ANY})
-        assert ctx.nixl_manager is None
-        assert ctx.tensors == {}
-
-    def test_manifest_is_scoped_per_role(self):
-        from modelexpress.load_strategy.rdma_strategy import RdmaStrategy
-
-        manifest = [
-            TensorDescriptor("model.layers.0.w", 1, 4, 0, "torch.float32"),
-            TensorDescriptor("mx_draft::model.layers.0.w", 2, 4, 0, "torch.float32"),
-            TensorDescriptor(
-                "mx_draft::eagle-hash::model.layers.0.w",
-                3,
-                4,
-                0,
-                "torch.float32",
-            ),
-        ]
-        main_ctx = _make_load_context()
-        assert [t.name for t in RdmaStrategy._scope_source_tensors(main_ctx, manifest)] == [
-            "model.layers.0.w"
-        ]
-
-        draft_ctx = self._draft_ctx(self._populated_manager())
-        draft_ctx.tensors = {"mx_draft::model.layers.0.w": MagicMock()}
-        assert [t.name for t in RdmaStrategy._scope_source_tensors(draft_ctx, manifest)] == [
-            "mx_draft::model.layers.0.w"
-        ]
-
-        eagle_ctx = self._draft_ctx(self._populated_manager())
-        eagle_ctx.draft_tensor_namespace = "mx_draft::eagle-hash::"
-        eagle_ctx.tensors = {
-            "mx_draft::eagle-hash::model.layers.0.w": MagicMock()
-        }
-        assert [
-            t.name for t in RdmaStrategy._scope_source_tensors(eagle_ctx, manifest)
-        ] == ["mx_draft::eagle-hash::model.layers.0.w"]
-
-        draft_ctx.tensors["mx_draft::model.layers.1.w"] = MagicMock()
-        with pytest.raises(RuntimeError, match="lacks 1 of 2 draft tensors"):
-            RdmaStrategy._scope_source_tensors(draft_ctx, manifest)
-
-    def test_mtp_draft_rejects_separate_draft_manifest(self):
-        from modelexpress.load_strategy.rdma_strategy import RdmaStrategy
-
-        ctx = self._draft_ctx(self._populated_manager())
-        source = p2p_pb2.WorkerMetadata(
-            tensors=[
-                p2p_pb2.TensorDescriptor(
-                    name="mx_draft::eagle-hash::model.layers.0.w",
-                    addr=0x1000,
-                    size=1024,
-                    device_id=0,
-                    dtype="bfloat16",
-                )
-            ]
-        )
-
-        assert RdmaStrategy._may_serve_draft(ctx, source) is False
-
-    def test_draft_rdma_miss_falls_back_to_model_streamer(self):
-        """A draft whose RDMA attempt finds no source carrying draft tensors
-        falls through cleanly to the ModelStreamer draft-shard path."""
-        from modelexpress.load_strategy import execute_load_strategies
-        from modelexpress.load_strategy.model_streamer_strategy import (
-            ModelStreamerStrategy,
-        )
-        from modelexpress.load_strategy.rdma_strategy import RdmaStrategy
-
-        class _StreamingAdapter(_FakeAdapter):
-            def __init__(self):
-                self.streamed = []
-
-            def build_model_streamer_weight_iter(self, model_uri, model=None):
-                self.streamed.append(model_uri)
-                return iter([])
-
-            def apply_weight_iter(self, result, weights_iter):
-                list(weights_iter)
-                return result
-
-        adapter = _StreamingAdapter()
-        ctx = self._draft_ctx(self._populated_manager(), adapter=adapter)
-        ctx.mx_client.list_sources.return_value = p2p_pb2.ListSourcesResponse(
-            instances=[_make_instance_ref(worker_id="w-1")]
-        )
-        # The source serves the target only: no mx_draft:: tensors.
-        ctx.mx_client.get_metadata.return_value = _make_metadata_resp(worker_id="w-1")
-        rdma = RdmaStrategy()
-        rdma._load_as_target = MagicMock()
-        streamer = ModelStreamerStrategy()
-        model = MagicMock()
-
-        with patch.dict(os.environ, {"MX_MODEL_URI": "s3://bucket/model"}), patch(
-            "modelexpress.load_strategy.rdma_strategy.get_configured_selector",
-            return_value=_IdentitySelector(),
-        ), patch.object(RdmaStrategy, "is_available", return_value=True), patch.object(
-            ModelStreamerStrategy, "is_available", return_value=True
-        ), patch(
-            "modelexpress.load_strategy.base.register_tensors"
-        ):
-            loaded = execute_load_strategies(model, ctx, [rdma, streamer])
-
-        assert loaded is model
-        rdma._load_as_target.assert_not_called()
-        assert adapter.streamed == ["s3://bucket/model"]
-        ctx.shared_nixl_manager.shutdown.assert_not_called()
-
-    def test_draft_without_main_agent_skips_rdma(self):
-        from modelexpress.load_strategy.rdma_strategy import RdmaStrategy
-
-        ctx = self._draft_ctx(None)
-        with pytest.raises(StrategyFailed) as exc:
-            RdmaStrategy().load(MagicMock(), ctx)
-        assert exc.value.mutated is False
-        ctx.mx_client.list_sources.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -2939,16 +2245,6 @@ class TestFindSourceInstances:
         strategy._find_source_instances(ctx)
         ctx.mx_client.list_sources.assert_called_once_with(
             identity=ctx.identity,
-            status_filter=p2p_pb2.SOURCE_STATUS_READY,
-        )
-
-    def test_separate_draft_lists_main_identity(self):
-        strategy = self._make_strategy()
-        ctx = _make_load_context(p2p_source_identity=_make_identity("main"))
-        ctx.mx_client.list_sources.return_value = p2p_pb2.ListSourcesResponse(instances=[])
-        strategy._find_source_instances(ctx)
-        ctx.mx_client.list_sources.assert_called_once_with(
-            identity=ctx.p2p_source_identity,
             status_filter=p2p_pb2.SOURCE_STATUS_READY,
         )
 

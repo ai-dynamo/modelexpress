@@ -24,22 +24,21 @@ from .context import LoadResult
 logger = logging.getLogger("modelexpress.strategy_model_streamer")
 
 
+def configured_model_uri(ctx: LoadContext) -> str | None:
+    """Return the explicit ModelStreamer URI for this model session."""
+    if uri := getattr(ctx, "model_streamer_uri", None):
+        return uri
+    if getattr(ctx, "p2p_role", "main") == "draft":
+        if envs.MX_DRAFT_MODEL_URI:
+            return envs.MX_DRAFT_MODEL_URI
+        if ctx.adapter is None or not ctx.adapter.uses_main_checkpoint():
+            return None
+    return envs.MX_MODEL_URI
+
+
 def _resolve_model_uri(ctx: LoadContext) -> str:
-    """Resolve the model URI used by ModelStreamer across engine configs."""
-    if ctx.model_streamer_uri:
-        return ctx.model_streamer_uri
-    if ctx.p2p_role == "draft" and ctx.publication_namespace:
-        model_uri = envs.MX_DRAFT_MODEL_URI
-        if (
-            not model_uri
-            and ctx.adapter is not None
-            and ctx.adapter.uses_main_checkpoint()
-        ):
-            model_uri = envs.MX_MODEL_URI
-    else:
-        model_uri = envs.MX_MODEL_URI
-    if model_uri:
-        return model_uri
+    if uri := configured_model_uri(ctx):
+        return uri
     for attr in ("model_weights", "model", "model_path"):
         value = getattr(ctx.model_config, attr, None)
         if value:
@@ -53,7 +52,7 @@ class ModelStreamerStrategy(WeightsIteratorLoadStrategy):
     Explicit per-load URIs take precedence. Independent drafts use
     MX_DRAFT_MODEL_URI, or inherit MX_MODEL_URI when the
     adapter confirms a shared checkpoint, then fall back to their own config.
-    Main and legacy shared drafts require MX_MODEL_URI. Engine adapters provide
+    The main model requires an explicit URI. Engine adapters provide
     the concrete ModelStreamer iterator.
     """
 
@@ -78,7 +77,7 @@ class ModelStreamerStrategy(WeightsIteratorLoadStrategy):
             return False
         model_uri = (
             _resolve_model_uri(ctx)
-            if ctx.p2p_role == "draft" and ctx.publication_namespace
+            if ctx.p2p_role == "draft"
             else envs.MX_MODEL_URI
         )
         if not model_uri:

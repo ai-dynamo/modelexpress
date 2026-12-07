@@ -19,12 +19,9 @@ from .. import envs
 from ..adapter import EngineAdapter, StrategyFailed
 from .base import LoadContext, WeightsIteratorLoadStrategy, _as_load_result
 from .context import LoadResult
+from .model_streamer_strategy import configured_model_uri
 
 logger = logging.getLogger("modelexpress.strategy_instant_tensor")
-
-def _has_model_uri() -> bool:
-    """Return whether MX_MODEL_URI names a source for ModelStreamer."""
-    return bool((envs.MX_MODEL_URI or "").strip())
 
 
 class InstantTensorStrategy(WeightsIteratorLoadStrategy):
@@ -35,10 +32,10 @@ class InstantTensorStrategy(WeightsIteratorLoadStrategy):
     ModelStreamer, GDS, or the default loader. Unlike ModelStreamer it needs no
     streaming URI; the engine resolves the model's own weight files.
 
-    Enabled by default and gated by ``MX_INSTANT_TENSOR``. Setting
-    ``MX_MODEL_URI``, to an object store or a local path, skips this strategy
-    so ModelStreamer loads that source. InstantTensor also requires the ``instanttensor`` package,
-    a CUDA-like device, and an engine adapter that implements its iterator.
+    Enabled by default and gated by ``MX_INSTANT_TENSOR``. An explicit
+    ModelStreamer URI skips this strategy for that model. InstantTensor
+    requires the ``instanttensor`` package, a CUDA-like device, and an engine
+    adapter that implements its iterator.
     """
 
     name = "instant_tensor"
@@ -54,9 +51,9 @@ class InstantTensorStrategy(WeightsIteratorLoadStrategy):
                 f"[Worker {ctx.global_rank}] MX_INSTANT_TENSOR disabled, skipping instant tensor"
             )
             return False
-        if _has_model_uri():
+        if (configured_model_uri(ctx) or "").strip():
             logger.info(
-                f"[Worker {ctx.global_rank}] MX_MODEL_URI is set, "
+                f"[Worker {ctx.global_rank}] A ModelStreamer URI is set, "
                 "skipping instant tensor in favor of model streamer"
             )
             return False

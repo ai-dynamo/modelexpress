@@ -3,8 +3,8 @@
 
 """RL policy for the shared vLLM loader orchestration."""
 
-from modelexpress.engines.vllm.adapter import _is_speculative_draft
 from modelexpress.engines.vllm.loader import MxModelLoader
+from modelexpress.engines.vllm.source_identity import _is_speculative_draft
 from ...load_strategy import RLLoadStrategyChain
 
 

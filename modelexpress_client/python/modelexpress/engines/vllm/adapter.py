@@ -25,10 +25,17 @@ from ...adapter import EngineAdapter
 from ...accelerators import accelerator_backend_for
 from ...load_strategy.context import LoadContext, LoadResult
 from ...metadata.client_factory import create_metadata_client
+from ...metadata.publish import draft_port_offset
 from ...rank_utils import get_global_rank
 from ...tensor_utils import adopt_hidden_tensors, capture_tensor_attrs, collect_module_tensors
+from ...types import ManifestMismatchError
 from .host_quantization import refresh_host_quantization_state
-from .source_identity import build_source_identity
+from .source_identity import (
+    _is_speculative_draft,
+    build_source_identity,
+    draft_uses_main_checkpoint,
+    speculative_target_config,
+)
 
 logger = logging.getLogger("modelexpress.engines.vllm.adapter")
 
@@ -51,6 +58,9 @@ _VLLM_POST_RDMA_FINALIZER_NAMES = (
 )
 
 _SAFETENSORS_INDEX_NAME = "model.safetensors.index.json"
+_DRAFT_OWNERSHIP = "_mx_draft_ownership"
+_DRAFT_OWNERSHIP_ATTRS = ("has_own_embed_tokens", "has_own_lm_head")
+_DRAFT_ATTR_ABSENT = 2
 
 # Registries on compilation_config that vLLM keys by layer name.
 _LAYER_REGISTRY_FIELDS: tuple[str, ...] = (
@@ -146,18 +156,6 @@ def _instanttensor_allocator_context() -> Iterator[None]:
         torch.cuda.memory._set_allocator_settings(original)
 
 
-def _is_speculative_draft(vllm_config, model_config) -> bool:
-    """True for the draft pass of a speculative load.
-
-    vLLM gives the draft ModelConfig runner="draft" and the target "generate".
-    Reading runner_type avoids the ngram/custom_class case where the draft
-    config aliases the target's.
-    """
-    if getattr(vllm_config, "speculative_config", None) is None:
-        return False
-    return getattr(model_config, "runner_type", None) == "draft"
-
-
 def _legacy_draft_weight_rule(model) -> Callable[[str], bool] | None:
     """Bounded compatibility for MTP loaders predating model-owned hooks."""
     model_type = type(model)
@@ -208,9 +206,7 @@ def _target_shared_draft_prefixes(model, vllm_config) -> tuple[str, ...]:
     vLLM releases do not mark this with ``has_own_lm_head``). Draft copies
     replaced by the base proposer are discarded, so they are neither served
     nor received over P2P; holding them for NIXL
-    would pin memory vLLM frees to size the KV cache. EAGLE drafts carry the
-    ``has_own_*`` attributes and are compared by content, so nothing is
-    dropped for them.
+    would pin memory vLLM frees to size the KV cache.
     """
     prefixes: list[str] = []
     parallel = getattr(vllm_config, "parallel_config", None)
@@ -225,6 +221,27 @@ def _target_shared_draft_prefixes(model, vllm_config) -> tuple[str, ...]:
             if name.endswith("shared_head") and hasattr(module, "head"):
                 prefixes.append(f"{name}.head.")
     return tuple(prefixes)
+
+
+def _restore_draft_ownership(result: LoadResult) -> None:
+    ownership = result.metadata.pop(_DRAFT_OWNERSHIP, None)
+    if ownership is None:
+        return
+    if ownership.dtype != torch.uint8 or ownership.shape != (len(_DRAFT_OWNERSHIP_ATTRS),):
+        raise ManifestMismatchError("Invalid draft weight ownership flags")
+    flags = dict(zip(_DRAFT_OWNERSHIP_ATTRS, ownership.tolist(), strict=True))
+    for attr, flag in flags.items():
+        if flag not in (0, 1, _DRAFT_ATTR_ABSENT):
+            raise ManifestMismatchError(f"Invalid draft weight ownership flags for {attr}: {flag}")
+        if flag == _DRAFT_ATTR_ABSENT and hasattr(type(result.model), attr):
+            raise ManifestMismatchError(f"Cannot remove class-defined draft attribute {attr}")
+
+    for attr, flag in flags.items():
+        if flag == _DRAFT_ATTR_ABSENT:
+            if hasattr(result.model, attr):
+                delattr(result.model, attr)
+        elif getattr(result.model, attr, None) is not bool(flag):
+            setattr(result.model, attr, bool(flag))
 
 
 def _read_local_json(directory: str, name: str) -> dict | None:
@@ -488,17 +505,21 @@ class VllmAdapter(EngineAdapter):
     def __init__(self, vllm_config, model_config):
         self.vllm_config = vllm_config
         self.model_config = model_config
-        # Resolve the MX name separately from vLLM's model-loading configuration.
-        self._identity_model_config = copy.copy(model_config)
-        self._identity_model_config.model = (
-            envs.MX_MODEL_NAME_OVERRIDE or model_config.model
-        )
+        self._model_name_override = envs.MX_MODEL_NAME_OVERRIDE
+        if _is_speculative_draft(vllm_config, model_config) and not self.uses_main_checkpoint():
+            self._model_name_override = None
         self.load_config = _native_load_config(vllm_config.load_config)
         self.target_device = self._resolve_target_device()
         self.accelerator_backend = accelerator_backend_for(self.target_device)
 
     def build_identity(self):
-        return build_source_identity(self.vllm_config, self._identity_model_config)
+        identity = build_source_identity(self.vllm_config, self.model_config)
+        if self._model_name_override:
+            identity.model_name = self._model_name_override
+        return identity
+
+    def uses_main_checkpoint(self) -> bool:
+        return draft_uses_main_checkpoint(self.vllm_config, self.model_config)
 
     def get_worker_rank(self) -> int:
         return _get_vllm_worker_rank(self.vllm_config, self.target_device)
@@ -588,7 +609,9 @@ class VllmAdapter(EngineAdapter):
             preserve_local=local_tensors,
             include_host_parameters=self.discovers_host_parameters(),
         )
-        if _is_speculative_draft(self.vllm_config, self.model_config):
+        if not _is_speculative_draft(self.vllm_config, self.model_config):
+            return tensors
+        if getattr(self.vllm_config.speculative_config, "method", None) == "mtp":
             prefixes = _target_shared_draft_prefixes(result.model, self.vllm_config)
             if prefixes:
                 tensors = {
@@ -596,6 +619,17 @@ class VllmAdapter(EngineAdapter):
                     for name, tensor in tensors.items()
                     if not name.startswith(prefixes)
                 }
+
+        # The dummy loader skips these flags. vLLM distinguishes absent from False.
+        if _DRAFT_OWNERSHIP in tensors:
+            raise ValueError(f"Reserved transfer tensor name: {_DRAFT_OWNERSHIP}")
+        ownership = torch.tensor(
+            [getattr(result.model, attr, _DRAFT_ATTR_ABSENT) for attr in _DRAFT_OWNERSHIP_ATTRS],
+            dtype=torch.uint8,
+            device=self.target_device,
+        )
+        tensors[_DRAFT_OWNERSHIP] = ownership
+        result.metadata[_DRAFT_OWNERSHIP] = ownership
         return tensors
 
     def begin_streaming_reload(self, result: LoadResult) -> None:
@@ -697,6 +731,7 @@ class VllmAdapter(EngineAdapter):
             result, _VLLM_POST_RDMA_FINALIZER_NAMES
         )
         result = self._refresh_host_quantization_state(result)
+        _restore_draft_ownership(result)
         # Release idle post-processing storage after the receive is complete,
         # before later loaders (for example an MTP draft) allocate NCCL buffers.
         # Live tensors, including registered weight storage, stay allocated.
@@ -1100,6 +1135,14 @@ def build_vllm_load_context(vllm_config, model_config) -> LoadContext:
     identity = adapter.build_identity()
     checkpoint_identity = type(identity)()
     checkpoint_identity.CopyFrom(identity)
+    device_id = adapter.get_device_id()
+    is_draft = _is_speculative_draft(vllm_config, model_config)
+    p2p_enabled = not (is_draft and envs.MX_DISABLE_DRAFT_P2P)
+    offset = draft_port_offset(device_id) if is_draft and p2p_enabled else 0
+    version_model_name = None
+    if is_draft:
+        target = speculative_target_config(vllm_config)
+        version_model_name = envs.MX_MODEL_NAME_OVERRIDE or getattr(target, "model", None)
     ctx = LoadContext(
         model_config=model_config,
         load_config=vllm_config.load_config,
@@ -1107,9 +1150,14 @@ def build_vllm_load_context(vllm_config, model_config) -> LoadContext:
         global_rank=global_rank,
         worker_rank=worker_rank,
         local_rank=int(get_world_group().local_rank),
-        device_id=adapter.get_device_id(),
+        device_id=device_id,
+        p2p_role="draft" if is_draft else "main",
+        version_model_name=version_model_name,
+        publication_namespace="vllm-draft" if is_draft else "",
+        port_offset=offset,
+        p2p_enabled=p2p_enabled,
         identity=identity,
-        mx_client=create_metadata_client(worker_rank=worker_rank),
+        mx_client=create_metadata_client(worker_rank=worker_rank, port_offset=offset),
         worker_id=uuid.uuid4().hex[:8],
         checkpoint_identity=checkpoint_identity,
         node_rank=int(getattr(vllm_config.parallel_config, "node_rank", 0)),

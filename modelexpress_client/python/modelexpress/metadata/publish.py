@@ -47,6 +47,21 @@ def publication_key(index: int, namespace: str = "") -> PublicationKey:
     return (index, namespace) if namespace else index
 
 
+def draft_port_offset(device_id: int, index: int = 0) -> int:
+    """Offset both NIXL and worker gRPC listeners for an independent draft."""
+    stride = envs.MX_DRAFT_PORT_OFFSET
+    device_count = max(device_id + 1, torch.cuda.device_count())
+    if stride <= abs(envs.MX_METADATA_PORT - envs.MX_WORKER_GRPC_PORT) + device_count:
+        raise ValueError("MX_DRAFT_PORT_OFFSET must separate the per-model port ranges")
+    offset = stride * (index + 1)
+    for base in (envs.MX_METADATA_PORT, envs.MX_WORKER_GRPC_PORT):
+        if not 0 < base + offset + device_id < 65536:
+            raise ValueError(
+                "Draft metadata port is outside 1..65535; adjust MX_DRAFT_PORT_OFFSET"
+            )
+    return offset
+
+
 class _CentralManifest:
     """Tensor descriptors a centralized publish_fn sends, read at publish time."""
 

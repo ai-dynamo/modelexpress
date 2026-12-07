@@ -12,7 +12,7 @@ import torch.nn as nn
 from modelexpress_rl import envs as mx_envs
 from modelexpress.adapter import StrategyFailed, StrategyRecoveryError
 from modelexpress.load_strategy import execute_load_strategies
-from modelexpress.load_strategy.context import LoadContext, LoadResult
+from modelexpress.load_strategy.context import LoadContext, LoadResult, versioned_source_identity
 from modelexpress.load_strategy.default_strategy import DefaultStrategy
 from modelexpress.load_strategy.model_streamer_strategy import ModelStreamerStrategy
 from modelexpress.load_strategy.rdma_strategy import RdmaStrategy
@@ -138,17 +138,6 @@ def _is_draft_pass(ctx: LoadContext) -> bool:
     return getattr(ctx, "p2p_role", "main") == "draft"
 
 
-def _version_identity(ctx: LoadContext):
-    """The identity a weight version is recorded under.
-
-    A speculative draft with its own checkpoint joins its target's
-    publication, so the version is the target's.
-    """
-    if _is_draft_pass(ctx) and ctx.p2p_source_identity is not None:
-        return ctx.p2p_source_identity
-    return ctx.identity
-
-
 def _fetch_ready_version(
     client: ModelExpressControlClient,
     ctx: LoadContext,
@@ -165,7 +154,7 @@ def _fetch_ready_version(
         )
     if version.state is not WeightVersionState.READY:
         raise RuntimeError(f"revision {version_uid!r} is not READY")
-    if version.model_name != _version_identity(ctx).model_name:
+    if version.model_name != (ctx.version_model_name or ctx.identity.model_name):
         raise RuntimeError(
             f"revision {version_uid!r} model_name does not match the worker"
         )
@@ -219,13 +208,12 @@ class DesiredVersionP2PStrategy(RdmaStrategy):
                     desired_version_uid,
                     require_object_storage=False,
                 )
-            original_revision = ctx.identity.revision
-            ctx.identity.revision = desired_version_uid
+            original_identity = ctx.identity
+            ctx.identity = versioned_source_identity(ctx, desired_version_uid)
             try:
                 loaded = super().load(result, ctx)
             except BaseException:
-                # P2P mutates the identity before interruptible transfer work.
-                ctx.identity.revision = original_revision
+                ctx.identity = original_identity
                 raise
         except StrategyRecoveryError as error:
             failure = error

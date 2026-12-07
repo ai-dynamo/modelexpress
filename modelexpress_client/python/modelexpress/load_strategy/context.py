@@ -117,6 +117,8 @@ class LoadContext:
     draft_published: bool = False
     # RL cold start snapshots this once after distributed rank agreement.
     desired_version_uid: str | None = None
+    # A draft's control-plane weight version belongs to its target model.
+    version_model_name: str | None = None
     # Optional engine-level gate checked before weight metadata is advertised.
     source_ready_fn: Callable[[], bool] | None = None
     # Optional engine gate checked before artifact cache settling.
@@ -151,3 +153,14 @@ class LoadContext:
     @property
     def shares_main_publication(self) -> bool:
         return self.p2p_role == "draft" and not self.publication_namespace
+
+
+def versioned_source_identity(ctx: LoadContext, version_id: str) -> p2p_pb2.SourceIdentity:
+    """Keep the draft checkpoint distinguishable under a target weight version."""
+    identity = p2p_pb2.SourceIdentity()
+    identity.CopyFrom(ctx.identity)
+    if ctx.p2p_role == "draft" and ctx.checkpoint_identity is not None:
+        if revision := ctx.checkpoint_identity.revision:
+            identity.extra_parameters["draft_checkpoint_revision"] = revision
+    identity.revision = version_id
+    return identity

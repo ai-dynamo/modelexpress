@@ -9,7 +9,6 @@ import logging
 import math
 import os
 import time
-from dataclasses import replace
 
 from .. import envs, p2p_pb2
 from ..adapter import EngineAdapter, StrategyFailed, StrategyRecoveryError
@@ -42,23 +41,15 @@ from .base import (
     clear_exception_tracebacks,
     register_tensors,
 )
-from .context import DRAFT_TENSOR_PREFIX, LoadResult, is_draft_tensor_name
+from .context import LoadResult
 
 logger = logging.getLogger("modelexpress.strategy_rdma")
 
 MAX_SOURCE_RETRIES = 3
-MAX_DRAFT_SOURCE_METADATA_LOOKUPS = 10
 
 
 class _ManifestIdentityMismatchError(RuntimeError):
     """The manifest and discovery describe different source connections."""
-
-
-def _matches_draft_namespace(ctx: LoadContext, name: str) -> bool:
-    namespace = ctx.draft_tensor_namespace
-    if not name.startswith(namespace):
-        return False
-    return namespace != DRAFT_TENSOR_PREFIX or "::" not in name[len(namespace):]
 
 
 # Fallback when MX_TRANSFER_TIMEOUT is unset or unusable. Matches the value this
@@ -107,14 +98,6 @@ def _transfer_timeout_seconds() -> float:
         )
         return DEFAULT_RDMA_TRANSFER_TIMEOUT_S
     return configured
-
-
-def _is_shared_draft_pass(ctx: LoadContext) -> bool:
-    # getattr: RL and test callers drive these paths with duck-typed contexts.
-    return (
-        getattr(ctx, "p2p_role", "main") == "draft"
-        and not getattr(ctx, "publication_namespace", "")
-    )
 
 
 def _reload_restores_loaded_weights(ctx: LoadContext) -> bool:
@@ -193,12 +176,7 @@ class RdmaStrategy(LoadStrategy):
     def rollback(self, ctx: LoadContext) -> None:
         """Clean up NIXL state from a failed RDMA target attempt."""
         if ctx.nixl_manager is not None:
-            if _is_shared_draft_pass(ctx) and ctx.nixl_manager is ctx.shared_nixl_manager:
-                # The agent belongs to the main load, which keeps serving from
-                # it. Release only the draft's own registrations.
-                ctx.nixl_manager.deregister_tensors(ctx.tensors)
-            else:
-                ctx.nixl_manager.shutdown()
+            ctx.nixl_manager.shutdown()
         ctx.tensors = {}
         ctx.nixl_manager = None
 
@@ -253,14 +231,6 @@ class RdmaStrategy(LoadStrategy):
         the model, the adapter first replaces the model with a fresh instance.
         """
         result = _as_load_result(result)
-        if _is_shared_draft_pass(ctx) and ctx.shared_nixl_manager is None:
-            logger.info(
-                f"[Worker {ctx.global_rank}] Speculative draft pass has no "
-                "main-load NIXL agent to share, skipping RDMA"
-            )
-            raise StrategyFailed(
-                "No main-load NIXL agent for the draft pass", mutated=False
-            )
         candidates = self._find_source_instances(ctx)
         if not candidates:
             logger.info(
@@ -268,11 +238,7 @@ class RdmaStrategy(LoadStrategy):
             )
             raise StrategyFailed("No RDMA source available", mutated=False)
 
-        is_shared_draft = _is_shared_draft_pass(ctx)
-        max_lookups = (
-            MAX_DRAFT_SOURCE_METADATA_LOOKUPS if is_shared_draft else MAX_SOURCE_RETRIES
-        )
-        attempts = candidates[:max_lookups]
+        attempts = candidates[:MAX_SOURCE_RETRIES]
         transfer_attempts = 0
         policy = configured_policy_label()
         for attempt_index, instance in enumerate(attempts):
@@ -312,14 +278,6 @@ class RdmaStrategy(LoadStrategy):
             if not self._accelerator_compatible(ctx, source_worker, worker_id):
                 continue
 
-            if is_shared_draft and not self._may_serve_draft(ctx, source_worker):
-                logger.info(
-                    f"[Worker {ctx.global_rank}] Skipping source worker "
-                    f"{worker_id}: its manifest has no speculative draft tensors"
-                )
-                selection_metrics.record_attempt(policy, "metadata_miss")
-                continue
-
             logger.info(
                 f"[Worker {ctx.global_rank}] Trying source worker {worker_id} "
                 f"({worker_tensor_count(source_worker)} tensors)"
@@ -340,10 +298,7 @@ class RdmaStrategy(LoadStrategy):
                     worker_id,
                 )
             except StrategyFailed as e:
-                has_next_candidate = (
-                    transfer_attempts < MAX_SOURCE_RETRIES
-                    and attempt_index + 1 < len(attempts)
-                )
+                has_next_candidate = attempt_index + 1 < len(attempts)
                 selection_metrics.observe_transfer_seconds(
                     policy,
                     "retry" if has_next_candidate else "fallback",
@@ -431,7 +386,7 @@ class RdmaStrategy(LoadStrategy):
             return []
         try:
             list_resp = ctx.mx_client.list_sources(
-                identity=ctx.p2p_source_identity or ctx.identity,
+                identity=ctx.identity,
                 status_filter=p2p_pb2.SOURCE_STATUS_READY,
             )
             if not list_resp.instances:
@@ -562,52 +517,6 @@ class RdmaStrategy(LoadStrategy):
             f"target={target_accelerator!r}"
         )
         return False
-
-    @staticmethod
-    def _may_serve_draft(
-        ctx: LoadContext, source_worker: p2p_pb2.WorkerMetadata
-    ) -> bool:
-        """False only when a known manifest carries no draft tensors.
-
-        A source that served the target but not a draft (no speculative
-        config, or its draft pass fell back) must not be tried: the draft
-        would receive nothing. An unknown manifest (P2P metadata that was not
-        prefetched) is left to the receive-time coverage check.
-        """
-        descriptors = worker_tensor_descriptors(source_worker)
-        if not descriptors:
-            return True
-        return any(_matches_draft_namespace(ctx, t.name) for t in descriptors)
-
-    @staticmethod
-    def _scope_source_tensors(
-        ctx: LoadContext,
-        source_tensors: list[TensorDescriptor],
-    ) -> list[TensorDescriptor]:
-        """Keep independent catalogs intact; scope legacy shared publications.
-
-        An independent session uses its complete source catalog. A legacy
-        shared publication carries both main and prefixed draft tensors:
-        the main pass excludes draft entries, and a draft takes its own
-        prefix. This also keeps exact matching within the selected role.
-        """
-        if getattr(ctx, "publication_namespace", ""):
-            return source_tensors
-        if not _is_shared_draft_pass(ctx):
-            return [t for t in source_tensors if not is_draft_tensor_name(t.name)]
-        scoped = [
-            t for t in source_tensors
-            if _matches_draft_namespace(ctx, t.name)
-        ]
-        missing = set(ctx.tensors) - {t.name for t in scoped}
-        if missing:
-            # Receiving a partial draft would leave the rest at dummy values;
-            # fail so the chain falls back to storage for the draft.
-            raise RuntimeError(
-                f"source manifest lacks {len(missing)} of {len(ctx.tensors)} "
-                f"draft tensors (first: {sorted(missing)[:5]})"
-            )
-        return scoped
 
     def _fetch_worker_metadata(
         self,
@@ -792,43 +701,19 @@ class RdmaStrategy(LoadStrategy):
                     tensor_read, tensor_protos, ep, agent_name = (
                         self._use_prefetched_manifest(source_worker)
                     )
-                source_tensors = [
-                    TensorDescriptor(
-                        name=t.name,
-                        addr=t.addr,
-                        size=t.size,
-                        device_id=t.device_id,
-                        dtype=t.dtype,
-                        mem_type=t.mem_type,
-                    )
-                    for t in tensor_protos
-                ]
             else:
-                source_tensors = [
-                    TensorDescriptor(
-                        name=t.name,
-                        addr=t.addr,
-                        size=t.size,
-                        device_id=t.device_id,
-                        dtype=t.dtype,
-                        mem_type=t.mem_type,
-                    )
-                    for t in worker_tensor_descriptors(source_worker)
-                ]
-            source_tensors = self._scope_source_tensors(ctx, source_tensors)
+                tensor_protos = worker_tensor_descriptors(source_worker)
+            source_tensors = [
+                TensorDescriptor(
+                    name=t.name, addr=t.addr, size=t.size, device_id=t.device_id,
+                    dtype=t.dtype, mem_type=t.mem_type,
+                )
+                for t in tensor_protos
+            ]
             if not ctx.is_reload:
-                adapter_tensors = source_tensors
-                if _is_shared_draft_pass(ctx):
-                    adapter_tensors = [
-                        replace(t, name=t.name.removeprefix(ctx.draft_tensor_namespace))
-                        for t in source_tensors
-                    ]
-                ctx.adapter.prepare_rdma_target_from_manifest(result, adapter_tensors)
+                ctx.adapter.prepare_rdma_target_from_manifest(result, source_tensors)
             with selection_metrics.time_source_attempt_phase(policy, "register"):
                 register_tensors(result, ctx)
-            if _is_shared_draft_pass(ctx):
-                # Registration refreshes ctx.tensors with newly prepared buffers.
-                source_tensors = self._scope_source_tensors(ctx, source_tensors)
 
             # register_tensors() is best-effort: it logs and swallows, leaving
             # ctx.nixl_manager unset when registration failed. Everything below
@@ -921,11 +806,6 @@ class RdmaStrategy(LoadStrategy):
                             timeout_seconds=_transfer_timeout_seconds(),
                             remote_agent_name=remote_agent_name,
                             require_exact_match=require_exact_match,
-                            # The shared agent's catalog also holds the main
-                            # load's tensors; match only the draft's.
-                            destination_tensors=(
-                                ctx.tensors if _is_shared_draft_pass(ctx) else None
-                            ),
                         )
                 except Exception as e:
                     raise SourceTransferError(f"RDMA receive failed: {e}") from e

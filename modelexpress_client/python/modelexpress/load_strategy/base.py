@@ -486,18 +486,14 @@ def publish_metadata(ctx: LoadContext) -> None:
             ctx.draft_published = True
         return
     try:
-        session_options = (
-            {"publication_namespace": ctx.publication_namespace,
-             "port_offset": ctx.port_offset}
-            if ctx.publication_namespace else {}
-        )
         publish_metadata_and_ready(
             ctx.mx_client, ctx.nixl_manager, ctx.tensors,
             ctx.worker_rank, ctx.device_id, ctx.identity, ctx.worker_id,
             accelerator=ctx.accelerator_backend.name,
             ready_fn=ctx.source_ready_fn,
             accelerator_backend=ctx.accelerator_backend,
-            **session_options,
+            publication_namespace=ctx.publication_namespace,
+            port_offset=ctx.port_offset,
         )
     except Exception as e:
         logger.warning(
@@ -524,7 +520,7 @@ def unpublish_metadata(ctx: LoadContext) -> None:
     unpublish_metadata_for_worker(
         worker_rank=ctx.worker_rank,
         device_id=ctx.device_id,
-        **({"publication_namespace": ctx.publication_namespace} if ctx.publication_namespace else {}),
+        publication_namespace=ctx.publication_namespace,
     )
 
 
