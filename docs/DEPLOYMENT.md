@@ -374,8 +374,8 @@ docker compose -f docker/docker-compose.yml up --build
 Python client on top of `quay.io/pypa/manylinux_2_28_${arch}`. Per target
 platform it produces:
 
-- `manylinux_2_28_x86_64` or `manylinux_2_28_aarch64` wheels for cp310,
-  cp311, cp312, cp313 (each compiles the `modelexpress.vmm._alloc_ext` shim
+- `manylinux_2_28_x86_64` or `manylinux_2_28_aarch64` wheels for cp311,
+  cp312, cp313 (each compiles the `modelexpress.vmm._alloc_ext` shim
   against the matching CPython ABI and is hardened with `auditwheel repair`)
 - `py3-none-any` pure-Python wheel built with `MX_SKIP_EXT=1` (no compiled
   extension; runtime falls back to the pool-reg path)
@@ -507,7 +507,7 @@ artifact. Both use Dynamo's OSRB CSV columns
 | Artifact | Contents | OSRB bug |
 |---|---|---|
 | `compliance-<sha>-modelexpress-server` | `linux_<arch>/osrb-modelexpress-server-<arch>-<sha8>.csv`: the dpkg and Python packages the image adds on top of its base image, plus the Rust crates compiled into its binaries. `.diff.csv`: what changed since the previous scheduled nightly, with a `change` column. `baseline/`: the baseline's provenance and CSV. | container |
-| `license-<sha>-modelexpress` | `osrb-modelexpress-deps-<sha8>.csv`: the crate closure of the published crates with all features, and the Python closure of the wheel with its user-facing extras on Python 3.10 to 3.13. `.diff.csv` and `baseline/BASELINE.md` as above. | source and crates |
+| `license-<sha>-modelexpress` | `osrb-modelexpress-deps-<sha8>.csv`: the crate closure of the published crates with all features, and the Python closure of the wheel with its user-facing extras on Python 3.11 to 3.13. `.diff.csv` and `baseline/BASELINE.md` as above. | source and crates |
 
 The diff baseline is the newest earlier scheduled `nightly-ci.yml` run on
 `main` whose GitLab trigger succeeded and that still has the same artifact
@@ -1453,7 +1453,7 @@ Requirements and limits:
 
 ### InstantTensor (Fast Local Safetensors)
 
-InstantTensor loads the model's own safetensors directly onto CUDA using distributed loading, pipelined prefetching, and direct I/O, with GPUDirect Storage when the hardware supports it. It follows server-backed loading in the fixed chain: when no peer source is already serving, ModelExpress tries server cache first when no-shared-storage mode is enabled, then uses InstantTensor when eligible before falling back to ModelStreamer, GDS, or the native loader. Unlike ModelStreamer it needs no `MX_MODEL_URI`; it reuses vLLM's built-in `--load-format instanttensor` path, so the engine resolves the model's weight files (downloading from the Hugging Face Hub into the local cache first if they are not already local). When `MX_MODEL_URI` uses `s3://`, `gs://`, or `az://`, ModelExpress skips InstantTensor so ModelStreamer can handle that remote source directly.
+InstantTensor loads the model's own safetensors directly onto CUDA using distributed loading, pipelined prefetching, and direct I/O, with GPUDirect Storage when the hardware supports it. It follows server-backed loading in the fixed chain: when no peer source is already serving, ModelExpress tries server cache first when no-shared-storage mode is enabled, then uses InstantTensor when eligible before falling back to ModelStreamer, GDS, or the native loader. Unlike ModelStreamer it needs no `MX_MODEL_URI`; it reuses vLLM's built-in `--load-format instanttensor` path, so the engine resolves the model's weight files (downloading from the Hugging Face Hub into the local cache first if they are not already local). When `MX_MODEL_URI` is set, to an object-store URI or a local path, ModelExpress skips InstantTensor and tries ModelStreamer for that source. If ModelStreamer is unavailable or fails, the chain continues to GDS or the native loader; InstantTensor is not a fallback in that case.
 
 The strategy is enabled by default. The `instanttensor` package is a core dependency on Linux (installed automatically alongside `runai-model-streamer`), so no extra install step is needed. The strategy activates on a CUDA device **when the engine adapter implements the InstantTensor capability**. Currently only the vLLM adapter implements it; on engines that do not (for example SGLang today), the strategy falls through even when `instanttensor` and a CUDA device are available. If the package is unavailable (for example on a non-Linux platform) the chain simply skips to the next strategy.
 
@@ -1469,7 +1469,7 @@ When a vLLM image sets `max_split_size_mb=20` during loading, ModelExpress tempo
 
 ModelStreamer reads safetensor ranges concurrently through a bounded CPU staging buffer and pipelines completed tensors into the inference engine while later reads continue. It supports S3, GCS, Azure Blob Storage, and local filesystem (PVC) paths. This storage-loading path does not require P2P by itself. If the same deployment also enables ModelExpress P2P metadata and RDMA resources, later replicas can receive weights from an already-loaded source instead of streaming from storage again.
 
-All storage backends (S3, GCS, Azure) are included as core dependencies — no extra install step needed. The strategy activates when `MX_MODEL_URI` is set. See [`../examples/model_streamer_k8s/`](../examples/model_streamer_k8s/) for Kubernetes examples, including the Azure Blob recipe.
+All storage backends (S3, GCS, Azure) are included as core dependencies — no extra install step needed. The client requires `runai-model-streamer>=0.18.0`. An image that installs the client with `--no-deps` keeps the streamer from its base image; with an older streamer, a local `MX_MODEL_URI` load can be slower than InstantTensor, so upgrade the streamer in such images. The strategy activates when `MX_MODEL_URI` is set. See [`../examples/model_streamer_k8s/`](../examples/model_streamer_k8s/) for Kubernetes examples, including the Azure Blob recipe.
 
 **General configuration:**
 

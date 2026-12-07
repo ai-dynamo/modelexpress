@@ -148,7 +148,8 @@ for setup and eviction behavior.
 ## FSDP precision and trainer staging
 
 
-The FSDP publisher transfers floating tensors in BF16 by default. Frameworks
+The FSDP publisher transfers floating tensors in BF16 by default; tensors of
+other dtypes, such as integer lookup tables, travel unchanged. Frameworks
 whose models require higher precision for selected tensors can provide exact
 state-dict names through the trainer context:
 
@@ -168,10 +169,11 @@ config = ModelExpressTrainerConfig(
 
 Model-specific name selection belongs to the framework. Overrides accept
 `torch.float16`, `torch.bfloat16`, and `torch.float32`; these are unquantized
-tensor dtypes, not packed FP8/FP4 format support. Other tensors retain the BF16
-default. An unknown name or non-floating tensor is rejected rather than silently
-ignoring a precision exception. Names must match the state dict supplied by that
-trainer, including any wrapper prefixes.
+tensor dtypes, not packed FP8/FP4 format support. Other floating-point tensors
+retain the BF16 default; non-floating tensors retain their source dtype. An
+override for an unknown name or non-floating tensor is rejected rather than
+silently ignoring a precision exception. Names must match the state dict supplied
+by that trainer, including any wrapper prefixes.
 
 `COPY_TO_HOST` and `COPY_TO_DEVICE` register persistent buffers in each selected
 dtype and copy subsequent versions into those buffers. `IN_PLACE` requires the source dtype to
