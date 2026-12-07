@@ -75,6 +75,9 @@ class ModelExpressGeneratorConfig:
     # Receive arenas use the engine's device (None, or its type: "cuda" or "xpu")
     # or pinned host memory ("cpu").
     staging_device: Literal["cuda", "xpu", "cpu"] | None = None
+    # Free device arenas after each update instead of keeping them for the next
+    # one, so the engine keeps that memory between updates.
+    release_staging_after_update: bool = False
     # Canonical object-storage checkpoint settings.
     object_storage: ObjectStorageGeneratorConfig | None = None
     # Version read from the engine's serving-version API after cold start.
@@ -132,6 +135,15 @@ class ModelExpressGeneratorConfig:
         )
         if self.staging_device not in (None, "cuda", "xpu", "cpu"):
             raise ValueError("staging_device must be None, 'cuda', 'xpu', or 'cpu'")
+        if not isinstance(self.release_staging_after_update, bool):
+            raise TypeError("release_staging_after_update must be a bool")
+        if self.release_staging_after_update and (
+            self.staging_buffer_bytes is None or self.staging_device == "cpu"
+        ):
+            raise ValueError(
+                "release_staging_after_update requires staging_buffer_bytes "
+                "and device staging"
+            )
         if self.source_order is not None:
             if not isinstance(self.source_order, tuple) or not self.source_order:
                 raise ValueError("source_order must be a non-empty tuple")
@@ -349,6 +361,7 @@ class ModelExpressGeneratorClient:
                 max_staging_bytes=config.staging_buffer_bytes * config.staging_buffers_count,
                 staging_device=config.staging_device,
                 staging_buffers=config.staging_buffers_count,
+                release_after_update=config.release_staging_after_update,
             )
         try:
             runtime = initialize_generator_runtime(

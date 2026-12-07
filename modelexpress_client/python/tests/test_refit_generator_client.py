@@ -2520,6 +2520,15 @@ def test_generator_closes_adapter_when_registration_fails(monkeypatch):
         ({"staging_buffers_count": 0}, "staging_buffers_count"),
         ({"staging_buffers_count": True}, "staging_buffers_count"),
         ({"staging_buffer_bytes": 0}, "staging_buffer_bytes"),
+        ({"release_staging_after_update": True}, "release_staging_after_update"),
+        (
+            {
+                "release_staging_after_update": True,
+                "staging_buffer_bytes": 1024,
+                "staging_device": "cpu",
+            },
+            "release_staging_after_update",
+        ),
     ],
 )
 def test_streaming_rejects_invalid_staging_options_before_leasing(kwargs, match):
@@ -2528,6 +2537,36 @@ def test_streaming_rejects_invalid_staging_options_before_leasing(kwargs, match)
             engine_context=VllmGeneratorContext(model=object(), vllm_config=object()),
             **kwargs,
         )
+
+
+@pytest.mark.parametrize("release", [False, True])
+def test_release_staging_after_update_reaches_the_streaming_settings(
+    monkeypatch, release
+):
+    runtime_kwargs = {}
+
+    def initialize_runtime(**kwargs):
+        runtime_kwargs.update(kwargs)
+        raise RuntimeError("stop after the runtime settings")
+
+    monkeypatch.setattr(
+        client_module, "initialize_generator_runtime", initialize_runtime
+    )
+    with pytest.raises(RuntimeError, match="stop after the runtime settings"):
+        ModelExpressGeneratorClient.initialize(
+            ModelExpressGeneratorConfig(
+                engine_context=VllmGeneratorContext(
+                    model=object(), vllm_config=object()
+                ),
+                model_name="test/model",
+                worker_id="generator-0",
+                server_url="localhost:1",
+                staging_buffer_bytes=1024,
+                release_staging_after_update=release,
+            )
+        )
+
+    assert runtime_kwargs["streaming"].release_after_update is release
 
 
 @pytest.mark.parametrize("staging_device", [None, "cuda", "xpu", "cpu"])
