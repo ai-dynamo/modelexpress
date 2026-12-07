@@ -192,3 +192,50 @@ The topology and collector tests require only the Python standard library::
 Validate the actual selected PrimeRL config constructors and import origins
 before GPU submission. Passing these CPU checks does not prove the new
 multi-replica transport path is correct on GPU.
+
+Four-GPU Kubernetes nodes
+-------------------------
+
+Use ``prepare --scheduler kubernetes --gpus-per-node 4 --hosts ...`` with
+ordered pod DNS names. The smoke placement uses two nodes: four trainers on
+node zero and independent replicas on node one. Larger placements use complete
+four-GPU nodes for trainers and one node per TP4 replica. Each node process
+receives ``--node-rank`` and ``--run-id`` explicitly; Slurm remains the default.
+
+``kubernetes.py`` renders a headless service and one pod per topology node.
+Provide an image digest, dedicated campaign directory under ``/shared``, a
+shared output PVC, and a read-only model PVC. Create ``runtime`` and the exact per-arm output and conversion
+subdirectories before submitting; Kubernetes subPath mounts require them. The runtime contains the
+committed sources at ``runtime/source/mx``. Runtime and models mount read-only;
+each arm's output and conversion directory have separate writable mounts. Pods request four
+GPUs and one RDMA rail, require distinct physical nodes, and expire after the
+configured run timeout plus scheduling allowance. The renderer targets the
+GB200 ``customer-gpu-o7v`` pool without other tenants' reservation tolerations.
+
+Render manifests before creating resources. Always pass an explicit context to
+``kubectl``. Use a fresh run ID and output directory for every arm; record actual
+pod image IDs and node assignments. The external supervisor must collect all
+pod exit codes, write ``execution.json`` with ``status=COMPLETED`` only after
+all nodes succeed, and delete only resources created for that run. A peer
+failure marker aborts the other node supervisors and terminates their process
+groups. CPU tests validate placement and deployment contracts; GPU transfer and
+correctness gates remain mandatory before reporting performance.
+
+For a diagnostic run, set ``MX_REFIT_TRACEBACK_SECONDS=60`` in the frozen
+runtime environment to emit periodic trainer and receiver Python stacks
+in separate per-rank files.
+The default disables this diagnostic. Retain this setting in paired runs.
+
+A private checkpoint staged on the output PVC must use the same PVC name for
+``--model-pvc`` and ``--shared-pvc``, plus ``--model-subpath`` pointing below
+``<campaign>/models/`` or ``<campaign>/runs/models/``. The checkpoint directory
+is mounted at ``/models-cache`` read-only from the single shared volume; set
+the plan's model path accordingly. Do not declare the same PVC again as a
+read-only volume source: that can make the output mount read-only too.
+
+The collector checks cross-transport consistency, not independent installation
+correctness. Both senders can share a bug. Before accepting timings, compare
+every version with an ordinary checkpoint load, run immediate inference before
+diagnostic synchronization, and exercise corruption and failed-replica controls.
+Candidate source materialization must be included in a declared complete-update
+timer; the receiver's fleet-ready interval alone is not that timer.
