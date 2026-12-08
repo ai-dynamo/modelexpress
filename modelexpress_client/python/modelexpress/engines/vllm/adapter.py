@@ -111,12 +111,16 @@ def _instanttensor_allocator_context() -> Iterator[None]:
         original = torch.cuda.memory._snapshot().get("allocator_settings", {}).get(
             "PYTORCH_CUDA_ALLOC_CONF", ""
         )
-    match = re.search(r"\bmax_split_size_mb\s*:\s*(\d+)", original)
-    if match is None or int(match.group(1)) != 20:
+    # PyTorch applies every occurrence in order, so the last one is the
+    # effective limit. vLLM's own load scope appends its value after any
+    # user-supplied one, which produces duplicates.
+    pattern = re.compile(r"(\bmax_split_size_mb\s*:\s*)(\d+)")
+    matches = list(pattern.finditer(original))
+    if not matches or int(matches[-1].group(2)) != 20:
         yield
         return
 
-    settings = original[: match.start(1)] + "21" + original[match.end(1) :]
+    settings = pattern.sub(lambda m: m.group(1) + "21", original)
     torch.cuda.memory._set_allocator_settings(settings)
     try:
         yield

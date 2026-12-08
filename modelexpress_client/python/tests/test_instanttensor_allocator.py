@@ -236,3 +236,32 @@ def test_strategy_closes_iterator_on_completion_or_failure(
     assert allocator.changes == [_relaxed(allocator.original), allocator.original]
     assert events[0] == ("native_closed", _relaxed(allocator.original))
     assert list(iterator_refs[0]) == []
+
+
+@pytest.mark.parametrize(
+    "settings,relaxed",
+    [
+        (
+            "max_split_size_mb:20,max_split_size_mb:20",
+            "max_split_size_mb:21,max_split_size_mb:21",
+        ),
+        (
+            "max_split_size_mb:512,expandable_segments:False,max_split_size_mb:20",
+            "max_split_size_mb:21,expandable_segments:False,max_split_size_mb:21",
+        ),
+    ],
+)
+def test_duplicate_limits_use_the_effective_value(allocator, settings, relaxed):
+    allocator.current = settings
+    with _instanttensor_allocator_context():
+        assert allocator.current == relaxed
+    assert allocator.current == settings
+    assert allocator.changes == [relaxed, settings]
+
+
+def test_earlier_20_overridden_by_later_limit_is_unchanged(allocator):
+    settings = "max_split_size_mb:20,max_split_size_mb:512"
+    allocator.current = settings
+    with _instanttensor_allocator_context():
+        assert allocator.current == settings
+    assert allocator.changes == []
