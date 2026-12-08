@@ -8,7 +8,7 @@
 
 use crate::auth::CallerIdentity;
 use crate::metrics::grpc::RpcOutcome;
-use crate::p2p::backend::SourceInstanceInfo;
+use crate::p2p::backend::{SourceInstanceInfo, ready_source_is_fresh};
 use crate::p2p::source_identity::{compute_mx_source_id, validate_identity, validate_worker_id};
 use crate::p2p::state::P2pStateManager;
 use modelexpress_common::grpc::p2p::{
@@ -127,19 +127,6 @@ impl P2pServiceImpl {
     pub fn new(state: Arc<P2pStateManager>) -> Self {
         Self { state }
     }
-}
-
-fn ready_source_is_fresh(
-    info: &SourceInstanceInfo,
-    now_ms: i64,
-    heartbeat_timeout_ms: u64,
-) -> bool {
-    if info.updated_at <= 0 {
-        return false;
-    }
-
-    let age_ms = now_ms.saturating_sub(info.updated_at).max(0) as u64;
-    age_ms <= heartbeat_timeout_ms
 }
 
 fn worker_tensor_count(worker: &WorkerMetadata) -> usize {

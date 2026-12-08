@@ -96,11 +96,34 @@ pub struct ReadyReplica {
     pub topology: HashMap<String, String>,
 }
 
-pub(crate) fn group_ready_replicas(workers: Vec<SourceInstanceInfo>) -> Vec<ReadyReplica> {
+/// Whether a READY worker's last heartbeat is recent enough to serve. Workers
+/// that stopped heartbeating stay READY until the reaper marks them STALE.
+pub(crate) fn ready_source_is_fresh(
+    info: &SourceInstanceInfo,
+    now_ms: i64,
+    heartbeat_timeout_ms: u64,
+) -> bool {
+    if info.updated_at <= 0 {
+        return false;
+    }
+
+    let age_ms = now_ms.saturating_sub(info.updated_at).max(0) as u64;
+    age_ms <= heartbeat_timeout_ms
+}
+
+/// Counts only READY ranks that are fresh by the same rule `ListSources` uses,
+/// so every replica counted here can be found there.
+pub(crate) fn group_ready_replicas(
+    workers: Vec<SourceInstanceInfo>,
+    now_ms: i64,
+    heartbeat_timeout_ms: u64,
+) -> Vec<ReadyReplica> {
     let mut by_replica: HashMap<String, (std::collections::HashSet<u32>, HashMap<String, String>)> =
         HashMap::new();
     for worker in workers {
-        if worker.status != SourceStatus::Ready as i32 {
+        if worker.status != SourceStatus::Ready as i32
+            || !ready_source_is_fresh(&worker, now_ms, heartbeat_timeout_ms)
+        {
             continue;
         }
         match by_replica.get_mut(&worker.replica_key) {
@@ -492,7 +515,7 @@ pub trait MetadataBackend: Send + Sync {
     /// Replicas of a source with their READY rank counts, grouped by
     /// `replica_key`. Workers without a replica key are grouped under an empty
     /// key. A replica is fully ready when `ready_ranks` equals its world size,
-    /// which the caller knows from the source identity.
+    /// which the caller supplies (fan-out gets it in each request).
     async fn list_ready_replicas(&self, source_id: &str) -> MetadataResult<Vec<ReadyReplica>> {
         let workers = self
             .list_workers_filtered(
@@ -505,7 +528,11 @@ pub trait MetadataBackend: Send + Sync {
                 None,
             )
             .await?;
-        Ok(group_ready_replicas(workers))
+        Ok(group_ready_replicas(
+            workers,
+            chrono::Utc::now().timestamp_millis(),
+            modelexpress_common::envs::heartbeat_timeout_secs().saturating_mul(1000),
+        ))
     }
 
     /// Remove all workers of a source by mx_source_id
@@ -563,6 +590,9 @@ mod tests {
     use modelexpress_common::grpc::p2p::SourceStatus;
     use std::collections::HashMap;
 
+    const NOW_MS: i64 = 1_700_000_000_000;
+    const HEARTBEAT_TIMEOUT_MS: u64 = 90_000;
+
     fn worker(
         replica_key: &str,
         rank: u32,
@@ -575,7 +605,7 @@ mod tests {
             model_name: "my-model".to_string(),
             worker_rank: rank,
             status: status as i32,
-            updated_at: 0,
+            updated_at: NOW_MS,
             accelerator: String::new(),
             source_load: None,
             topology: HashMap::from([
@@ -590,20 +620,28 @@ mod tests {
 
     #[test]
     fn groups_ready_ranks_by_replica_key() {
-        let mut replicas = group_ready_replicas(vec![
-            worker("r1", 0, SourceStatus::Ready, "r1"),
-            worker("r1", 1, SourceStatus::Ready, "r2"),
-            // A republished rank counts once.
-            worker("r1", 1, SourceStatus::Ready, "r2"),
-            worker("r2", 0, SourceStatus::Ready, "r1"),
-            worker("r2", 1, SourceStatus::Stale, "r1"),
-            worker("r3", 0, SourceStatus::Initializing, "r1"),
-            // Workers from writers that predate replica_key share the empty key,
-            // whichever replica they belong to.
-            worker("", 0, SourceStatus::Ready, "r1"),
-            worker("", 0, SourceStatus::Ready, "r1"),
-            worker("", 1, SourceStatus::Ready, "r1"),
-        ]);
+        let mut expired = worker("r4", 0, SourceStatus::Ready, "r1");
+        expired.updated_at = NOW_MS - HEARTBEAT_TIMEOUT_MS as i64 - 1;
+        let mut replicas = group_ready_replicas(
+            vec![
+                worker("r1", 0, SourceStatus::Ready, "r1"),
+                worker("r1", 1, SourceStatus::Ready, "r2"),
+                // A republished rank counts once.
+                worker("r1", 1, SourceStatus::Ready, "r2"),
+                worker("r2", 0, SourceStatus::Ready, "r1"),
+                worker("r2", 1, SourceStatus::Stale, "r1"),
+                worker("r3", 0, SourceStatus::Initializing, "r1"),
+                // READY but past the heartbeat timeout, as ListSources treats it.
+                expired,
+                // Workers from writers that predate replica_key share the empty
+                // key, whichever replica they belong to.
+                worker("", 0, SourceStatus::Ready, "r1"),
+                worker("", 0, SourceStatus::Ready, "r1"),
+                worker("", 1, SourceStatus::Ready, "r1"),
+            ],
+            NOW_MS,
+            HEARTBEAT_TIMEOUT_MS,
+        );
         replicas.sort_by(|a, b| a.replica_key.cmp(&b.replica_key));
 
         assert_eq!(
@@ -656,6 +694,7 @@ mod tests {
                     WorkerMetadata {
                         worker_rank: rank,
                         status: SourceStatus::Ready as i32,
+                        updated_at: chrono::Utc::now().timestamp_millis(),
                         replica_key: replica_key.to_string(),
                         ..Default::default()
                     },

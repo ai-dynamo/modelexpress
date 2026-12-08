@@ -1882,6 +1882,8 @@ mod tests {
             crate::p2p::source_identity::compute_mx_source_id(&identity).expect("source id");
         let workers = [("r1", 0), ("r1", 1), ("r2", 0), ("", 0)]
             .map(|(replica_key, rank)| (uuid::Uuid::new_v4().to_string(), replica_key, rank));
+        // Only ranks with a recent heartbeat count as ready.
+        let now = chrono::Utc::now().timestamp_millis();
         for (worker_id, replica_key, rank) in &workers {
             backend
                 .publish_metadata(
@@ -1890,7 +1892,7 @@ mod tests {
                     WorkerMetadata {
                         worker_rank: *rank,
                         status: SourceStatus::Initializing as i32,
-                        updated_at: 100,
+                        updated_at: now,
                         replica_key: replica_key.to_string(),
                         topology: HashMap::from([("zone".to_string(), "a".to_string())]),
                         ..Default::default()
@@ -1903,7 +1905,14 @@ mod tests {
                 .expect("publish");
             // Heartbeats rewrite the summary, so the replica key must survive them.
             backend
-                .update_status(&source_id, worker_id, *rank, SourceStatus::Ready, 200, None)
+                .update_status(
+                    &source_id,
+                    worker_id,
+                    *rank,
+                    SourceStatus::Ready,
+                    now + 1,
+                    None,
+                )
                 .await
                 .expect("ready");
         }
@@ -1926,7 +1935,7 @@ mod tests {
 
         let (r1_rank1, _, _) = &workers[1];
         backend
-            .update_status(&source_id, r1_rank1, 1, SourceStatus::Stale, 300, None)
+            .update_status(&source_id, r1_rank1, 1, SourceStatus::Stale, now + 2, None)
             .await
             .expect("stale");
         let replicas = backend
@@ -1949,7 +1958,7 @@ mod tests {
             .await
             .expect("remove status field");
         backend
-            .update_status(&source_id, r2_rank0, 0, SourceStatus::Ready, 400, None)
+            .update_status(&source_id, r2_rank0, 0, SourceStatus::Ready, now + 3, None)
             .await
             .expect("heartbeat on legacy row");
         let replicas = backend
