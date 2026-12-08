@@ -104,6 +104,9 @@ class LoadContext:
     p2p_enabled: bool = True
     # Replica-wide cold-start fallback skips peer reads but still publishes.
     skip_rdma: bool = False
+    # False still lets this load receive weights over P2P but keeps it from
+    # being advertised as a source: publish_metadata() becomes a no-op.
+    serve_p2p_source: bool = True
     # Draft pass only: the main load's already-initialized NIXL manager. The
     # draft registers into it instead of binding MX_METADATA_PORT + device_id
     # a second time.
