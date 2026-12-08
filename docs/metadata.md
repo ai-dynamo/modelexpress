@@ -131,8 +131,11 @@ SourceInstanceRef {
   model_name: string      // Human-readable
   worker_rank: uint32     // Global rank for peer matching
   accelerator: string     // Runtime accelerator family for pre-fetch compatibility filtering
+  replica_key: string     // Replica the worker belongs to; empty when unknown
 }
 ```
+
+`WorkerMetadata.replica_key` is shared by every rank of one replica and unique per replica process. It is static per worker, so it is published once with the metadata and, like `topology`, carried forward on every heartbeat. The server passes it onto `SourceInstanceRef.replica_key`, so a client can find rank r of a given replica. Empty means the publisher predates the field.
 
 ### GetMetadata
 

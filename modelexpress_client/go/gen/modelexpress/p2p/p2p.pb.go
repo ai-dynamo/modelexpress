@@ -1017,6 +1017,10 @@ type WorkerMetadata struct {
 	// at registration; the server passes it through onto SourceInstanceRef. This
 	// is runtime metadata, not SourceIdentity hash material.
 	Topology map[string]string `protobuf:"bytes,11,rep,name=topology,proto3" json:"topology,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Shared by every rank of one replica and unique per replica process, so
+	// the ranks of a replica can be found together. Static per worker; the
+	// server passes it through onto SourceInstanceRef. Empty means unknown.
+	ReplicaKey string `protobuf:"bytes,12,opt,name=replica_key,json=replicaKey,proto3" json:"replica_key,omitempty"`
 	// Source-type-specific bounded metadata. This selects the metadata payload
 	// shape, not a transfer endpoint. Readers should prefer tensor_source over
 	// deprecated tensors when both are present, and fall back to tensors for old
@@ -1148,6 +1152,13 @@ func (x *WorkerMetadata) GetTopology() map[string]string {
 		return x.Topology
 	}
 	return nil
+}
+
+func (x *WorkerMetadata) GetReplicaKey() string {
+	if x != nil {
+		return x.ReplicaKey
+	}
+	return ""
 }
 
 func (x *WorkerMetadata) GetSourcePayload() isWorkerMetadata_SourcePayload {
@@ -2482,7 +2493,10 @@ type SourceInstanceRef struct {
 	// means measured idle. Presence is what keeps a source with no reading
 	// from outranking one that reports real load.
 	// (#519 took fields 6-8, #512 took 9, #510 took 10.)
-	SourceLoad    *float32 `protobuf:"fixed32,10,opt,name=source_load,json=sourceLoad,proto3,oneof" json:"source_load,omitempty"`
+	SourceLoad *float32 `protobuf:"fixed32,10,opt,name=source_load,json=sourceLoad,proto3,oneof" json:"source_load,omitempty"`
+	// The worker's replica, from WorkerMetadata.replica_key, so a client can
+	// find rank r of a given replica. Empty means unknown.
+	ReplicaKey    string `protobuf:"bytes,11,opt,name=replica_key,json=replicaKey,proto3" json:"replica_key,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2585,6 +2599,13 @@ func (x *SourceInstanceRef) GetSourceLoad() float32 {
 		return *x.SourceLoad
 	}
 	return 0
+}
+
+func (x *SourceInstanceRef) GetReplicaKey() string {
+	if x != nil {
+		return x.ReplicaKey
+	}
+	return ""
 }
 
 type ListSourcesRequest struct {
@@ -3199,7 +3220,7 @@ const file_p2p_proto_rawDesc = "" +
 	"\vfile_offset\x18\x03 \x01(\x04R\n" +
 	"fileOffset\x12\x16\n" +
 	"\x06length\x18\x04 \x01(\x04R\x06length\x12\x1a\n" +
-	"\bchecksum\x18\x05 \x01(\tR\bchecksum\"\xa8\x06\n" +
+	"\bchecksum\x18\x05 \x01(\tR\bchecksum\"\xc9\x06\n" +
 	"\x0eWorkerMetadata\x12\x1f\n" +
 	"\vworker_rank\x18\x01 \x01(\rR\n" +
 	"workerRank\x12%\n" +
@@ -3215,7 +3236,9 @@ const file_p2p_proto_rawDesc = "" +
 	"agent_name\x18\a \x01(\tR\tagentName\x120\n" +
 	"\x14worker_grpc_endpoint\x18\b \x01(\tR\x12workerGrpcEndpoint\x12 \n" +
 	"\vaccelerator\x18\t \x01(\tR\vaccelerator\x12K\n" +
-	"\btopology\x18\v \x03(\v2/.model_express.p2p.WorkerMetadata.TopologyEntryR\btopology\x12N\n" +
+	"\btopology\x18\v \x03(\v2/.model_express.p2p.WorkerMetadata.TopologyEntryR\btopology\x12\x1f\n" +
+	"\vreplica_key\x18\f \x01(\tR\n" +
+	"replicaKey\x12N\n" +
 	"\rtensor_source\x18\x14 \x01(\v2'.model_express.p2p.TensorSourceMetadataH\x01R\ftensorSource\x12T\n" +
 	"\x0fartifact_source\x18\x15 \x01(\v2).model_express.p2p.ArtifactSourceMetadataH\x01R\x0eartifactSource\x1a;\n" +
 	"\rTopologyEntry\x12\x10\n" +
@@ -3346,7 +3369,7 @@ const file_p2p_proto_rawDesc = "" +
 	"\amessage\x18\x02 \x01(\tR\amessage\x12 \n" +
 	"\fmx_source_id\x18\x03 \x01(\tR\n" +
 	"mxSourceId\x12\x1b\n" +
-	"\tworker_id\x18\x04 \x01(\tR\bworkerId\"\x97\x04\n" +
+	"\tworker_id\x18\x04 \x01(\tR\bworkerId\"\xb8\x04\n" +
 	"\x11SourceInstanceRef\x12 \n" +
 	"\fmx_source_id\x18\x01 \x01(\tR\n" +
 	"mxSourceId\x12\x1b\n" +
@@ -3363,7 +3386,9 @@ const file_p2p_proto_rawDesc = "" +
 	"\btopology\x18\t \x03(\v22.model_express.p2p.SourceInstanceRef.TopologyEntryR\btopology\x12$\n" +
 	"\vsource_load\x18\n" +
 	" \x01(\x02H\x02R\n" +
-	"sourceLoad\x88\x01\x01\x1a;\n" +
+	"sourceLoad\x88\x01\x01\x12\x1f\n" +
+	"\vreplica_key\x18\v \x01(\tR\n" +
+	"replicaKey\x1a;\n" +
 	"\rTopologyEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x10\n" +

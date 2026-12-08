@@ -74,10 +74,59 @@ pub struct SourceInstanceInfo {
     pub source_load: Option<f32>,
     /// Datacenter topology domain values keyed by level. Empty when unknown.
     pub topology: HashMap<String, String>,
+    /// Replica this worker belongs to. Empty when unknown.
+    pub replica_key: String,
     /// Training step/version from SourceIdentity.extra_parameters, when present.
     pub training_step: Option<u64>,
     /// Stable topology/registry digest, when published by the source.
     pub layout_signature: Option<String>,
+}
+
+/// The READY ranks of one replica of a source.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReadyReplica {
+    /// Empty for the group of workers that published no replica key (older
+    /// writers). Their ranks may belong to several replicas, so the group only
+    /// says which ranks some such worker can serve.
+    pub replica_key: String,
+    /// Distinct ranks currently READY.
+    pub ready_ranks: u32,
+    /// Topology values shared by every READY rank. A level whose value differs
+    /// between ranks, or that some rank did not publish, is left out.
+    pub topology: HashMap<String, String>,
+}
+
+pub(crate) fn group_ready_replicas(workers: Vec<SourceInstanceInfo>) -> Vec<ReadyReplica> {
+    let mut by_replica: HashMap<String, (std::collections::HashSet<u32>, HashMap<String, String>)> =
+        HashMap::new();
+    for worker in workers {
+        if worker.status != SourceStatus::Ready as i32 {
+            continue;
+        }
+        match by_replica.get_mut(&worker.replica_key) {
+            Some((ranks, topology)) => {
+                ranks.insert(worker.worker_rank);
+                topology.retain(|level, value| worker.topology.get(level) == Some(value));
+            }
+            None => {
+                by_replica.insert(
+                    worker.replica_key,
+                    (
+                        std::collections::HashSet::from([worker.worker_rank]),
+                        worker.topology,
+                    ),
+                );
+            }
+        }
+    }
+    by_replica
+        .into_iter()
+        .map(|(replica_key, (ranks, topology))| ReadyReplica {
+            replica_key,
+            ready_ranks: u32::try_from(ranks.len()).unwrap_or(u32::MAX),
+            topology,
+        })
+        .collect()
 }
 
 pub(crate) fn parse_training_step(extra_parameters: &HashMap<String, String>) -> Option<u64> {
@@ -177,6 +226,8 @@ pub struct WorkerRecord {
     pub source_load: Option<f32>,
     /// Datacenter topology domain values keyed by level. Static per node.
     pub topology: HashMap<String, String>,
+    /// Replica this worker belongs to. Static per worker; empty when unknown.
+    pub replica_key: String,
     /// Small discovery summary for file-backed artifact sources.
     pub artifact_source: Option<ArtifactSourceMetadataRecord>,
 }
@@ -237,6 +288,7 @@ impl From<WorkerMetadata> for WorkerRecord {
             // Not on WorkerMetadata; refreshed via UpdateStatus heartbeats.
             source_load: None,
             topology: meta.topology,
+            replica_key: meta.replica_key,
             artifact_source,
         }
     }
@@ -295,6 +347,7 @@ impl From<WorkerRecord> for WorkerMetadata {
             worker_grpc_endpoint: record.worker_grpc_endpoint,
             accelerator: record.accelerator,
             topology: record.topology,
+            replica_key: record.replica_key,
             tensors: legacy_tensors,
             source_payload: Some(source_payload),
         }
@@ -436,6 +489,25 @@ pub trait MetadataBackend: Send + Sync {
         Ok(workers)
     }
 
+    /// Replicas of a source with their READY rank counts, grouped by
+    /// `replica_key`. Workers without a replica key are grouped under an empty
+    /// key. A replica is fully ready when `ready_ranks` equals its world size,
+    /// which the caller knows from the source identity.
+    async fn list_ready_replicas(&self, source_id: &str) -> MetadataResult<Vec<ReadyReplica>> {
+        let workers = self
+            .list_workers_filtered(
+                Some(source_id.to_string()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await?;
+        Ok(group_ready_replicas(workers))
+    }
+
     /// Remove all workers of a source by mx_source_id
     async fn remove_metadata(&self, source_id: &str) -> MetadataResult<()>;
 
@@ -484,8 +556,129 @@ pub async fn create_backend(config: BackendConfig) -> MetadataResult<Arc<dyn Met
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_layout_signature, parse_training_step};
+    use super::{
+        ReadyReplica, SourceInstanceInfo, group_ready_replicas, parse_layout_signature,
+        parse_training_step,
+    };
+    use modelexpress_common::grpc::p2p::SourceStatus;
     use std::collections::HashMap;
+
+    fn worker(
+        replica_key: &str,
+        rank: u32,
+        status: SourceStatus,
+        rack: &str,
+    ) -> SourceInstanceInfo {
+        SourceInstanceInfo {
+            source_id: "abc123def456abcd".to_string(),
+            worker_id: format!("{replica_key}-{rank}"),
+            model_name: "my-model".to_string(),
+            worker_rank: rank,
+            status: status as i32,
+            updated_at: 0,
+            accelerator: String::new(),
+            source_load: None,
+            topology: HashMap::from([
+                ("zone".to_string(), "a".to_string()),
+                ("rack".to_string(), rack.to_string()),
+            ]),
+            replica_key: replica_key.to_string(),
+            training_step: None,
+            layout_signature: None,
+        }
+    }
+
+    #[test]
+    fn groups_ready_ranks_by_replica_key() {
+        let mut replicas = group_ready_replicas(vec![
+            worker("r1", 0, SourceStatus::Ready, "r1"),
+            worker("r1", 1, SourceStatus::Ready, "r2"),
+            // A republished rank counts once.
+            worker("r1", 1, SourceStatus::Ready, "r2"),
+            worker("r2", 0, SourceStatus::Ready, "r1"),
+            worker("r2", 1, SourceStatus::Stale, "r1"),
+            worker("r3", 0, SourceStatus::Initializing, "r1"),
+            // Workers from writers that predate replica_key share the empty key,
+            // whichever replica they belong to.
+            worker("", 0, SourceStatus::Ready, "r1"),
+            worker("", 0, SourceStatus::Ready, "r1"),
+            worker("", 1, SourceStatus::Ready, "r1"),
+        ]);
+        replicas.sort_by(|a, b| a.replica_key.cmp(&b.replica_key));
+
+        assert_eq!(
+            replicas,
+            vec![
+                ReadyReplica {
+                    replica_key: String::new(),
+                    ready_ranks: 2,
+                    topology: HashMap::from([
+                        ("zone".to_string(), "a".to_string()),
+                        ("rack".to_string(), "r1".to_string()),
+                    ]),
+                },
+                ReadyReplica {
+                    replica_key: "r1".to_string(),
+                    ready_ranks: 2,
+                    // The ranks disagree on rack, so only zone is shared.
+                    topology: HashMap::from([("zone".to_string(), "a".to_string())]),
+                },
+                ReadyReplica {
+                    replica_key: "r2".to_string(),
+                    ready_ranks: 1,
+                    topology: HashMap::from([
+                        ("zone".to_string(), "a".to_string()),
+                        ("rack".to_string(), "r1".to_string()),
+                    ]),
+                },
+            ]
+        );
+    }
+
+    #[cfg(feature = "memory-backend")]
+    #[tokio::test]
+    async fn memory_backend_lists_ready_replicas() {
+        use super::{MetadataBackend, memory::InMemoryMetadataBackend};
+        use crate::p2p::source_identity::compute_mx_source_id;
+        use modelexpress_common::grpc::p2p::{SourceIdentity, WorkerMetadata};
+
+        let backend = InMemoryMetadataBackend::new();
+        let identity = SourceIdentity {
+            model_name: "my-model".to_string(),
+            tensor_parallel_size: 2,
+            ..Default::default()
+        };
+        for (worker_id, replica_key, rank) in [("w0", "r1", 0), ("w1", "r1", 1), ("w2", "", 0)] {
+            backend
+                .publish_metadata(
+                    &identity,
+                    worker_id,
+                    WorkerMetadata {
+                        worker_rank: rank,
+                        status: SourceStatus::Ready as i32,
+                        replica_key: replica_key.to_string(),
+                        ..Default::default()
+                    },
+                    "",
+                    "",
+                    "",
+                )
+                .await
+                .expect("publish");
+        }
+
+        let source_id = compute_mx_source_id(&identity).expect("source id");
+        let mut replicas = backend
+            .list_ready_replicas(&source_id)
+            .await
+            .expect("list ready replicas");
+        replicas.sort_by(|a, b| a.replica_key.cmp(&b.replica_key));
+        let counts: Vec<(&str, u32)> = replicas
+            .iter()
+            .map(|replica| (replica.replica_key.as_str(), replica.ready_ranks))
+            .collect();
+        assert_eq!(counts, vec![("", 1), ("r1", 2)]);
+    }
 
     #[cfg(feature = "memory-backend")]
     #[tokio::test]

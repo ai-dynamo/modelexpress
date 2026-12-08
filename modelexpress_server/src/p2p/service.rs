@@ -454,6 +454,7 @@ impl P2pService for P2pServiceImpl {
                 layout_signature: info.layout_signature,
                 source_load: info.source_load,
                 topology: info.topology,
+                replica_key: info.replica_key,
             })
             .collect();
 
@@ -1187,6 +1188,7 @@ mod tests {
                         accelerator: String::new(),
                         source_load: None,
                         topology: Default::default(),
+                        replica_key: String::new(),
                         artifact_source: None,
                     }],
                     published_at: 1234567890,
@@ -1371,6 +1373,7 @@ mod tests {
                         accelerator: "cuda".to_string(),
                         source_load: Some(0.25),
                         topology: HashMap::from([("rack".to_string(), "r3".to_string())]),
+                        replica_key: "replica-a".to_string(),
                         training_step: Some(42),
                         layout_signature: Some("layout-a".to_string()),
                     },
@@ -1384,6 +1387,7 @@ mod tests {
                         accelerator: "cuda".to_string(),
                         source_load: Some(0.75),
                         topology: Default::default(),
+                        replica_key: String::new(),
                         training_step: Some(42),
                         layout_signature: Some("layout-a".to_string()),
                     },
@@ -1414,6 +1418,7 @@ mod tests {
             Some("r3"),
             "topology surfaces onto the SourceInstanceRef"
         );
+        assert_eq!(resp.instances[0].replica_key, "replica-a");
         assert_eq!(resp.instances[0].accelerator, "cuda");
         assert_eq!(resp.instances[0].updated_at, now);
         assert_eq!(resp.instances[0].training_step, Some(42));
@@ -1449,6 +1454,7 @@ mod tests {
                     accelerator: "cuda".to_string(),
                     source_load: None,
                     topology: Default::default(),
+                    replica_key: String::new(),
                     training_step: None,
                     layout_signature: None,
                 }])
@@ -1490,6 +1496,7 @@ mod tests {
                         accelerator: "cuda".to_string(),
                         source_load: None,
                         topology: Default::default(),
+                        replica_key: String::new(),
                         training_step: None,
                         layout_signature: None,
                     },
@@ -1503,6 +1510,7 @@ mod tests {
                         accelerator: "cuda".to_string(),
                         source_load: None,
                         topology: Default::default(),
+                        replica_key: String::new(),
                         training_step: None,
                         layout_signature: None,
                     },
@@ -1546,6 +1554,7 @@ mod tests {
                         accelerator: "cuda".to_string(),
                         source_load: None,
                         topology: Default::default(),
+                        replica_key: String::new(),
                         artifact_source: Some(
                             ArtifactSourceMetadata {
                                 artifact_id: "sha256:artifact".to_string(),
