@@ -82,14 +82,16 @@ assert control.get_weight_version(version.version_id).state is WeightVersionStat
 Engine contexts:
 
 - `FSDPTrainerContext(wire_dtype_overrides=...)`: `bind_tensors` takes the FSDP
-  `state_dict()` (`dict[str, Tensor]`). Tensors not overridden go on the wire as BF16.
+  `state_dict()` (`dict[str, Tensor]`). Floating-point tensors without an override
+  go on the wire as BF16; non-floating tensors retain their source dtype.
 - `MegatronTrainerContext()`: `bind_tensors` takes a list of `MegatronTensorSpec`;
   build it from Megatron-Bridge conversion tasks with
   `modelexpress_rl.train.engines.megatron.build_megatron_tensor_specs`.
 
 What the FSDP publisher puts on the wire:
 
-- Only floating-point `state_dict` tensors are published.
+- Every `state_dict` tensor is published. Floating-point tensors travel in the
+  wire dtype; other dtypes, such as integer lookup tables, travel unchanged.
 - An unsharded or replicated tensor is published in full by every rank; the
   duplicate boxes are deduped before planning.
 - A sharded `DTensor` publishes this rank's local box: FSDP along dim 0, tensor
