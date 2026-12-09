@@ -9,6 +9,7 @@ import logging
 import traceback
 import uuid
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, ClassVar
 
@@ -433,8 +434,14 @@ def register_tensors(
         )
 
 
-def publish_metadata(ctx: LoadContext) -> None:
-    """Publish metadata to the MX server. Failures are logged but do not raise."""
+def publish_metadata(
+    ctx: LoadContext, model_attributes: Mapping[str, str] | None = None
+) -> None:
+    """Publish metadata to the MX server. Failures are logged but do not raise.
+
+    ``model_attributes`` come from EngineAdapter.source_model_attributes() and
+    are currently published for the speculative draft pass only.
+    """
     if getattr(ctx, "serve_p2p_source", True) is False:
         logger.info(
             f"[Worker {ctx.global_rank}] P2P source-serving disabled for this "
@@ -466,6 +473,10 @@ def publish_metadata(ctx: LoadContext) -> None:
                 device_id=ctx.device_id,
                 worker_rank=ctx.worker_rank,
                 accelerator_backend=ctx.accelerator_backend,
+                model_attributes={
+                    f"{ctx.draft_tensor_namespace}{key}": value
+                    for key, value in (model_attributes or {}).items()
+                },
             )
         except Exception as e:
             logger.warning(
@@ -506,7 +517,16 @@ def publish_source_if_supported(result: LoadResult, ctx: LoadContext) -> None:
     """Best-effort source publication after a successful load."""
     if result.model_for_publish is None:
         return
-    publish_metadata(ctx)
+    model_attributes = None
+    if ctx.shares_main_publication and ctx.adapter is not None:
+        try:
+            model_attributes = ctx.adapter.source_model_attributes(result)
+        except Exception as e:
+            logger.warning(
+                f"[Worker {ctx.global_rank}] Failed to read draft model "
+                f"attributes, publishing without them: {e}"
+            )
+    publish_metadata(ctx, model_attributes)
 
 
 def unpublish_metadata(ctx: LoadContext) -> None:

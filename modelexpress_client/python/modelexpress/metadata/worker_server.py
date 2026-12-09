@@ -130,6 +130,7 @@ class WorkerServiceServicer(p2p_pb2_grpc.WorkerServiceServicer):
         worker_id: str = "",
     ):
         self._tensor_protos = tensor_protos
+        self._model_attributes: dict[str, str] = {}
         self._mx_source_id = mx_source_id
         self._metadata_endpoint = metadata_endpoint
         self._agent_name = agent_name
@@ -175,12 +176,19 @@ class WorkerServiceServicer(p2p_pb2_grpc.WorkerServiceServicer):
             if not source.manifests:
                 self._artifact_sources.pop(mx_source_id, None)
 
-    def extend_tensors(self, tensor_protos: list[p2p_pb2.TensorDescriptor]) -> None:
+    def extend_tensors(
+        self,
+        tensor_protos: list[p2p_pb2.TensorDescriptor],
+        model_attributes: Mapping[str, str] | None = None,
+    ) -> None:
         # Copy-on-write rebinding: readers take self._tensor_protos once per
         # response, so they see either the old or the extended list, never a
         # list mid-mutation. No lock guards the manifest (the lease Condition
         # tracks readers, not manifest contents), and none is needed for an
-        # atomic reference swap.
+        # atomic reference swap. Attributes are rebound first so a reader that
+        # sees the new tensors also sees the attributes describing them.
+        if model_attributes:
+            self._model_attributes = {**self._model_attributes, **model_attributes}
         self._tensor_protos = [*self._tensor_protos, *tensor_protos]
 
     def GetTensorManifest(self, request, context):
@@ -255,6 +263,7 @@ class WorkerServiceServicer(p2p_pb2_grpc.WorkerServiceServicer):
             agent_name=self._agent_name,
             worker_rank=self._worker_rank,
             accelerator=self._accelerator,
+            model_attributes=self._model_attributes,
         )
         if self._worker_id:
             response.worker_id = self._worker_id
@@ -507,6 +516,7 @@ class WorkerGrpcServer:
         if max_workers <= 0:
             raise ValueError("worker gRPC max_workers must be positive")
         self._tensor_protos = tensor_protos
+        self._model_attributes: dict[str, str] = {}
         self._mx_source_id = mx_source_id
         self._requested_port = port
         self._metadata_endpoint = metadata_endpoint
@@ -552,8 +562,12 @@ class WorkerGrpcServer:
             return
         self._servicer.unregister_artifact_source(mx_source_id, artifact_id)
 
-    def extend_tensors(self, tensor_protos: list[p2p_pb2.TensorDescriptor]) -> None:
-        """Append descriptors to the served tensor manifest.
+    def extend_tensors(
+        self,
+        tensor_protos: list[p2p_pb2.TensorDescriptor],
+        model_attributes: Mapping[str, str] | None = None,
+    ) -> None:
+        """Append descriptors and their model attributes to the served manifest.
 
         Lets a second in-process load (the speculative draft) join this
         worker's publication instead of binding a second server on the same
@@ -561,8 +575,10 @@ class WorkerGrpcServer:
         request any tensor in the manifest as soon as this returns.
         """
         self._tensor_protos = [*self._tensor_protos, *tensor_protos]
+        if model_attributes:
+            self._model_attributes = {**self._model_attributes, **model_attributes}
         if self._servicer is not None:
-            self._servicer.extend_tensors(tensor_protos)
+            self._servicer.extend_tensors(tensor_protos, model_attributes)
         logger.info(
             f"WorkerGrpcServer manifest extended by {len(tensor_protos)} tensors "
             f"({len(self._tensor_protos)} total)"
@@ -587,6 +603,7 @@ class WorkerGrpcServer:
             artifact_chunk_manager=self._artifact_chunk_manager,
             worker_id=self._worker_id,
         )
+        self._servicer.extend_tensors([], self._model_attributes)
         p2p_pb2_grpc.add_WorkerServiceServicer_to_server(self._servicer, self._server)
 
         address = f"[::]:{self._requested_port or 0}"

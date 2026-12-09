@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 
 import grpc
@@ -264,6 +264,7 @@ def extend_published_tensors(
     worker_rank: int,
     *,
     accelerator_backend: AcceleratorBackend,
+    model_attributes: Mapping[str, str] | None = None,
 ) -> bool:
     """Add tensors to this device's existing publication.
 
@@ -271,7 +272,8 @@ def extend_published_tensors(
     and SourceIdentity. Starting a second publication would bind
     ``MX_WORKER_GRPC_PORT + device_id`` again and advertise a second source
     under the same ``mx_source_id``. The tensors must already be registered
-    with the shared agent.
+    with the shared agent. ``model_attributes`` are served only in P2P mode;
+    the centralized server stores tensor descriptors alone.
 
     Returns False when the device has no publication to extend.
     """
@@ -283,7 +285,7 @@ def extend_published_tensors(
     if server is not None:
         # P2P mode: peers fetch the manifest and the NIXL metadata live, so
         # extending the served manifest is enough.
-        server.extend_tensors(tensor_protos)
+        server.extend_tensors(tensor_protos, model_attributes)
         return True
 
     manifest = _central_manifests.get(device_id)
