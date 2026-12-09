@@ -131,7 +131,9 @@ def _make_worker(rank=0, n_tensors=3):
         p2p_pb2.TensorDescriptor(name=f"t{i}", addr=0x1000 + i, size=1024, device_id=rank, dtype="bfloat16")
         for i in range(n_tensors)
     ]
-    return p2p_pb2.WorkerMetadata(worker_rank=rank, tensors=tensors)
+    return p2p_pb2.WorkerMetadata(
+        worker_rank=rank, tensors=tensors, status=p2p_pb2.SOURCE_STATUS_READY
+    )
 
 
 def _make_instance_ref(mx_source_id="abc123def456abcd", worker_id="inst-1", model_name="test-model", worker_rank=0):
@@ -434,7 +436,8 @@ class TestAbstractMethodCompleteness:
             loader.load_weights(model, cfg)
             mock_cls.return_value.load_weights.assert_called_once_with(model, cfg)
 
-    def test_load_model_clears_stale_nixl_manager_when_none_registered(self):
+    @pytest.mark.parametrize("prefix", ["", "draft"])
+    def test_load_model_clears_stale_nixl_manager_when_none_registered(self, prefix):
         from modelexpress.engines.vllm import loader as loader_mod
 
         loader = _make_loader()
@@ -449,15 +452,17 @@ class TestAbstractMethodCompleteness:
             with patch(
                 "modelexpress.engines.vllm.loader.build_vllm_load_context",
                 return_value=ctx,
-            ), patch(
+            ) as build_context, patch(
                 "modelexpress.engines.vllm.loader.initialize_model",
                 return_value=model,
             ), patch(
                 "modelexpress.engines.vllm.loader.run_load_strategy_chain",
                 return_value=model,
             ):
-                loaded = loader.load_model(MagicMock(), MagicMock(dtype=torch.float32))
+                vllm_config, model_config = MagicMock(), MagicMock(dtype=torch.float32)
+                loaded = loader.load_model(vllm_config, model_config, prefix=prefix)
 
+            build_context.assert_called_once_with(vllm_config, model_config, prefix)
             assert loaded is model.eval.return_value
             assert loader_mod._loader_registry[3] is loader
             assert loader_mod._tensor_registry[3] == ctx.tensors
@@ -1025,10 +1030,10 @@ class TestRdmaReloadIdentityGate:
         ctx.accelerator_backend = MagicMock()
         ctx.accelerator_backend.supports_rdma_p2p.return_value = True
         with patch.dict(os.environ, {"MX_SERVER_ADDRESS": "server:8001"}), patch(
-            "modelexpress.load_strategy.rdma_strategy.is_nixl_available",
+            "modelexpress.load_strategy.nixl_p2p_strategy.is_nixl_available",
             return_value=True,
         ), patch(
-            "modelexpress.load_strategy.rdma_strategy.check_transfer_allowed",
+            "modelexpress.load_strategy.nixl_p2p_strategy.check_transfer_allowed",
             return_value=(True, ""),
         ):
             return RdmaStrategy().is_available(ctx)
@@ -1724,7 +1729,7 @@ class TestMtpDrafterSecondLoad:
         ctx.adapter.discover_tensors.assert_not_called()
         assert ctx.nixl_manager is None
 
-    @patch("modelexpress.load_strategy.rdma_strategy.is_nixl_available", return_value=True)
+    @patch("modelexpress.load_strategy.nixl_p2p_strategy.is_nixl_available", return_value=True)
     def test_rdma_unavailable_when_p2p_disabled(self, _mock):
         from modelexpress.load_strategy.rdma_strategy import RdmaStrategy
 
@@ -1835,7 +1840,7 @@ class TestMtpDrafterSecondLoad:
 
         assert ctx.draft_published is False
 
-    @patch("modelexpress.load_strategy.rdma_strategy.is_nixl_available", return_value=True)
+    @patch("modelexpress.load_strategy.nixl_p2p_strategy.is_nixl_available", return_value=True)
     def test_rdma_available_for_draft(self, _mock):
         from modelexpress.load_strategy.rdma_strategy import RdmaStrategy
 
@@ -1843,7 +1848,7 @@ class TestMtpDrafterSecondLoad:
         ctx.accelerator_backend = MagicMock()
         ctx.accelerator_backend.supports_rdma_p2p.return_value = True
         with patch.dict("os.environ", {"MX_SERVER_ADDRESS": "server:8001"}), patch(
-            "modelexpress.load_strategy.rdma_strategy.check_transfer_allowed",
+            "modelexpress.load_strategy.nixl_p2p_strategy.check_transfer_allowed",
             return_value=(True, ""),
         ):
             assert RdmaStrategy().is_available(ctx) is True
@@ -1953,7 +1958,7 @@ class TestMtpDrafterSecondLoad:
         model = MagicMock()
 
         with patch.dict(os.environ, {"MX_MODEL_URI": "s3://bucket/model"}), patch(
-            "modelexpress.load_strategy.rdma_strategy.get_configured_selector",
+            "modelexpress.load_strategy.nixl_p2p_strategy.get_configured_selector",
             return_value=_IdentitySelector(),
         ), patch.object(RdmaStrategy, "is_available", return_value=True), patch.object(
             ModelStreamerStrategy, "is_available", return_value=True
@@ -2792,34 +2797,34 @@ class TestRdmaStrategyAvailability:
         from modelexpress.load_strategy.rdma_strategy import RdmaStrategy
         return RdmaStrategy()
 
-    @patch("modelexpress.load_strategy.rdma_strategy.is_nixl_available", return_value=True)
+    @patch("modelexpress.load_strategy.nixl_p2p_strategy.is_nixl_available", return_value=True)
     def test_unavailable_when_no_server_address(self, _mock):
         strategy = self._make_strategy()
         ctx = _make_load_context()
         with patch.dict("os.environ", {}, clear=True):
             assert strategy.is_available(ctx) is False
 
-    @patch("modelexpress.load_strategy.rdma_strategy.is_nixl_available", return_value=True)
+    @patch("modelexpress.load_strategy.nixl_p2p_strategy.is_nixl_available", return_value=True)
     def test_available_when_mx_server_address_set(self, _mock):
         strategy = self._make_strategy()
         ctx = _make_load_context()
         with patch.dict("os.environ", {"MX_SERVER_ADDRESS": "server:8001"}):
             assert strategy.is_available(ctx) is True
 
-    @patch("modelexpress.load_strategy.rdma_strategy.is_nixl_available", return_value=True)
+    @patch("modelexpress.load_strategy.nixl_p2p_strategy.is_nixl_available", return_value=True)
     def test_available_when_model_express_url_set(self, _mock):
         strategy = self._make_strategy()
         ctx = _make_load_context()
         with patch.dict("os.environ", {"MODEL_EXPRESS_URL": "server:8001"}):
             assert strategy.is_available(ctx) is True
 
-    @patch("modelexpress.load_strategy.rdma_strategy.is_nixl_available", return_value=False)
+    @patch("modelexpress.load_strategy.nixl_p2p_strategy.is_nixl_available", return_value=False)
     def test_unavailable_when_nixl_not_available(self, _mock):
         strategy = self._make_strategy()
         ctx = _make_load_context()
         assert strategy.is_available(ctx) is False
 
-    @patch("modelexpress.load_strategy.rdma_strategy.is_nixl_available", return_value=True)
+    @patch("modelexpress.load_strategy.nixl_p2p_strategy.is_nixl_available", return_value=True)
     def test_unavailable_when_backend_lacks_rdma_p2p(
         self, _mock, mock_accelerator_backend_cls
     ):
@@ -2830,7 +2835,7 @@ class TestRdmaStrategyAvailability:
         with patch.dict("os.environ", {"MX_SERVER_ADDRESS": "server:8001"}):
             assert strategy.is_available(ctx) is False
 
-    @patch("modelexpress.load_strategy.rdma_strategy.is_nixl_available", return_value=True)
+    @patch("modelexpress.load_strategy.nixl_p2p_strategy.is_nixl_available", return_value=True)
     def test_available_when_backend_supports_rdma_p2p(
         self, _mock, mock_accelerator_backend_cls
     ):
@@ -2841,7 +2846,7 @@ class TestRdmaStrategyAvailability:
         with patch.dict("os.environ", {"MX_SERVER_ADDRESS": "server:8001"}):
             assert strategy.is_available(ctx) is True
 
-    @patch("modelexpress.load_strategy.rdma_strategy.is_nixl_available", return_value=True)
+    @patch("modelexpress.load_strategy.nixl_p2p_strategy.is_nixl_available", return_value=True)
     def test_available_when_decentralized_backend_and_no_server_address(self, _mock):
         # Decentralized backends (REQUIRES_P2P_METADATA=True) don't need
         # a central server, so the "no server configured" gate shouldn't
@@ -2868,7 +2873,7 @@ class TestFindSourceInstances:
     def test_returns_empty_when_nixl_unavailable(self):
         strategy = self._make_strategy()
         ctx = _make_load_context()
-        with patch("modelexpress.load_strategy.rdma_strategy.is_nixl_available", return_value=False):
+        with patch("modelexpress.load_strategy.nixl_p2p_strategy.is_nixl_available", return_value=False):
             assert strategy.is_available(ctx) is False
 
     def test_returns_empty_when_no_instances(self):
@@ -2914,7 +2919,7 @@ class TestFindSourceInstances:
             _make_instance_ref(worker_id="w-2", worker_rank=0),
         ]
         ctx.mx_client.list_sources.return_value = p2p_pb2.ListSourcesResponse(instances=insts)
-        with patch("modelexpress.load_strategy.rdma_strategy.get_configured_selector", return_value=_IdentitySelector()):
+        with patch("modelexpress.load_strategy.nixl_p2p_strategy.get_configured_selector", return_value=_IdentitySelector()):
             result = strategy._find_source_instances(ctx)
         assert len(result) == 2
         assert all(r.worker_rank == 0 for r in result)
@@ -2924,7 +2929,7 @@ class TestFindSourceInstances:
         ctx = _make_load_context()
         inst = _make_instance_ref()
         ctx.mx_client.list_sources.return_value = p2p_pb2.ListSourcesResponse(instances=[inst])
-        with patch("modelexpress.load_strategy.rdma_strategy.get_configured_selector", return_value=_IdentitySelector()):
+        with patch("modelexpress.load_strategy.nixl_p2p_strategy.get_configured_selector", return_value=_IdentitySelector()):
             result = strategy._find_source_instances(ctx)
         assert len(result) == 1
         assert result[0].mx_source_id == inst.mx_source_id
@@ -2959,7 +2964,9 @@ class TestFetchWorkerMetadata:
     def test_returns_none_when_worker_has_no_tensors(self):
         strategy = self._make_strategy()
         ctx = _make_load_context()
-        empty_worker = p2p_pb2.WorkerMetadata(worker_rank=0, tensors=[])
+        empty_worker = p2p_pb2.WorkerMetadata(
+            worker_rank=0, tensors=[], status=p2p_pb2.SOURCE_STATUS_READY
+        )
         ctx.mx_client.get_metadata.return_value = p2p_pb2.GetMetadataResponse(
             found=True, worker=empty_worker,
         )
@@ -2997,8 +3004,8 @@ class TestRdmaStrategyLoad:
         candidates = [_make_instance_ref(worker_id="w-1")]
         strategy, attempts = self._setup(ctx, candidates, [_make_metadata_resp(rank=0, worker_id="w-1")])
 
-        with patch("modelexpress.load_strategy.rdma_strategy.is_nixl_available", return_value=True), \
-             patch("modelexpress.load_strategy.rdma_strategy.get_configured_selector", return_value=_IdentitySelector()):
+        with patch("modelexpress.load_strategy.nixl_p2p_strategy.is_nixl_available", return_value=True), \
+             patch("modelexpress.load_strategy.nixl_p2p_strategy.get_configured_selector", return_value=_IdentitySelector()):
             result = strategy.load(MagicMock(), ctx)
 
         assert isinstance(result, LoadResult)
@@ -3018,8 +3025,8 @@ class TestRdmaStrategyLoad:
             load_raises_for={"w-1"},
         )
 
-        with patch("modelexpress.load_strategy.rdma_strategy.is_nixl_available", return_value=True), \
-             patch("modelexpress.load_strategy.rdma_strategy.get_configured_selector", return_value=_IdentitySelector()):
+        with patch("modelexpress.load_strategy.nixl_p2p_strategy.is_nixl_available", return_value=True), \
+             patch("modelexpress.load_strategy.nixl_p2p_strategy.get_configured_selector", return_value=_IdentitySelector()):
             result = strategy.load(MagicMock(), ctx)
 
         assert isinstance(result, LoadResult)
@@ -3032,7 +3039,7 @@ class TestRdmaStrategyLoad:
         from modelexpress.load_strategy.rdma_strategy import RdmaStrategy
         strategy = RdmaStrategy()
 
-        with patch("modelexpress.load_strategy.rdma_strategy.is_nixl_available", return_value=True):
+        with patch("modelexpress.load_strategy.nixl_p2p_strategy.is_nixl_available", return_value=True):
             with pytest.raises(StrategyFailed, match="No RDMA source available") as exc:
                 strategy.load(MagicMock(), ctx)
         assert exc.value.mutated is False
@@ -3048,8 +3055,8 @@ class TestRdmaStrategyLoad:
             ],
         )
 
-        with patch("modelexpress.load_strategy.rdma_strategy.is_nixl_available", return_value=True), \
-             patch("modelexpress.load_strategy.rdma_strategy.get_configured_selector", return_value=_IdentitySelector()):
+        with patch("modelexpress.load_strategy.nixl_p2p_strategy.is_nixl_available", return_value=True), \
+             patch("modelexpress.load_strategy.nixl_p2p_strategy.get_configured_selector", return_value=_IdentitySelector()):
             with pytest.raises(StrategyFailed, match="No RDMA source succeeded") as exc:
                 strategy.load(MagicMock(), ctx)
 
@@ -3070,8 +3077,8 @@ class TestRdmaStrategyLoad:
         candidates = [_make_instance_ref(worker_id="w-1")]
         strategy, attempts = self._setup(ctx, candidates, [source_resp])
 
-        with patch("modelexpress.load_strategy.rdma_strategy.is_nixl_available", return_value=True), \
-             patch("modelexpress.load_strategy.rdma_strategy.get_configured_selector", return_value=_IdentitySelector()):
+        with patch("modelexpress.load_strategy.nixl_p2p_strategy.is_nixl_available", return_value=True), \
+             patch("modelexpress.load_strategy.nixl_p2p_strategy.get_configured_selector", return_value=_IdentitySelector()):
             with pytest.raises(StrategyFailed, match="No RDMA source succeeded") as exc:
                 strategy.load(MagicMock(), ctx)
 
@@ -3090,8 +3097,8 @@ class TestRdmaStrategyLoad:
         candidates = [_make_instance_ref(worker_id="w-1")]
         strategy, attempts = self._setup(ctx, candidates, [source_resp])
 
-        with patch("modelexpress.load_strategy.rdma_strategy.is_nixl_available", return_value=True), \
-             patch("modelexpress.load_strategy.rdma_strategy.get_configured_selector", return_value=_IdentitySelector()):
+        with patch("modelexpress.load_strategy.nixl_p2p_strategy.is_nixl_available", return_value=True), \
+             patch("modelexpress.load_strategy.nixl_p2p_strategy.get_configured_selector", return_value=_IdentitySelector()):
             result = strategy.load(MagicMock(), ctx)
 
         assert isinstance(result, LoadResult)
@@ -3171,7 +3178,7 @@ class TestRdmaStrategyLoad:
         )
 
         with patch(
-            "modelexpress.load_strategy.rdma_strategy.get_configured_selector",
+            "modelexpress.load_strategy.nixl_p2p_strategy.get_configured_selector",
             return_value=_IdentitySelector(),
         ):
             strategy.load(LoadResult(value=MagicMock(), model=MagicMock()), ctx)
@@ -3751,6 +3758,7 @@ def _initialize_model(cc, prefix):
 
     adapter = object.__new__(VllmAdapter)  # __init__ touches devices
     adapter.vllm_config = SimpleNamespace(compilation_config=cc)
+    adapter.prefix = prefix
     return model, adapter
 
 
@@ -3784,6 +3792,31 @@ def test_unregister_releases_the_discarded_model():
     gc.collect()
 
     assert layer_ref() is None
+
+
+def test_draft_retry_preserves_initialization_prefix(
+    monkeypatch, mock_accelerator_backend_cls,
+):
+    import sys
+
+    cc = _make_compilation_config()
+    main, _ = _initialize_model(cc, "")
+    draft, adapter = _initialize_model(cc, "draft")
+    adapter.target_device = torch.device("cpu")
+    adapter.model_config = object()
+    adapter.accelerator_backend = mock_accelerator_backend_cls()
+
+    def initialize_model(*, prefix="", **kwargs):
+        return _initialize_model(cc, prefix)[0]
+
+    monkeypatch.setattr(
+        sys.modules["vllm.model_executor.model_loader.utils"],
+        "initialize_model", initialize_model,
+    )
+    rebuilt = adapter.reinit_for_retry(LoadResult(value=draft, model=draft))
+
+    assert rebuilt.model.self_attn.layer_name == "draft.layers.0.self_attn"
+    assert cc.static_forward_context[".layers.0.self_attn"] is main.self_attn
 
 
 @pytest.mark.parametrize("native_scale_alias", [False, True])
