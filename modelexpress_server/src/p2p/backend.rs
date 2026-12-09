@@ -85,11 +85,12 @@ pub struct SourceInstanceInfo {
 /// The READY ranks of one replica of a source.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReadyReplica {
-    /// Empty for the group of workers that published no replica key (older
-    /// writers). Their ranks may belong to several replicas, so the group only
-    /// says which ranks some such worker can serve.
+    /// Empty for the group of workers whose replica key is unknown. Their ranks
+    /// may belong to several replicas, so the group is never a complete
+    /// replica; it only says which ranks some such worker can serve.
     pub replica_key: String,
-    /// Distinct ranks currently READY.
+    /// Distinct ranks currently READY, one per listed `worker_id`: a worker
+    /// that publishes several ranks under one `worker_id` counts once.
     pub ready_ranks: u32,
     /// Topology values shared by every READY rank. A level whose value differs
     /// between ranks, or that some rank did not publish, is left out.

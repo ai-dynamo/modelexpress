@@ -135,7 +135,7 @@ SourceInstanceRef {
 }
 ```
 
-`WorkerMetadata.replica_key` is shared by every rank of one replica and unique per replica process. It is static per worker, so it is published once with the metadata and, like `topology`, carried forward on every heartbeat. The server passes it onto `SourceInstanceRef.replica_key`, so a client can find rank r of a given replica. Empty means the publisher predates the field.
+`WorkerMetadata.replica_key` is shared by every rank of one replica and unique per replica process. It is static per worker, so it is published once with the metadata and, like `topology`, carried forward on every heartbeat. The server passes it onto `SourceInstanceRef.replica_key`, so a client can find rank r of a given replica. Empty means unknown: the publisher did not set it, or the backend does not store it (the Kubernetes backend returns it empty for now).
 
 ### GetMetadata
 
