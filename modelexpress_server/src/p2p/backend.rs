@@ -112,7 +112,7 @@ pub(crate) fn ready_source_is_fresh(
     age_ms <= heartbeat_timeout_ms
 }
 
-/// Counts only READY ranks that are fresh by the same rule `ListSources` uses,
+/// Counts only READY ranks that are alive by the same rule `ListSources` uses,
 /// so every replica counted here can be found there.
 pub(crate) fn group_ready_replicas(
     workers: Vec<SourceInstanceInfo>,
@@ -623,6 +623,8 @@ mod tests {
     fn groups_ready_ranks_by_replica_key() {
         let mut expired = worker("r4", 0, SourceStatus::Ready, "r1");
         expired.updated_at = NOW_MS - HEARTBEAT_TIMEOUT_MS as i64 - 1;
+        let mut no_timestamp = worker("r5", 0, SourceStatus::Ready, "r1");
+        no_timestamp.updated_at = 0;
         let mut replicas = group_ready_replicas(
             vec![
                 worker("r1", 0, SourceStatus::Ready, "r1"),
@@ -634,6 +636,8 @@ mod tests {
                 worker("r3", 0, SourceStatus::Initializing, "r1"),
                 // READY but past the heartbeat timeout, as ListSources treats it.
                 expired,
+                // READY but with no timestamp recorded.
+                no_timestamp,
                 // Workers from writers that predate replica_key share the empty
                 // key, whichever replica they belong to.
                 worker("", 0, SourceStatus::Ready, "r1"),
