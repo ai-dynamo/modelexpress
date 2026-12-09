@@ -1,0 +1,148 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+syntax = "proto3";
+
+package model_express.fanout;
+
+import "p2p.proto";
+
+// Coordinates weight fan-out, where replicas that finish loading become
+// sources for the rest. Every rank of a replica asks for an assignment and
+// gets the same decision for the whole replica. The decision is to pull from
+// a ready peer replica, cold start from a pool, or wait.
+//
+// Peers are matched by mx_source_id (the full SourceIdentity). Cold-start caps
+// are shared by every mx_source_id with the same model and revision, since a
+// cold source holds bytes that every engine layout reshards from.
+service FanoutService {
+  // Every rank of a replica calls this. Returns the replica's assignment, or
+  // WAIT if none is made within wait_timeout_ms; the caller asks again.
+  rpc AcquireSlot(AcquireSlotRequest) returns (AcquireSlotResponse);
+
+  // Keeps an assignment alive while the replica loads. Renewing does not
+  // extend the assignment's deadline, a server-set limit on how long the
+  // replica has to finish; past it, the assignment is revoked. The deadline
+  // guards against loads stuck for any reason, even while ranks keep
+  // renewing.
+  rpc RenewSlot(RenewSlotRequest) returns (RenewSlotResponse);
+
+  // Ends one rank's part of the assignment and reports its outcome. Once
+  // every rank reports SUCCESS, the slot taken on the assigned source or cold
+  // pool is released and the replica becomes a source itself. A failure from
+  // any rank releases that slot and the replica asks again. Ranks still
+  // pulling see a stale assignment on their next renew or release and should
+  // stop.
+  rpc ReleaseSlot(ReleaseSlotRequest) returns (ReleaseSlotResponse);
+}
+
+// Where a replica loads from when no peer has the weights. Each pool has its
+// own cold-start cap per model and revision.
+enum ColdPool {
+  COLD_POOL_UNSPECIFIED = 0;
+  // Checkpoint on disk or object storage.
+  COLD_POOL_STORAGE = 1;
+  // RL trainer serving a new version.
+  COLD_POOL_TRAINER = 2;
+}
+
+message AcquireSlotRequest {
+  // Identity of the weights the replica needs. Its mx_source_id is the peer
+  // key; its model_name and revision select the cold-start pools.
+  model_express.p2p.SourceIdentity identity = 1;
+  // Shared by every rank of one replica and unique per replica process.
+  string replica_key = 2;
+  uint32 worker_rank = 3;
+  // Ranks in the replica; every rank must send the same value.
+  uint32 replica_world_size = 4;
+  // In preference order. Listing more than one lets a waiting replica take
+  // whichever pool frees first. Exactly one is accepted for now.
+  repeated ColdPool cold_pools = 5;
+  // Reserved for holding the request until an assignment is made. Zero
+  // returns immediately.
+  uint32 wait_timeout_ms = 6;
+  // This replica's transfer domain, as "<domain>=<value>" (for example
+  // "zone=us-east-1a"), the MX_P2P_TOPOLOGY_DOMAIN value. Cold-start caps
+  // apply per domain. Empty means no constraint.
+  string transfer_domain = 7;
+  // How transfer_domain limits peers. UNSPECIFIED is treated as REQUIRED.
+  TransferDomainEnforcement transfer_domain_enforcement = 8;
+}
+
+// Mirrors MX_P2P_TOPOLOGY_ENFORCEMENT.
+enum TransferDomainEnforcement {
+  TRANSFER_DOMAIN_ENFORCEMENT_UNSPECIFIED = 0;
+  // Only peers in the same domain.
+  TRANSFER_DOMAIN_ENFORCEMENT_REQUIRED = 1;
+  // Peers in the same domain first, then any other peer.
+  TRANSFER_DOMAIN_ENFORCEMENT_PREFERRED = 2;
+}
+
+message AcquireSlotResponse {
+  oneof decision {
+    PullFromPeer pull_from_peer = 1;
+    ColdStart cold_start = 2;
+    Wait wait = 3;
+    UseExistingSources use_existing_sources = 7;
+  }
+  // Set with every decision but WAIT, and new for every assignment.
+  // Renew and release must send it back. Once the assignment is revoked, they
+  // fail with FAILED_PRECONDITION and the caller should stop and ask again.
+  string assignment_id = 4;
+  uint32 ttl_ms = 5;
+  // Assignments this replica has received, starting at 1. Every rank sees the
+  // same count, so ranks can give up together.
+  uint32 attempt = 6;
+}
+
+message PullFromPeer {
+  // Pull rank r from rank r of this replica.
+  string source_replica_key = 1;
+}
+
+message ColdStart {
+  ColdPool pool = 1;
+}
+
+message Wait {}
+
+// Only sources that publish no replica key (older clients) can serve this
+// replica. Load from them through ListSources as without fan-out. No slot is
+// taken, but the decision is an assignment like the others, so every rank
+// makes the same choice: renew it while loading and release it when done.
+message UseExistingSources {}
+
+message RenewSlotRequest {
+  model_express.p2p.SourceIdentity identity = 1;
+  string replica_key = 2;
+  // Not used yet. Lets the server track each rank's liveness later, so a
+  // dead rank can be detected, and its slot released, before the assignment's
+  // deadline.
+  uint32 worker_rank = 3;
+  string assignment_id = 4;
+}
+
+message RenewSlotResponse {
+  uint32 ttl_ms = 1;
+}
+
+// How one rank's transfer went, from a peer or a cold pool.
+enum TransferOutcome {
+  TRANSFER_OUTCOME_UNSPECIFIED = 0;
+  TRANSFER_OUTCOME_SUCCESS = 1;
+  // The transfer failed because of the source. This replica avoids that
+  // source; it is skipped for everyone once enough replicas report it.
+  TRANSFER_OUTCOME_FAILED_SOURCE = 2;
+  // The failure was on the target; the source is not penalized.
+  TRANSFER_OUTCOME_FAILED_LOCAL = 3;
+}
+
+message ReleaseSlotRequest {
+  model_express.p2p.SourceIdentity identity = 1;
+  string replica_key = 2;
+  uint32 worker_rank = 3;
+  string assignment_id = 4;
+  TransferOutcome outcome = 5;
+}
+
+message ReleaseSlotResponse {}
