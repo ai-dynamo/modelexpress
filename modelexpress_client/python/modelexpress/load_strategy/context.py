@@ -104,6 +104,9 @@ class LoadContext:
     p2p_enabled: bool = True
     # Replica-wide cold-start fallback skips peer reads but still publishes.
     skip_rdma: bool = False
+    # False still lets this load receive weights over P2P but keeps it from
+    # being advertised as a source: publish_metadata() becomes a no-op.
+    serve_p2p_source: bool = True
     # Draft pass only: the main load's already-initialized NIXL manager. The
     # draft registers into it instead of binding MX_METADATA_PORT + device_id
     # a second time.
@@ -135,3 +138,10 @@ class LoadContext:
     # Reload only: refuse a peer catalog that does not name every target
     # tensor before any write, instead of warning and refilling a subset.
     require_exact_tensor_catalog: bool = False
+    # Immutable identity of the configured checkpoint. Strategies may rewrite
+    # identity.revision to the version actually loaded and published.
+    checkpoint_identity: p2p_pb2.SourceIdentity | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )

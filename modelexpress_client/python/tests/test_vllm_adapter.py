@@ -316,6 +316,10 @@ def test_build_vllm_load_context_uses_current_platform_for_bare_cuda(monkeypatch
     assert ctx.target_device.index is None
     assert ctx.device_id == 2
     assert ctx.local_rank == 2
+    assert ctx.checkpoint_identity == ctx.identity
+    assert ctx.checkpoint_identity is not ctx.identity
+    ctx.identity.revision = "loaded-version"
+    assert ctx.checkpoint_identity.revision != ctx.identity.revision
 
 
 def test_build_vllm_load_context_keeps_explicit_cuda_index(monkeypatch):
