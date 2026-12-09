@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import graphlib
 import io
 import json
 import os
@@ -399,6 +400,44 @@ g++() { echo compiler-ready; }
         gate = workflow("nightly-ci.yml")["jobs"]["trigger-gitlab-release"]
         self.assertIn("needs.manual-release-approval.outputs.approved_attempt == github.run_attempt", gate["if"])
         self.assertIn("github.event_name == 'schedule' && github.run_attempt == '1'", gate["if"])
+
+    def test_release_approval_waits_for_every_job_the_handoff_requires(self):
+        jobs = workflow("nightly-ci.yml")["jobs"]
+        approval = jobs["manual-release-approval"]
+        handoff = set(jobs["trigger-gitlab-release"]["needs"]) - {"manual-release-approval", "notify-slack-start"}
+        # "Re-run failed jobs" reruns only the failed jobs and their dependents.
+        self.assertLessEqual(handoff, set(approval["needs"]))
+        condition = approval["if"]
+        self.assertTrue(condition.startswith("${{ !cancelled() &&"), condition)
+        self.assertIn("inputs.skip_gitlab_pipeline != true", condition)
+        self.assertIn("(github.event_name != 'schedule' || github.run_attempt != '1')", condition)
+        tests_only = re.search(r"\(needs\.preflight\.outputs\.run_tests != 'true' \|\|.*?\)\) &&", condition, re.S)
+        self.assertIsNotNone(tests_only, condition)
+        always = condition.replace(tests_only.group(0), "")
+        results = {job: {"result": "success"} for job in handoff}
+        for job in sorted(handoff - {"preflight"}):
+            for run_tests, text in [("false", always), ("true", condition)]:
+                environment = {
+                    "RELEASE": "true", "RUN_TESTS": run_tests,
+                    "RESULTS": json.dumps({**results, job: {"result": "skipped"}}),
+                }
+                result, _ = execute("bash .github/scripts/check-nightly-results.sh release", environment)
+                with self.subTest(job=job, run_tests=run_tests):
+                    self.assertEqual(result.returncode != 0, f"needs.{job}.result == 'success'" in text)
+
+    def test_jobs_read_only_the_jobs_they_need(self):
+        for path in sorted(WORKFLOWS.glob("*.y*ml")):
+            jobs = workflow(path.name)["jobs"]
+            graph = {}
+            for name, job in jobs.items():
+                needs = job.get("needs", [])
+                graph[name] = {needs} if isinstance(needs, str) else set(needs)
+                used = set(re.findall(r"needs\.([A-Za-z0-9_-]+)\.", json.dumps(job)))
+                with self.subTest(workflow=path.name, job=name):
+                    self.assertLessEqual(graph[name], set(jobs))
+                    self.assertLessEqual(used, graph[name])
+            with self.subTest(workflow=path.name):
+                tuple(graphlib.TopologicalSorter(graph).static_order())
 
 
 class StageReleaseRcWorkflowTests(unittest.TestCase):

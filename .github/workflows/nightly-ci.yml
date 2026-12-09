@@ -12,7 +12,7 @@ on:
         description: >-
           Stage the artifacts (NGC, Artifactory) and hand them to GitLab
           release-automation, which publishes them to NGC and PyPI.
-          Requires manual-release-approval.
+          The GitLab handoff requires manual-release-approval.
         required: false
         type: boolean
         default: false
@@ -133,13 +133,41 @@ jobs:
             echo "run_tests=${RUN_TESTS}"
           } | tee -a "$GITHUB_OUTPUT"
 
+  # Needs every job that the release requires, so a rerun of any of them
+  # reruns this job and asks for approval again.
   manual-release-approval:
     name: Manual release approval
     runs-on: prod-modelexpress-builder-amd-v1
-    needs: [preflight]
+    needs:
+      - preflight
+      - core-tests
+      - inference-tests
+      - rl-tests
+      - build-server-image
+      - assemble-server-manifest
+      - package-helm-chart
+      - stage-containers-ngc
+      - build-wheels
+      - stage-crates
+      - stage-helm-ngc
+      - compliance
     if: >-
-      ${{ needs.preflight.outputs.release == 'true' &&
-          (github.event_name != 'schedule' || github.run_attempt != '1') }}
+      ${{ !cancelled() &&
+          needs.preflight.outputs.release == 'true' &&
+          inputs.skip_gitlab_pipeline != true &&
+          (github.event_name != 'schedule' || github.run_attempt != '1') &&
+          needs.core-tests.result == 'success' &&
+          (needs.preflight.outputs.run_tests != 'true' ||
+           (needs.inference-tests.result == 'success' &&
+            needs.rl-tests.result == 'success')) &&
+          needs.build-server-image.result == 'success' &&
+          needs.assemble-server-manifest.result == 'success' &&
+          needs.package-helm-chart.result == 'success' &&
+          needs.stage-containers-ngc.result == 'success' &&
+          needs.build-wheels.result == 'success' &&
+          needs.stage-crates.result == 'success' &&
+          needs.stage-helm-ngc.result == 'success' &&
+          needs.compliance.result == 'success' }}
     environment: manual-release-approval
     timeout-minutes: 20
     permissions:
@@ -358,14 +386,8 @@ jobs:
 
   build-wheels:
     name: Client wheels
-    needs: [preflight, manual-release-approval]
-    if: >-
-      ${{ !cancelled() &&
-          needs.preflight.result == 'success' &&
-          (needs.preflight.outputs.release != 'true' ||
-           (github.event_name == 'schedule' && github.run_attempt == '1') ||
-           (needs.manual-release-approval.result == 'success' &&
-            needs.manual-release-approval.outputs.approved_attempt == github.run_attempt)) }}
+    needs: [preflight]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' }}
     uses: ./.github/workflows/build-wheels.yml
     with:
       wheel_version: ${{ needs.preflight.outputs.wheel_version }}
@@ -545,14 +567,8 @@ jobs:
   stage-crates:
     name: Stage crates
     runs-on: prod-modelexpress-builder-amd-v1
-    needs: [preflight, manual-release-approval]
-    if: >-
-      ${{ !cancelled() &&
-          needs.preflight.result == 'success' &&
-          (needs.preflight.outputs.release != 'true' ||
-           (github.event_name == 'schedule' && github.run_attempt == '1') ||
-           (needs.manual-release-approval.result == 'success' &&
-            needs.manual-release-approval.outputs.approved_attempt == github.run_attempt)) }}
+    needs: [preflight]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' }}
     environment: ${{ needs.preflight.outputs.release == 'true' && 'automated-release' || '' }}
     timeout-minutes: 45
     outputs:
@@ -643,15 +659,12 @@ jobs:
   stage-helm-ngc:
     name: Stage helm chart to NGC
     runs-on: prod-modelexpress-builder-amd-v1
-    needs: [preflight, package-helm-chart, stage-containers-ngc, manual-release-approval]
+    needs: [preflight, package-helm-chart, stage-containers-ngc]
     if: >-
       ${{ !cancelled() &&
           needs.preflight.outputs.release == 'true' &&
           needs.package-helm-chart.result == 'success' &&
-          needs.stage-containers-ngc.result == 'success' &&
-          ((github.event_name == 'schedule' && github.run_attempt == '1') ||
-           (needs.manual-release-approval.result == 'success' &&
-            needs.manual-release-approval.outputs.approved_attempt == github.run_attempt)) }}
+          needs.stage-containers-ngc.result == 'success' }}
     environment: automated-release
     timeout-minutes: 20
     outputs:
@@ -711,14 +724,11 @@ jobs:
   stage-containers-ngc:
     name: Stage containers to NGC
     runs-on: prod-modelexpress-builder-amd-v1
-    needs: [preflight, build-server-image, assemble-server-manifest, manual-release-approval]
+    needs: [preflight, build-server-image, assemble-server-manifest]
     if: >-
       ${{ !cancelled() &&
           needs.preflight.outputs.release == 'true' &&
-          needs.assemble-server-manifest.result == 'success' &&
-          ((github.event_name == 'schedule' && github.run_attempt == '1') ||
-           (needs.manual-release-approval.result == 'success' &&
-            needs.manual-release-approval.outputs.approved_attempt == github.run_attempt)) }}
+          needs.assemble-server-manifest.result == 'success' }}
     environment: automated-release
     timeout-minutes: 45
     permissions:

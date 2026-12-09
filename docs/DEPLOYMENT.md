@@ -444,14 +444,19 @@ run logs: `MX_IMAGE_REPO`, `NGC_PUBLISH_ORG` (repo scope) and `ARTIFACTORY_CARGO
 against `main`, builds every release artifact from that commit, runs the
 core, inference and RL test suites, and stages the artifacts. GitLab
 release-automation then scans and publishes them. It can also be
-dispatched manually; a manual run only stages after approval through the
+dispatched manually. A run with `release` enabled stages the artifacts to
+the NGC and Artifactory staging locations without approval. Only the
+GitLab handoff waits for a devops approval through the
 `manual-release-approval` GitHub environment.
 
-Only the first attempt of a scheduled run stages without approval. Every
-later attempt, and every manual run, stages and triggers GitLab only after
-a devops approval given in that same attempt. "Re-run failed jobs" on a run
-therefore stages nothing; to retry staging, use "Re-run all jobs" or a new
-dispatch from `main`, and approve it.
+The first attempt of a scheduled run hands off without approval. Every
+later attempt, and every manual run, hands off only after an approval given
+in that same attempt. The approval job needs every test, build and staging
+job that the release requires. "Re-run failed jobs" therefore reruns the
+approval too and asks for it again. GitHub does not rerun the jobs that
+passed. If only "Trigger GitLab release pipeline" failed, re-run the
+"Manual release approval" job instead. GitHub then reruns the approval and
+the handoff.
 
 Scheduled and manual runs require the upstream repository and `refs/heads/main`,
 including runs that only build and test. The nightly calls
