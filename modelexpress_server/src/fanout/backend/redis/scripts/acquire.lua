@@ -1,7 +1,8 @@
 -- Return the replica's assignment, or make one: a usable candidate peer with a
 -- free slot, else the sources without a replica key when they cover every
 -- rank, else a cold slot. Every rank of a replica gets the same assignment.
--- WAIT writes nothing.
+-- WAIT makes no assignment, though acquire may first revoke the replica's own
+-- expired one.
 --
 -- The service passes the candidate peers: replicas of the same mx_source_id
 -- with every rank READY in the P2P registry, excluding this replica. With a
@@ -121,7 +122,8 @@ local function take(decision, source, peer_domain)
     'world', world, 'pool', pool, 'attempt', attempt, 'decision', decision,
     'source', source, 'peer_domain', peer_domain, 'assignment_id', assignment_id,
     'lease_expiry', lease_expiry, 'deadline', deadline)
-  redis.call('PEXPIRE', replica_state_key, REPLICA_TTL_MS)
+  -- No ttl while assigned, so the slot can always be freed, however late.
+  redis.call('PERSIST', replica_state_key)
   redis.call('PEXPIRE', tried_key, REPLICA_TTL_MS)
   redis.call('DEL', ranks_done_key)
   redis.call('ZADD', expiries_key, math.min(lease_expiry, deadline), replica)

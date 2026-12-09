@@ -603,6 +603,12 @@ mod tests {
             backend.renew(&replica, "not-the-id", 40_000).await,
             Err(FanoutBackendError::Stale)
         ));
+        // A shorter renew keeps the later expiry.
+        let left = backend
+            .renew(&replica, &assignment.assignment_id, 1_000)
+            .await
+            .expect("renew");
+        assert!(left > 30_000, "renew shortened the lease: {left}");
 
         let mut short = request(&model, "r2", &[]);
         short.limits.max_cold_starts = 2;
@@ -618,6 +624,72 @@ mod tests {
             .await
             .expect("renew");
         assert!(left <= 5_000, "renew went past the deadline: {left}");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Redis at MX_TEST_REDIS_URL"]
+    async fn expired_assignments_cannot_be_renewed_or_released() {
+        let backend = backend().await;
+        let model = new_model();
+        let mut conn = backend.redis.clone();
+        let keys = GroupKeys::new(&rank(&model, "r1", 0));
+        let mut short = request(&model, "r1", &["p1"]);
+        short.limits.max_transfers_per_source = 1;
+        short.limits.lease_ttl_ms = 100;
+        let assignment = assigned(&backend, &short).await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+        assert!(matches!(
+            backend
+                .renew(&rank(&model, "r1", 0), &assignment.assignment_id, 30_000)
+                .await,
+            Err(FanoutBackendError::Stale)
+        ));
+        // Release revokes it and drops the outcome: no report, slot freed.
+        assert!(matches!(
+            backend
+                .release(
+                    &rank(&model, "r1", 1),
+                    &assignment.assignment_id,
+                    TransferOutcome::FailedSource
+                )
+                .await,
+            Err(FanoutBackendError::Stale)
+        ));
+        let reported: bool = conn
+            .hexists(keys.group("suspect"), "p1")
+            .await
+            .expect("hexists");
+        assert!(!reported);
+        let mut other = short.clone();
+        other.replica.replica_key = "r2".to_string();
+        assert_eq!(assigned(&backend, &other).await.decision, pull("p1"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Redis at MX_TEST_REDIS_URL"]
+    async fn assigned_state_has_no_ttl_until_the_slot_is_freed() {
+        let backend = backend().await;
+        let model = new_model();
+        let mut conn = backend.redis.clone();
+        let state_key = GroupKeys::new(&rank(&model, "r1", 0)).replica("replica", "r1");
+
+        let first = assigned(&backend, &request(&model, "r1", &[])).await;
+        backend
+            .release(
+                &rank(&model, "r1", 0),
+                &first.assignment_id,
+                TransferOutcome::FailedLocal,
+            )
+            .await
+            .expect("release");
+        let ttl: i64 = conn.pttl(&state_key).await.expect("pttl");
+        assert!(ttl > 0, "freed state should expire, pttl {ttl}");
+
+        // A new assignment clears the ttl set when the last one ended.
+        assigned(&backend, &request(&model, "r1", &[])).await;
+        let ttl: i64 = conn.pttl(&state_key).await.expect("pttl");
+        assert_eq!(ttl, -1);
     }
 
     #[tokio::test]

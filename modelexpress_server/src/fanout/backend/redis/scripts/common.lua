@@ -40,7 +40,9 @@ local SUSPECT_THRESHOLD = 2
 -- How long a report counts, so a source that recovered gets another chance.
 local REPORT_WINDOW_MS = 600000
 -- Lifetime of the per-replica keys, refreshed while the replica is active, so
--- a replica that never comes back is cleaned up. Deadlines must be shorter.
+-- a replica that never comes back is cleaned up. The state hash has no ttl
+-- while it holds an assignment, since it records which slot to free.
+-- Deadlines are capped below it.
 local REPLICA_TTL_MS = 3600000
 local MAX_INT = 9007199254740991
 
@@ -146,7 +148,8 @@ local function decrement(hash_key, field)
 end
 
 -- Ends the replica's current assignment and returns its slot. EXISTING holds
--- no slot.
+-- no slot. The state keeps the attempt count until the replica asks again, or
+-- expires.
 local function free_slot(replica_state_key, ranks_done_key, xfer_key, inflight_key, cold_key,
     expiries_key, replica)
   local decision, source, domain, mx_source_id, peer_domain = unpack(redis.call('HMGET',
@@ -162,4 +165,5 @@ local function free_slot(replica_state_key, ranks_done_key, xfer_key, inflight_k
     'lease_expiry', 'deadline')
   redis.call('DEL', ranks_done_key)
   redis.call('ZREM', expiries_key, replica)
+  redis.call('PEXPIRE', replica_state_key, REPLICA_TTL_MS)
 end

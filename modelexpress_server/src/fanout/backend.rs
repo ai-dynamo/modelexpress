@@ -16,8 +16,8 @@ pub type FanoutResult<T> = Result<T, FanoutBackendError>;
 pub enum FanoutBackendError {
     #[error("{0}")]
     InvalidArgument(String),
-    /// The assignment is no longer current: it was revoked, replaced, or the
-    /// replica finished loading.
+    /// The assignment is no longer current: it expired, was revoked or
+    /// replaced, or the replica finished loading.
     #[error("assignment is no longer current")]
     Stale,
     /// The request disagrees with what the replica's other ranks sent.

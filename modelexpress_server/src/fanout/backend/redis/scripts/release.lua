@@ -17,8 +17,8 @@
 -- ARGV[4]: worker rank
 -- ARGV[5]: outcome (SUCCESS, FAILED_SOURCE or FAILED_LOCAL)
 --
--- Returns {'OK'}, {'STALE'} when the assignment is no longer current,
--- {'MISMATCH'}, or {'BAD_ARGS', which} when an argument is malformed.
+-- Returns {'OK'}, {'STALE'} when the assignment is no longer current or has
+-- expired, {'MISMATCH'}, or {'BAD_ARGS', which} when an argument is malformed.
 
 local bad = bad_int_arg({{4, 0}})
 if bad then
@@ -34,15 +34,24 @@ local suspect_key, expiries_key = KEYS[7], KEYS[8]
 local replica, mx_source_id, outcome = ARGV[1], ARGV[2], ARGV[5]
 local rank = tonumber(ARGV[4])
 
-local stored_id, stored_world, stored_assignment_id, decision, source = unpack(
-  redis.call('HMGET', replica_state_key, 'mx_source_id', 'world', 'assignment_id', 'decision',
-    'source'))
+local stored_id, stored_world, stored_assignment_id, decision, source, lease_expiry,
+    deadline = unpack(redis.call('HMGET', replica_state_key, 'mx_source_id', 'world',
+  'assignment_id', 'decision', 'source', 'lease_expiry', 'deadline'))
 if stored_assignment_id ~= ARGV[3] then
   return {'STALE'}
 end
 local world = tonumber(stored_world)
 if stored_id ~= mx_source_id or rank >= world then
   return {'MISMATCH'}
+end
+
+-- An expired assignment is revoked here, as acquire would, and the outcome is
+-- dropped, so it does not matter which of the two runs first.
+local now = now_ms()
+if tonumber(lease_expiry) <= now or tonumber(deadline) <= now then
+  free_slot(replica_state_key, ranks_done_key, xfer_key, inflight_key, cold_key, expiries_key,
+    replica)
+  return {'STALE'}
 end
 
 if outcome == 'SUCCESS' then
@@ -66,10 +75,8 @@ end
 if outcome == 'FAILED_SOURCE' and decision == 'PULL' then
   redis.call('SADD', tried_key, source)
   redis.call('PEXPIRE', tried_key, REPLICA_TTL_MS)
-  add_report(suspect_key, source, replica, now_ms())
+  add_report(suspect_key, source, replica, now)
 end
 free_slot(replica_state_key, ranks_done_key, xfer_key, inflight_key, cold_key, expiries_key,
   replica)
--- Keep the attempt count and identity until the replica asks again.
-redis.call('PEXPIRE', replica_state_key, REPLICA_TTL_MS)
 return {'OK'}

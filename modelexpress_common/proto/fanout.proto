@@ -32,7 +32,8 @@ service FanoutService {
   // pool is released and the replica becomes a source itself. A failure from
   // any rank releases that slot and the replica asks again. Ranks still
   // pulling see a stale assignment on their next renew or release and should
-  // stop.
+  // stop. A rank whose transfer already finished can ignore STALE and keep its
+  // weights.
   rpc ReleaseSlot(ReleaseSlotRequest) returns (ReleaseSlotResponse);
 }
 
