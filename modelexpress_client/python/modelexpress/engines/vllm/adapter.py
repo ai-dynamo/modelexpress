@@ -85,12 +85,22 @@ def _local_runtime_tensors(model: torch.nn.Module) -> list[torch.Tensor]:
     for module in model.modules():
         backend = getattr(module, "attn_backend", None)
         get_name = getattr(backend, "get_name", None)
-        if not callable(get_name) or get_name() != "FLASHINFER_MLA":
+        if not callable(get_name):
             continue
+        fields = {
+            "FLASHINFER_MLA": ("_multi_ctas_kv_counter_buffer",),
+            "FLASHINFER_MLA_SPARSE": (
+                "topk_indices_buffer", "_workspace_buffer",
+            ),
+            "FLASHINFER_MLA_SPARSE_SM120": (
+                "topk_indices_buffer", "_workspace_buffer",
+            ),
+        }.get(get_name(), ())
         impl = getattr(module, "impl", None)
-        counter = getattr(impl, "_multi_ctas_kv_counter_buffer", None)
-        if isinstance(counter, torch.Tensor):
-            tensors.append(counter)
+        for name in fields:
+            tensor = getattr(impl, name, None)
+            if isinstance(tensor, torch.Tensor):
+                tensors.append(tensor)
     return tensors
 
 
@@ -434,6 +444,13 @@ def cold_start_load_config(load_config):
     ``.bin``/``.pt`` checkpoints, which ``auto`` would load through ``torch.load``.
     """
     disk_config = copy.copy(load_config)
+    # ModelStreamer options are not accepted by the default checkpoint loader.
+    extra_config = {
+        key: value
+        for key, value in (getattr(load_config, "model_loader_extra_config", None) or {}).items()
+        if key not in {"memory_limit", "concurrency", "distributed"}
+    }
+    _set_load_config_extra_config(disk_config, extra_config)
     fmt = validate_cold_start_format()
     try:
         disk_config.load_format = fmt
@@ -995,6 +1012,9 @@ def build_vllm_load_context(vllm_config, model_config) -> LoadContext:
     adapter = VllmAdapter(vllm_config, model_config)
     global_rank = adapter.get_global_rank()
     worker_rank = adapter.get_worker_rank()
+    identity = adapter.build_identity()
+    checkpoint_identity = type(identity)()
+    checkpoint_identity.CopyFrom(identity)
     ctx = LoadContext(
         model_config=model_config,
         load_config=vllm_config.load_config,
@@ -1003,9 +1023,10 @@ def build_vllm_load_context(vllm_config, model_config) -> LoadContext:
         worker_rank=worker_rank,
         local_rank=int(get_world_group().local_rank),
         device_id=adapter.get_device_id(),
-        identity=adapter.build_identity(),
+        identity=identity,
         mx_client=create_metadata_client(worker_rank=worker_rank),
         worker_id=uuid.uuid4().hex[:8],
+        checkpoint_identity=checkpoint_identity,
         node_rank=int(getattr(vllm_config.parallel_config, "node_rank", 0)),
         head_addr=getattr(vllm_config.parallel_config, "master_addr", None),
         adapter=adapter,

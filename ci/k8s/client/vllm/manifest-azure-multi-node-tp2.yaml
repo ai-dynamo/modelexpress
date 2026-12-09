@@ -104,9 +104,12 @@ spec:
       # Multi-node TP needs 4 pods (source-0/1 + target-0/1) on different
       # hosts in the same IB partition — pin to a pool with enough hosts.
       # The agentpool podAffinity below is redundant given this nodeSelector
-      # but kept as self-documentation.
+      # but kept as self-documentation. The mig.config label keeps every pod
+      # on a full GPU: on a MIG node, one nvidia.com/gpu is a MIG slice, and
+      # vLLM's startup memory check can fail there.
       nodeSelector:
         agentpool: a100a
+        nvidia.com/mig.config: all-disabled
       affinity:
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
@@ -128,9 +131,8 @@ spec:
             # target-1, but source-0 may share a host with target-1.
             #
             # Combined with Rule 1, this permits source-0 + target-1 and
-            # source-1 + target-0 to share hosts. The current pool advertises
-            # one exclusive rdma/ib resource per host, however, so all four
-            # pods still require separate hosts there.
+            # source-1 + target-0 to share hosts, so the four pods fit on two
+            # hosts that each have 2 free GPUs and 2 free rdma/ib devices.
             #
             # Requires K8s ≥ 1.29 (matchLabelKeys is beta then, stable in
             # 1.31) and ≥ 1.28 for the auto-applied

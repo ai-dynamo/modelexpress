@@ -13,7 +13,7 @@ RL-specific settings are registered in `modelexpress_rl/envs.py` and imported th
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `MX_LOAD_STRATEGY_CHAIN` | `INFERENCE` | Select the engine-neutral initial-load policy. With `RL`, a configured desired UID permits only desired-version P2P and object-storage replay; without one, loading falls back through `MX_MODEL_URI` and then the engine default. vLLM speculative draft models are rejected in `RL` mode. |
+| `MX_LOAD_STRATEGY_CHAIN` | `INFERENCE` | Select the engine-neutral initial-load policy. With `RL`, a configured desired UID permits only desired-version P2P and object-storage replay; without one, loading falls back through `MX_MODEL_URI` and then the engine default. With `RL` and a configured desired UID, a vLLM speculative draft loaded through ModelExpress must copy the desired version from a generator that publishes the draft with its target. Otherwise, loading fails: object-storage replay contains only the target. For separate-checkpoint draft P2P, set `MX_ENABLE_SEPARATE_DRAFT_P2P=1` on all replicas. Speculative drafts loaded through ModelExpress are rejected when `pipeline_parallel_size` is greater than 1. |
 | `MX_REFIT_DESIRED_VERSION_UID` | (unset) | Exact version required when `MX_LOAD_STRATEGY_CHAIN=RL`; startup fails rather than using a version-agnostic fallback when neither P2P nor object storage can load it |
 | `MX_GENERATOR_SOURCE_ORDER` | Auto-detected | Ordered RL weight sources. Desired-version cold start defaults to `GENERATOR,OBJECT_STORAGE`; `OBJECT_STORAGE` disables P2P for both cold start and active refit. `TRAINER` applies only to active refit and is rejected for desired-version cold start. |
 | `MX_MAX_REPLAY_CHAIN_LENGTH` | `64` | Positive cold-start object-storage replay limit, including the full checkpoint root; align with the running engine's `max_replay_chain_length` when accepting longer chains |
@@ -41,6 +41,7 @@ RL-specific settings are registered in `modelexpress_rl/envs.py` and imported th
 | `MX_REFIT_DEBUG_VALIDATE_REPLICAS` | `0` | Check that replicas in each logical-shard group have equivalent canonical coverage. |
 | `MX_REFIT_FULL_STREAMING` | `false` | Experimental vLLM full-HF refit: use ModelStreamer once and tee tensors to a bounded background disk writer. Requires distributed ModelStreamer for TP greater than one. Requires `runai-model-streamer>=0.17.0`. Checksummed artifacts and delta replay retain canonical preparation. For S3-compatible storage, set matching `AWS_ENDPOINT_URL` and `AWS_DEFAULT_REGION` on all generator workers; `object_storage_endpoint_url` / `object_storage_region_name` configure only the index reader, not streamed shard reads. See the architecture section on streamed full refit. |
 | `MX_REFIT_STREAM_WINDOW_LAYERS` | `2` | Decoder layers per ranged ModelStreamer request during streamed full refit. Bounds GPU memory held by partially loaded layers; `0` streams the whole checkpoint in one request. |
+| `MX_REFIT_STAGE_PROCESS` | `true` | Run the generator client's staging step in a child process of the engine process, one per rank. Applies only when object storage is the client's only source; other source orders stage in the engine process. The client itself stages a streamed full checkpoint (`MX_REFIT_FULL_STREAMING`). Set `false`, or `stage_process: false` in the generator configuration, to stage in the engine process. |
 
 The selected download worker count must be a positive integer. An invalid
 `MX_REFIT_DOWNLOAD_WORKERS` value fails validation without falling back.
@@ -117,6 +118,113 @@ The startup strategy name in telemetry is now `desired_version_object_storage`
 `object_storage_` prefix. Use the same client build on all ranks; mixed old and
 new labels cause a startup phase disagreement.
 
+### Runnable Azure refit example
+
+[`examples/rl/dynamo_vllm_azure_refit`](../../examples/rl/dynamo_vllm_azure_refit)
+runs the trainer, Redis-backed ModelExpress server, and one Dynamo/vLLM generator
+with Azurite. It publishes a full checkpoint and two XOR deltas, applies each
+version, then replaces the generator. The replacement must restore the final
+version from Blob storage. The default `SCENARIO=blob` disables peer loading and
+requests one GPU and zero RDMA devices.
+
+Set `SCENARIO=p2p` to use two generators with RDMA. For each version, one generator
+loads from Azure and the other receives weights through generator P2P. The script
+then replaces one generator and requires recovery from the surviving peer. It
+rejects a run that falls back to Blob storage during peer recovery. This scenario
+requires two available GPUs and an `rdma/ib` resource for each generator.
+
+The publisher also reconstructs the final checkpoint on the CPU and compares
+every canonical tensor. The generator checks its reported version and runs
+inference after each update and replacement. These checks do not compare every
+tensor installed on the GPU or measure model quality.
+
+Before each update, the orchestrator aborts active requests and clears the KV
+cache on every generator. It resumes generation only after every generator
+reports the requested version and the desired-version ConfigMap is updated.
+A failed update leaves paused generators paused. Inspect the failure before
+restarting a generator; its startup uses the last persisted desired version.
+
+#### Requirements
+
+Use a dedicated namespace with the Dynamo v1beta1 operator, one available GPU,
+`hf-token-secret`, and `nvcr-imagepullsecret`. Populate the `shared-model-cache`
+PVC with a complete Hugging Face checkpoint, including model configuration and
+tokenizer files. The example mounts this checkpoint read-only. Its default model
+is `Qwen/Qwen3-0.6B`, the small model used by the existing S3 example. Changing
+models can require larger memory, GPU, and cache limits in the manifests.
+
+The model PVC must support concurrent mounts from all nodes running the
+generators and publication Job. Use a `ReadWriteMany` claim for this layout;
+the example mounts the checkpoint read-only.
+
+Install `kubectl` and `envsubst`. Prepare the namespace, secrets, and model PVC
+before running the example. Resource names are fixed; use a fresh namespace for
+each run.
+
+#### Build
+
+Build from the repository root. Use matching Dynamo source and frontend image
+revisions. The following pair is also used by the S3 example:
+
+```bash
+export REGISTRY=registry.example.com/project
+export WORKER_IMAGE="$REGISTRY/modelexpress-dynamo-vllm:azure-refit"
+export DYNAMO_FRONTEND_IMAGE=nvcr.io/nvidia/ai-dynamo/dynamo-frontend-nightly:20260909-c3e05f0
+
+git clone https://github.com/ai-dynamo/dynamo.git /tmp/dynamo-azure-example
+git -C /tmp/dynamo-azure-example checkout c3e05f0244ae6264d7953f68e2499c6dc2f54723
+docker buildx build --platform linux/amd64 \
+  -f examples/rl/dynamo_vllm_azure_refit/Dockerfile \
+  --build-context dynamo=/tmp/dynamo-azure-example \
+  --push -t "$WORKER_IMAGE" .
+```
+
+#### Run
+
+For Blob recovery with one generator:
+
+```bash
+export NAMESPACE=my-azure-refit-example
+export RUN_ID="azure-$(date +%s)"
+export MODEL_NAME=Qwen/Qwen3-0.6B
+export MODEL_SUBPATH=Qwen/Qwen3-0.6B
+examples/rl/dynamo_vllm_azure_refit/run.sh
+```
+
+To exercise peer transfer and peer recovery, prepare a separate namespace with
+the same secrets and model PVC, then run:
+
+```bash
+NAMESPACE=my-azure-refit-p2p SCENARIO=p2p RUN_ID="azure-p2p-$(date +%s)" \
+  examples/rl/dynamo_vllm_azure_refit/run.sh
+```
+
+The script leaves resources for inspection. To remove them, delete
+the dedicated namespace when its model PVC is no longer needed.
+
+#### Validation
+
+Azurite uses public example credentials and temporary storage. Redis also has no
+persistence in this example. The restart check replaces only the generator; it
+does not test storage or catalog recovery. A successful run ends with
+`E2E PASS: Azure full checkpoint, two deltas, and blob replacement recovery`
+or the corresponding `p2p replacement recovery` message.
+This example does not validate Azure managed identity, live Azure performance,
+or full-checkpoint streaming into the GPU.
+
+Install the Python `azure` and `dev` extras, then run the focused tests without a GPU:
+
+```bash
+cd modelexpress_client/python
+python -m pytest tests/test_azure_refit_example.py
+```
+
+To include the real publication/replay test, set
+`MX_AZURE_EXAMPLE_TEST_SERVER_URL` to a disposable Redis-backed ModelExpress
+server and `AZURE_STORAGE_CONNECTION_STRING` to Azurite. The test creates and
+deletes its own Blob container. Its version records remain in the test server.
+Without these services, only the real-service test is skipped.
+
 ## Staging, streaming, and verification
 
 Trainer staging choices govern how framework tensors remain valid while a version is published; see [FSDP precision and trainer staging](#fsdp-precision-and-trainer-staging) below. Generator streaming limits bound registered receive arenas; scratch and engine-owned materialization need additional memory. Read [staged transfer architecture](ARCHITECTURE.md#staged-transfer-caching-and-failure-handling) before tuning arena sizes, descriptor reuse, checksum verification, or throughput thresholds.
@@ -147,7 +255,8 @@ for setup and eviction behavior.
 ## FSDP precision and trainer staging
 
 
-The FSDP publisher transfers floating tensors in BF16 by default. Frameworks
+The FSDP publisher transfers floating tensors in BF16 by default; tensors of
+other dtypes, such as integer lookup tables, travel unchanged. Frameworks
 whose models require higher precision for selected tensors can provide exact
 state-dict names through the trainer context:
 
@@ -167,10 +276,11 @@ config = ModelExpressTrainerConfig(
 
 Model-specific name selection belongs to the framework. Overrides accept
 `torch.float16`, `torch.bfloat16`, and `torch.float32`; these are unquantized
-tensor dtypes, not packed FP8/FP4 format support. Other tensors retain the BF16
-default. An unknown name or non-floating tensor is rejected rather than silently
-ignoring a precision exception. Names must match the state dict supplied by that
-trainer, including any wrapper prefixes.
+tensor dtypes, not packed FP8/FP4 format support. Other floating-point tensors
+retain the BF16 default; non-floating tensors retain their source dtype. An
+override for an unknown name or non-floating tensor is rejected rather than
+silently ignoring a precision exception. Names must match the state dict supplied
+by that trainer, including any wrapper prefixes.
 
 `COPY_TO_HOST` and `COPY_TO_DEVICE` register persistent buffers in each selected
 dtype and copy subsequent versions into those buffers. `IN_PLACE` requires the source dtype to

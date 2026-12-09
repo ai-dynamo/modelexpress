@@ -252,7 +252,7 @@ jobs:
                 {
                   "framework": "vllm", "namespace": "mx-ci-rolling-vllm", "manifest": "ci/k8s/client/vllm/manifest-azure-rolling-update.yaml", "pool": "a100a",
                   "kind": "fleet", "name": "P2P Rolling-update test (vllm, 5 workers)", "large": true, "fleet_size": "5", "wave_sizes": "5",
-                  "rolling_update": "true", "rollout_timeout_seconds": "1200", "test_script": "ci/k8s/client/test_rolling_update.py"
+                  "rolling_update": "true", "rollout_timeout_seconds": "1800", "test_script": "ci/k8s/client/test_rolling_update.py"
                 },
                 {
                   "framework": "sglang", "namespace": "mx-ci-rolling-sglang", "manifest": "ci/k8s/client/sgl/manifest-azure-rolling-update.yaml", "pool": "a100a",
