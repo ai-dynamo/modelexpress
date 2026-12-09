@@ -462,9 +462,10 @@ def cold_start_load_config(load_config):
 class VllmAdapter(EngineAdapter):
     """Adapter that maps strategy hooks onto vLLM's native loader APIs."""
 
-    def __init__(self, vllm_config, model_config):
+    def __init__(self, vllm_config, model_config, prefix=""):
         self.vllm_config = vllm_config
         self.model_config = model_config
+        self.prefix = prefix
         # Resolve the MX name separately from vLLM's model-loading configuration.
         self._identity_model_config = copy.copy(model_config)
         self._identity_model_config.model = (
@@ -783,6 +784,7 @@ class VllmAdapter(EngineAdapter):
             model = initialize_model(
                 vllm_config=self.vllm_config,
                 model_config=self.model_config,
+                prefix=self.prefix,
             )
         return LoadResult(value=model, model=model, publishable=result.publishable)
 
@@ -1002,14 +1004,14 @@ def _get_vllm_device_id(target_device: torch.device) -> int:
     return device_id
 
 
-def build_vllm_load_context(vllm_config, model_config) -> LoadContext:
+def build_vllm_load_context(vllm_config, model_config, prefix="") -> LoadContext:
     """Build a LoadContext from vLLM config objects."""
 
     from vllm.distributed import get_world_group
 
     from . import artifacts
 
-    adapter = VllmAdapter(vllm_config, model_config)
+    adapter = VllmAdapter(vllm_config, model_config, prefix)
     global_rank = adapter.get_global_rank()
     worker_rank = adapter.get_worker_rank()
     identity = adapter.build_identity()
