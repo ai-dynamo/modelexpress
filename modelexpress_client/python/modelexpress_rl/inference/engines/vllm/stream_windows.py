@@ -57,7 +57,13 @@ def windowed_weights(
     paths = list(shard_uris)
     with DistributedStreamer() as streamer:
         located = {}
-        prepared = safetensors_pytorch.prepare_request(streamer, paths, None)
+        try:
+            prepared = safetensors_pytorch.prepare_request(streamer, paths, None)
+        except ValueError as error:
+            raise ValueError(
+                f"ModelStreamer could not read safetensors metadata for "
+                f"{len(paths)} checkpoint shards: {error}"
+            ) from error
         for index, (offset, tensors, sizes) in enumerate(prepared):
             ranges = FileChunks.contiguous(index, paths[index], offset, sizes)
             for chunk, metadata in enumerate(tensors):
