@@ -121,11 +121,13 @@ def _instanttensor_allocator_context() -> Iterator[None]:
         original = torch.cuda.memory._snapshot().get("allocator_settings", {}).get(
             "PYTORCH_CUDA_ALLOC_CONF", ""
         )
-    match = re.search(r"\bmax_split_size_mb\s*:\s*(\d+)", original)
-    if match is None or int(match.group(1)) != 20:
+    # vLLM can append an override; PyTorch uses the last occurrence.
+    matches = list(re.finditer(r"\bmax_split_size_mb\s*:\s*(\d+)", original))
+    if not matches or int(matches[-1].group(1)) != 20:
         yield
         return
 
+    match = matches[-1]
     settings = original[: match.start(1)] + "21" + original[match.end(1) :]
     torch.cuda.memory._set_allocator_settings(settings)
     try:

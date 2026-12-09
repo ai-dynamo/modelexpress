@@ -95,12 +95,46 @@ def test_scope_restores_original_settings_on_exception(allocator):
     assert allocator.changes == [_relaxed(allocator.original), allocator.original]
 
 
-@pytest.mark.parametrize("settings", ["", "max_split_size_mb:21", "max_split_size_mb:512"])
+@pytest.mark.parametrize(
+    "settings",
+    [
+        "",
+        "max_split_size_mb:21",
+        "max_split_size_mb:512",
+        "max_split_size_mb:20,max_split_size_mb:21",
+        "max_split_size_mb:20,max_split_size_mb:512",
+    ],
+)
 def test_other_runtime_limits_are_unchanged(allocator, settings):
     allocator.current = settings
     with _instanttensor_allocator_context():
         assert allocator.current == settings
     assert allocator.changes == []
+
+
+@pytest.mark.parametrize("first_limit", [20, 512])
+@pytest.mark.parametrize("use_snapshot", [False, True])
+def test_scope_changes_only_the_effective_split_limit(
+    allocator, monkeypatch, first_limit, use_snapshot,
+):
+    prefix = f"max_split_size_mb:{first_limit},roundup_power2_divisions:[256:1,>:2],"
+    suffix = ",garbage_collection_threshold:0.8"
+    original = prefix + "max_split_size_mb : 20" + suffix
+    expected = prefix + "max_split_size_mb : 21" + suffix
+    allocator.current = original
+    if use_snapshot:
+        monkeypatch.delattr(torch._C, "_accelerator_getAllocatorSettings")
+        allocator.snapshot.side_effect = lambda: {
+            "allocator_settings": {"PYTORCH_CUDA_ALLOC_CONF": allocator.current},
+        }
+
+    with _instanttensor_allocator_context():
+        assert allocator.current == expected
+        with _instanttensor_allocator_context():
+            assert allocator.current == expected
+
+    assert allocator.current == original
+    assert allocator.changes == [expected, original]
 
 
 @pytest.mark.parametrize("initialized,backend", [(False, "native"), (True, "cudaMallocAsync")])
@@ -169,6 +203,9 @@ def test_iterator_scope_is_lazy_and_preserves_native_sources(allocator, monkeypa
 
 @pytest.mark.parametrize("started", [False, True])
 def test_explicit_iterator_close_restores_scope(allocator, monkeypatch, started):
+    original = allocator.original + ",max_split_size_mb:20"
+    expected = allocator.original + ",max_split_size_mb:21"
+    allocator.current = original
     finalized = []
 
     def native_iterator(*args):
@@ -182,14 +219,12 @@ def test_explicit_iterator_close_restores_scope(allocator, monkeypatch, started)
     weights = adapter.build_instanttensor_weight_iter(model=object())
     if started:
         next(weights)
-        assert allocator.current == _relaxed(allocator.original)
+        assert allocator.current == expected
     weights.close()
 
-    assert allocator.current == allocator.original
-    assert finalized == ([_relaxed(allocator.original)] if started else [])
-    assert allocator.changes == (
-        [_relaxed(allocator.original), allocator.original] if started else []
-    )
+    assert allocator.current == original
+    assert finalized == ([expected] if started else [])
+    assert allocator.changes == ([expected, original] if started else [])
 
 
 @pytest.mark.parametrize(
