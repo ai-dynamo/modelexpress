@@ -62,7 +62,9 @@ def recorder(monkeypatch):
                 group_depth=module.depth,
             )
         )
-        module.events.append(("reshard", getattr(src, "name", src), getattr(dst, "name", dst)))
+        module.events.append(
+            ("reshard", getattr(src, "name", src), getattr(dst, "name", dst))
+        )
 
     module = ModuleType("nccl.m2n")
     module.reshard = reshard
@@ -1009,10 +1011,14 @@ class TestGroupedSubmission:
         receiver.update_weights(1)
         reshards = [op for op in recorder.ops if op.kind == "reshard"]
         assert [op.group_depth for op in reshards] == [1, 1, 1, 1]
-        assert self._events(recorder, "group_start", "group_end", "group_abort") == [
-            ("group_start",),
-            ("group_end",),
-        ] * 2
+        assert (
+            self._events(recorder, "group_start", "group_end", "group_abort")
+            == [
+                ("group_start",),
+                ("group_end",),
+            ]
+            * 2
+        )
 
     def test_runs_are_lane_major_and_a_lane_s_order_matches_on_both_sides(
         self, recorder
@@ -1022,7 +1028,9 @@ class TestGroupedSubmission:
         )
         receiver.start_weight_update("v")
         receiver.update_weights(0)
-        received = [(op.comm._name, op.dst) for op in recorder.ops if op.kind == "reshard"]
+        received = [
+            (op.comm._name, op.dst) for op in recorder.ops if op.kind == "reshard"
+        ]
         assert received == [
             ("lane0", "buf::b"),
             ("lane0", "buf::d"),
@@ -1040,7 +1048,9 @@ class TestGroupedSubmission:
             )
             sender.start_weight_update("v")
             sender.publish_weights(0)
-            sent = [(op.comm._name, op.src) for op in recorder.ops if op.kind == "reshard"]
+            sent = [
+                (op.comm._name, op.src) for op in recorder.ops if op.kind == "reshard"
+            ]
             # A trainer on one lane records exactly that lane's subsequence.
             assert sent == [
                 (name, buf) for name, buf in received if name == f"lane{partition}"
@@ -1258,7 +1268,9 @@ class TestM2nHandle:
             half.start_weight_update(version)
             half.publish_weights(0)
             half.finish_weight_update(broadcast_lane_id=1)
-        handles = {id(op.kwargs["handle"]) for op in recorder.ops if op.kind == "reshard"}
+        handles = {
+            id(op.kwargs["handle"]) for op in recorder.ops if op.kind == "reshard"
+        }
         assert handles == {id(half.m2n_handle)}
         assert handle_events(recorder.m2n) == [("init", 0)]
 
@@ -1333,7 +1345,6 @@ class TestM2nHandle:
         half, _ = self._half(recorder)
         with pytest.raises(backend.NcclUnavailableError, match="destroy"):
             half.start_weight_update("v1")
-
 
 
 class TestQuiesceDeadline:
@@ -1610,9 +1621,7 @@ class TestReceiveWindow:
                 return _Event(name, tracker.issued.get(name, 0))
 
             def wait_event(ev, timeout_s, name=name):
-                tracker.completed[name] = max(
-                    tracker.completed.get(name, 0), ev.covers
-                )
+                tracker.completed[name] = max(tracker.completed.get(name, 0), ev.covers)
 
             def synchronize(timeout_s=None, name=name):
                 tracker.completed[name] = tracker.issued.get(name, 0)
@@ -1814,9 +1823,7 @@ class TestSendWindow:
                 return _Event(name, tracker.issued.get(name, 0))
 
             def wait_event(ev, timeout_s, name=name):
-                tracker.completed[name] = max(
-                    tracker.completed.get(name, 0), ev.covers
-                )
+                tracker.completed[name] = max(tracker.completed.get(name, 0), ev.covers)
 
             def synchronize(timeout_s=None, name=name):
                 tracker.completed[name] = tracker.issued.get(name, 0)
@@ -1854,9 +1861,7 @@ class TestSendWindow:
         assert tracker.live == 0
         assert tracker.violations == []
 
-    def test_the_default_budget_bounds_the_sender(
-        self, recorder, tracker, monkeypatch
-    ):
+    def test_the_default_budget_bounds_the_sender(self, recorder, tracker, monkeypatch):
         monkeypatch.delenv("MX_NCCL_REFIT_SEND_WINDOW_BYTES", raising=False)
         from modelexpress_rl.collective import envs
 
@@ -1931,3 +1936,155 @@ class TestSendWindow:
         monkeypatch.setenv("MX_NCCL_REFIT_SEND_WINDOW_BYTES", "-1")
         with pytest.raises(ValueError, match="must not be negative"):
             envs.MX_NCCL_REFIT_SEND_WINDOW_BYTES
+
+
+@pytest.fixture
+def prepared_native(recorder, monkeypatch):
+    """An optional native API; legacy recorder cases keep using the old API."""
+    m2n = recorder.m2n
+    m2n.Mesh = lambda shape, start_rank: SimpleNamespace(
+        shape=shape, start_rank=start_rank
+    )
+    m2n.Shard = lambda dim: SimpleNamespace(dim=dim)
+    m2n.Replicate = lambda: SimpleNamespace(dim=None)
+
+    class Descriptor:
+        def __init__(self, buffer, local_shape=None, dtype=None, *, mesh, placements):
+            self.buffer = buffer
+            self.local_shape = local_shape if buffer is None else tuple(buffer.shape)
+            self.dtype = dtype if buffer is None else buffer.dtype
+            self.mesh = mesh
+            self.placements = placements
+
+    m2n.DistTensor = Descriptor
+    init = m2n.init
+    preparations, submissions = [], []
+
+    def new_handle(config=None):
+        handle = init(config)
+
+        def prepare(src, dst):
+            assert src.buffer is None and dst.buffer is None
+            token = SimpleNamespace(owner=handle, src=src, dst=dst)
+            preparations.append(token)
+            return token
+
+        def reshard(comm, src, dst, *, stream=None, prepared):
+            assert prepared.owner is handle
+            submissions.append((src, dst, prepared, stream, m2n.depth))
+
+        handle.prepare_reshard = prepare
+        handle.reshard = reshard
+        return handle
+
+    monkeypatch.setattr(m2n, "init", new_handle)
+    return preparations, submissions
+
+
+@pytest.mark.parametrize("half_cls", [NcclM2nSender, NcclM2nReceiver])
+@pytest.mark.parametrize("grouped", [False, True])
+def test_prepared_cache_reuses_geometry_with_fresh_buffers(
+    recorder, prepared_native, half_cls, grouped
+):
+    preparations, submissions = prepared_native
+    half, _ = build(recorder, plan=ReshardPlan(bulk=[entry("a")]), half_cls=half_cls)
+    half._grouped_submission = grouped
+    buffers = [SimpleNamespace(shape=(4, 4), dtype="bfloat16") for _ in range(2)]
+    for version, buffer in enumerate(buffers):
+        half._specs["a"].base = buffer
+        half.start_weight_update(str(version))
+        if half_cls is NcclM2nSender:
+            half.publish_weights(0)
+        else:
+            half.update_weights(0)
+        half.finish_weight_update(1)
+    assert len(preparations) == 1
+    assert len(submissions) == 2
+    side = 0 if half_cls is NcclM2nSender else 1
+    for call, buffer in zip(submissions, buffers, strict=True):
+        assert call[side].buffer is buffer
+        assert call[1 - side].buffer is None
+        assert call[2] is preparations[0]
+        assert call[4] == int(grouped)
+    half.close()
+    assert not half._prepared_entries
+
+
+@pytest.mark.parametrize("changed", [{"shape": (2, 8)}, {"dtype": "float32"}])
+def test_prepared_cache_rejects_changed_live_geometry(
+    recorder, prepared_native, changed
+):
+    half, _ = build(
+        recorder, plan=ReshardPlan(bulk=[entry("a")]), half_cls=NcclM2nSender
+    )
+    buffer = SimpleNamespace(shape=(4, 4), dtype="bfloat16")
+    half._specs["a"].base = buffer
+    half.start_weight_update("v1")
+    for name, value in changed.items():
+        setattr(buffer, name, value)
+    try:
+        with pytest.raises(ValueError, match="admitted plan"):
+            half.publish_weights(0)
+        assert not prepared_native[1]
+    finally:
+        half.abort()
+
+
+@pytest.mark.parametrize("destroy_fails", [False, True])
+def test_preparation_failure_publishes_no_partial_cache(
+    recorder, prepared_native, monkeypatch, destroy_fails
+):
+    half, _ = build(
+        recorder,
+        plan=ReshardPlan(bulk=[entry("a"), entry("b")]),
+        half_cls=NcclM2nSender,
+    )
+    original = backend._prepare_entry
+    handles = []
+    quarantined = []
+    monkeypatch.setattr(backend, "_QUARANTINED_M2N_HANDLES", quarantined)
+
+    def prepare(handle, item):
+        handles.append(handle)
+        if len(handles) == 2:
+            raise RuntimeError("prepare failed")
+        return original(handle, item)
+
+    def fail_destroy(handle):
+        raise RuntimeError("destroy failed")
+
+    monkeypatch.setattr(backend, "_prepare_entry", prepare)
+    if destroy_fails:
+        monkeypatch.setattr(backend, "_m2n_destroy", fail_destroy)
+    with pytest.raises(RuntimeError, match="prepare failed"):
+        half.start_weight_update("v1")
+    assert half.m2n_handle is None
+    assert not half._prepared_entries
+    assert quarantined == ([handles[0]] if destroy_fails else [])
+    if not destroy_fails:
+        assert handles[0].destroyed
+
+
+def test_new_half_reprepares_after_abort_and_plan_change(recorder, prepared_native):
+    from dataclasses import replace
+
+    preparations, _ = prepared_native
+    first, _ = build(
+        recorder, plan=ReshardPlan(bulk=[entry("a")]), half_cls=NcclM2nSender
+    )
+    first.start_weight_update("v1")
+    old = first._prepared_entries["a"]
+    first.abort()
+    assert not first._prepared_entries
+    with pytest.raises(RuntimeError, match="aborted or closed"):
+        first.start_weight_update("v2")
+    changed = replace(entry("a"), global_shape=(16, 4), src_mesh=MeshSpec((4,)))
+    second, _ = build(
+        recorder, plan=ReshardPlan(bulk=[changed]), half_cls=NcclM2nSender
+    )
+    second.start_weight_update("v2")
+    assert len(preparations) == 2
+    assert second._prepared_entries["a"].native is not old.native
+    assert second._prepared_entries["a"].dst.local_shape == (8, 4)
+    assert second._prepared_entries["a"].src.mesh.shape == (4,)
+    second.close()
