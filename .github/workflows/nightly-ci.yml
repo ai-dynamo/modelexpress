@@ -889,6 +889,7 @@ jobs:
     environment: automated-release
     timeout-minutes: 15
     permissions:
+      actions: read
       contents: read
     steps:
       - name: Checkout
@@ -903,8 +904,50 @@ jobs:
           RUN_TESTS: ${{ needs.preflight.outputs.run_tests }}
         run: bash .github/scripts/check-nightly-results.sh release
 
+      # Post at most once per run. A rerun can reach this job after an earlier
+      # attempt posted: GitHub has rerun a passed "Client wheels", and with it
+      # the approval and this job.
+      - name: Skip if an earlier attempt triggered GitLab
+        id: earlier
+        if: github.run_attempt != '1'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TRIGGER_JOB_NAME: Trigger GitLab release pipeline
+          TRIGGER_STEP_NAME: Trigger GitLab pipeline
+        run: |
+          set -euo pipefail
+          URL="${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=all&per_page=50"
+          PAGE=1
+          SEEN=0
+          TOTAL=1
+          HANDED_OFF=false
+          while [ "${SEEN}" -lt "${TOTAL}" ]; do
+            # Pages of 100 jobs often return HTTP 502.
+            BODY="$(curl -fsS --retry 4 --retry-delay 10 \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "${URL}&page=${PAGE}")"
+            TOTAL="$(jq -er '.total_count | numbers' <<<"${BODY}")"
+            COUNT="$(jq -er '.jobs | arrays | length' <<<"${BODY}")"
+            [ "${COUNT}" -gt 0 ] || break
+            if jq -e --arg job "${TRIGGER_JOB_NAME}" --arg step "${TRIGGER_STEP_NAME}" \
+                --argjson attempt "${GITHUB_RUN_ATTEMPT}" \
+                '[.jobs[] | select(.name == $job and .run_attempt < $attempt)
+                  | .steps[]? | select(.name == $step and .conclusion == "success")] | length > 0' \
+                <<<"${BODY}" >/dev/null; then
+              HANDED_OFF=true
+            fi
+            SEEN=$((SEEN + COUNT))
+            PAGE=$((PAGE + 1))
+          done
+          echo "handed_off=${HANDED_OFF}" >> "$GITHUB_OUTPUT"
+          if [ "${HANDED_OFF}" = true ]; then
+            echo "::notice::An earlier attempt of this run already triggered GitLab release-automation. Skipping the handoff."
+          fi
+
       - name: Trigger GitLab pipeline
         id: trigger
+        if: steps.earlier.outputs.handed_off != 'true'
         env:
           GITLAB_TRIGGER_URL: ${{ secrets.GITLAB_PIPELINE_URL }}
           GITLAB_TRIGGER_TOKEN: ${{ secrets.GITLAB_TRIGGER_TOKEN }}
@@ -989,7 +1032,7 @@ jobs:
           esac
 
       - name: Post GitLab trigger reply on Slack thread
-        if: ${{ !cancelled() && needs.notify-slack-start.outputs.thread_ts != '' }}
+        if: ${{ !cancelled() && needs.notify-slack-start.outputs.thread_ts != '' && steps.earlier.outputs.handed_off != 'true' }}
         continue-on-error: true
         env:
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_RELEASE_BOT_TOKEN }}

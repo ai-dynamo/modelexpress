@@ -453,10 +453,15 @@ The first attempt of a scheduled run hands off without approval. Every
 later attempt, and every manual run, hands off only after an approval given
 in that same attempt. The approval job needs every test, build and staging
 job that the release requires. "Re-run failed jobs" therefore reruns the
-approval too and asks for it again. GitHub does not rerun the jobs that
-passed. If only "Trigger GitLab release pipeline" failed, re-run the
-"Manual release approval" job instead. GitHub then reruns the approval and
-the handoff.
+approval too and asks for it again. If only "Trigger GitLab release
+pipeline" failed, re-run the "Manual release approval" job instead. GitHub
+then reruns the approval and the handoff.
+
+In past reruns, GitHub also ran "Client wheels" again after it passed.
+That job builds and uploads the wheels again, and the approval then asks
+again. The handoff runs at most once per run. If an earlier attempt already
+triggered GitLab, the trigger job skips the handoff, so an approval of such
+a rerun does not publish twice.
 
 Scheduled and manual runs require the upstream repository and `refs/heads/main`,
 including runs that only build and test. The nightly calls
