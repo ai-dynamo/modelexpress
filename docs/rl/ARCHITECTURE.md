@@ -895,9 +895,17 @@ requires an engine restart.
 
 Streamed refit requires `runai-model-streamer>=0.17.0` for ranged window reads.
 For S3-compatible storage, configure matching `AWS_ENDPOINT_URL` and
-`AWS_DEFAULT_REGION` on every generator worker. The generator's
+`AWS_DEFAULT_REGION` in every generator's engine container. For a path-style
+endpoint such as the SeaweedFS Kubernetes Service in the refit example, also
+set `RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING=0` in that container. This makes
+ModelStreamer send requests to `endpoint/bucket/key`. The generator's
 `object_storage_endpoint_url` and `object_storage_region_name` configure the
 `S3Client` index read; shard reads use RunAI's separate configuration.
+
+If a streamed refit fails with `File access error` during shard metadata reads,
+set `RUNAI_STREAMER_LOG_TO_STDERR=1` on the engine container to see the native
+reader's shard and S3 error details. The index can be readable through
+`S3Client` while ModelStreamer fails its first ranged shard read.
 
 With `MX_REFIT_FULL_STREAMING=true`, vLLM can stream a new, non-checksummed full
 HF checkpoint directly from indexed S3 shards through its existing graph-safe
