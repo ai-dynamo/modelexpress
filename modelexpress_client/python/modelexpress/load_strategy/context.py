@@ -138,3 +138,10 @@ class LoadContext:
     # Reload only: refuse a peer catalog that does not name every target
     # tensor before any write, instead of warning and refilling a subset.
     require_exact_tensor_catalog: bool = False
+    # Immutable identity of the configured checkpoint. Strategies may rewrite
+    # identity.revision to the version actually loaded and published.
+    checkpoint_identity: p2p_pb2.SourceIdentity | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
