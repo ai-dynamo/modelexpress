@@ -331,7 +331,7 @@ runs:
         TIMEOUT: ${{ inputs.p2p_transfer_timeout_seconds }}
       run: |
         [[ "${TIMEOUT}" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: p2p_transfer_timeout_seconds must be a positive integer, got '${TIMEOUT}'"; exit 1; }
-        echo "::group::Wait for ModelMetadata CR count to reach ${FINAL_CR_COUNT} (scaled-up replica's RDMA transfer complete)"
+        echo "::group::Wait for ModelMetadata CR count to reach ${FINAL_CR_COUNT} (scaled-up replica's P2P transfer complete)"
         CR_COUNT=0
         deadline=$((SECONDS + TIMEOUT))
         # The scaled-up worker publishes its own ModelMetadata CR, so the

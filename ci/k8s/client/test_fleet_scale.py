@@ -13,7 +13,7 @@ run-mx-fleet-test has already:
 Asserts:
   1. At least fleet_size ModelMetadata CRs are Ready. Historical Stale
      generations may remain until GC; other non-Ready states fail the test.
-  2. At least fleet_size - 1 worker pods logged "RDMA transfer complete"
+  2. At least fleet_size - 1 worker pods logged "P2P transfer complete"
      — the one source downloads from HF and does not log this; every
      other worker must have pulled via NIXL (TCP transport on a100a MIG).
 
@@ -60,7 +60,7 @@ def test_fleet_p2p_engagement(namespace: str, expected_cr_count: int, p2p_marker
 
     The source worker downloads from HF and never logs the marker; every
     other worker must pull via NIXL (TCP transport). Counting occurrences
-    of the P2P marker (--p2p-marker, default "RDMA transfer complete") across
+    of the P2P marker (--p2p-marker, default "P2P transfer complete") across
     all pod logs — each receiving worker logs it exactly once — gives the
     number of successful P2P transfers. A count below fleet_size - 1 means at
     least one non-source worker fell back to the HF disk path, which is the
