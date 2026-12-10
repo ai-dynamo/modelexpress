@@ -243,7 +243,7 @@ spec:
             - --max-num-seqs
             - "16"
             - --gpu-memory-utilization
-            - "0.75"
+            - "0.70"
             - --kv-cache-memory-bytes
             - "1073741824"
             - --trust-remote-code

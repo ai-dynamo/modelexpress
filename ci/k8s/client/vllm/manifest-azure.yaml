@@ -104,7 +104,7 @@ spec:
             - --kv-cache-memory-bytes
             - "1073741824"
             - --gpu-memory-utilization
-            - "0.75"
+            - "0.70"
             # Source and target run the same compile configuration, but vLLM's
             # auto-generated cache key includes runtime-resolved factors that
             # differ across these two pods. Pin the directory so this test
