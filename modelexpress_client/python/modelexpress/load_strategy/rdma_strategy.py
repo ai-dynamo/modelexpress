@@ -110,6 +110,24 @@ def _is_draft_pass(ctx: LoadContext) -> bool:
     return getattr(ctx, "p2p_role", "main") == "draft"
 
 
+def _reload_destinations(result: LoadResult, ctx: LoadContext) -> dict:
+    """Select the registered tensors a reload receives: the model's parameters.
+
+    A reload keeps the buffers and engine state the model built at its first
+    load, and a level-2 sleep or a process checkpoint releases parameter
+    storage only. Everything else registered here is live: collective kernel
+    workspaces, barrier counters, caches. A peer's copy of those is another
+    process's state at an arbitrary instant.
+    """
+    prefix = ctx.draft_tensor_namespace if _is_draft_pass(ctx) else ""
+    parameters = {prefix + name for name, _ in result.model.named_parameters()}
+    return {
+        name: tensor
+        for name, tensor in ctx.tensors.items()
+        if name.removesuffix(".__storage") in parameters
+    }
+
+
 def _reload_restores_loaded_weights(ctx: LoadContext) -> bool:
     """Whether a reload asks for the same weights the model already holds.
 
@@ -806,6 +824,12 @@ class RdmaStrategy(LoadStrategy):
             if _is_draft_pass(ctx):
                 # Registration refreshes ctx.tensors with newly prepared buffers.
                 source_tensors = self._scope_source_tensors(ctx, source_tensors)
+            destination_tensors = ctx.tensors if _is_draft_pass(ctx) else None
+            if ctx.is_reload:
+                destination_tensors = _reload_destinations(result, ctx)
+                source_tensors = [
+                    t for t in source_tensors if t.name in destination_tensors
+                ]
 
             # register_tensors() is best-effort: it logs and swallows, leaving
             # ctx.nixl_manager unset when registration failed. Everything below
@@ -899,10 +923,9 @@ class RdmaStrategy(LoadStrategy):
                             remote_agent_name=remote_agent_name,
                             require_exact_match=require_exact_match,
                             # The shared agent's catalog also holds the main
-                            # load's tensors; match only the draft's.
-                            destination_tensors=(
-                                ctx.tensors if _is_draft_pass(ctx) else None
-                            ),
+                            # load's tensors, and a reload's holds live state;
+                            # match only the draft's, or only the parameters.
+                            destination_tensors=destination_tensors,
                         )
                 except Exception as e:
                     raise SourceTransferError(f"RDMA receive failed: {e}") from e
