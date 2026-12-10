@@ -939,9 +939,12 @@ class VllmAdapter(EngineAdapter):
                 _drop_owned_entries(attr, registry, owned_ids, owned_names)
 
     def _model_streamer_distributed_enabled(self) -> bool:
-        tp_size = getattr(self.vllm_config.parallel_config, "tensor_parallel_size", 1)
+        parallel = self.vllm_config.parallel_config
+        tp_size = getattr(parallel, "tensor_parallel_size", 1)
+        # Prefill context-parallel ranks read the whole checkpoint, as TP ranks do.
+        pcp_size = getattr(parallel, "prefill_context_parallel_size", 1) or 1
         return (
-            tp_size > 1
+            tp_size * pcp_size > 1
             and envs.MX_MS_DISTRIBUTED
         )
 

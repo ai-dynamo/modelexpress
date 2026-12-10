@@ -1413,6 +1413,26 @@ class TestModelOwnedShardSelection:
         assert calls == [(str(tmp_path), "pinned", rule)]
 
 
+@pytest.mark.parametrize(
+    "parallel,env,expected",
+    [
+        ({"tensor_parallel_size": 1}, "1", False),
+        ({"tensor_parallel_size": 2}, "1", True),
+        ({"tensor_parallel_size": 1, "prefill_context_parallel_size": 8}, "1", True),
+        ({"tensor_parallel_size": 1, "prefill_context_parallel_size": None}, "1", False),
+        ({"tensor_parallel_size": 1, "prefill_context_parallel_size": 8}, "0", False),
+    ],
+)
+def test_model_streamer_distributes_across_tp_and_pcp_ranks(
+    monkeypatch, parallel, env, expected
+):
+    """TP1 with PCP still splits the checkpoint reads across the ranks."""
+    monkeypatch.setenv("MX_MS_DISTRIBUTED", env)
+    adapter = VllmAdapter.__new__(VllmAdapter)
+    adapter.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(**parallel))
+    assert adapter._model_streamer_distributed_enabled() is expected
+
+
 class TestLegacyMtpShardSelection:
     def _adapter_and_model(self, tmp_path, monkeypatch, module_name, class_name):
         files = [str(tmp_path / name) for name in (
