@@ -11,14 +11,11 @@
 #   The first replica to start finds no READY source and loads from HF;
 #   subsequent replicas discover it via mx-server and pull via NIXL.
 #
-#   No anti-affinity — the five workers may share a100a hosts because the
-#   test exercises source lifecycle and pairing, not cross-node placement.
+#   No anti-affinity — all five workers can share the a100b host because
+#   the test exercises source lifecycle and pairing within one deployment.
 #
-#   NIXL over TCP — MIG slices GPU but not RDMA. Each a100a node has one
-#   IB NIC, so requesting rdma/ib: 1 per pod caps schedulable replicas to
-#   the number of physical nodes. By using TCP
-#   (NIXL_UCX_TLS=tcp,cuda_copy) we avoid requesting the rdma/ib device and
-#   let the scheduler pack MIG-slice pods. The "RDMA transfer
+#   NIXL over TCP (NIXL_UCX_TLS=tcp,cuda_copy) lets the scheduler pack five
+#   workers on the host without requiring an IB device for each. The "RDMA transfer
 #   complete" log marker still fires — it is a code-level name, not a
 #   physical RDMA indicator.
 #
@@ -55,7 +52,7 @@ spec:
       imagePullSecrets:
         - name: worker-registry
       nodeSelector:
-        agentpool: a100a
+        agentpool: a100b
       tolerations:
         - key: nvidia.com/gpu
           operator: Exists

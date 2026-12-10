@@ -79,8 +79,6 @@ class NightlyWorkflowTests(unittest.TestCase):
 
     def test_gpu_slots_support_main_runs_and_preserve_pr_assignment(self):
         admission = workflow("modelexpress-inference-gpu-ci.yml")["jobs"]["admission-slots"]
-        self.assertEqual(admission["steps"][0]["env"]["MX_CI_A100B_CONCURRENCY"],
-                         "${{ vars.MX_CI_A100B_CONCURRENCY || '1' }}")
         inference = admission["steps"][0]["run"]
         rl = workflow("modelexpress-rl-ci.yml")["jobs"]
         validate = next(step["run"] for step in rl["validate"]["steps"] if step.get("id") == "inputs")
@@ -95,13 +93,15 @@ class NightlyWorkflowTests(unittest.TestCase):
                 environment = {
                     "GITHUB_EVENT_NAME": event, "GITHUB_REF": ref,
                     "GITHUB_RUN_ID": "1001", "PR_NUMBER": "0",
-                    "MX_CI_GPU_CONCURRENCY": "8", "MX_CI_A100B_CONCURRENCY": "4",
+                    "MX_CI_GPU_CONCURRENCY": "8",
                     "MX_CI_RL_GPU_CONCURRENCY": "4",
                 }
                 result, values = execute(inference, environment)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(json.loads(values["slots"]), [(seed + i) % 8 for i in range(20)])
-                self.assertEqual(json.loads(values["a100b_slots"]), [(seed + i) % 4 for i in range(6)])
+                self.assertEqual(json.loads(values["slots"]), {
+                    "a100a": [(seed + i) % 8 for i in range(20)],
+                    "a100c": [seed % 2, (seed + 1) % 2] * 4,
+                })
                 result, values = execute(validate, environment)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(values["gpu_slot"], str(seed % 4))
@@ -168,7 +168,9 @@ class NightlyWorkflowTests(unittest.TestCase):
         self.assertIn("gpu-tests-large", jobs["gpu-cleanup"]["needs"])
         self.assertIn("gpu-tests-large", jobs["status-check"]["needs"])
         gpu = workflow("modelexpress-inference-gpu-ci.yml")["jobs"]["test"]
-        self.assertIn("matrix.large && 'modelexpress-gpu-a100a-large-workload'", gpu["concurrency"]["group"])
+        lane = gpu["env"]["MX_CI_GPU_LANE"]
+        self.assertIn("matrix.large && matrix.pool != 'a100c' && 'large-workload'", lane)
+        self.assertIn(lane.removeprefix("${{ ").removesuffix(" }}"), gpu["concurrency"]["group"])
         self.assertEqual(gpu["concurrency"]["cancel-in-progress"], "false")
 
     def test_inference_matrix_has_only_real_cases(self):
@@ -180,7 +182,7 @@ class NightlyWorkflowTests(unittest.TestCase):
         match = re.search(r"fromJSON\('((?:''|[^'])*)'\)", include)
         partitions = json.loads(match[1].replace("''", "'"))
         self.assertEqual({key: len(rows) for key, rows in partitions.items()}, {
-            "vllm": 7, "sglang": 3, "sglang-mooncake": 1, "dynamo-vllm": 1, "dynamo-sglang": 1, "large": 7,
+            "vllm": 7, "sglang": 3, "sglang-mooncake": 1, "dynamo-vllm": 1, "dynamo-sglang": 1, "large": 13,
         })
         namespaces = set()
         for framework, cases in partitions.items():
@@ -201,19 +203,42 @@ class NightlyWorkflowTests(unittest.TestCase):
                     self.assertLessEqual(len(grove_label), 63, grove_label)
         large = [case for cases in partitions.values() for case in cases if case.get("large")]
         self.assertEqual(sorted(case["fleet_size"] for case in large if case["kind"] == "fleet"), ["15", "5", "5"])
+        self.assertEqual({case["name"] for case in large if case["pool"] == "a100c"}, {
+            "P2P TP test (vllm TP=2 multi-node)",
+            "P2P TP test (sglang TP=2 multi-node)",
+            "P2P MLA model test (vllm TP=2)",
+            "P2P MLA model test (sglang TP=2)",
+            "P2P DP=2 test (vllm)",
+            "P2P DP=2 test (sglang)",
+            "P2P EP=2 test (vllm)",
+            "P2P EP=2 test (sglang)",
+        })
+        self.assertEqual({case["name"]: case["pool"] for case in large if case["kind"] == "dynamo"}, {
+            "P2P test with Dynamo (sglang disaggregated)": "a100a",
+            "P2P test with Dynamo (disaggregated)": "a100a",
+        })
         self.assertEqual(
-            {case["name"] for case in large if case["kind"] != "fleet"},
+            {case["name"]: case["pool"] for case in large if case["kind"] == "fleet"},
             {
-                "P2P TP test (vllm TP=2 multi-node)",
-                "P2P TP test (sglang TP=2 multi-node)",
-                "P2P test with Dynamo (sglang disaggregated)",
-                "P2P test with Dynamo (disaggregated)",
+                "P2P Fleet scale test (vLLM, 15 workers)": "a100a",
+                "P2P Rolling-update test (vllm, 5 workers)": "a100b",
+                "P2P Rolling-update test (sglang, 5 workers)": "a100b",
             },
         )
-        # Select the pool's slot array before indexing: slot zero must not
-        # fall through to the A100a array under expression truthiness rules.
-        lane = test["env"]["MX_CI_GPU_LANE"]
-        self.assertIn("a100b_slots) || fromJSON(needs.admission-slots.outputs.slots))[matrix.gpu_slot]", lane)
+        a100c_slots = []
+        for case in large:
+            if case["pool"] != "a100a":
+                pods = [
+                    doc["spec"]["template"]["spec"]
+                    for doc in yaml.load_all((ROOT / case["manifest"]).read_text(), Loader=yaml.BaseLoader)
+                    if doc["kind"] in {"Deployment", "Job", "StatefulSet"}
+                ]
+                self.assertTrue(pods, case["name"])
+                for pod in pods:
+                    self.assertEqual(pod["nodeSelector"]["agentpool"], case["pool"], case["name"])
+            if case["pool"] == "a100c":
+                a100c_slots.append(case["gpu_slot"])
+        self.assertEqual(sorted(a100c_slots), list(range(8)))
 
     def test_sglang_mla_uses_fixed_token_pool_and_strict_vram_parity(self):
         manifest = yaml.load(

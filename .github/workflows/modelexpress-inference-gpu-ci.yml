@@ -31,36 +31,30 @@ jobs:
     runs-on: ${{ inputs.runs_on || 'ubuntu-24.04' }}
     outputs:
       slots: ${{ steps.slots.outputs.slots }}
-      count: ${{ steps.slots.outputs.count }}
-      a100b_slots: ${{ steps.slots.outputs.a100b_slots }}
-      a100b_count: ${{ steps.slots.outputs.a100b_count }}
     steps:
       - id: slots
         env:
           MX_CI_GPU_CONCURRENCY: ${{ vars.MX_CI_GPU_CONCURRENCY || '8' }}
-          MX_CI_A100B_CONCURRENCY: ${{ vars.MX_CI_A100B_CONCURRENCY || '1' }}
         run: |
           python3 - <<'PYTHON' >> "$GITHUB_OUTPUT"
           import json, os
           count = int(os.environ["MX_CI_GPU_CONCURRENCY"])
           if not 1 <= count <= 16:
               raise SystemExit("MX_CI_GPU_CONCURRENCY must be between 1 and 16")
-          a100b_count = int(os.environ["MX_CI_A100B_CONCURRENCY"])
-          if not 1 <= a100b_count <= 4:
-              raise SystemExit("MX_CI_A100B_CONCURRENCY must be between 1 and 4")
-          a100b_count = min(count, a100b_count)
           seed = int(os.environ["GITHUB_RUN_ID"] if os.environ["GITHUB_EVENT_NAME"] in {"schedule", "workflow_dispatch"} else os.environ["GITHUB_REF"].rsplit("/", 1)[1])
-          print(f"count={count}")
-          print("slots=" + json.dumps([(seed + i) % count for i in range(20)]))
-          print(f"a100b_count={a100b_count}")
-          print("a100b_slots=" + json.dumps([(seed + i) % a100b_count for i in range(6)]))
+          # Each a100c job needs two GPUs and two IB devices per host.
+          # Two slots leave half of each eight-GPU host for shared Dynamo CI.
+          print("slots=" + json.dumps({
+              "a100a": [(seed + i) % count for i in range(20)],
+              "a100c": [(seed + i) % 2 for i in range(8)],
+          }))
           PYTHON
 
   test:
     needs: admission-slots
     name: ${{ matrix.name }}
     concurrency:
-      group: ${{ matrix.large && 'modelexpress-gpu-a100a-large-workload' || format('modelexpress-gpu-{0}-slot-{1}', matrix.pool, (matrix.pool == 'a100b' && fromJSON(needs.admission-slots.outputs.a100b_slots) || fromJSON(needs.admission-slots.outputs.slots))[matrix.gpu_slot]) }}
+      group: ${{ format('modelexpress-gpu-{0}-{1}', matrix.pool, matrix.large && matrix.pool != 'a100c' && 'large-workload' || format('slot-{0}', fromJSON(needs.admission-slots.outputs.slots)[matrix.pool][matrix.gpu_slot])) }}
       queue: max
       cancel-in-progress: false
     runs-on: prod-modelexpress-builder-amd-v1
@@ -69,70 +63,10 @@ jobs:
       contents: read
     env:
       MX_CI_GPU_POOL: ${{ matrix.pool }}
-      MX_CI_GPU_CONCURRENCY: ${{ matrix.pool == 'a100b' && needs.admission-slots.outputs.a100b_count || needs.admission-slots.outputs.count }}
-      MX_CI_GPU_LANE: ${{ matrix.large && 'large-workload' || format('slot-{0}', (matrix.pool == 'a100b' && fromJSON(needs.admission-slots.outputs.a100b_slots) || fromJSON(needs.admission-slots.outputs.slots))[matrix.gpu_slot]) }}
+      MX_CI_GPU_LANE: ${{ matrix.large && matrix.pool != 'a100c' && 'large-workload' || format('slot-{0}', fromJSON(needs.admission-slots.outputs.slots)[matrix.pool][matrix.gpu_slot]) }}
     strategy:
       fail-fast: false
       matrix:
-        # Temporarily omit the six a100b TP2/DP2/EP2 cases after node loss.
-        # Restore when two full-GPU hosts have sufficient GPU/RDMA capacity.
-        # {
-        #   "framework": "vllm", "gpu_slot": 0, "namespace": "mx-ci-vllm-mla", "manifest": "ci/k8s/client/vllm/manifest-azure-tp2.yaml",
-        #   "source_port": "8001", "worker_port": "8002", "pool": "a100b", "kind": "p2p", "name": "P2P MLA model test (vllm TP=2)", "tp_size": "2",
-        #   "model": "zai-org/GLM-4.7-Flash", "measure_vram": "true", "test_script": "ci/k8s/client/test_p2p_k8s.py",
-        #   "source_extra_env": "JOB_NAME=mx-source", "extra_env": "JOB_NAME=mx-target"
-        # }
-        # {
-        #   "gpu_slot": 2, "namespace": "mx-ci-vllm-dp2", "manifest": "ci/k8s/client/vllm/manifest-azure-dp2.yaml", "tp_size": "1", "dp_size": "2",
-        #   "source_port": "8001", "worker_port": "8002", "framework": "vllm", "pool": "a100b", "kind": "p2p", "name": "P2P DP=2 test (vllm)",
-        #   "test_script": "ci/k8s/client/test_p2p_k8s.py", "source_extra_env": "JOB_NAME=mx-source", "extra_env": "JOB_NAME=mx-target"
-        # }
-        # {
-        #   "gpu_slot": 3, "namespace": "mx-ci-vllm-ep2", "manifest": "ci/k8s/client/vllm/manifest-azure-ep2.yaml", "model": "zai-org/GLM-4.7-Flash",
-        #   "tp_size": "2", "dp_size": "1", "pod_ready_timeout_seconds": "3600", "source_port": "8003", "worker_port": "8004", "framework": "vllm",
-        #   "pool": "a100b", "kind": "p2p", "name": "P2P EP=2 test (vllm)", "test_script": "ci/k8s/client/test_p2p_k8s.py",
-        #   "source_extra_env": "JOB_NAME=mx-source", "extra_env": "JOB_NAME=mx-target"
-        # }
-        # {
-        #   "framework": "sglang", "gpu_slot": 1, "namespace": "mx-ci-sglang-mla", "manifest": "ci/k8s/client/sgl/manifest-azure-tp2.yaml",
-        #   "source_port": "8009", "worker_port": "8010", "pool": "a100b", "kind": "p2p", "name": "P2P MLA model test (sglang TP=2)", "tp_size": "2",
-        #   "model": "zai-org/GLM-4.7-Flash", "measure_vram": "true", "test_script": "ci/k8s/client/test_p2p_k8s.py", "pytest_args": "--expected-max-total-tokens 131072",
-        #   "source_extra_env": "JOB_NAME=mx-source", "extra_env": "JOB_NAME=mx-target"
-        # }
-        # {
-        #   "framework": "sglang",
-        #   "gpu_slot": 4,
-        #   "namespace": "mx-ci-sglang-dp2",
-        #   "manifest": "ci/k8s/client/sgl/manifest-azure-dp2.yaml",
-        #   "tp_size": "1",
-        #   "dp_size": "2",
-        #   "source_port": "8015",
-        #   "worker_port": "8016",
-        #   "kind": "p2p",
-        #   "pool": "a100b",
-        #   "test_script": "ci/k8s/client/test_p2p_k8s.py",
-        #   "source_extra_env": "JOB_NAME=mx-source",
-        #   "extra_env": "JOB_NAME=mx-target",
-        #   "name": "P2P DP=2 test (sglang)"
-        # }
-        # {
-        #   "framework": "sglang",
-        #   "gpu_slot": 5,
-        #   "namespace": "mx-ci-sglang-ep2",
-        #   "manifest": "ci/k8s/client/sgl/manifest-azure-ep2.yaml",
-        #   "model": "zai-org/GLM-4.7-Flash",
-        #   "tp_size": "2",
-        #   "dp_size": "1",
-        #   "pod_ready_timeout_seconds": "3600",
-        #   "source_port": "8017",
-        #   "worker_port": "8018",
-        #   "kind": "p2p",
-        #   "pool": "a100b",
-        #   "test_script": "ci/k8s/client/test_p2p_k8s.py",
-        #   "source_extra_env": "JOB_NAME=mx-source",
-        #   "extra_env": "JOB_NAME=mx-target",
-        #   "name": "P2P EP=2 test (sglang)"
-        # }
         include: >-
           ${{ fromJSON('
             {
@@ -235,8 +169,65 @@ jobs:
               ],
               "large": [
                 {
-                  "framework": "vllm", "gpu_slot": 8, "tp_size": "2", "namespace": "mx-ci-vllm-multinode-tp2",
-                  "manifest": "ci/k8s/client/vllm/manifest-azure-multi-node-tp2.yaml", "source_port": "8001", "worker_port": "8002", "pool": "a100a",
+                  "framework": "vllm", "gpu_slot": 0, "namespace": "mx-ci-vllm-mla", "manifest": "ci/k8s/client/vllm/manifest-azure-tp2.yaml",
+                  "source_port": "8001", "worker_port": "8002", "pool": "a100c", "kind": "p2p", "name": "P2P MLA model test (vllm TP=2)", "tp_size": "2",
+                  "model": "zai-org/GLM-4.7-Flash", "measure_vram": "true", "test_script": "ci/k8s/client/test_p2p_k8s.py",
+                  "source_extra_env": "JOB_NAME=mx-source", "extra_env": "JOB_NAME=mx-target", "large": true
+                },
+                {
+                  "gpu_slot": 2, "namespace": "mx-ci-vllm-dp2", "manifest": "ci/k8s/client/vllm/manifest-azure-dp2.yaml", "tp_size": "1", "dp_size": "2",
+                  "source_port": "8001", "worker_port": "8002", "framework": "vllm", "pool": "a100c", "kind": "p2p", "name": "P2P DP=2 test (vllm)",
+                  "test_script": "ci/k8s/client/test_p2p_k8s.py", "source_extra_env": "JOB_NAME=mx-source", "extra_env": "JOB_NAME=mx-target", "large": true
+                },
+                {
+                  "gpu_slot": 3, "namespace": "mx-ci-vllm-ep2", "manifest": "ci/k8s/client/vllm/manifest-azure-ep2.yaml", "model": "zai-org/GLM-4.7-Flash",
+                  "tp_size": "2", "dp_size": "1", "pod_ready_timeout_seconds": "3600", "source_port": "8003", "worker_port": "8004", "framework": "vllm",
+                  "pool": "a100c", "kind": "p2p", "name": "P2P EP=2 test (vllm)", "test_script": "ci/k8s/client/test_p2p_k8s.py",
+                  "source_extra_env": "JOB_NAME=mx-source", "extra_env": "JOB_NAME=mx-target", "large": true
+                },
+                {
+                  "framework": "sglang", "gpu_slot": 1, "namespace": "mx-ci-sglang-mla", "manifest": "ci/k8s/client/sgl/manifest-azure-tp2.yaml",
+                  "source_port": "8009", "worker_port": "8010", "pool": "a100c", "kind": "p2p", "name": "P2P MLA model test (sglang TP=2)", "tp_size": "2",
+                  "model": "zai-org/GLM-4.7-Flash", "measure_vram": "true", "test_script": "ci/k8s/client/test_p2p_k8s.py", "pytest_args": "--expected-max-total-tokens 131072",
+                  "source_extra_env": "JOB_NAME=mx-source", "extra_env": "JOB_NAME=mx-target", "large": true
+                },
+                {
+                  "framework": "sglang",
+                  "gpu_slot": 4,
+                  "namespace": "mx-ci-sglang-dp2",
+                  "manifest": "ci/k8s/client/sgl/manifest-azure-dp2.yaml",
+                  "tp_size": "1",
+                  "dp_size": "2",
+                  "source_port": "8015",
+                  "worker_port": "8016",
+                  "kind": "p2p",
+                  "pool": "a100c",
+                  "test_script": "ci/k8s/client/test_p2p_k8s.py",
+                  "source_extra_env": "JOB_NAME=mx-source",
+                  "extra_env": "JOB_NAME=mx-target",
+                  "name": "P2P DP=2 test (sglang)", "large": true
+                },
+                {
+                  "framework": "sglang",
+                  "gpu_slot": 5,
+                  "namespace": "mx-ci-sglang-ep2",
+                  "manifest": "ci/k8s/client/sgl/manifest-azure-ep2.yaml",
+                  "model": "zai-org/GLM-4.7-Flash",
+                  "tp_size": "2",
+                  "dp_size": "1",
+                  "pod_ready_timeout_seconds": "3600",
+                  "source_port": "8017",
+                  "worker_port": "8018",
+                  "kind": "p2p",
+                  "pool": "a100c",
+                  "test_script": "ci/k8s/client/test_p2p_k8s.py",
+                  "source_extra_env": "JOB_NAME=mx-source",
+                  "extra_env": "JOB_NAME=mx-target",
+                  "name": "P2P EP=2 test (sglang)", "large": true
+                },
+                {
+                  "framework": "vllm", "gpu_slot": 6, "tp_size": "2", "namespace": "mx-ci-vllm-multinode-tp2",
+                  "manifest": "ci/k8s/client/vllm/manifest-azure-multi-node-tp2.yaml", "source_port": "8001", "worker_port": "8002", "pool": "a100c",
                   "kind": "p2p", "name": "P2P TP test (vllm TP=2 multi-node)", "test_script": "ci/k8s/client/test_p2p_k8s.py", "large": true,
                   "source_extra_env": "JOB_NAME=mx-source", "extra_env": "JOB_NAME=mx-target"
                 },
@@ -250,25 +241,25 @@ jobs:
                   "large": true, "fleet_size": "15", "wave_sizes": "5 10 15"
                 },
                 {
-                  "framework": "vllm", "namespace": "mx-ci-rolling-vllm", "manifest": "ci/k8s/client/vllm/manifest-azure-rolling-update.yaml", "pool": "a100a",
+                  "framework": "vllm", "namespace": "mx-ci-rolling-vllm", "manifest": "ci/k8s/client/vllm/manifest-azure-rolling-update.yaml", "pool": "a100b",
                   "kind": "fleet", "name": "P2P Rolling-update test (vllm, 5 workers)", "large": true, "fleet_size": "5", "wave_sizes": "5",
                   "rolling_update": "true", "rollout_timeout_seconds": "1800", "test_script": "ci/k8s/client/test_rolling_update.py"
                 },
                 {
-                  "framework": "sglang", "namespace": "mx-ci-rolling-sglang", "manifest": "ci/k8s/client/sgl/manifest-azure-rolling-update.yaml", "pool": "a100a",
+                  "framework": "sglang", "namespace": "mx-ci-rolling-sglang", "manifest": "ci/k8s/client/sgl/manifest-azure-rolling-update.yaml", "pool": "a100b",
                   "kind": "fleet", "name": "P2P Rolling-update test (sglang, 5 workers)", "large": true, "fleet_size": "5", "wave_sizes": "5",
                   "rolling_update": "true", "rollout_timeout_seconds": "1200", "test_script": "ci/k8s/client/test_rolling_update.py"
                 },
                 {
                   "framework": "sglang",
-                  "gpu_slot": 17,
+                  "gpu_slot": 7,
                   "tp_size": 2,
                   "namespace": "mx-ci-sglang-multinode-tp2",
                   "manifest": "ci/k8s/client/sgl/manifest-azure-multi-node-tp2.yaml",
                   "source_port": "8013",
                   "worker_port": "8014",
                   "kind": "p2p",
-                  "pool": "a100a",
+                  "pool": "a100c",
                   "test_script": "ci/k8s/client/test_p2p_k8s.py",
                   "source_extra_env": "JOB_NAME=mx-source",
                   "extra_env": "JOB_NAME=mx-target",

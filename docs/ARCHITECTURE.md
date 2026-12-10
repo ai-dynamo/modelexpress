@@ -1429,6 +1429,16 @@ and SGLang. Aggregated and disaggregated serving each exercise worker scaling
 and parity. Standalone SGLang also has cross-node TP2, native DP2, GLM-4.7-Flash EP2,
 and Qwen3.5 EAGLE/MTP lanes. The MTP lane pins the same immutable checkpoint
 revision for the main and draft models and requires both transfers to use RDMA.
+
+Inference GPU CI uses three Azure node pools on PR and nightly runs. The
+`a100a` pool runs the smaller inference jobs, both Dynamo disaggregation jobs,
+and the 15-worker fleet test. The `a100b` pool runs one five-worker TCP
+rolling-update test at a time. The `a100c` pool runs the vLLM and SGLang
+cross-node TP2, MLA TP2, DP2, and EP2 jobs. Each of those jobs needs two full
+GPUs and two RDMA devices on each of two hosts in the same pool. Two MX
+admission slots on `a100c` limit MX to four GPUs per host alongside shared
+Dynamo CI.
+
 The SGLang MTP lane disables radix caching because the pinned runtime does not
 support its default Mamba cache strategy with speculative decoding. Dynamo
 image overlays install as root into the engine environment, then restore the

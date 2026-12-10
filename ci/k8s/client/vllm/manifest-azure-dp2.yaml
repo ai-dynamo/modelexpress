@@ -56,7 +56,7 @@ spec:
       # agentpool podAffinity below becomes redundant under this nodeSelector
       # but is kept for self-documentation + as defense if it is removed.
       nodeSelector:
-        agentpool: a100b
+        agentpool: a100c
       affinity:
         # podAntiAffinity on hostname: keep source and target on different
         # physical hosts so RDMA still exercises true cross-host IB.

@@ -108,7 +108,7 @@ spec:
       # on a full GPU: on a MIG node, one nvidia.com/gpu is a MIG slice, and
       # vLLM's startup memory check can fail there.
       nodeSelector:
-        agentpool: a100a
+        agentpool: a100c
         nvidia.com/mig.config: all-disabled
       affinity:
         podAntiAffinity:

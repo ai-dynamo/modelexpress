@@ -23,7 +23,7 @@ spec:
       # agentpool podAffinity below is redundant under this nodeSelector but is
       # kept for self-documentation and as defense if the nodeSelector changes.
       nodeSelector:
-        agentpool: a100b
+        agentpool: a100c
       affinity:
         # Source and target on different hosts so we exercise true cross-host
         # RDMA over IB, not intra-node loopback through the same NIC.
