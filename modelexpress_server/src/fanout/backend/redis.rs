@@ -744,6 +744,63 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires Redis at MX_TEST_REDIS_URL"]
+    async fn a_failure_needs_every_rank_on_the_next_assignment() {
+        let backend = backend().await;
+        let model = new_model();
+        let mut one_pull = request(&model, "r1", &["p1"]);
+        one_pull.limits.max_transfers_per_source = 1;
+        let first = assigned(&backend, &one_pull).await;
+
+        backend
+            .release(
+                &rank(&model, "r1", 0),
+                &first.assignment_id,
+                TransferOutcome::Success,
+            )
+            .await
+            .expect("release rank 0");
+        backend
+            .release(
+                &rank(&model, "r1", 1),
+                &first.assignment_id,
+                TransferOutcome::FailedLocal,
+            )
+            .await
+            .expect("release rank 1");
+
+        let second = assigned(&backend, &one_pull).await;
+        assert_eq!(second.decision, pull("p1"));
+        assert_eq!(second.attempt, 2);
+
+        // Rank 0's success on the first assignment does not carry over.
+        let mut next = one_pull.clone();
+        next.replica.replica_key = "r2".to_string();
+        backend
+            .release(
+                &rank(&model, "r1", 1),
+                &second.assignment_id,
+                TransferOutcome::Success,
+            )
+            .await
+            .expect("release rank 1");
+        assert_eq!(
+            backend.acquire(&next).await.expect("acquire"),
+            AcquireOutcome::Wait { attempt: 0 }
+        );
+
+        backend
+            .release(
+                &rank(&model, "r1", 0),
+                &second.assignment_id,
+                TransferOutcome::Success,
+            )
+            .await
+            .expect("release rank 0");
+        assert_eq!(assigned(&backend, &next).await.decision, pull("p1"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Redis at MX_TEST_REDIS_URL"]
     async fn failed_sources_are_avoided_then_skipped_for_everyone() {
         let backend = backend().await;
         let model = new_model();
