@@ -293,6 +293,22 @@ def test_vllm_qwen_graph_batches_fit_scheduler(name):
     assert "--enforce-eager" not in args
 
 
+@pytest.mark.parametrize("dynamo", [False, True], ids=["standalone", "dynamo-aggregated"])
+def test_vllm_p2p_startup_fits_mig_memory(dynamo):
+    if dynamo:
+        manifest = documents("ci/k8s/client/vllm/dynamo/manifest-azure-aggregated.yaml")[0]
+        worker = manifest["spec"]["services"]["VllmWorker"]
+        args = worker["extraPodSpec"]["mainContainer"]["args"]
+    else:
+        manifest = documents("ci/k8s/client/vllm/manifest-azure.yaml")[0]
+        args = manifest["spec"]["template"]["spec"]["containers"][0]["args"]
+
+    # CI observed 7.77 GiB free on a 9.5 GiB MIG slice. Retain some headroom.
+    utilization = float(args[args.index("--gpu-memory-utilization") + 1])
+    assert 9.5 * utilization <= 7.5
+    assert int(args[args.index("--kv-cache-memory-bytes") + 1]) == 1024**3
+
+
 @pytest.mark.parametrize("framework", ["sgl", "vllm"])
 def test_multi_node_tp_runs_on_full_gpus(framework):
     # A MIG slice also counts as one nvidia.com/gpu, so the TP pods must select non-MIG nodes.

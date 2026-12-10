@@ -1444,10 +1444,11 @@ support its default Mamba cache strategy with speculative decoding. Dynamo
 image overlays install as root into the engine environment, then restore the
 `dynamo` runtime user. Standalone vLLM Qwen lanes cap concurrent sequences and
 CUDA-graph capture sizes at 16 to keep warmup batches within the small fixed
-cache budget while retaining compilation and cache-reuse checks. The standalone
-vLLM base and MTP lanes set GPU memory utilization to 0.85 so the default
-90% startup reservation does not reject a nearly full 10 GB GPU slice. These
-configured lanes require GPU CI qualification. Readiness polling accepts a
+cache budget while retaining compilation and cache-reuse checks. Standalone
+and Dynamo aggregated vLLM P2P use a 75% startup reservation to leave headroom
+on the 10 GB MIG slices and retain a fixed 1 GiB KV cache. The standalone vLLM
+MTP lane uses an 85% startup reservation. These configured lanes require GPU
+CI qualification. Readiness polling accepts a
 successful health probe without requiring an immediate duplicate probe. Dynamo
 scenario names are bounded so the combined namespace/deployment Grove label
 fits Kubernetes' 63-character limit.
