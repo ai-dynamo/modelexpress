@@ -442,11 +442,14 @@ def cold_start_load_config(load_config):
     return disk_config
 
 
-# Classes defined under these packages hold process-local communicator state.
+# Classes defined under these modules hold process-local communicator state.
+# The torch entries stay narrow so helpers such as
+# torch.distributed.checkpoint.stateful.Stateful are still scanned.
 _DISTRIBUTED_MODULE_PREFIXES = (
     "vllm.distributed.",
-    "torch.distributed.",
+    "torch.distributed.distributed_c10d.",
     "torch._C._distributed_c10d.",
+    "torch.distributed._symmetric_memory.",
 )
 
 
@@ -511,8 +514,10 @@ class VllmAdapter(EngineAdapter):
         Also keeps distributed process-group and communicator state local
         (GroupCoordinator, device communicators, custom all-reduce, symm_mem):
         their buffers hold peer-GPU memory, epochs, and rank-local pointers.
-        Same module-prefix rule as the SGLang adapter predicate, plus an MRO
-        walk so subclasses defined outside the distributed packages match too.
+        Matches classes defined under vllm.distributed,
+        torch.distributed.distributed_c10d, torch._C._distributed_c10d, or
+        torch.distributed._symmetric_memory, with an MRO walk so subclasses
+        defined outside those modules match too.
         """
         cls = type(obj)
         if (
