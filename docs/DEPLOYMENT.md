@@ -1476,7 +1476,7 @@ All storage backends (S3, GCS, Azure) are included as core dependencies — no e
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `MX_MODEL_URI` | (none) | Model location. Must be set to enable ModelStreamer. Accepts a remote URI (`s3://bucket/model`, `gs://...`, `az://...`) or absolute local path (`/models/deepseek-ai/DeepSeek-V4-Pro`). |
-| `MX_MS_DISTRIBUTED` | `1` | Divide ModelStreamer reads across tensor-parallel ranks (on vLLM, also prefill context-parallel ranks) and share the results instead of having every rank read the full checkpoint. Requires more than one such rank and a CUDA-capable platform; a no-op at TP1 without PCP. On by default. Set to `0` to disable. |
+| `MX_MS_DISTRIBUTED` | `1` | Divide ModelStreamer reads across tensor-parallel ranks (on vLLM, also prefill context-parallel ranks) and share the results instead of having every rank read the full checkpoint. Requires more than one such rank and a CUDA-capable platform; a no-op at TP1 without PCP. Reads are divided among the ranks on each node; set `RUNAI_STREAMER_DIST_GLOBAL=1` to divide them across nodes. On by default. Set to `0` to disable. |
 | `RUNAI_STREAMER_CONCURRENCY` | `8` | Number of concurrent read threads |
 | `RUNAI_STREAMER_MEMORY_LIMIT` | (none) | CPU staging buffer size in bytes. `0` reuses a single-tensor buffer (most memory efficient). See [runai-model-streamer docs](https://github.com/run-ai/runai-model-streamer). |
 

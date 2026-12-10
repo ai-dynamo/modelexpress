@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import copy
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 import gc
 import inspect
 import json
@@ -336,9 +336,12 @@ def _select_remote_weight_files(
 
 
 def _converge_streamer_files(
-    files: list[str], selected: list[str], distributed: bool
-) -> list[str]:
-    """Distributed RunAI ranks must stream the same union of selected files."""
+    files: list[str] | None, selected: list[str] | None, distributed: bool
+) -> list[str] | None:
+    """Distributed RunAI ranks must stream the same union of selected files.
+
+    A rank that failed to select its files passes ``None``; every rank then raises.
+    """
     if not distributed or not torch.distributed.is_initialized():
         return selected
     from vllm.distributed import get_world_group
@@ -348,6 +351,8 @@ def _converge_streamer_files(
     torch.distributed.all_gather_object(
         selections, (files, selected), group=group.cpu_group
     )
+    if any(original is None for original, _ in selections):
+        raise RuntimeError("A distributed rank failed to select its streamer files")
     if any(original != files for original, _ in selections):
         return files
     needed = {path for _, subset in selections for path in subset}
@@ -712,15 +717,21 @@ class VllmAdapter(EngineAdapter):
         except ImportError:
             filter_safetensors_files_by_weight_name = None
 
-        files = loader._prepare_weights(model_uri, revision)
-        if is_runai_obj_uri(model_uri) or filter_safetensors_files_by_weight_name is None:
-            selected = _select_remote_weight_files(
-                model_uri, files, is_unused_weight
-            )
-        else:
-            selected = filter_safetensors_files_by_weight_name(
-                files, is_unused_weight
-            )
+        try:
+            files = loader._prepare_weights(model_uri, revision)
+            if is_runai_obj_uri(model_uri) or filter_safetensors_files_by_weight_name is None:
+                selected = _select_remote_weight_files(
+                    model_uri, files, is_unused_weight
+                )
+            else:
+                selected = filter_safetensors_files_by_weight_name(
+                    files, is_unused_weight
+                )
+        except Exception:
+            # Distributed peers wait in the file gather; join it so they fail too.
+            with suppress(RuntimeError):
+                _converge_streamer_files(None, None, loader._is_distributed)
+            raise
         selected = _converge_streamer_files(files, selected, loader._is_distributed)
         logger.info(
             "Streaming %d/%d safetensors shards selected by the %s",

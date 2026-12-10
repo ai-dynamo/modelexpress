@@ -1307,6 +1307,54 @@ class TestModelOwnedShardSelection:
         assert _converge_streamer_files(files, files[:1], True) == files
         peer_files = ["other-node/main.safetensors", "other-node/draft.safetensors"]
         assert _converge_streamer_files(files, files[:1], True) == files
+        peer_files = peer_selected = None
+        with pytest.raises(RuntimeError, match="failed to select"):
+            _converge_streamer_files(files, files[:1], True)
+
+    def test_rank_that_fails_selection_joins_the_file_gather(
+        self, tmp_path, monkeypatch
+    ):
+        group = SimpleNamespace(world_size=2, cpu_group=object())
+        distributed = ModuleType("vllm.distributed")
+        distributed.get_world_group = lambda: group
+        monkeypatch.setitem(sys.modules, "vllm.distributed", distributed)
+        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+        gathered = []
+
+        def gather(states, own, group):
+            gathered.append(own)
+            states[:] = [own, (["main.safetensors"], ["main.safetensors"])]
+
+        monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+        streamer_module = MagicMock()
+        streamer = streamer_module.RunaiModelStreamerLoader.return_value
+        streamer._prepare_weights.side_effect = OSError("listing failed")
+        streamer._is_distributed = True
+        monkeypatch.setitem(
+            sys.modules,
+            "vllm.model_executor.model_loader.runai_streamer_loader",
+            streamer_module,
+        )
+        monkeypatch.setitem(
+            sys.modules, "vllm.model_executor.model_loader.weight_utils", MagicMock()
+        )
+        monkeypatch.setitem(
+            sys.modules, "vllm.transformers_utils.runai_utils", MagicMock()
+        )
+        monkeypatch.setattr(
+            VllmAdapter, "_model_streamer_distributed_enabled", lambda self: True
+        )
+        adapter = VllmAdapter.__new__(VllmAdapter)
+        adapter.load_config = SimpleNamespace(
+            model_loader_extra_config={}, use_tqdm_on_load=False
+        )
+        adapter.model_config = SimpleNamespace(revision=None)
+        adapter.vllm_config = SimpleNamespace()
+        model = SimpleNamespace(is_unused_checkpoint_weight=lambda name: False)
+
+        with pytest.raises(OSError, match="listing failed"):
+            adapter.build_model_streamer_weight_iter(str(tmp_path), model=model)
+        assert gathered == [(None, None)]
 
     def test_model_hook_selects_local_shards_before_streaming(
         self, tmp_path, monkeypatch
