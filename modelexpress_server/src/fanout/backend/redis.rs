@@ -79,7 +79,7 @@ fn redis_error(error: redis::RedisError) -> FanoutBackendError {
 fn check_name(what: &str, value: &str, allow_empty: bool) -> FanoutResult<()> {
     if (!allow_empty && value.is_empty()) || value.contains('|') {
         return Err(FanoutBackendError::InvalidArgument(format!(
-            "{what} must be non-empty and must not contain '|': {value:?}"
+            "{what} must be non-empty and must not contain '|'"
         )));
     }
     Ok(())
