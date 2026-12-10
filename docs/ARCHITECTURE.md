@@ -1170,6 +1170,8 @@ The same predicate skips any object whose class (or any base class) is defined u
 
 The SGLang adapter's predicate skips any object whose class is defined under `sglang.srt.distributed`, `sglang.srt.layers.communication`, or `torch.distributed`. Communication workspaces such as `FinalizePushWorkspace` hold direct references to the communicator's push counter and slabs, so excluding the communicator alone is not enough. SGLang layers keep their `GroupCoordinator` as `tp_group`, so without it the scan reaches the custom all-reduce communicator and copies the donor's epoch counters, symmetric slab, and CUDA-graph pointer table. Those tensors match in size across instances, so the transfer succeeds, but the receiver's ranks then disagree on epoch parity and the first push all-reduce deadlocks.
 
+HC communication objects also own process-local CUDA IPC pointer tables and synchronization state. The SGLang adapter identifies their communication modules, including subclasses, and reuses hidden-tensor discovery to collect their local tensors without traversing distributed groups. Group-owned `_hc_resources` are checked before excluding the group. Passing those tensors to `collect_module_tensors(preserve_local=...)` excludes previously adopted buffers and aliases by byte range. Overlapping model parameters still raise a classification error; unrelated weights and derived tensors remain transferable.
+
 The vLLM adapter identifies FlashInfer MLA attention layers through
 `attn_backend.get_name() == "FLASHINFER_MLA"`, independently of the implementation
 class name or module path. It preserves the instance-owned

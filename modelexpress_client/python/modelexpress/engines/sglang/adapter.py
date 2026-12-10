@@ -20,6 +20,7 @@ from ...adapter import EngineAdapter
 from ...load_strategy.context import LoadContext, LoadResult
 from ...metadata.client_factory import create_metadata_client
 from ...tensor_utils import (
+    _find_hidden_accel_tensors,
     adopt_hidden_tensors,
     capture_tensor_attrs,
     collect_module_tensors,
@@ -29,6 +30,15 @@ from .readiness import sglang_server_readiness
 from .runtime_state import finalize_runtime_state, prepare_runtime_tensors
 
 logger = logging.getLogger("modelexpress.engines.sglang.adapter")
+
+_HC_RUNTIME_MODULES = frozenset(
+    {
+        "sglang.srt.layers.hc_communication",
+        "sglang.srt.layers.hc_combine_tp2",
+        "sglang.kernels.jit.hc_comm_utils",
+        "sglang.kernels.jit.hc_collectives",
+    }
+)
 
 if TYPE_CHECKING:
     from sglang.srt.configs.device_config import DeviceConfig
@@ -126,6 +136,12 @@ class SglangAdapter(EngineAdapter):
             )
         )
 
+    @staticmethod
+    def _is_hc_runtime_object(obj: object) -> bool:
+        return any(
+            cls.__module__ in _HC_RUNTIME_MODULES for cls in type(obj).__mro__
+        )
+
     def discovers_host_parameters(self) -> bool:
         return True
 
@@ -146,14 +162,34 @@ class SglangAdapter(EngineAdapter):
         # This adds _mx_* names to the manifest, so source and target must run
         # the same ModelExpress version; mixing old and new manifests fails
         # tensor matching.
+        local_tensors: list[torch.Tensor] = []
+        local_visited: set[int] = set()
+
+        def exclude(obj: object) -> bool:
+            excluded = self._exclude_hidden_tensor_object(obj)
+            owner = getattr(obj, "_hc_resources", None) if excluded else obj
+            if self._is_hc_runtime_object(owner):
+                local_tensors.extend(
+                    tensor
+                    for _, tensor in _find_hidden_accel_tensors(
+                        owner,
+                        local_visited,
+                        self.accelerator_backend,
+                        exclude=self._exclude_hidden_tensor_object,
+                    )
+                )
+                return True
+            return excluded
+
         adopt_hidden_tensors(
             result.model,
             self.accelerator_backend,
-            exclude=self._exclude_hidden_tensor_object,
+            exclude=exclude,
         )
         tensors = collect_module_tensors(
             result.model,
             self.accelerator_backend,
+            preserve_local=local_tensors,
             include_host_parameters=self.discovers_host_parameters(),
         )
         if is_sglang_draft_model(self.model_config):
