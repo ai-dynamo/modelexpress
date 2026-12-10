@@ -373,8 +373,8 @@ def test_layers_sparse_writes_cannot_take_go_to_the_guarded_arranged_path(
         installer.install(_save(tmp_path / "checkpoint", target), staging)
 
     assert reason in caplog.text
-    # The rank still joins its peers in agreeing on the sparse layers.
-    assert agreed == [[1], [1], [0]]
+    # The rank agrees on sparse layouts and then on rejecting reader setup.
+    assert agreed == [[1], [1], [0], [0]]
     _assert_live(model, base)
 
 

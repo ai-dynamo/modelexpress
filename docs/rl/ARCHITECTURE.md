@@ -1827,6 +1827,9 @@ install and final rank agreement. The installer accepts that mapping directly,
 so validation and installation cannot diverge on a second open. Standalone and
 overlay mappings are opened in a coordinated phase before install preflight;
 locally owned mappings close on every exit, after GPU synchronization on success.
+Ranks also agree on backend eligibility and staging-reader allocation before
+any staged-byte gather or live write. A local setup failure closes pending readers
+and makes every rank use the checkpoint reload fallback.
 
 The opt-in GPU regression `MX_TEST_INDEXER_PAIR_RELOAD=1 pytest tests/gpu/test_indexer_pair_reload.py`
 (from `modelexpress_client/python`) exercises real vLLM FP8 pair loading and

@@ -339,8 +339,12 @@ class StagedRunReader:
         self._gathered = 0
         # Time spent waiting for reads, behind the device.
         self.wait_seconds = 0.0
-        for index in range(len(self._buffers)):
-            self._submit(index)
+        try:
+            for index in range(len(self._buffers)):
+                self._submit(index)
+        except BaseException:
+            self.close()
+            raise
 
     def _share(self, begin: int, end: int) -> _Share:
         rank, size = (self._peers.rank, self._peers.size) if self._peers else (0, 1)
@@ -1005,45 +1009,66 @@ class InPlaceInstaller:
                 f"a tensor-parallel rank cannot prepare the in-place install: {preflight_error or 'peer rejected'}"
             ) from preflight_error
         layouts = self._agreed_layouts(expert_layers, layouts)
-        for index in expert_layers:
-            if index not in layouts:
-                kinds = {
-                    kind
-                    for (_expert, _proj, kind), name in catalog.experts.get(
-                        index, {}
-                    ).items()
-                    if name in staged
-                }
-                reason = fp8_moe_unsupported(self._experts[index], kinds)
-                if reason is not None:
-                    raise InPlaceUnsupported(f"layer {index}: {reason}")
         plan_seconds = time.perf_counter() - plan_started
-
         expert_started = time.perf_counter()
-        scale_names = [
-            name
-            for index in layouts
-            for (_expert, _proj, kind), name in catalog.experts[index].items()
-            if kind == sparse_experts.SCALE and name in staged
-        ]
-        # Target scales are read from the checkpoint files while weights are written.
-        pool = ThreadPoolExecutor(1, thread_name_prefix="mx-scale-targets")
-        targets = (
-            pool.submit(read_targets, scale_names, locations, layers)
-            if scale_names
-            else None
-        )
-        layer_runs = {}
-        for index in expert_layers:
-            span = expert_rows(staged, catalog.experts.get(index, {}))
-            layer_runs[index] = staged_runs(staged, *span) if span else []
-        # One reader for every layer, so reads run ahead across layers.
-        reader = StagedRunReader(
-            staged,
-            [run for index in expert_layers for run in layer_runs[index]],
-            self._device,
-            peers=self._peers,
-        )
+        setup_error = None
+        pool = reader = None
+        try:
+            for index in expert_layers:
+                if index not in layouts:
+                    kinds = {
+                        kind
+                        for (_expert, _proj, kind), name in catalog.experts.get(
+                            index, {}
+                        ).items()
+                        if name in staged
+                    }
+                    reason = fp8_moe_unsupported(self._experts[index], kinds)
+                    if reason is not None:
+                        raise InPlaceUnsupported(f"layer {index}: {reason}")
+            scale_names = [
+                name
+                for index in layouts
+                for (_expert, _proj, kind), name in catalog.experts[index].items()
+                if kind == sparse_experts.SCALE and name in staged
+            ]
+            # Target scales are read from the checkpoint files while weights are written.
+            pool = ThreadPoolExecutor(1, thread_name_prefix="mx-scale-targets")
+            targets = (
+                pool.submit(read_targets, scale_names, locations, layers)
+                if scale_names
+                else None
+            )
+            layer_runs = {}
+            for index in expert_layers:
+                span = expert_rows(staged, catalog.experts.get(index, {}))
+                layer_runs[index] = staged_runs(staged, *span) if span else []
+            # One reader for every layer, so reads run ahead across layers.
+            reader = StagedRunReader(
+                staged,
+                [run for index in expert_layers for run in layer_runs[index]],
+                self._device,
+                peers=self._peers,
+            )
+        except Exception as error:
+            setup_error = error
+        try:
+            ready = setup_error is None
+            if self._peers is not None:
+                ready = bool(
+                    self._peers.agree(torch.tensor([int(ready)], dtype=torch.int32))[0]
+                )
+            if not ready:
+                raise InPlaceUnsupported(
+                    "a tensor-parallel rank could not prepare staged reads: "
+                    f"{setup_error or 'peer rejected'}"
+                ) from setup_error
+        except BaseException:
+            if reader is not None:
+                reader.close()
+            if pool is not None:
+                pool.shutdown(wait=True, cancel_futures=True)
+            raise
         sparse_bytes = scale_tensors = 0
         try:
             try:

@@ -1452,3 +1452,60 @@ def test_actual_mapping_failure_is_agreed_before_install(
         results = [pool.submit(run, rank) for rank in range(2)]
         for result in results:
             result.result(timeout=15)
+
+
+@pytest.mark.parametrize("failure", ["reader", "backend"])
+def test_reader_setup_failure_is_agreed_before_staged_gathers(
+    monkeypatch, tmp_path, failure
+):
+    model, checkpoint, staged, _deltas = _expert_layers(monkeypatch, tmp_path)
+    exchange = _Exchange(2, timeout=2)
+    local = threading.local()
+    reader_type = inplace_module.StagedRunReader
+
+    def reader(*args, **kwargs):
+        if failure == "reader" and kwargs["peers"].rank == 1:
+            raise torch.OutOfMemoryError("injected pinned staging allocation failure")
+        return reader_type(*args, **kwargs)
+
+    monkeypatch.setattr(inplace_module, "StagedRunReader", reader)
+    if failure == "backend":
+        monkeypatch.setattr(
+            inplace_module,
+            "fp8_moe_unsupported",
+            lambda *_: "injected unsupported backend" if local.rank == 1 else None,
+        )
+    installers = [
+        inplace_module.InPlaceInstaller(
+            replica,
+            device=torch.device("cpu"),
+            generic_reload=lambda _: None,
+            peers=exchange.peers(rank),
+        )
+        for rank, replica in enumerate((model, copy.deepcopy(model)))
+    ]
+    originals = [
+        {name: tensor.clone() for name, tensor in installer._model.named_parameters()}
+        for installer in installers
+    ]
+
+    def install(rank):
+        local.rank = rank
+        try:
+            installers[rank]._install(checkpoint, staged)
+        except Exception as error:
+            return error
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(install, rank) for rank in range(2)]
+            results = [future.result(timeout=5) for future in futures]
+        assert all(
+            isinstance(result, inplace_module.InPlaceUnsupported) for result in results
+        ), results
+        assert exchange.gathered == [[], []]
+        for installer, before in zip(installers, originals):
+            for name, tensor in installer._model.named_parameters():
+                assert torch.equal(tensor, before[name])
+    finally:
+        staged.close()
