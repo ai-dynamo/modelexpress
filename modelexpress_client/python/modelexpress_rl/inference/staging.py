@@ -162,6 +162,7 @@ class StagedDelta:
     """
 
     def __init__(self, directory: Path) -> None:
+        self.directory = Path(directory)
         index = json.loads((directory / INDEX_FILE).read_text())
         self._names: list[str] = index["names"]
         self._rows = {name: row for row, name in enumerate(self._names)}

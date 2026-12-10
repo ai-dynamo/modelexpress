@@ -17,7 +17,7 @@ import logging
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
-from contextlib import nullcontext, closing
+from contextlib import ExitStack, nullcontext, closing
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -944,74 +944,75 @@ class _VllmInstaller(EngineInstaller):
         """XOR a staged delta into live weights, or return None to reload instead."""
         if not rl_envs.MX_REFIT_INPLACE:
             return None
-        peers = _tensor_parallel_peers()
-        eligible = (
-            checkpoint.staging is not None
-            and live_version is not None
-            and checkpoint.staging_base == live_version
-        )
-        if eligible:
-            try:
-                validated = StagedDelta(checkpoint.staging)
-                validated.close()
-            except (OSError, ValueError, KeyError, TypeError):
-                logger.warning(
-                    "Staging is unavailable; coordinating checkpoint reload",
-                    exc_info=True,
+        with ExitStack() as resources:
+            peers = _tensor_parallel_peers()
+            eligible = (
+                checkpoint.staging is not None
+                and live_version is not None
+                and checkpoint.staging_base == live_version
+            )
+            if eligible:
+                try:
+                    validated = StagedDelta(checkpoint.staging)
+                    resources.callback(validated.close)
+                    if self._inplace is None:
+                        self._inplace = InPlaceInstaller(
+                            self._model,
+                            device=self._device,
+                            generic_reload=lambda load: self._reload(load, xor=True),
+                            peers=peers,
+                        )
+                except Exception:
+                    logger.warning(
+                        "Staging is unavailable; coordinating checkpoint reload",
+                        exc_info=True,
+                    )
+                    eligible = False
+            if peers is not None:
+                eligible = bool(
+                    peers.agree(torch.tensor([int(eligible)], dtype=torch.int32))[0]
                 )
-                eligible = False
-        if peers is not None:
-            eligible = bool(
-                peers.agree(torch.tensor([int(eligible)], dtype=torch.int32))[0]
+            if not eligible:
+                return None
+            error = None
+            status = 2
+            try:
+                metrics = self._inplace.install(
+                    checkpoint.path,
+                    validated,
+                    reload_values=lambda names: self.install_changed_tensors(
+                        checkpoint.path, frozenset(names)
+                    ),
+                )
+            except InPlaceUnsupported as failure:
+                error, status = failure, 1
+            except Exception as failure:
+                error, status = failure, 0
+            if peers is not None:
+                status = int(peers.agree(torch.tensor([status], dtype=torch.int32))[0])
+            if status == 0:
+                if error is not None:
+                    raise error
+                raise RuntimeError(
+                    "in-place installation failed on a tensor-parallel peer; recover every rank"
+                )
+            if status == 1:
+                logger.warning(
+                    "In-place install unavailable on a peer; reloading checkpoint: %s",
+                    error,
+                )
+                return None
+            logger.info(
+                "In-place install version=%s expert_layers=%d sparse_expert_layers=%d "
+                "generic_tensors=%d value_tensors=%d seconds=%.3f",
+                checkpoint.target_version,
+                int(metrics["perf/mx_receive_inplace_expert_layers"]),
+                int(metrics["perf/mx_receive_inplace_sparse_expert_layers"]),
+                int(metrics["perf/mx_receive_inplace_generic_tensors"]),
+                int(metrics["perf/mx_receive_inplace_value_tensors"]),
+                metrics["perf/mx_receive_inplace_time"],
             )
-        if not eligible:
-            return None
-        if self._inplace is None:
-            self._inplace = InPlaceInstaller(
-                self._model,
-                device=self._device,
-                generic_reload=lambda load: self._reload(load, xor=True),
-                peers=peers,
-            )
-        error = None
-        status = 2
-        try:
-            metrics = self._inplace.install(
-                checkpoint.path,
-                checkpoint.staging,
-                reload_values=lambda names: self.install_changed_tensors(
-                    checkpoint.path, frozenset(names)
-                ),
-            )
-        except InPlaceUnsupported as failure:
-            error, status = failure, 1
-        except Exception as failure:
-            error, status = failure, 0
-        if peers is not None:
-            status = int(peers.agree(torch.tensor([status], dtype=torch.int32))[0])
-        if status == 0:
-            if error is not None:
-                raise error
-            raise RuntimeError(
-                "in-place installation failed on a tensor-parallel peer; recover every rank"
-            )
-        if status == 1:
-            logger.warning(
-                "In-place install unavailable on a peer; reloading checkpoint: %s",
-                error,
-            )
-            return None
-        logger.info(
-            "In-place install version=%s expert_layers=%d sparse_expert_layers=%d "
-            "generic_tensors=%d value_tensors=%d seconds=%.3f",
-            checkpoint.target_version,
-            int(metrics["perf/mx_receive_inplace_expert_layers"]),
-            int(metrics["perf/mx_receive_inplace_sparse_expert_layers"]),
-            int(metrics["perf/mx_receive_inplace_generic_tensors"]),
-            int(metrics["perf/mx_receive_inplace_value_tensors"]),
-            metrics["perf/mx_receive_inplace_time"],
-        )
-        return metrics
+            return metrics
 
     def install_checkpoint(self, path: str | Path) -> None:
         """Reload a prepared safetensors checkpoint into the live model."""

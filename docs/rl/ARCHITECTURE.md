@@ -1821,3 +1821,15 @@ nonzero XOR offsets and values, and vLLM `inplace.py` / `sparse_experts.py` for
 layout-aware installation. It preserves live addresses and zero-initializes
 reload temporaries, including padding. Peers agree on sparse layouts and drain
 remaining collective reads on local failure; failed installs are not atomic.
+
+In-place installation retains its validated `StagedDelta` mapping through the
+install and final rank agreement. The installer accepts that mapping directly,
+so validation and installation cannot diverge on a second open. Standalone and
+overlay mappings are opened in a coordinated phase before install preflight;
+locally owned mappings close on every exit, after GPU synchronization on success.
+
+The opt-in GPU regression `MX_TEST_INDEXER_PAIR_RELOAD=1 pytest tests/gpu/test_indexer_pair_reload.py`
+(from `modelexpress_client/python`) exercises real vLLM FP8 pair loading and
+layerwise reload accounting for completed and stranded pairs, including final
+fused values, one-time processing, and original storage preservation. It requires
+CUDA and vLLM; a skipped local run does not qualify these paths.

@@ -1164,7 +1164,9 @@ class _InPlace:
         pass
 
     def install(self, path, staging, *, overlay=(), reload_values=None):
-        _InPlace.calls.append((path, staging))
+        _InPlace.calls.append(
+            (path, staging.directory if isinstance(staging, StagedDelta) else staging)
+        )
         if _InPlace.error is not None:
             raise _InPlace.error
         return {
@@ -1375,3 +1377,78 @@ def test_post_install_fallback_or_failure_is_shared_by_ranks(
                     future.result(timeout=15)
             else:
                 assert future.result(timeout=15) is None
+
+
+def test_validated_mapping_is_reused_if_a_second_open_would_fail(
+    staged_checkpoint, monkeypatch
+):
+    exchange = _Exchange(2)
+    local = threading.local()
+    opened = [[], []]
+    initialize = StagedDelta.__init__
+
+    def fail_second_open(self, directory):
+        if local.rank == 0 and opened[0]:
+            raise OSError("injected second-open failure")
+        initialize(self, directory)
+        opened[local.rank].append(self)
+
+    def install(self, checkpoint, staged, *_args):
+        assert staged is opened[local.rank][0]
+        return _InPlace.install(self, checkpoint, staged)
+
+    monkeypatch.setattr(StagedDelta, "__init__", fail_second_open)
+    monkeypatch.setattr(
+        installer_module, "InPlaceInstaller", inplace_module.InPlaceInstaller
+    )
+    monkeypatch.setattr(inplace_module.InPlaceInstaller, "_install", install)
+    monkeypatch.setattr(
+        installer_module, "_tensor_parallel_peers", lambda: exchange.peers(local.rank)
+    )
+    installers = [_installer(), _installer()]
+
+    def run(rank):
+        local.rank = rank
+        return installers[rank]._install_in_place(staged_checkpoint, live_version="v1")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [pool.submit(run, rank) for rank in range(2)]
+        assert all(result.result(timeout=15) is not None for result in results)
+    assert [len(items) for items in opened] == [1, 1]
+    assert all(not staged._files for items in opened for staged in items)
+
+
+@pytest.mark.parametrize("overlay_failure", [False, True])
+def test_actual_mapping_failure_is_agreed_before_install(
+    staged_checkpoint, monkeypatch, overlay_failure
+):
+    exchange = _Exchange(2)
+    installers = [
+        inplace_module.InPlaceInstaller(
+            torch.nn.Module(),
+            device=torch.device("cpu"),
+            generic_reload=lambda _: None,
+            peers=exchange.peers(rank),
+        )
+        for rank in range(2)
+    ]
+    monkeypatch.setattr(
+        inplace_module.InPlaceInstaller,
+        "_install",
+        lambda *_: pytest.fail("rank entered install after a peer mapping failure"),
+    )
+
+    def run(rank):
+        path = staged_checkpoint.staging
+        if overlay_failure:
+            overlay = [path / "absent"] if rank == 0 else []
+        else:
+            path = path / "absent" if rank == 0 else path
+            overlay = []
+        with pytest.raises(inplace_module.InPlaceUnsupported, match="could not open"):
+            installers[rank].install(staged_checkpoint.path, path, overlay=overlay)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [pool.submit(run, rank) for rank in range(2)]
+        for result in results:
+            result.result(timeout=15)

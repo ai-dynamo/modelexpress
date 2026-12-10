@@ -24,7 +24,7 @@ import warnings
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -887,7 +887,7 @@ class InPlaceInstaller:
     def install(
         self,
         checkpoint: str | Path,
-        staging: Path,
+        staging: Path | StagedDelta,
         *,
         overlay: Sequence[Path] = (),
         reload_values: Callable[[set[str]], dict[str, float]] | None = None,
@@ -901,26 +901,36 @@ class InPlaceInstaller:
         changes values; without it, those modules make the install unavailable.
         """
         started = time.perf_counter()
-        try:
-            staged = StagedDelta(staging)
-        except ValueError as error:
-            raise InPlaceUnsupported(str(error)) from error
-        layers: list[StagedDelta] = []
-        try:
-            for path in overlay:
-                same = Path(path).resolve() == Path(staging).resolve()
-                try:
-                    layers.append(staged if same else StagedDelta(Path(path)))
-                except ValueError as error:
-                    raise InPlaceUnsupported(str(error)) from error
+        with ExitStack() as resources:
+            error = None
+            layers: list[StagedDelta] = []
+            try:
+                if isinstance(staging, StagedDelta):
+                    staged = staging
+                else:
+                    staged = StagedDelta(staging)
+                    resources.callback(staged.close)
+                for path in overlay:
+                    if Path(path).resolve() == staged.directory.resolve():
+                        layer = staged
+                    else:
+                        layer = StagedDelta(Path(path))
+                        resources.callback(layer.close)
+                    layers.append(layer)
+            except Exception as failure:
+                error = failure
+            ready = error is None
+            if self._peers is not None:
+                ready = bool(
+                    self._peers.agree(torch.tensor([int(ready)], dtype=torch.int32))[0]
+                )
+            if not ready:
+                raise InPlaceUnsupported(
+                    f"a tensor-parallel rank could not open staged inputs: {error or 'peer rejected'}"
+                ) from error
             with _quiet_readonly_buffers():
                 metrics = self._install(checkpoint, staged, layers, reload_values)
-        finally:
-            for layer in layers:
-                if layer is not staged:
-                    layer.close()
-            staged.close()
-        _synchronize(self._device)
+            _synchronize(self._device)
         metrics["perf/mx_receive_inplace_time"] = time.perf_counter() - started
         return metrics
 

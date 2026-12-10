@@ -374,7 +374,7 @@ def test_layers_sparse_writes_cannot_take_go_to_the_guarded_arranged_path(
 
     assert reason in caplog.text
     # The rank still joins its peers in agreeing on the sparse layers.
-    assert agreed == [[1], [0]]
+    assert agreed == [[1], [1], [0]]
     _assert_live(model, base)
 
 
