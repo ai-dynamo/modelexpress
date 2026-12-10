@@ -563,6 +563,9 @@ namespace `mx-ci`. Per-run cleanup removes test namespaces and workloads; it
 does not destroy the shared vCluster. Bootstrap runs only when the vCluster
 is absent.
 
+See the [inference CI pool assignments and concurrency controls](../ci/TEST_PLAN.md#gpu-test-admission-and-readiness-budgets)
+for the A100a, A100b, and A100c workload placement and queue limits.
+
 `.github/actions/setup-mx-vcluster/action.yml` pins Kubernetes `v1.36.5` to match
 the AKS host's 1.36 minor. The workflow checks the live host and vCluster
 versions on every run and rejects a vCluster minor below the host's. Updating
