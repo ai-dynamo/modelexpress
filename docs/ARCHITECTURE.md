@@ -1515,3 +1515,14 @@ client staging path rather than launching another worker. See the
 ## RL refit CI harness
 
 The RL refit CI harness and its scenario lifecycle are described in the [RL refit architecture](rl/ARCHITECTURE.md#rl-refit-ci-harness).
+
+### Experimental canonical-input cross-topology loading
+
+SGLang's opt-in `MX_SGLANG_CROSS_TOPOLOGY` path is independent of same-layout
+P2P and the vLLM cold-start election. The initial Qwen3 BF16 POC uses explicitly
+configured source endpoints. `engines/sglang/cross_topology.py` describes source
+runtime shards in HF coordinates, reuses `modelexpress_rl.refit.reshard` domain
+planning and NIXL reads, and reconstructs real contiguous loader inputs at the
+target. It does not perform a source all-gather or trace a target LazyTensor.
+The native SGLang loader owns final sharding and parameter placement. See the
+experimental cross-topology section in `DEPLOYMENT.md` for scope and validation.

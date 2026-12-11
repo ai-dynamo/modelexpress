@@ -1793,3 +1793,77 @@ See [validation, timing, and cleanup](rl/ARCHITECTURE.md#validation-timing-and-c
 RL background preparation and prepared-target priority retain their existing
 `MX_REFIT_PREFETCH`, `MX_REFIT_PREFETCH_S3_WATCH`, `MX_REFIT_PREFETCH_WORKERS`,
 and `MX_REFIT_PREFER_PREPARED` controls; see [RL configuration](rl/CONFIGURATION.md).
+
+### Experimental SGLang cross-topology POC
+
+`MX_SGLANG_CROSS_TOPOLOGY` is an opt-in JSON configuration for dense BF16
+Qwen3 TP-to-TP loading. It bypasses the normal strategy chain: the source loads
+from disk and the target must receive every weight over NIXL, with no disk
+fallback. Start and health-check the source before starting the target. This
+path does not elect a disk seed, discover sources, or coordinate concurrent
+cold starts. It supports PP=DP=1, evenly partitioned KV heads/vocabulary, and
+unquantized weights only. Use only trusted, isolated test networks: the
+explicit source HTTP endpoints expose registration metadata without auth.
+
+For a TP2 source, set:
+
+```sh
+export MX_SGLANG_CROSS_TOPOLOGY='{"role":"source","checkpoint_revision":"c1899de289a04d12100db370d81485cdf75e47ca","group_id":"unique-test-run","port":19000}'
+```
+
+For a TP4 target, use the same checkpoint revision and unique run ID:
+
+```sh
+export MX_SGLANG_CROSS_TOPOLOGY='{"role":"target","checkpoint_revision":"c1899de289a04d12100db370d81485cdf75e47ca","group_id":"unique-test-run","source_urls":["http://SOURCE_IP:19000/manifest","http://SOURCE_IP:19001/manifest"],"max_staging_bytes":2147483648}'
+```
+
+Both use SGLang's `--load-format remote_instance
+--remote-instance-weight-loader-backend modelexpress
+--modelexpress-config '{"transport":"nixl"}'`, with `--tp 2` or `--tp 4` and
+`--dtype bfloat16`. Point the source at the pinned Qwen3-0.6B checkpoint and the
+target at a directory containing its configuration/tokenizer but no weight
+files. The revision field is an operator assertion: it must match the actual
+checkpoint supplied. Each source rank serves `/manifest` on `port + rank`;
+`bind_host` defaults to `0.0.0.0`. Do not expose these endpoints publicly.
+
+The POC packs an immutable copy of each source shard, unfusing QKV/gate-up and
+packing row-parallel weights. Target ranks reuse MX's domain intersection
+planner and NIXL reshard transport to reconstruct full HF tensors. SGLang's
+native loader then handles the target layout. Source config, tensor catalog,
+domain coverage and shard SHA-256 digests are checked before installation.
+All target ranks must finish installation before the loader returns.
+
+This intentionally stages a full HF weight set per target rank, bounded by
+`max_staging_bytes` (2 GiB by default), and retains it until native loading and
+GPU consumption complete. It sends a full model to each target rank; it is not
+a minimal-byte resharding path. Source staging and registration remain alive
+until process exit. Failed transfers also retain buffers until process exit;
+restart the failed worker rather than attempting an in-process retry.
+
+For correctness runs, `examples/sglang_cross_topology/launch.py` accepts normal
+SGLang server arguments and writes final per-rank parameter digests. Its local
+`/tmp/mx-test-settings.json` specifies `mode` (`baseline`, `source`, or `target`)
+and an `output` directory. `baseline` forces native disk loading. Compare TP4
+target digests to TP4 baseline digests, validate source shard digests against
+the checkpoint, and compare deterministic inference outputs. Require
+`CROSS_TOPOLOGY_RECEIVED ... verified=true` on every target rank and verify
+UCX used RDMA, not TCP. GPU evidence should include the pinned image, model
+revision, topology, transferred bytes, startup timing, and failure checks.
+
+The first GB200 Qwen3-0.6B check used two nodes (TP2 source, TP4 target),
+SGLang 0.5.22, and checkpoint `c1899de289a04d12100db370d81485cdf75e47ca`.
+All 507 source domains matched checkpoint bytes. All 904 final parameter
+hashes across four target ranks matched the native TP4 disk baseline;
+three prompts produced identical text and 93 identical token log-probabilities.
+The target had only config/tokenizer files and no checkpoint volume. NIXL's
+UCX transports were restricted to `rc,cuda_copy,cuda_ipc` across the two nodes.
+Each target rank received 310 HF tensors / 1,192,099,840 bytes. Initial
+instrumented weight-load times were 3.37 s for cross-topology versus 7.41 s
+for native disk; transfer plus checksum verification took 1.38–1.41 s per
+rank. These are single-run observations with CUDA graphs disabled, not a
+repeatable performance benchmark. Source publication/preparation is separate.
+
+Use `examples/sglang_cross_topology/verify.py source --checkpoint
+/path/to/model.safetensors --source-urls URL0 URL1` for independent source
+checks, and `verify.py compare --baseline BASELINE_DIR --target TARGET_DIR
+--tp 4` for exact final-weight comparisons.
