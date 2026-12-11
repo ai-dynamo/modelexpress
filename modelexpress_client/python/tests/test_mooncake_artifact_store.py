@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 from contextlib import contextmanager
 from unittest.mock import MagicMock
 
@@ -709,3 +710,36 @@ def test_native_multibuffer_unregisters_prior_buffers_when_registration_fails():
         wrapper.put_buffers("key", buffers, soft_pin=True)
 
     assert native.unregistered == [native.registered[0][0]]
+
+
+def test_replicate_config_sets_soft_pin_on_current_mooncake(monkeypatch):
+    import enum
+    import types as pytypes
+
+    class SoftPinAction(enum.Enum):
+        PRESERVE = 0
+        ENABLE = 1
+        DISABLE = 2
+
+    class ReplicateConfig:
+        def __init__(self):
+            self.soft_pin_action = SoftPinAction.PRESERVE
+
+    store = pytypes.ModuleType("mooncake.store")
+    store.SoftPinAction = SoftPinAction
+    monkeypatch.setitem(sys.modules, "mooncake", pytypes.ModuleType("mooncake"))
+    monkeypatch.setitem(sys.modules, "mooncake.store", store)
+
+    pinned = mc._replicate_config(ReplicateConfig, soft_pin=True)
+    unpinned = mc._replicate_config(ReplicateConfig, soft_pin=False)
+    assert pinned.soft_pin_action is SoftPinAction.ENABLE
+    assert unpinned.soft_pin_action is SoftPinAction.DISABLE
+    assert not hasattr(pinned, "with_soft_pin")
+
+
+def test_replicate_config_sets_soft_pin_on_older_mooncake():
+    class ReplicateConfig:
+        with_soft_pin = False
+
+    assert mc._replicate_config(ReplicateConfig, soft_pin=True).with_soft_pin is True
+    assert mc._replicate_config(ReplicateConfig, soft_pin=False).with_soft_pin is False
