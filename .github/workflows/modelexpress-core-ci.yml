@@ -27,6 +27,9 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Ubuntu mirror for the docker/Dockerfile builds. GitHub-hosted runs use the
+  # Azure mirror. The nightly's self-hosted runs keep the image's sources.
+  UBUNTU_MIRROR: ${{ !inputs.runs_on && 'http://azure.archive.ubuntu.com/ubuntu' || '' }}
 
 # Cancel any previous check runs for the same pull request to avoid redundant workflows.
 concurrency:
@@ -636,7 +639,8 @@ jobs:
 
     - name: Build Docker image
       run: |
-        docker build -f docker/Dockerfile -t "model-express:${{ github.run_id }}" .
+        docker build --build-arg "UBUNTU_MIRROR=${UBUNTU_MIRROR}" \
+          -f docker/Dockerfile -t "model-express:${{ github.run_id }}" .
 
     - name: Test Docker image
       run: |
