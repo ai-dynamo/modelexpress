@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 # Also retain buffers on failed transfers: completion may be unknown.
 _sessions: list[object] = []
 _SCHEMA = "mx.sglang.hf-inputs.v3"
+_CAPTURE_CHUNK_BYTES = 64 * 1024**2
 
 
 def tensor_digest(tensor: torch.Tensor) -> str:
@@ -68,6 +69,9 @@ class CheckpointCapture:
         self.pin_memory = pin_memory
         self.catalog = {}
         self.shards = {}
+        self.arenas = []
+        self.allocated_bytes = 0
+        self._arena_used = 0
         self.bytes = 0
         self.complete = False
 
@@ -95,16 +99,32 @@ class CheckpointCapture:
                 if self.bytes > self.max_bytes:
                     raise ValueError("captured source shards exceed staging budget")
                 # Copy before the native loader can mutate the original input.
-                retained = torch.empty(
-                    view.shape,
-                    dtype=view.dtype,
-                    device=self.device,
-                    pin_memory=self.pin_memory,
-                )
+                retained = self._allocate(view.shape, view.dtype)
                 retained.copy_(view.detach())
                 self.shards[name] = (retained, tuple(offset), shape)
             yield name, tensor
         self.complete = True
+
+    def _allocate(self, shape, dtype):
+        nbytes = math.prod(shape) * torch.empty((), dtype=dtype).element_size()
+        offset = (self._arena_used + 255) // 256 * 256
+        if not self.arenas or offset + nbytes > self.arenas[-1].numel():
+            available = self.max_bytes - self.allocated_bytes
+            if nbytes > available:
+                raise ValueError("source capture allocation exceeds staging budget")
+            size = min(max(_CAPTURE_CHUNK_BYTES, nbytes), available)
+            self.arenas.append(
+                torch.empty(
+                    size,
+                    dtype=torch.uint8,
+                    device=self.device,
+                    pin_memory=self.pin_memory,
+                )
+            )
+            self.allocated_bytes += size
+            offset = 0
+        self._arena_used = offset + nbytes
+        return self.arenas[-1][offset : self._arena_used].view(dtype).reshape(shape)
 
     def validate_group(self, adapter):
         state = (self.complete, self.catalog)
@@ -177,9 +197,10 @@ def _publish(capture, adapter, options, identity):
     manager = NixlTransferManager(
         f"cross-source-{uuid.uuid4().hex}", adapter.get_device_id()
     )
-    _sessions.append((manager, tensors))
+    registrations = {str(i): arena for i, arena in enumerate(capture.arenas)}
+    _sessions.append((manager, registrations))
     manager.initialize()
-    metadata = manager.register_tensors(tensors)
+    metadata = manager.register_tensors(registrations)
     manifest = dict(
         identity,
         rank=rank,
@@ -235,11 +256,14 @@ def _receive(adapter, options, identity):
     urls = options.get("source_urls", [])
     if not urls:
         raise ValueError("target requires explicit source_urls")
+    manifest_limit = int(options.get("max_manifest_bytes", 8 * 1024**2))
+    if not 0 < manifest_limit <= 256 * 1024**2:
+        raise ValueError("max_manifest_bytes must be between 1 and 256 MiB")
     manifests = []
     for url in urls:
         with urlopen(url, timeout=15) as response:
-            payload = response.read(8 * 1024 * 1024 + 1)
-        if len(payload) > 8 * 1024 * 1024:
+            payload = response.read(manifest_limit + 1)
+        if len(payload) > manifest_limit:
             raise ValueError("source manifest too large")
         manifest = json.loads(payload)
         if any(manifest.get(k) != v for k, v in identity.items()):
