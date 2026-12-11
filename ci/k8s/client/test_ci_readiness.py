@@ -308,11 +308,17 @@ fi
 if [[ " $* " == *" apply "* ]]; then cat > "$FIXTURE/applied.json"; exit 0; fi
 exit 1
 '''
-    result = run_shell(tmp_path, 'export GITHUB_RUN_ID=123 GITHUB_RUN_ATTEMPT=2\nbash .github/scripts/ci-namespace.sh create mx-ci-fixture-123-2 dynamo', command)
+    body = (
+        'export GITHUB_RUN_ID=123 GITHUB_RUN_ATTEMPT=2 MX_CI_GPU_PLACEMENT=rdma MX_CI_GPU_LANE=slot-1\n'
+        'bash .github/scripts/ci-namespace.sh create mx-ci-fixture-123-2 dynamo'
+    )
+    result = run_shell(tmp_path, body, command)
     assert result.returncode == 0, result.stderr
     labels = json.loads((tmp_path / "applied.json").read_text())["metadata"]["labels"]
     assert labels["ci.modelexpress.nvidia.com/run-id"] == "123-2"
     assert labels["ci.modelexpress.nvidia.com/workload-type"] == "dynamo"
+    assert labels["ci.modelexpress.nvidia.com/gpu-pool"] == "rdma"
+    assert labels["ci.modelexpress.nvidia.com/gpu-lane"] == "slot-1"
 
 
 def test_liveness_refreshes_replaced_pods(tmp_path):
@@ -336,7 +342,7 @@ exit 1
     assert int((tmp_path / "calls").read_text()) == 2
 
 
-@pytest.mark.parametrize("pool", ["a100a", "rl"])
+@pytest.mark.parametrize("pool", ["rdma", "rl"])
 def test_admission_waits_for_previous_labeled_namespace(tmp_path, pool):
     namespace = json.dumps({"items": [{"metadata": {"name": "mx-ci-bench-old", "labels": {
         "ci.modelexpress.nvidia.com/gpu-lane": "slot-0",
@@ -355,23 +361,38 @@ else echo '{{"items":[]}}'; fi
 
 
 def test_admission_does_not_treat_api_failure_as_free_capacity(tmp_path):
-    result = run_shell(tmp_path, 'wait_for_gpu_pool_cleanup a100a', 'echo Forbidden >&2; exit 17')
+    result = run_shell(tmp_path, 'wait_for_gpu_pool_cleanup rdma', 'echo Forbidden >&2; exit 17')
     assert result.returncode != 0
     assert "Forbidden" in result.stderr
 
 
-def test_large_workload_admission_reclaims_stale_namespace(tmp_path):
+@pytest.mark.parametrize("pool,lane", [
+    ("rdma", "large-workload"),
+    ("fleet", "large-workload"),
+    ("multi-node", "slot-0"),
+    ("multi-node", "slot-1"),
+])
+def test_gpu_admission_reclaims_stale_namespace_in_its_pool_and_lane(tmp_path, pool, lane):
     owner = "123-2"
     metadata = {"name": "mx-ci-fleet-old", "labels": {
         "ci.modelexpress.nvidia.com/run-id": owner,
-        "ci.modelexpress.nvidia.com/gpu-lane": "large-workload",
-        "ci.modelexpress.nvidia.com/gpu-pool": "a100a",
+        "ci.modelexpress.nvidia.com/gpu-lane": lane,
+        "ci.modelexpress.nvidia.com/gpu-pool": pool,
     }}
     namespace = json.dumps({"metadata": metadata})
-    namespaces = json.dumps({"items": [{"metadata": metadata}]})
+    other_namespaces = [
+        {"metadata": {"name": "mx-ci-other-lane", "labels": {
+            **metadata["labels"], "ci.modelexpress.nvidia.com/gpu-lane": "other",
+        }}},
+        {"metadata": {"name": "mx-ci-other-pool", "labels": {
+            **metadata["labels"], "ci.modelexpress.nvidia.com/gpu-pool": "other",
+        }}},
+    ]
+    namespaces = json.dumps({"items": [{"metadata": metadata}, *other_namespaces]})
+    remaining_namespaces = json.dumps({"items": other_namespaces})
     command = f'''echo "$*" >> "$FIXTURE/commands"
 if [[ " $* " == *" get namespaces "* ]]; then
-  if [ -f "$FIXTURE/deleted" ]; then echo '{{"items":[]}}'; else echo '{namespaces}'; fi
+  if [ -f "$FIXTURE/deleted" ]; then echo '{remaining_namespaces}'; else echo '{namespaces}'; fi
   exit 0
 fi
 if [[ " $* " == *" get namespace mx-ci-fleet-old "* ]]; then
@@ -387,30 +408,34 @@ if [[ " $* " == *" delete deployment,statefulset,job "* ]]; then exit 0; fi
 echo '{{"items":[]}}'
 '''
     body = (
-        f'export GITHUB_WORKSPACE="{tmp_path}" MX_CI_GPU_LANE=large-workload\n'
+        f'export GITHUB_WORKSPACE="{tmp_path}" MX_CI_GPU_LANE={lane}\n'
         'touch "$GITHUB_WORKSPACE/.kubeconfig-host"\n'
-        'wait_for_gpu_pool_cleanup a100a'
+        f'wait_for_gpu_pool_cleanup {pool}'
     )
     result = run_shell(tmp_path, body, command)
     assert result.returncode == 0, result.stderr
     assert "Reclaiming stale namespace mx-ci-fleet-old from run 123-2" in result.stdout
     assert (tmp_path / "cleanup-owner").read_text().strip() == owner
-    assert "delete namespace mx-ci-fleet-old" in (tmp_path / "commands").read_text()
+    calls = (tmp_path / "commands").read_text()
+    assert "delete namespace mx-ci-fleet-old" in calls
+    assert "vcluster.loft.sh/namespace=mx-ci-fleet-old" in calls
+    assert "delete namespace mx-ci-other" not in calls
 
 
-def test_large_workload_admission_refuses_invalid_owner(tmp_path):
+@pytest.mark.parametrize("pool,lane", [("rdma", "large-workload"), ("multi-node", "slot-1")])
+def test_gpu_admission_refuses_invalid_owner(tmp_path, pool, lane):
     namespaces = json.dumps({"items": [{"metadata": {
         "name": "mx-ci-fleet-old",
         "labels": {
-            "ci.modelexpress.nvidia.com/gpu-lane": "large-workload",
-            "ci.modelexpress.nvidia.com/gpu-pool": "a100a",
+            "ci.modelexpress.nvidia.com/gpu-lane": lane,
+            "ci.modelexpress.nvidia.com/gpu-pool": pool,
         },
     }}]})
     command = f'''if [[ " $* " == *" get namespaces "* ]]; then echo '{namespaces}'; else echo '{{"items":[]}}'; fi
 '''
     result = run_shell(
         tmp_path,
-        'export GITHUB_WORKSPACE=. MX_CI_GPU_LANE=large-workload\nwait_for_gpu_pool_cleanup a100a',
+        f'export GITHUB_WORKSPACE=. MX_CI_GPU_LANE={lane}\nwait_for_gpu_pool_cleanup {pool}',
         command,
     )
     assert result.returncode != 0
@@ -418,10 +443,10 @@ def test_large_workload_admission_refuses_invalid_owner(tmp_path):
 
 
 @pytest.mark.parametrize("lane,pool,status", [
-    ("slot-0", "a100a", 1),
-    ("slot-1", "a100a", 0),
-    ("slot-0", "a100b", 0),
-    (None, "a100a", 0),
+    ("slot-0", "rdma", 1),
+    ("slot-1", "rdma", 0),
+    ("slot-0", "fleet", 0),
+    (None, "rdma", 0),
 ])
 def test_orphan_host_pods_require_matching_mirrored_slot_and_pool(tmp_path, lane, pool, status):
     pods = json.dumps({"items": [{"metadata": {"namespace": "mx-ci", "labels": {
@@ -432,7 +457,7 @@ def test_orphan_host_pods_require_matching_mirrored_slot_and_pool(tmp_path, lane
     command = f'''echo "$*" >> "$FIXTURE/commands"
 if [[ " $* " == *" get namespaces "* ]]; then echo '{{"items":[]}}'; else echo '{pods}'; fi
 '''
-    result = run_shell(tmp_path, 'export GITHUB_WORKSPACE=. MX_CI_GPU_LANE=slot-0\nwait_for_gpu_pool_cleanup a100a', command)
+    result = run_shell(tmp_path, 'export GITHUB_WORKSPACE=. MX_CI_GPU_LANE=slot-0\nwait_for_gpu_pool_cleanup rdma', command)
     assert result.returncode == status, result.stderr
     calls = (tmp_path / "commands").read_text()
     assert " -A " not in calls
@@ -451,7 +476,7 @@ if [[ " $* " == *" get namespaces "* ]]; then echo '{{"items":[]}}'; else echo '
     ("all", "slot-0", 0),
     ("all", "all", 1),
 ])
-@pytest.mark.parametrize("pool", ["a100a", "rl"])
+@pytest.mark.parametrize("pool", ["rdma", "rl"])
 def test_cleanup_guard_only_blocks_exact_labeled_slot(tmp_path, lane, other, status, pool):
     namespaces = json.dumps({"items": [{"metadata": {"name": "mx-ci-vllm-old", "labels": {
         "ci.modelexpress.nvidia.com/gpu-lane": other,
@@ -470,7 +495,7 @@ if [[ " $* " == *" get namespaces "* ]]; then echo '{namespaces}'; else echo '{{
         assert "after 900s" in result.stderr
 
 
-@pytest.mark.parametrize("pool", ["a100a", "rl"])
+@pytest.mark.parametrize("pool", ["rdma", "rl"])
 def test_cleanup_accepts_large_cluster_pod_list(tmp_path, pool):
     pods = {"items": [{"metadata": {"namespace": "other-workload", "annotations": {"fixture": "x" * 2_000_000}}, "spec": {}, "status": {"phase": "Running"}}]}
     (tmp_path / "pods.json").write_text(json.dumps(pods))

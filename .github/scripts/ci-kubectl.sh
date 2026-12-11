@@ -106,7 +106,8 @@ wait_for_worker_liveness() {
 }
 
 # GitHub releases a cancelled job's queue slot before independent cleanup finishes.
-# Wait for previous CI resources; the exclusive large lane reclaims stale namespaces.
+# Wait for previous CI resources. Large-workload and multi-node lanes can
+# reclaim stale namespaces because GitHub serializes each placement and lane.
 wait_for_gpu_pool_cleanup() {
   local pool="$1" deadline=$((SECONDS + 900)) namespaces pods remaining cleanup_targets namespace owner
   local lane="${MX_CI_GPU_LANE:-slot-0}"
@@ -116,7 +117,7 @@ wait_for_gpu_pool_cleanup() {
   local host_pool="vcluster.loft.sh/ns-label-${VCLUSTER_NAME:-mx-ci-cluster}-x-dc1dfe5427"
   while [ "$SECONDS" -lt "$deadline" ]; do
     pods='{"items":[]}'
-    if [[ "$pool" == a100* ]]; then
+    if [[ "$pool" != rl ]]; then
       namespaces=$(ci_kubectl get namespaces -l "$slot_selector,ci.modelexpress.nvidia.com/gpu-pool=$pool" -o json) || return 1
       pods=$(ci_kubectl get pods --kubeconfig="$GITHUB_WORKSPACE/.kubeconfig-host" \
         -n "${VCLUSTER_NAMESPACE:-mx-ci}" -l "$host_lane=$lane,$host_pool=$pool" -o json) || return 1
@@ -128,14 +129,15 @@ wait_for_gpu_pool_cleanup() {
       ([.[0].items[] |
         select(.metadata.name | startswith("mx-ci-")) |
         select(.metadata.labels["ci.modelexpress.nvidia.com/gpu-lane"] == $lane) |
-        select(($pool | startswith("a100") | not) or .metadata.labels["ci.modelexpress.nvidia.com/gpu-pool"] == $pool)] | length) +
+        select($pool == "rl" or .metadata.labels["ci.modelexpress.nvidia.com/gpu-pool"] == $pool)] | length) +
       ([.[1].items[] |
         select(.metadata.labels[$host_lane] == $lane and .metadata.labels[$host_pool] == $pool)] | length)') || return 1
     if [ "$remaining" -eq 0 ]; then
       echo "GPU pool $pool lane $lane has no previous CI workload awaiting cleanup"
       return 0
     fi
-    if [[ "$pool" == a100* && "$lane" = large-workload ]]; then
+    if [[ ( "$pool" != rl && "$lane" == large-workload ) ||
+          ( "$pool" == multi-node && "$lane" == slot-[01] ) ]]; then
       cleanup_targets=$(printf '%s\n' "$namespaces" | jq -r \
         --arg pool "$pool" --arg lane "$lane" '
         .items[] |

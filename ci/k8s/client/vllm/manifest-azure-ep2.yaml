@@ -55,15 +55,17 @@ spec:
       restartPolicy: Never
       imagePullSecrets:
         - name: worker-registry
-      # Pin to a non-MIG GPU pool (mig.config=all-disabled, full physical
-      # GPUs per node), required for TP=2 NCCL / NVLink / NVML to work —
-      # MIG-sliced nodes expose slices, not GPUs, and hardware blocks
-      # NCCL/NVLink/NVML across slices. The agentpool podAffinity below
-      # becomes redundant under this nodeSelector but is kept for self-
-      # documentation + as defense if this nodeSelector is removed.
+      # Each replica needs two full GPUs on one host.
       nodeSelector:
-        agentpool: a100b
+        nvidia.com/mig.config: all-disabled
       affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: agentpool
+                    operator: In
+                    values: ${MX_CI_ELIGIBLE_GPU_POOLS}
         # podAntiAffinity on hostname: keep source and target on different
         # physical hosts so RDMA still exercises true cross-host IB.
         podAntiAffinity:

@@ -1468,18 +1468,27 @@ and SGLang. Aggregated and disaggregated serving each exercise worker scaling
 and parity. Standalone SGLang also has cross-node TP2, native DP2, GLM-4.7-Flash EP2,
 and Qwen3.5 EAGLE/MTP lanes. The MTP lane pins the same immutable checkpoint
 revision for the main and draft models and requires both transfers to use RDMA.
+
+Inference GPU CI discovers eligible pools from [AKS node labels and resources](DEPLOYMENT.md#inference-ci-vcluster)
+on PR and nightly runs. RDMA workers use required pod affinity to share one
+InfiniBand domain and hostname anti-affinity to exercise cross-host traffic.
+Cross-node TP2, MLA TP2, DP2, and EP2 also require MIG disabled. Each of those
+jobs needs two full GPUs and two RDMA devices on each of two hosts. The fleet-scale and
+rolling-update workloads share an admission lane and can use hosts across IB
+domains. They transfer weights over TCP.
+
 The SGLang MTP lane disables radix caching because the pinned runtime does not
 support its default Mamba cache strategy with speculative decoding. Dynamo
 image overlays install as root into the engine environment, then restore the
 `dynamo` runtime user. Standalone vLLM Qwen lanes cap concurrent sequences and
 CUDA-graph capture sizes at 16 to keep warmup batches within the small fixed
-cache budget while retaining compilation and cache-reuse checks. The standalone
-vLLM base and MTP lanes set GPU memory utilization to 0.85 so the default
-90% startup reservation does not reject a nearly full 10 GB GPU slice. These
-configured lanes require GPU CI qualification. Readiness polling accepts a
-successful health probe without requiring an immediate duplicate probe. Dynamo
-scenario names are bounded so the combined namespace/deployment Grove label
-fits Kubernetes' 63-character limit.
+cache budget while retaining compilation and cache-reuse checks. The vLLM
+RDMA and fleet jobs that can use MIG slices have a 70% startup reservation
+and a fixed 1 GiB KV cache to leave headroom on the 10 GB slices. These configured lanes require
+GPU CI qualification. Readiness polling accepts a successful health probe
+without requiring an immediate duplicate probe. Dynamo scenario names are
+bounded so the combined namespace/deployment Grove label fits Kubernetes'
+63-character limit.
 
 After Dynamo scales, worker containers have a separate bounded 900-second
 startup wait before the transfer/startup deadline begins. Scheduling and image

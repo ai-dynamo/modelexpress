@@ -19,12 +19,17 @@ spec:
       restartPolicy: Never
       imagePullSecrets:
         - name: worker-registry
-      # Pin to a non-MIG full-GPU pool (see CLUSTER REQUIREMENT above). The
-      # agentpool podAffinity below is redundant under this nodeSelector but is
-      # kept for self-documentation and as defense if the nodeSelector changes.
+      # Each replica needs two full GPUs on one host.
       nodeSelector:
-        agentpool: a100b
+        nvidia.com/mig.config: all-disabled
       affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: agentpool
+                    operator: In
+                    values: ${MX_CI_ELIGIBLE_GPU_POOLS}
         # Source and target on different hosts so we exercise true cross-host
         # RDMA over IB, not intra-node loopback through the same NIC.
         podAntiAffinity:

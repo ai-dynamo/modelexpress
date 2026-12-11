@@ -15,7 +15,7 @@ Asserts:
      generations may remain until GC; other non-Ready states fail the test.
   2. At least fleet_size - 1 worker pods logged "RDMA transfer complete"
      — the one source downloads from HF and does not log this; every
-     other worker must have pulled via NIXL (TCP transport on a100a MIG).
+     other worker must have pulled via NIXL over TCP.
 
 Inference correctness from P2P-loaded weights is intentionally NOT checked
 here — it is covered thoroughly by test_p2p_k8s.py and test_dynamo_p2p.py.

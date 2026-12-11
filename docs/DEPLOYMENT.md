@@ -563,6 +563,33 @@ namespace `mx-ci`. Per-run cleanup removes test namespaces and workloads; it
 does not destroy the shared vCluster. Bootstrap runs only when the vCluster
 is absent.
 
+Before deploying workers, the workflow reads the nodes synced from AKS into
+the vCluster. It selects ready, schedulable A100 nodes from the existing
+`nvidia.com/gpu.product` label and allocatable `nvidia.com/gpu` resources,
+then exports the eligible AKS `agentpool` values as
+`MX_CI_ELIGIBLE_GPU_POOLS` for required node affinity. Kubernetes chooses the
+individual nodes within those pools.
+
+- **Fleet-scale and rolling-update tests** can use hosts across domains. The
+  eligible nodes must have enough allocatable GPUs for the configured fleet size.
+- **RDMA tests** only allow domains with enough hosts for the case and at
+  least one allocatable `rdma/ib` device per host. Dynamo disaggregation needs
+  three distinct hosts.
+- **Multi-node tests** require at least two hosts in the domain, each with two
+  allocatable GPUs, two `rdma/ib` devices, and `nvidia.com/mig.config: all-disabled`.
+
+RDMA pod affinity uses the existing AKS `agentpool` label as the IB topology
+key. Each eligible pool must correspond to one IB domain. Once the first
+worker schedules, its peers stay in the same domain. Discovery checks node
+capacity. Kubernetes still checks available resources and taints when
+scheduling each worker.
+
+Drain active inference runs and let their workloads finish cleanup before
+switching to topology-based placement. GitHub queues and CI namespace labels
+are now keyed by workload placement. See the
+[CI test plan](../ci/TEST_PLAN.md#gpu-test-admission-and-readiness-budgets) for
+the queue limits.
+
 `.github/actions/setup-mx-vcluster/action.yml` pins Kubernetes `v1.36.5` to match
 the AKS host's 1.36 minor. The workflow checks the live host and vCluster
 versions on every run and rejects a vCluster minor below the host's. Updating

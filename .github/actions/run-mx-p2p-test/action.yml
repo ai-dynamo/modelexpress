@@ -262,7 +262,7 @@ runs:
         # trt-llm source/target split) goes on the list too — otherwise
         # the literal `${VAR}` survives into the pod env, which Python
         # sees as a non-empty truthy string and reads as "set."
-        envsubst '${WORKER_IMAGE} ${MX_SERVER_IMAGE} ${MX_CI_MODEL} ${WORKER_PORT} ${NAMESPACE} ${JOB_NAME} ${MODEL_EXPRESS_SOURCE} ${MX_P2P_METADATA}' \
+        envsubst '${WORKER_IMAGE} ${MX_SERVER_IMAGE} ${MX_CI_MODEL} ${WORKER_PORT} ${NAMESPACE} ${JOB_NAME} ${MODEL_EXPRESS_SOURCE} ${MX_P2P_METADATA} ${MX_CI_ELIGIBLE_GPU_POOLS}' \
           < "${MANIFEST}" | kubectl apply -n ${NAMESPACE} -f -
         echo "::endgroup::"
 
@@ -409,7 +409,7 @@ runs:
         done <<< "${EXTRA_ENV}"
         # See same-named source-apply step above for the allowlist rationale;
         # ${MX_P2P_METADATA} defaults to "1" via the mx_p2p_metadata input.
-        envsubst '${WORKER_IMAGE} ${MX_SERVER_IMAGE} ${MX_CI_MODEL} ${WORKER_PORT} ${NAMESPACE} ${JOB_NAME} ${MODEL_EXPRESS_SOURCE} ${MX_P2P_METADATA}' \
+        envsubst '${WORKER_IMAGE} ${MX_SERVER_IMAGE} ${MX_CI_MODEL} ${WORKER_PORT} ${NAMESPACE} ${JOB_NAME} ${MODEL_EXPRESS_SOURCE} ${MX_P2P_METADATA} ${MX_CI_ELIGIBLE_GPU_POOLS}' \
           < "${MANIFEST}" | kubectl apply -n ${NAMESPACE} -f -
         echo "::endgroup::"
 
