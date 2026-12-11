@@ -9,6 +9,7 @@ pub mod fanout;
 pub mod kube_client;
 pub mod metrics;
 pub mod p2p;
+pub mod redis_conn;
 pub mod refit;
 pub mod refit_collective;
 pub mod registry;
