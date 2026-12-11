@@ -1521,10 +1521,14 @@ The RL refit CI harness and its scenario lifecycle are described in the [RL refi
 SGLang's opt-in `MX_SGLANG_CROSS_TOPOLOGY` path is independent of same-layout
 P2P and the vLLM cold-start election. The POC uses explicitly configured source
 endpoints. `engines/sglang/cross_topology.py` captures original HF inputs during
-native disk loading and distributes retained copies across source TP ranks.
+native disk loading and distributes retained pinned CPU copies across source TP ranks.
 Its catalog comes from the iterator, without model-specific parameter names
 or reverse-fusion rules. It reuses `modelexpress_rl.refit.reshard` domain
 planning and NIXL reads, and reconstructs real contiguous loader inputs at the
-target. It does not perform a source all-gather or trace a target LazyTensor.
+target one tensor at a time in host memory. Each input owns its storage, allowing
+native loaders to retain views without receive-buffer reuse corrupting them.
+Only the current input is registered for RDMA; failed reads retain it. The staging
+limit covers a single transferred input, not native-loader-retained memory.
+It does not perform a source all-gather or trace a target LazyTensor.
 The native SGLang loader owns final sharding and parameter placement. See the
 experimental cross-topology section in `DEPLOYMENT.md` for scope and validation.

@@ -1837,14 +1837,20 @@ native loader then handles the target layout. Source config, tensor catalog,
 domain coverage and shard SHA-256 digests are checked before installation.
 All target ranks must finish installation before the loader returns.
 
-This intentionally stages a full HF weight set per target rank, bounded by
-`max_staging_bytes` (2 GiB by default), and retains it until native loading and
-GPU consumption complete. It sends a full model to each target rank; it is not
-a minimal-byte resharding path. Source capture also enforces `max_staging_bytes` per rank (2 GiB by default).
-This retains an extra checkpoint copy distributed across the source group;
-it does not eliminate the source loader's normal disk reads. Source staging
-and registration remain alive
-until process exit. Failed transfers also retain buffers until process exit;
+Targets reconstruct one HF tensor at a time in pinned CPU memory, then pass
+that independently owned input to the native loader. Only one input is registered
+for transfer at a time. `max_staging_bytes` (2 GiB by default) caps the largest
+individual target input; it does not cap inputs retained by the native loader,
+its GPU destinations, or postprocessing workspace. Inputs are never overwritten
+on iterator advance, so loaders can retain tensors and views safely. GPU copies
+are synchronized before releasing each input. The path still sends a full model
+to every target rank; it is not a minimal-byte resharding path.
+
+Source capture retains an extra checkpoint copy in pinned CPU memory, distributed
+across the source group. Its `max_staging_bytes` caps the total captured bytes per
+source rank (also 2 GiB by default). Size host RAM explicitly before increasing
+it. It does not eliminate normal disk reads. Source registrations remain alive
+until process exit. Failed transfers retain pending inputs and registrations;
 restart the failed worker rather than attempting an in-process retry.
 
 For correctness runs, `examples/sglang_cross_topology/launch.py` accepts normal
@@ -1894,4 +1900,5 @@ These checks establish two architectures, not universal day-zero support.
 Quantized models, production MoE models, PP/DP, and loaders with rank-specific
 checkpoint streams remain outside the validated scope. Capturing during native
 loading avoids architecture-specific reverse mapping, but the retained checkpoint
-copy and full per-target staging still need work for large models.
+copy, native input retention, quantization support and manifest scaling still
+need qualification for large models.

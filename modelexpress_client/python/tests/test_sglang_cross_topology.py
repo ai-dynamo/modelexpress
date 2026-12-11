@@ -110,7 +110,8 @@ def test_receive_verifies_checksum_and_rejects_corruption(monkeypatch, dtype):
                 "rank": rank,
                 "tp": 2,
                 "agent": str(rank),
-                "device": rank,
+                "device": 0,
+                "memory_type": "DRAM",
                 "metadata": base64.b64encode(b"metadata").decode(),
                 "tensors": {
                     "weight": {
@@ -136,13 +137,20 @@ def test_receive_verifies_checksum_and_rejects_corruption(monkeypatch, dtype):
         def initialize(self):
             pass
 
-        def register_tensors(self, buffers):
+        def register_additional_tensors(self, buffers):
+            pass
+
+        def deregister_tensors(self, names):
             pass
 
         def add_remote_agent(self, metadata):
             return "remote"
 
     monkeypatch.setattr(cross, "NixlTransferManager", Manager)
+    monkeypatch.setattr(
+        cross, "_host_buffer", lambda shape, dtype: torch.empty(shape, dtype=dtype)
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     monkeypatch.setattr(
         cross,
         "NixlReshardTransport",
@@ -154,7 +162,9 @@ def test_receive_verifies_checksum_and_rejects_corruption(monkeypatch, dtype):
     options = {"source_urls": ["0", "1"]}
     original_sessions = len(cross._sessions)
     try:
-        buffers, _ = cross._receive(adapter, options, {"schema": "test"})
+        stream = cross._receive(adapter, options, {"schema": "test"})
+        buffers = dict(stream)
+        assert stream.complete
         torch.testing.assert_close(buffers["weight"], source, rtol=0, atol=0)
         manifests[1]["catalog"][0][1]["shape"] = [4, 5]
         with pytest.raises(ValueError, match="catalogs differ"):
@@ -162,7 +172,7 @@ def test_receive_verifies_checksum_and_rejects_corruption(monkeypatch, dtype):
         manifests[1]["catalog"][0][1]["shape"] = [4, 4]
         shards[1].zero_()
         with pytest.raises(ValueError, match="checksum mismatch"):
-            cross._receive(adapter, options, {"schema": "test"})
+            dict(cross._receive(adapter, options, {"schema": "test"}))
         with pytest.raises(ValueError, match="staging budget"):
             cross._receive(
                 adapter, dict(options, max_staging_bytes=1), {"schema": "test"}
@@ -241,3 +251,73 @@ def test_source_catalog_agreement_allows_threaded_iterator_order():
     adapter = SimpleNamespace(all_gather_state=lambda _: states)
     for capture in captures:
         capture.validate_group(adapter)
+
+
+def test_stream_preserves_retained_views_and_bounds_registration(monkeypatch):
+    from modelexpress.engines.sglang import cross_topology as cross
+
+    source = {f"weight{i}": torch.full((8,), float(i)) for i in range(3)}
+    domains = {
+        name: [Shard((0,), (8,), "source", t.data_ptr(), 4, cross.tensor_digest(t))]
+        for name, t in source.items()
+    }
+    registered = {}
+
+    class Manager:
+        def register_additional_tensors(self, tensors):
+            assert not registered
+            registered.update(tensors)
+
+        def deregister_tensors(self, names):
+            for name in names:
+                del registered[name]
+
+    monkeypatch.setattr(
+        cross, "_host_buffer", lambda shape, dtype: torch.empty(shape, dtype=dtype)
+    )
+    fences = []
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: fences.append(True))
+    stream = cross.ReceivedWeights(
+        Manager(),
+        {k: v.shape for k, v in source.items()},
+        {k: v.dtype for k, v in source.items()},
+        domains,
+    )
+    stream.transport = InMemoryReferenceTransport()
+    views = {}
+    for name, tensor in stream:
+        assert not registered
+        views[name] = tensor[2:]  # Native MoE loaders may keep aliases for later.
+    assert stream.complete and stream.pending is None
+    assert len(fences) == 3
+    assert stream.peak_registered_bytes == 32
+    assert stream.transport.bytes_moved == 96
+    for name, view in views.items():
+        torch.testing.assert_close(view, source[name][2:])
+    with pytest.raises(RuntimeError, match="only be consumed once"):
+        list(stream)
+
+
+def test_failed_read_keeps_pending_registered_input(monkeypatch):
+    from modelexpress.engines.sglang import cross_topology as cross
+
+    registered = {}
+    manager = SimpleNamespace(register_additional_tensors=registered.update)
+    stream = cross.ReceivedWeights(
+        manager,
+        {"x": (4,)},
+        {"x": torch.float32},
+        {"x": [Shard((0,), (4,), "source", 1, 4)]},
+    )
+
+    def fail_read(descriptors):
+        raise TimeoutError("completion unknown")
+
+    stream.transport = SimpleNamespace(read=fail_read)
+    monkeypatch.setattr(
+        cross, "_host_buffer", lambda shape, dtype: torch.empty(shape, dtype=dtype)
+    )
+    with pytest.raises(TimeoutError, match="completion unknown"):
+        list(stream)
+    assert not stream.complete
+    assert registered["x"] is stream.pending
