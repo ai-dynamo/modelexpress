@@ -1801,7 +1801,9 @@ TP-to-TP loading. It bypasses the normal strategy chain: the source loads
 from disk and the target must receive every weight over NIXL, with no disk
 fallback. Start and health-check the source before starting the target. This
 path does not elect a disk seed, discover sources, or coordinate concurrent
-cold starts. It currently supports PP=DP=1 and unquantized weights only. All source ranks
+cold starts. It supports PP=DP=1, unquantized weights and serialized ModelOpt NVFP4
+checkpoints (`--quantization modelopt_fp4`). Online quantization, FP8 and mixed-precision
+checkpoint modes remain excluded. All source ranks
 must consume the same complete HF tensor catalog. Iterator order may differ
 between source ranks; the receiver replays the first source manifest's order. Use only trusted, isolated test networks: the
 explicit source HTTP endpoints expose registration metadata without auth.
@@ -1837,13 +1839,15 @@ native loader then handles the target layout. Source config, tensor catalog,
 domain coverage and shard SHA-256 digests are checked before installation.
 All target ranks must finish installation before the loader returns.
 
-Targets reconstruct one HF tensor at a time in pinned CPU memory, then pass
+Targets read one HF tensor at a time directly from source CPU chunks into GPU memory, then pass
 that independently owned input to the native loader. Only one input is registered
 for transfer at a time. `max_staging_bytes` (2 GiB by default) caps the largest
-individual target input; it does not cap inputs retained by the native loader,
+individual target GPU input; it does not cap inputs retained by the native loader,
 its GPU destinations, or postprocessing workspace. Inputs are never overwritten
-on iterator advance, so loaders can retain tensors and views safely. GPU copies
-are synchronized before releasing each input. The path still sends a full model
+on iterator advance, so loaders can retain tensors and views safely. SGLang consumes
+GPU inputs inline, avoiding its asynchronous CPU MoE input queue. GPU consumers
+are synchronized before releasing each input. Hash verification also uses a temporary
+CPU copy of the current source domain. The path still sends a full model
 to every target rank; it is not a minimal-byte resharding path.
 
 Source capture packs an extra checkpoint copy into pinned CPU chunks, distributed
@@ -1900,8 +1904,18 @@ The HF-input capture refactor was also checked on two GB200 nodes, TP2 to TP4:
   checkpoint was removed before the P2P run.
 
 These checks establish two architectures, not universal day-zero support.
-Quantized models, production MoE models, PP/DP, and loaders with rank-specific
+Production MoE models, other quantization modes, PP/DP, and loaders with rank-specific
 checkpoint streams remain outside the validated scope. Capturing during native
 loading avoids architecture-specific reverse mapping, but the retained checkpoint
-copy, native input retention, quantization support and manifest scaling still
+copy, native input retention and manifest scaling still
 need qualification for large models.
+
+The bounded-input path also passed TP2-to-TP4 GB200 checks with a synthetic
+2,233,856-parameter Qwen3Moe (84 final parameter hashes and 44 numeric
+log-probabilities) and a ModelOpt-exported NVFP4 Llama (248 final parameter/buffer
+hashes and 44 numeric log-probabilities). For the NVFP4 case, each target received
+1,002,096 bytes while registering at most 131,072 bytes under a 256 KiB cap.
+Both targets matched native TP4 disk loading after their checkpoint files were
+removed. These are small regression fixtures, not full-model qualification.
+Set `include_buffers: true` in the test launcher's local settings to audit
+registered buffers as well as parameters for quantized models.

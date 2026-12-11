@@ -7,6 +7,7 @@ file selects a native-disk baseline or the opt-in cross-topology path.
 """
 
 import json
+import logging
 import runpy
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from modelexpress.engines.sglang.cross_topology import tensor_digest
 from modelexpress.engines.sglang.loader import MxModelLoader
 from modelexpress.load_strategy.context import LoadResult
 
+logger = logging.getLogger(__name__)
 _original = MxModelLoader.load_model
 
 
@@ -30,14 +32,27 @@ def audited_load(self, *, model, model_config, device_config):
             self, model=model, model_config=model_config, device_config=device_config
         )
     torch.cuda.synchronize()
-    payload = {
-        name: {
+    logger.info("CROSS_TOPOLOGY_AUDIT native load complete; hashing final tensors")
+    payload = {}
+    for index, (name, tensor) in enumerate(result.named_parameters()):
+        payload[name] = {
             "shape": list(tensor.shape),
             "dtype": str(tensor.dtype),
             "sha256": tensor_digest(tensor),
         }
-        for name, tensor in result.named_parameters()
-    }
+        if (index + 1) % 128 == 0:
+            logger.info("CROSS_TOPOLOGY_AUDIT hashed_parameters=%d", index + 1)
+    if settings.get("include_buffers"):
+        payload.update(
+            {
+                f"buffer:{name}": {
+                    "shape": list(tensor.shape),
+                    "dtype": str(tensor.dtype),
+                    "sha256": tensor_digest(tensor),
+                }
+                for name, tensor in result.named_buffers()
+            }
+        )
     output = Path(settings["output"])
     output.mkdir(parents=True, exist_ok=True)
     (output / f"rank-{adapter.get_worker_rank()}.json").write_text(

@@ -1525,7 +1525,9 @@ native disk loading and distributes retained pinned CPU copies across source TP 
 Its catalog comes from the iterator, without model-specific parameter names
 or reverse-fusion rules. It reuses `modelexpress_rl.refit.reshard` domain
 planning and NIXL reads, and reconstructs real contiguous loader inputs at the
-target one tensor at a time in host memory. Each input owns its storage, allowing
+target one tensor at a time in GPU memory, using NIXL DRAM-to-VRAM reads.
+SGLang consumes GPU inputs inline instead of queuing CPU MoE inputs for later
+GPU copies. Each input owns its storage, allowing
 native loaders to retain views without receive-buffer reuse corrupting them.
 Only the current input is registered for RDMA; failed reads retain it. The staging
 limit covers a single transferred input, not native-loader-retained memory.
