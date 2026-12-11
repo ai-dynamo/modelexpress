@@ -55,6 +55,21 @@ def safe_checksum(tensor: torch.Tensor) -> str:
         return f"err:{e}"
 
 
+def _register_bare_buffer(module: nn.Module, name: str, value: torch.Tensor) -> None:
+    """Register value as a non-persistent buffer under name.
+
+    A class-level default such as ``_gate = None`` makes register_buffer
+    refuse the name and would shadow a buffer on reads, so the tensor goes
+    into the buffers and the instance itself.
+    """
+    if any(name in vars(cls) for cls in type(module).__mro__):
+        module._buffers[name] = value
+        module._non_persistent_buffers_set.add(name)
+        object.__setattr__(module, name, value)
+    else:
+        module.register_buffer(name, value, persistent=False)
+
+
 @contextmanager
 def capture_tensor_attrs(accelerator_backend: AcceleratorBackend):
     """Intercept bare accelerator tensor assignments during post-load processing.
@@ -77,12 +92,9 @@ def capture_tensor_attrs(accelerator_backend: AcceleratorBackend):
                 and name not in self._parameters
                 and name not in self._buffers
                 and name not in self._modules):
-            if hasattr(self, name):
-                try:
-                    delattr(self, name)
-                except AttributeError:
-                    pass
-            self.register_buffer(name, value, persistent=False)
+            if name in vars(self):
+                delattr(self, name)
+            _register_bare_buffer(self, name, value)
             logger.debug(
                 "Captured bare accelerator tensor: %s.%s (shape=%s, dtype=%s)",
                 type(self).__name__, name, list(value.shape), value.dtype,
@@ -330,7 +342,7 @@ def adopt_bare_tensors(
             ):
                 continue
             delattr(module, name)
-            module.register_buffer(name, value, persistent=False)
+            _register_bare_buffer(module, name, value)
             adopted += 1
     return adopted
 

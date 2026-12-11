@@ -681,3 +681,30 @@ def test_hidden_tensor_exclusion_is_optional_and_recursive(mock_accelerator_back
         graph, set(), backend, exclude=lambda obj: obj is local
     )
     assert [t.data_ptr() for _, t in found] == [quant.data_ptr()]
+
+
+class _ClassDefaultModule(nn.Module):
+    """A module whose post-load tensor has a class-level default."""
+
+    _derived: torch.Tensor | None = None
+
+
+class TestClassLevelDefault:
+    def test_capture_promotes_over_class_default(self, mock_accelerator_backend_cls):
+        backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+        module = _ClassDefaultModule()
+        value = torch.ones(2)
+        with capture_tensor_attrs(backend):
+            module._derived = value
+        assert dict(module.named_buffers())["_derived"] is value
+        assert module._derived is value
+        assert "_derived" not in module.state_dict()
+        assert _ClassDefaultModule._derived is None
+
+    def test_adopt_bare_tensors_over_class_default(self, mock_accelerator_backend_cls):
+        module = _ClassDefaultModule()
+        value = torch.ones(2)
+        object.__setattr__(module, "_derived", value)
+        assert adopt_bare_tensors(module, mock_accelerator_backend_cls(torch_device_type="cpu")) == 1
+        assert dict(module.named_buffers())["_derived"] is value
+        assert module._derived is value
