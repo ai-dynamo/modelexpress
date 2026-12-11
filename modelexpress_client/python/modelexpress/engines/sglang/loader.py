@@ -163,6 +163,16 @@ class MxModelLoader:
         from modelexpress import configure_sglang_logging
 
         configure_sglang_logging()
+        if envs.MX_SGLANG_CROSS_TOPOLOGY:
+            from .cross_topology import load_cross_topology
+
+            return load_cross_topology(
+                model,
+                self.load_config,
+                model_config,
+                device_config,
+                envs.MX_SGLANG_CROSS_TOPOLOGY,
+            )
         transport = getattr(self.load_config, "modelexpress_transport", "nixl")
         self._validate_load_policy(transport)
         # L0 wraps the dispatcher rather than each transport, so the
