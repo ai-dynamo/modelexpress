@@ -24,8 +24,10 @@ FROM nvcr.io/nvidia/base/ubuntu:noble-20250619 AS runtime
 WORKDIR /app
 
 # Install runtime dependencies
+# Upgrade apt/libapt-pkg6.0t64 explicitly to pick up the latest security fixes from noble-updates.
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates libssl-dev gpgv && \
+    apt-get install -y --no-install-recommends --only-upgrade apt libapt-pkg6.0t64 && \
     rm -rf /var/lib/apt/lists/*
 
 # Run as the base image's unprivileged uid so the Helm chart's runAsNonRoot
