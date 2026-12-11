@@ -5,6 +5,8 @@ pub mod auth;
 pub mod backend_config;
 pub mod cache;
 pub mod config;
+pub mod fanout;
+pub mod kube_client;
 pub mod metrics;
 pub mod p2p;
 pub mod refit;

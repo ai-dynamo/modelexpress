@@ -33,7 +33,7 @@ pub struct KubernetesBackend {
 impl KubernetesBackend {
     /// Create a new Kubernetes backend
     pub async fn new(namespace: &str) -> MetadataResult<Self> {
-        let client = Client::try_default().await?;
+        let client = crate::kube_client::connect().await?;
         Ok(Self {
             client,
             namespace: namespace.to_string(),
@@ -484,6 +484,8 @@ impl MetadataBackend for KubernetesBackend {
                 accelerator: worker_status.accelerator.clone(),
                 source_load: worker_status.source_load,
                 topology: worker_status.topology.clone(),
+                // TODO: store replica_key in the CRD so Kubernetes can list ready replicas.
+                replica_key: String::new(),
                 artifact_source: worker_status
                     .artifact_source
                     .clone()
@@ -622,6 +624,8 @@ impl MetadataBackend for KubernetesBackend {
                 accelerator,
                 source_load,
                 topology,
+                // TODO: store replica_key in the CRD so Kubernetes can list ready replicas.
+                replica_key: String::new(),
                 // The current CRD list shape does not round-trip
                 // SourceIdentity.extra_parameters.
                 training_step: None,

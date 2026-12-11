@@ -80,17 +80,39 @@ def cold_start_expected_workers(vllm_config) -> int:
     return expected
 
 def _local_runtime_tensors(model: torch.nn.Module) -> list[torch.Tensor]:
-    """Identify local state through the attention layer's declared backend."""
+    """Identify local attention and collective state by engine type."""
     tensors = []
     for module in model.modules():
+        local_fields = {
+            ("vllm.models.kimi_k3.nvidia.latent_moe_runner",
+             "LatentMoERunner"): "_zero_residual",
+            ("vllm.model_executor.models.kimi_k25_vit",
+             "Rope2DPosEmbRepeated"): "freqs_cis",
+        }
+        for cls in type(module).__mro__:
+            name = local_fields.get((cls.__module__, cls.__name__))
+            if name is not None:
+                tensor = getattr(module, name, None)
+                if isinstance(tensor, torch.Tensor):
+                    tensors.append(tensor)
         backend = getattr(module, "attn_backend", None)
         get_name = getattr(backend, "get_name", None)
-        if not callable(get_name) or get_name() != "FLASHINFER_MLA":
+        if not callable(get_name):
             continue
+        fields = {
+            "FLASHINFER_MLA": ("_multi_ctas_kv_counter_buffer",),
+            "FLASHINFER_MLA_SPARSE": (
+                "topk_indices_buffer", "_workspace_buffer",
+            ),
+            "FLASHINFER_MLA_SPARSE_SM120": (
+                "topk_indices_buffer", "_workspace_buffer",
+            ),
+        }.get(get_name(), ())
         impl = getattr(module, "impl", None)
-        counter = getattr(impl, "_multi_ctas_kv_counter_buffer", None)
-        if isinstance(counter, torch.Tensor):
-            tensors.append(counter)
+        for name in fields:
+            tensor = getattr(impl, name, None)
+            if isinstance(tensor, torch.Tensor):
+                tensors.append(tensor)
     return tensors
 
 
@@ -434,12 +456,30 @@ def cold_start_load_config(load_config):
     ``.bin``/``.pt`` checkpoints, which ``auto`` would load through ``torch.load``.
     """
     disk_config = copy.copy(load_config)
+    # ModelStreamer options are not accepted by the default checkpoint loader.
+    extra_config = {
+        key: value
+        for key, value in (getattr(load_config, "model_loader_extra_config", None) or {}).items()
+        if key not in {"memory_limit", "concurrency", "distributed"}
+    }
+    _set_load_config_extra_config(disk_config, extra_config)
     fmt = validate_cold_start_format()
     try:
         disk_config.load_format = fmt
     except AttributeError:
         object.__setattr__(disk_config, "load_format", fmt)
     return disk_config
+
+
+# Classes defined under these modules hold process-local communicator state.
+# The torch entries stay narrow so helpers such as
+# torch.distributed.checkpoint.stateful.Stateful are still scanned.
+_DISTRIBUTED_MODULE_PREFIXES = (
+    "vllm.distributed.",
+    "torch.distributed.distributed_c10d.",
+    "torch._C._distributed_c10d.",
+    "torch.distributed._symmetric_memory.",
+)
 
 
 class VllmAdapter(EngineAdapter):
@@ -498,11 +538,30 @@ class VllmAdapter(EngineAdapter):
 
     @staticmethod
     def _exclude_hidden_tensor_object(obj: object) -> bool:
-        """Keep K3 peer pointers, barriers, and collective workspaces local."""
-        cls = type(obj)
-        return (
-            cls.__module__ == "vllm.models.kimi_k3.nvidia.ops.latent_moe_tail"
-            and cls.__name__ == "KimiK3LatentMoETailOp"
+        """Keep K3 peer pointers, barriers, and collective workspaces local.
+
+        Also keeps distributed process-group and communicator state local
+        (GroupCoordinator, device communicators, custom all-reduce, symm_mem):
+        their buffers hold peer-GPU memory, epochs, and rank-local pointers.
+        Matches classes defined under vllm.distributed,
+        torch.distributed.distributed_c10d, torch._C._distributed_c10d, or
+        torch.distributed._symmetric_memory, with an MRO walk so subclasses
+        defined outside those modules match too.
+        """
+        mro = type(obj).__mro__
+        if any(
+            (cls.__module__, cls.__name__) in {
+                ("vllm.models.kimi_k3.nvidia.ops.latent_moe_tail",
+                 "KimiK3LatentMoETailOp"),
+                ("vllm.v1.attention.ops.cp_common", "DirectCPWorkspace"),
+            }
+            for cls in mro
+        ):
+            return True
+        return any(
+            isinstance(module := getattr(base, "__module__", None), str)
+            and (module + ".").startswith(_DISTRIBUTED_MODULE_PREFIXES)
+            for base in mro
         )
 
     def discovers_host_parameters(self) -> bool:
@@ -995,6 +1054,9 @@ def build_vllm_load_context(vllm_config, model_config) -> LoadContext:
     adapter = VllmAdapter(vllm_config, model_config)
     global_rank = adapter.get_global_rank()
     worker_rank = adapter.get_worker_rank()
+    identity = adapter.build_identity()
+    checkpoint_identity = type(identity)()
+    checkpoint_identity.CopyFrom(identity)
     ctx = LoadContext(
         model_config=model_config,
         load_config=vllm_config.load_config,
@@ -1003,9 +1065,10 @@ def build_vllm_load_context(vllm_config, model_config) -> LoadContext:
         worker_rank=worker_rank,
         local_rank=int(get_world_group().local_rank),
         device_id=adapter.get_device_id(),
-        identity=adapter.build_identity(),
+        identity=identity,
         mx_client=create_metadata_client(worker_rank=worker_rank),
         worker_id=uuid.uuid4().hex[:8],
+        checkpoint_identity=checkpoint_identity,
         node_rank=int(getattr(vllm_config.parallel_config, "node_rank", 0)),
         head_addr=getattr(vllm_config.parallel_config, "master_addr", None),
         adapter=adapter,

@@ -392,9 +392,8 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
-          # Keep in step with the cp310-cp313 wheels built by docker/Dockerfile.client-wheel.
+          # Keep in step with the cp311-cp313 wheels built by docker/Dockerfile.client-wheel.
           python-version: |
-            3.10
             3.11
             3.12
             3.13
@@ -436,7 +435,7 @@ jobs:
           EXTRAS=$(python3 -c 'import tomllib; d = tomllib.load(open("modelexpress_client/python/pyproject.toml", "rb"))["project"].get("optional-dependencies", {}); print(",".join(sorted(set(d) - {"dev", "codegen"})))')
           WHEEL_SRC="./modelexpress_client/python${EXTRAS:+[${EXTRAS}]}"
           REPORTS=()
-          for PY in 3.10 3.11 3.12 3.13; do
+          for PY in 3.11 3.12 3.13; do
             "python${PY}" -m pip install --quiet --dry-run --ignore-installed \
               --report "${RUNNER_TEMP}/pip-report-${PY}.json" "${WHEEL_SRC}"
             REPORTS+=(--pip-report "${RUNNER_TEMP}/pip-report-${PY}.json")
