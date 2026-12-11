@@ -89,7 +89,7 @@ def prepare(
         bucket=env["bucket"],
         storage={k: env[k] for k in ["endpoint_url", "region", "addressing_style"]},
         gpu_memory_utilization=env.get("gpu_memory_utilization", 0.70),
-        peer_transfer_marker=env.get("peer_transfer_marker", "RDMA transfer complete:"),
+        peer_transfer_marker=env.get("peer_transfer_marker", "P2P transfer complete"),
     )
     case = scenario.load(config)
     case.configure(paths, env)
