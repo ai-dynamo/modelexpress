@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 from contextlib import contextmanager
 from unittest.mock import MagicMock
 
@@ -228,22 +229,38 @@ def test_cache_key_is_stable_when_map_entries_are_inserted_differently(
     assert _cache_key(transfer, first) == _cache_key(transfer, second)
 
 
-def test_cache_key_uses_case_insensitive_compatibility_identity(
+def test_cache_key_normalizes_compatibility_labels(
     tmp_path, memory_store
 ):
     transfer = _transfer(tmp_path)
-    upper = _identity("ORG/TEST-MODEL")
-    upper.revision = "MAIN"
+    upper = _identity("org/Test-Model")
+    upper.revision = "Release-A"
     upper.gpu_arch = "SM90"
     upper.backend_framework_version = "VLLM-0.10.0"
     upper.extra_parameters["CACHE_BACKEND"] = "CUDA"
-    lower = _identity("org/test-model")
-    lower.revision = "main"
+    lower = _identity("org/Test-Model")
+    lower.revision = "Release-A"
     lower.gpu_arch = "sm90"
     lower.backend_framework_version = "vllm-0.10.0"
-    lower.extra_parameters["cache_backend"] = "cuda"
+    lower.extra_parameters["CACHE_BACKEND"] = "CUDA"
 
     assert _cache_key(transfer, upper) == _cache_key(transfer, lower)
+
+
+def test_case_distinct_model_does_not_reuse_published_cache(tmp_path, memory_store):
+    source = _transfer(tmp_path, target_name="source-target")
+    target = _transfer(tmp_path, target_name="installed")
+    upper = _identity("s3://weights/ModelA")
+    lower = _identity("s3://weights/modela")
+    _publish(source, upper)
+
+    with pytest.raises(mc.MooncakeArtifactCacheMiss):
+        _fetch(target, lower)
+
+    header = _fetch(target, upper)
+    target.install(header)
+    assert (tmp_path / "installed" / "one.bin").read_bytes() == b"abcdefgh"
+    assert (tmp_path / "installed" / "nested" / "two.bin").read_bytes() == b"0123456789"
 
 
 def test_missing_object_is_logged_only_below_info(tmp_path, memory_store, caplog):
@@ -709,3 +726,36 @@ def test_native_multibuffer_unregisters_prior_buffers_when_registration_fails():
         wrapper.put_buffers("key", buffers, soft_pin=True)
 
     assert native.unregistered == [native.registered[0][0]]
+
+
+def test_replicate_config_sets_soft_pin_on_current_mooncake(monkeypatch):
+    import enum
+    import types as pytypes
+
+    class SoftPinAction(enum.Enum):
+        PRESERVE = 0
+        ENABLE = 1
+        DISABLE = 2
+
+    class ReplicateConfig:
+        def __init__(self):
+            self.soft_pin_action = SoftPinAction.PRESERVE
+
+    store = pytypes.ModuleType("mooncake.store")
+    store.SoftPinAction = SoftPinAction
+    monkeypatch.setitem(sys.modules, "mooncake", pytypes.ModuleType("mooncake"))
+    monkeypatch.setitem(sys.modules, "mooncake.store", store)
+
+    pinned = mc._replicate_config(ReplicateConfig, soft_pin=True)
+    unpinned = mc._replicate_config(ReplicateConfig, soft_pin=False)
+    assert pinned.soft_pin_action is SoftPinAction.ENABLE
+    assert unpinned.soft_pin_action is SoftPinAction.DISABLE
+    assert not hasattr(pinned, "with_soft_pin")
+
+
+def test_replicate_config_sets_soft_pin_on_older_mooncake():
+    class ReplicateConfig:
+        with_soft_pin = False
+
+    assert mc._replicate_config(ReplicateConfig, soft_pin=True).with_soft_pin is True
+    assert mc._replicate_config(ReplicateConfig, soft_pin=False).with_soft_pin is False

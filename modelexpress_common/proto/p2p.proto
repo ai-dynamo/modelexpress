@@ -307,6 +307,11 @@ message WorkerMetadata {
   // is runtime metadata, not SourceIdentity hash material.
   map<string, string> topology = 11;
 
+  // Shared by every rank of one replica and unique per replica process, so
+  // the ranks of a replica can be found together. Static per worker; the
+  // server passes it through onto SourceInstanceRef. Empty means unknown.
+  string replica_key = 12;
+
   // Source-type-specific bounded metadata. This selects the metadata payload
   // shape, not a transfer endpoint. Readers should prefer tensor_source over
   // deprecated tensors when both are present, and fall back to tensors for old
@@ -644,6 +649,10 @@ message SourceInstanceRef {
   // from outranking one that reports real load.
   // (#519 took fields 6-8, #512 took 9, #510 took 10.)
   optional float source_load = 10;
+
+  // The worker's replica, from WorkerMetadata.replica_key, so a client can
+  // find rank r of a given replica. Empty means unknown.
+  string replica_key = 11;
 }
 
 message ListSourcesRequest {

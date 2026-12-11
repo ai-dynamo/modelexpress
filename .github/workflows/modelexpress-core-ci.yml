@@ -279,7 +279,7 @@ jobs:
       working-directory: modelexpress_client/python
       run: |
         uv venv .venv --python 3.12
-        uv pip install -e ".[dev]" '${{ matrix.protobuf_spec }}'
+        uv pip install -e ".[dev,azure]" '${{ matrix.protobuf_spec }}'
         .venv/bin/python -c 'from modelexpress.vmm import _alloc_ext; print(_alloc_ext.__file__)'
 
     - name: Run tests
@@ -480,6 +480,13 @@ jobs:
         cargo test -p modelexpress-server --lib \
           p2p:: -- --ignored --test-threads=1
 
+    - name: Run fan-out Redis backend tests
+      env:
+        MX_TEST_REDIS_URL: redis://localhost:${{ job.services.redis.ports['6379'] }}
+      run: |
+        cargo test -p modelexpress-server --lib \
+          fanout:: -- --ignored --test-threads=1
+
     - name: Run Refit service Redis integration tests
       env:
         REDIS_URL: redis://localhost:${{ job.services.redis.ports['6379'] }}
@@ -602,6 +609,8 @@ jobs:
         cargo llvm-cov --all-features --workspace --no-report
         cargo llvm-cov --all-features -p modelexpress-server --lib --no-report -- \
           p2p:: --ignored --test-threads=1
+        cargo llvm-cov --all-features -p modelexpress-server --lib --no-report -- \
+          fanout:: --ignored --test-threads=1
         cargo llvm-cov --all-features -p model-express-workspace-tests \
           --test refit_service_redis --no-report -- --include-ignored
         cargo llvm-cov report --lcov --output-path lcov.info
