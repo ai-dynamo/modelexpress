@@ -148,7 +148,9 @@ def test_receive_verifies_checksum_and_rejects_corruption(monkeypatch, dtype):
 
     monkeypatch.setattr(cross, "NixlTransferManager", Manager)
     monkeypatch.setattr(
-        cross, "_host_buffer", lambda shape, dtype: torch.empty(shape, dtype=dtype)
+        cross,
+        "_receive_buffer",
+        lambda shape, dtype, device: torch.empty(shape, dtype=dtype, device=device),
     )
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     monkeypatch.setattr(
@@ -273,7 +275,9 @@ def test_stream_preserves_retained_views_and_bounds_registration(monkeypatch):
                 del registered[name]
 
     monkeypatch.setattr(
-        cross, "_host_buffer", lambda shape, dtype: torch.empty(shape, dtype=dtype)
+        cross,
+        "_receive_buffer",
+        lambda shape, dtype, device: torch.empty(shape, dtype=dtype, device=device),
     )
     fences = []
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: fences.append(True))
@@ -315,7 +319,9 @@ def test_failed_read_keeps_pending_registered_input(monkeypatch):
 
     stream.transport = SimpleNamespace(read=fail_read)
     monkeypatch.setattr(
-        cross, "_host_buffer", lambda shape, dtype: torch.empty(shape, dtype=dtype)
+        cross,
+        "_receive_buffer",
+        lambda shape, dtype, device: torch.empty(shape, dtype=dtype, device=device),
     )
     with pytest.raises(TimeoutError, match="completion unknown"):
         list(stream)
@@ -346,3 +352,52 @@ def test_capture_packs_registrations_and_counts_padding(monkeypatch):
                 weights + [("extra", torch.tensor(5.0))]
             )
         )
+
+
+@pytest.mark.parametrize(
+    "engine,checkpoint,accepted",
+    [
+        (None, None, True),
+        ("modelopt_fp4", {"quant_method": "modelopt_fp4", "quant_algo": "NVFP4"}, True),
+        ("modelopt_fp4", {"quant_method": "modelopt", "quant_algo": "NVFP4"}, True),
+        ("modelopt_fp4", None, False),
+        (
+            "modelopt_fp4",
+            {"quant_method": "modelopt", "quant_algo": "MIXED_PRECISION"},
+            False,
+        ),
+        (None, {"quant_method": "modelopt", "quant_algo": "NVFP4"}, False),
+        ("fp8", {"quant_method": "fp8"}, False),
+    ],
+)
+def test_only_explicit_serialized_nvfp4_is_enabled(engine, checkpoint, accepted):
+    from modelexpress.engines.sglang.cross_topology import checkpoint_quantization
+
+    config = SimpleNamespace(
+        quantization=engine, hf_config=SimpleNamespace(quantization_config=checkpoint)
+    )
+    if accepted:
+        assert checkpoint_quantization(config) == engine
+    else:
+        with pytest.raises(ValueError, match="serialized ModelOpt NVFP4"):
+            checkpoint_quantization(config)
+
+
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.float8_e4m3fn])
+def test_packed_weights_and_scales_keep_exact_bytes(dtype):
+    from modelexpress.engines.sglang.cross_topology import tensor_digest
+
+    original = torch.arange(35).reshape(5, 7).to(dtype)
+    captures = [CheckpointCapture(rank, 2, "cpu", 2048) for rank in range(2)]
+    for capture in captures:
+        list(capture([("packed.weight_or_scale", original)]))
+    shards = [
+        Shard(offset, tuple(t.shape), str(rank), t.data_ptr(), t.element_size())
+        for rank, capture in enumerate(captures)
+        for t, offset, _ in capture.shards.values()
+    ]
+    target = torch.empty_like(original)
+    InMemoryReferenceTransport().read(
+        plan_tensor("packed.weight_or_scale", target, shards)
+    )
+    assert tensor_digest(target) == tensor_digest(original)

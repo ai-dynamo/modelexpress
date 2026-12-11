@@ -39,15 +39,7 @@ _CAPTURE_CHUNK_BYTES = 64 * 1024**2
 
 
 def tensor_digest(tensor: torch.Tensor) -> str:
-    raw = (
-        tensor.detach()
-        .contiguous()
-        .reshape(-1)
-        .view(torch.uint8)
-        .cpu()
-        .numpy()
-        .tobytes()
-    )
+    raw = tensor.detach().contiguous().reshape(-1).view(torch.uint8).cpu().numpy()
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -317,7 +309,7 @@ def _receive(adapter, options, identity):
     manager = NixlTransferManager(
         f"cross-target-{uuid.uuid4().hex}", adapter.get_device_id()
     )
-    stream = ReceivedWeights(manager, shapes, dtypes, domains)
+    stream = ReceivedWeights(manager, shapes, dtypes, domains, adapter.target_device)
     _sessions.append(stream)
     manager.initialize()
     agents = {
@@ -331,26 +323,28 @@ def _receive(adapter, options, identity):
         agents,
         {m["agent"]: m["device"] for m in manifests},
         session_to_memory={m["agent"]: m["memory_type"] for m in manifests},
-        local_mem_type="DRAM",
+        local_mem_type="VRAM",
         timeout_seconds=60,
     )
     return stream
 
 
-def _host_buffer(shape, dtype):
-    return torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
+def _receive_buffer(shape, dtype, device):
+    return torch.empty(shape, dtype=dtype, device=device)
 
 
 class ReceivedWeights:
     """Stream independently owned HF inputs; never overwrite a loader's views.
 
-    Only one input is registered for RDMA at a time. Native loaders may retain
+    Only one GPU input is registered for RDMA at a time. SGLang consumes GPU
+    inputs inline instead of queuing CPU MoE inputs. Native loaders may retain
     inputs, so their memory is additional to the per-transfer staging budget.
     Keep the pending input reachable on failure, including uncertain RDMA reads.
     """
 
-    def __init__(self, manager, shapes, dtypes, domains):
+    def __init__(self, manager, shapes, dtypes, domains, device="cpu"):
         self.manager = manager
+        self.device = device
         self.shapes, self.dtypes, self.domains = shapes, dtypes, domains
         self.transport = None
         self.pending = None
@@ -364,7 +358,9 @@ class ReceivedWeights:
         self.started = True
         for name, shape in self.shapes.items():
             started = time.perf_counter()
-            tensor = self.pending = _host_buffer(shape, self.dtypes[name])
+            tensor = self.pending = _receive_buffer(
+                shape, self.dtypes[name], self.device
+            )
             self.manager.register_additional_tensors({name: tensor})
             self.peak_registered_bytes = max(
                 self.peak_registered_bytes, tensor.numel() * tensor.element_size()
@@ -382,7 +378,7 @@ class ReceivedWeights:
             self.manager.deregister_tensors([name])
             self.receive_seconds += time.perf_counter() - started
             yield name, tensor
-            # The native loader can launch asynchronous copies from pinned inputs.
+            # Fence native GPU consumers before releasing this input.
             torch.cuda.synchronize()
             self.pending = None
             del tensor
@@ -397,20 +393,34 @@ class ReceivedWeights:
         )
 
 
+def checkpoint_quantization(model_config):
+    quantization = getattr(model_config, "quantization", None)
+    checkpoint = getattr(model_config.hf_config, "quantization_config", None)
+    if quantization is None and not checkpoint:
+        return None
+    if (
+        quantization == "modelopt_fp4"
+        and isinstance(checkpoint, dict)
+        and checkpoint.get("quant_method") in ("modelopt", "modelopt_fp4")
+        and checkpoint.get("quant_algo") == "NVFP4"
+    ):
+        return quantization
+    raise ValueError(
+        "cross-topology POC supports unquantized or serialized ModelOpt NVFP4 checkpoints"
+    )
+
+
 def load_cross_topology(model, load_config, model_config, device_config, raw_options):
     options = json.loads(raw_options)
     config = model_config.hf_config
     adapter = SglangAdapter(load_config, model_config, device_config)
     native_identity = adapter.build_identity()
+    quantization = checkpoint_quantization(model_config)
     if (
-        getattr(model_config, "quantization", None)
-        or getattr(config, "quantization_config", None)
-        or native_identity.pipeline_parallel_size != 1
+        native_identity.pipeline_parallel_size != 1
         or torch.distributed.get_world_size() != native_identity.tensor_parallel_size
     ):
-        raise ValueError(
-            "cross-topology POC requires unquantized models with TP, PP=DP=1"
-        )
+        raise ValueError("cross-topology POC requires TP with PP=DP=1")
     if (
         options.get("role") not in ("source", "target")
         or not options.get("checkpoint_revision")
@@ -429,6 +439,7 @@ def load_cross_topology(model, load_config, model_config, device_config, raw_opt
         "checkpoint_revision": options["checkpoint_revision"],
         "group_id": options["group_id"],
         "model_dtype": str(model_config.dtype),
+        "quantization": quantization,
     }
     result = LoadResult(value=model, model=model)
     if options["role"] == "source":
