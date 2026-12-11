@@ -1793,3 +1793,95 @@ See [validation, timing, and cleanup](rl/ARCHITECTURE.md#validation-timing-and-c
 RL background preparation and prepared-target priority retain their existing
 `MX_REFIT_PREFETCH`, `MX_REFIT_PREFETCH_S3_WATCH`, `MX_REFIT_PREFETCH_WORKERS`,
 and `MX_REFIT_PREFER_PREPARED` controls; see [RL configuration](rl/CONFIGURATION.md).
+
+### Experimental vLLM checkpoint load plans
+
+Set `VLLM_RELOAD_MODE=direct` before engine cold start and
+`MX_REFIT_CHECKPOINT_LOAD_PLAN=true` on the receiver to install materialized full
+checkpoints using vLLM's public load plans. The MX option defaults to `false`.
+The implementation targets the APIs inspected at vLLM commit
+`811325430da023b4b18761a04c99ad9f9353db7f`: `check_plannable`, `start_reload`,
+`plan_loads`, `load_planned`, and `finish_reload`. An older vLLM without these APIs
+cannot use the option. API inspection and CPU contract tests are not GPU runtime
+qualification of that revision.
+
+Use immutable, unquantized BF16/FP16/FP32 HF safetensors, no native-to-HF converter
+or secondary weight sources. vLLM also rejects online quantization and EPLB for
+load plans. `check_plannable` checks the mode recorded at cold start; changing the
+environment after startup does not make an existing engine compatible.
+
+Inference must be paused through plan construction, loading, postprocessing and
+the final device fence. A plan is built on first installation and reused only while
+the source schema and live model layout match. Native fallback loaders receive
+private source copies. Post-load processing still runs; this option does not skip
+unchanged weights. An error after reload begins requires engine recreation, not
+retrying via the ordinary path or resuming inference into uncertain weights.
+
+For child-process staging of materialized checkpoints, configure object storage
+as the only refit source and use:
+
+```bash
+export VLLM_RELOAD_MODE=direct
+export MX_REFIT_STAGE_PROCESS=true
+export MX_REFIT_CHECKPOINT_LOAD_PLAN=true
+export MX_REFIT_FULL_STREAMING=false
+export MX_REFIT_DELTA_SURGICAL=false
+```
+
+Streaming and surgical installation use separate routes. Disable both for this
+experiment. A full materialized checkpoint install reports
+`installation_checkpoint_load_plan` as 1 for planned installation or 0 for the
+ordinary loader. Child staging time remains `perf/mx_stage_process_time`.
+
+#### Reproduce receiver installation pause
+
+`examples/rl/checkpoint_replay_benchmark` compares native `model.load_weights`
+with upstream `load_planned` inside the same direct-reload lifecycle. Both arms
+use the default loader and the same fallback-copy policy. The reference arm also
+builds a plan to identify fallback inputs; it is not an unmodified production
+baseline. The harness sets the MX routing option off and invokes each arm explicitly.
+
+Supply a local BF16 Qwen3-30B-A3B checkpoint, four GPUs (TP4), and an empty,
+separate scratch destination. The fixture flips low mantissa bits; it is synthetic,
+not a trainer update. Four concurrent AsyncLLM streams each request 384 tokens.
+
+```bash
+BENCH=examples/rl/checkpoint_replay_benchmark
+python "$BENCH/prepare_target.py" --model /local/seed --target /local/target
+mkdir -p /local/results
+python "$BENCH/pause_ab.py" --model /local/seed --target /local/target \
+  --pairs 1 --output /local/results/pause-pilot.jsonl
+for run in 1 2 3; do
+  python "$BENCH/pause_ab.py" --model /local/seed --target /local/target \
+    --pairs 5 --output "/local/results/pause-run${run}.jsonl" || break
+done
+python "$BENCH/summarize_pause.py" /local/results
+```
+
+Proceed to measured runs only after the pilot succeeds. Pin the same MX/vLLM
+source and checkpoint revision for both arms; record GPU, driver, architecture,
+package versions and checkpoint filesystem. Report `first_install_s` (including
+plan construction) separately from warm paired measurements. The summary excludes
+pilot/control/warmup records and requires complete pairs.
+
+The harness checks bytes/storage and fresh-request output outside timed intervals.
+Keep mode permits in-flight requests to span versions, so those outputs are not
+a cold-target correctness oracle. Independent cold-start output parity still needs
+qualification. Failures stop the engine rather than resuming uncertain weights.
+
+The standalone harness isolates installation. Qualify the combined child-staging
+path separately through MX `stage_weight`/`apply_weight`, comparing stage process
+off/on and planned installation off/on on the same node and checkpoint sequence.
+Include full checkpoints, consecutive deltas, skipped versions, cancellation and
+failed updates. Report staging, install RPC, actual pause/resume and token gaps.
+
+CPU tests use real checkpoint files and child-process reconstruction with stubbed
+vLLM public APIs. They check source ownership, plan cache invalidation, failure
+retention, unchanged weights during staging and lease cleanup. They do not qualify
+upstream tracing, CUDA graphs, PWAL kernels or serving performance. Earlier Nscale
+and GB200 replay measurements are historical results from a different implementation
+and must not be attributed to this direct-load-plan adapter.
+
+The upstream async staging hook and distributed fault-tolerance RFC remain follow-up
+work. The local failed-install guard does not provide eviction/rejoin, idempotent
+version retries, or a scheduler-level resume guard.
