@@ -128,9 +128,9 @@ impl MetadataBackend for InMemoryMetadataBackend {
                     .ranks
                     .get(&entry.index_rank)
                     .or_else(|| entry.ranks.values().next());
-                let (status, updated_at, accelerator, source_load, topology) = reported
-                    .map_or_else(
-                        || (0, 0, String::new(), None, HashMap::new()),
+                let (status, updated_at, accelerator, source_load, topology, replica_key) =
+                    reported.map_or_else(
+                        || (0, 0, String::new(), None, HashMap::new(), String::new()),
                         |r| {
                             (
                                 r.status,
@@ -138,6 +138,7 @@ impl MetadataBackend for InMemoryMetadataBackend {
                                 r.accelerator.clone(),
                                 r.source_load,
                                 r.topology.clone(),
+                                r.replica_key.clone(),
                             )
                         },
                     );
@@ -151,6 +152,7 @@ impl MetadataBackend for InMemoryMetadataBackend {
                     accelerator,
                     source_load,
                     topology,
+                    replica_key,
                     training_step: super::parse_training_step(&source.extra_parameters),
                     layout_signature: super::parse_layout_signature(&source.extra_parameters),
                 });
