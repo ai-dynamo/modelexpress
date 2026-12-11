@@ -426,6 +426,10 @@ touched.
 | `mx_artifact_install_step_seconds` | Histogram | `artifact`, `archive`, `step`, `scheme` |
 | `mx_artifact_install_bytes_total` | Counter | `artifact`, `archive`, `scheme` |
 
+`mx_p2p_source_attempts_total{result="identity_mismatch"}` counts candidates
+whose manifest's `agent_name` or `metadata_endpoint` differs from discovery.
+These attempts are separate from `metadata_miss`; both retry the next candidate.
+
 ### Load timing, and what it does not measure
 
 `mx_load_seconds` is the `load_model()` window: what the caller waited on. It is

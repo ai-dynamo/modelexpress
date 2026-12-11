@@ -412,8 +412,9 @@ def storage_view(tensor: torch.Tensor) -> torch.Tensor:
     (including partial views like MLA's W_UV and W_UK_T which share
     storage from a dequantized intermediate) get correct data.
 
-    Multiple tensors sharing the same storage are deduplicated by
-    data_ptr() in the caller, so only one transfer per storage block.
+    Multiple tensors sharing the same storage are deduplicated by start
+    address and byte length in the caller, so only one transfer per storage
+    block.
     """
     return torch.empty(0, dtype=torch.uint8, device=tensor.device).set_(
         tensor.untyped_storage()
@@ -441,8 +442,13 @@ def collect_module_tensors(
     named as ``name.__storage``. This transfers the raw bytes correctly
     because both source and target have identical storage layouts.
     Multiple views into the same storage (e.g. W_UV and W_UK_T sharing
-    a dequantized intermediate) are deduplicated by data_ptr so the
-    storage is transferred only once.
+    a dequantized intermediate) are deduplicated so the storage is
+    transferred only once.
+
+    Deduplication is by start address and byte length. Entries that start at
+    the same address keep only the longest range, regardless of which is visited first:
+    a shorter range at that address is covered by it, while keeping the
+    shorter one would leave the rest of the longer one untransferred.
 
     Zero-element tensors retain their original names and bypass pointer-based
     deduplication because distinct empty tensors can share a null data_ptr.
@@ -478,9 +484,38 @@ def collect_module_tensors(
         )
 
     tensors: dict[str, torch.Tensor] = {}
-    seen_ptrs: set[int] = set()
+    # start address -> (byte length, catalog key) of the entry kept there
+    kept_at: dict[int, tuple[int, str]] = {}
     storage_view_count = 0
     skipped_duplicate = 0
+
+    def keep(key: str, entry: torch.Tensor) -> bool:
+        """Add ``entry`` unless an entry at the same start address already
+        covers it; replace a shorter entry at that address."""
+        nonlocal storage_view_count, skipped_duplicate
+        ptr = entry.data_ptr()
+        nbytes = entry.numel() * entry.element_size()
+        prev = kept_at.get(ptr)
+        if prev is not None:
+            prev_nbytes, prev_key = prev
+            skipped_duplicate += 1
+            if nbytes <= prev_nbytes:
+                logger.debug(
+                    f"Skipping duplicate tensor '{key}' (covered by "
+                    f"'{prev_key}' at the same data_ptr)"
+                )
+                return False
+            logger.debug(
+                f"Replacing '{prev_key}' ({prev_nbytes} bytes) with '{key}' "
+                f"({nbytes} bytes) at the same data_ptr"
+            )
+            del tensors[prev_key]
+            if prev_key.endswith(".__storage"):
+                storage_view_count -= 1
+        kept_at[ptr] = (nbytes, key)
+        tensors[key] = entry
+        return True
+
     for name, tensor, tensor_type in iter_module_tensors(
         model, backend, include_host_parameters=include_host_parameters
     ):
@@ -508,26 +543,17 @@ def collect_module_tensors(
                 )
 
         if t.is_contiguous():
-            ptr = t.data_ptr()
-            if ptr in seen_ptrs:
-                logger.debug(f"Skipping duplicate tensor '{name}' (same data_ptr)")
-                skipped_duplicate += 1
-                continue
-            seen_ptrs.add(ptr)
-            tensors[name] = t
+            keep(name, t)
         else:
             sv = storage_view(t)
             if overlaps_local(sv):
                 raise ValueError(
                     f"Transfer tensor '{name}.__storage' overlaps local runtime state"
                 )
-            ptr = sv.data_ptr()
-            if ptr in seen_ptrs:
-                skipped_duplicate += 1
+            if not keep(f"{name}.__storage", sv):
                 continue
-            seen_ptrs.add(ptr)
-            tensors[f"{name}.__storage"] = sv
             storage_view_count += 1
+            ptr = sv.data_ptr()
             # A storage view covers the whole underlying storage, not the
             # tensor, so it can be orders of magnitude larger than the weight
             # that produced it, and can span more than one allocation -- which

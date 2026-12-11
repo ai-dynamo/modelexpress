@@ -316,6 +316,10 @@ def test_build_vllm_load_context_uses_current_platform_for_bare_cuda(monkeypatch
     assert ctx.target_device.index is None
     assert ctx.device_id == 2
     assert ctx.local_rank == 2
+    assert ctx.checkpoint_identity == ctx.identity
+    assert ctx.checkpoint_identity is not ctx.identity
+    ctx.identity.revision = "loaded-version"
+    assert ctx.checkpoint_identity.revision != ctx.identity.revision
 
 
 def test_build_vllm_load_context_keeps_explicit_cuda_index(monkeypatch):
@@ -1782,6 +1786,50 @@ def test_discovery_keeps_exact_k3_collective_state_local(
     assert op.collective.workspace is workspace
 
 
+@pytest.mark.parametrize(
+    "class_module,subclass,excluded",
+    [
+        ("vllm.distributed.parallel_state", False, True),
+        ("vllm.distributed.device_communicators.cuda_communicator", False, True),
+        ("vllm.distributed.device_communicators.custom_all_reduce", False, True),
+        ("torch.distributed.distributed_c10d", False, True),
+        ("torch.distributed", False, False),
+        ("torch._C._distributed_c10d", False, True),
+        ("torch.distributed._symmetric_memory", False, True),
+        ("torch.distributed.checkpoint.stateful", False, False),
+        ("vllm.distributed.parallel_state", True, True),
+        ("vllm.distributed_extra", False, False),
+        ("vllm.model_executor.layers.quantization.fp8", False, False),
+    ],
+)
+def test_discovery_keeps_distributed_state_local(
+    mock_accelerator_backend_cls, class_module, subclass, excluded,
+):
+    """TP all-reduce state behind GroupCoordinator stays local; quant tensors transfer."""
+    adapter = VllmAdapter(_context_config(load_device="cpu"), _model_config())
+    adapter.accelerator_backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+    model = nn.Module()
+    model.quant = SimpleNamespace(scale=torch.ones(4))
+    group_cls = type("GroupCoordinator", (), {"__module__": class_module})
+    if subclass:
+        group_cls = type("CustomGroup", (group_cls,), {"__module__": "my_plugin"})
+    group = group_cls()
+    buffer_t = torch.zeros(8)
+    epochs = torch.zeros(4, dtype=torch.int32)
+    rank_data = torch.zeros(16)
+    group.device_communicator = SimpleNamespace(
+        ca_comm=SimpleNamespace(mnnvl_buffer_t=buffer_t, epochs=epochs),
+        symm_mem=[rank_data],
+    )
+    model.tp_group = group
+    registered = adapter.discover_tensors(LoadResult(value=model, model=model))
+    registered_ptrs = {t.data_ptr() for t in registered.values()}
+    assert model.quant.scale.data_ptr() in registered_ptrs
+    for tensor in (buffer_t, epochs, rank_data):
+        assert (tensor.data_ptr() in registered_ptrs) is not excluded
+    assert group.device_communicator.ca_comm.mnnvl_buffer_t is buffer_t
+
+
 def test_apply_weight_iter_rejects_pairs_left_pending_after_replay():
     """A loader that strands a complete pair after replay must fail explicitly."""
     prefix = "model.layers.0.self_attn.indexer"
@@ -1960,3 +2008,14 @@ def test_load_via_native_uses_cold_start_format(monkeypatch, fmt, expected):
     assert loader.call_args.args[0].load_format == expected
     assert loader.call_args.args[0] is not adapter.load_config
     assert getattr(adapter.load_config, "load_format", None) == original
+
+
+def test_exclude_predicate_tolerates_non_string_module():
+    """A class exposing __module__ as a property (e.g. wrapt 1.x ObjectProxy) must not raise."""
+
+    class Proxy:
+        @property
+        def __module__(self):  # noqa: PLW3201
+            return "proxied"
+
+    assert VllmAdapter._exclude_hidden_tensor_object(Proxy()) is False
