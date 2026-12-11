@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 from urllib.request import urlopen
 
-import torch
 from modelexpress.engines.sglang.cross_topology import tensor_digest
 from safetensors import safe_open
 
@@ -19,7 +18,7 @@ def verify_source(checkpoint, urls):
             with urlopen(url, timeout=15) as response:
                 manifest = json.load(response)
             for name, entry in manifest["tensors"].items():
-                tensor = weights.get_tensor(name).to(torch.bfloat16)
+                tensor = weights.get_tensor(name)
                 if list(tensor.shape) != entry["shape"]:
                     raise ValueError(f"checkpoint shape mismatch: {name}")
                 view = tensor[
