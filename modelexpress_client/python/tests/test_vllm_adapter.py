@@ -410,7 +410,7 @@ def test_after_rdma_receive_releases_idle_cache_after_finalization(monkeypatch):
     }
     events = []
 
-    def finalize(value, names):
+    def finalize(value, names, capture_tensors=True):
         events.append("finalize")
         return value
 
@@ -444,7 +444,11 @@ def test_before_rdma_receive_leaves_allocator_cache_untouched(monkeypatch):
 
 def test_after_rdma_receive_does_not_release_cache_after_failed_finalization(monkeypatch):
     adapter = VllmAdapter(_context_config(load_device="cpu"), _model_config())
-    monkeypatch.setattr(adapter, "_finalize_model_specific_weights", lambda value, names: value)
+    monkeypatch.setattr(
+        adapter,
+        "_finalize_model_specific_weights",
+        lambda value, names, capture_tensors=True: value,
+    )
     monkeypatch.setattr(adapter, "_refresh_host_quantization_state", MagicMock(side_effect=RuntimeError("refresh failed")))
     empty_cache = MagicMock()
     monkeypatch.setattr(adapter.accelerator_backend, "empty_cache", empty_cache)
@@ -907,6 +911,51 @@ def test_rdma_lifecycle_discovers_prepared_tensors_and_finalizes_received_weight
     ]
 
 
+def test_before_rdma_receive_defers_target_local_finalizers(
+    monkeypatch,
+    mock_accelerator_backend_cls,
+):
+    """vLLM's model hook must not build target-local tensors before the receive."""
+
+    def process_weights_after_loading(model, model_config, target_device):
+        model.process_weights_after_loading()
+
+    _stub_vllm_process_weights_after_loading(monkeypatch, process_weights_after_loading)
+    adapter = VllmAdapter(_context_config(load_device="cpu"), _model_config())
+    adapter.accelerator_backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+    model = _MhcBroadcastTopLevelModel()
+    result = LoadResult(value=model, model=model)
+
+    result = adapter.before_rdma_receive(result)
+
+    assert model.model.hc_attn_fn_broadcast is None
+    assert "finalize_mhc_broadcast_weights" not in vars(model.model)
+    tensors = adapter.discover_tensors(result)
+    assert sorted(tensors) == ["model.hc_attn_fn"]
+
+    tensors["model.hc_attn_fn"].fill_(7)
+    adapter.after_rdma_receive(result)
+
+    assert model.model.hc_attn_fn_broadcast.tolist() == [14.0]
+    assert sorted(adapter.discover_tensors(result)) == ["model.hc_attn_fn"]
+
+
+def test_before_rdma_receive_restores_deferred_finalizers_on_failure(monkeypatch):
+    def process_weights_after_loading(model, model_config, target_device):
+        model.process_weights_after_loading()
+        raise RuntimeError("post-load processing failed")
+
+    _stub_vllm_process_weights_after_loading(monkeypatch, process_weights_after_loading)
+    adapter = VllmAdapter(_context_config(load_device="cpu"), _model_config())
+    model = _MhcBroadcastTopLevelModel()
+
+    with pytest.raises(RuntimeError, match="post-load processing failed"):
+        adapter.before_rdma_receive(LoadResult(value=model, model=model))
+
+    assert model.model.hc_attn_fn_broadcast is None
+    assert "finalize_mhc_broadcast_weights" not in vars(model.model)
+
+
 def test_finalize_model_specific_weights_requires_explicit_names_and_model():
     adapter = VllmAdapter(_context_config(load_device="cpu"), _model_config())
 
@@ -1161,6 +1210,29 @@ class _RdmaLifecycleModel(torch.nn.Module):
                 int(self.hc_attn_fn.item()),
             )
         )
+
+
+class _MhcBroadcastTopLevelModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.model = _MhcBroadcastModel()
+
+    def process_weights_after_loading(self) -> None:
+        self.model.finalize_mhc_broadcast_weights()
+
+
+class _MhcBroadcastModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("hc_attn_fn", torch.zeros(2))
+        self.hc_attn_fn_broadcast = None
+
+    def finalize_mhc_broadcast_weights(self) -> None:
+        broadcast = self.hc_attn_fn.detach().view(-1, 2).sum(dim=1)
+        if self.hc_attn_fn_broadcast is None:
+            self.hc_attn_fn_broadcast = broadcast
+        else:
+            self.hc_attn_fn_broadcast.copy_(broadcast)
 
 
 class _AttentionWithStaleHostScales(torch.nn.Module):
