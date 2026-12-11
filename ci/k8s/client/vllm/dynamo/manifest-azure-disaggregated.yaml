@@ -157,12 +157,17 @@ spec:
       extraPodSpec:
         imagePullSecrets:
           - name: worker-registry
-        nodeSelector:
-          agentpool: a100a
         # Anti-affinity selects ANY worker pod in this DGD (prefill or
         # decode), so prefill lands on a different host from both decode-0
         # and decode-1. This forces cross-host KV transfer.
         affinity:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+                - matchExpressions:
+                    - key: agentpool
+                      operator: In
+                      values: ${MX_CI_ELIGIBLE_GPU_POOLS}
           podAntiAffinity:
             requiredDuringSchedulingIgnoredDuringExecution:
               - topologyKey: kubernetes.io/hostname
@@ -265,9 +270,14 @@ spec:
       extraPodSpec:
         imagePullSecrets:
           - name: worker-registry
-        nodeSelector:
-          agentpool: a100a
         affinity:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+                - matchExpressions:
+                    - key: agentpool
+                      operator: In
+                      values: ${MX_CI_ELIGIBLE_GPU_POOLS}
           podAntiAffinity:
             requiredDuringSchedulingIgnoredDuringExecution:
               - topologyKey: kubernetes.io/hostname

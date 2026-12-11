@@ -23,8 +23,7 @@ description: |
 
   Differences from run-mx-dynamo-test:
     - No Dynamo operator or DGD — raw Deployment scaled via kubectl scale.
-    - No anti-affinity — fleet workers can share a100a nodes, and rolling-update
-      workers can share the a100b host.
+    - Fleet-scale and rolling-update workers can share any eligible host.
     - NIXL uses TCP with CUDA staging so replicas can share a host without
       requesting an InfiniBand device per pod.
 

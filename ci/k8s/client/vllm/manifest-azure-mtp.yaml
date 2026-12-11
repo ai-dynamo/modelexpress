@@ -27,9 +27,14 @@ spec:
       restartPolicy: Never
       imagePullSecrets:
         - name: worker-registry
-      nodeSelector:
-        agentpool: a100a
       affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: agentpool
+                    operator: In
+                    values: ${MX_CI_ELIGIBLE_GPU_POOLS}
         # Keep source and target on different hosts so the transfer exercises
         # cross-host InfiniBand instead of intra-node loopback.
         podAntiAffinity:

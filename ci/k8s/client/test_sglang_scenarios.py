@@ -242,7 +242,8 @@ def test_sglang_parallel_matrix(label, tp, dp, ep):
     )
     manifest = documents(case["manifest"])[0]
     pod = manifest["spec"]["template"]["spec"]
-    assert pod["nodeSelector"]["agentpool"] == case["pool"]
+    assert case["placement"] == "multi-node"
+    assert pod["nodeSelector"]["nvidia.com/mig.config"] == "all-disabled"
     container = pod["containers"][0]
     assert container["resources"]["limits"]["nvidia.com/gpu"] == "2"
     args = container["args"]

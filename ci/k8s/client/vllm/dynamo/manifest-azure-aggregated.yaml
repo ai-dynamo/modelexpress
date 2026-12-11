@@ -183,23 +183,20 @@ spec:
       extraPodSpec:
         imagePullSecrets:
           - name: worker-registry
-        # Pin to a specific GPU node pool — replicas need to share an IB
-        # partition key for RDMA between them. The test cluster splits GPU
-        # nodes across multiple pkeys; UCX rejects RC/DC transports when
-        # peer pkeys differ. Without pinning, replicas land on whichever
-        # pool the scheduler picks, and any cross-pool pair gets
-        # `local pkey 0xXXXX differs from remote pkey 0xYYYY` and falls
-        # back to direct HF download. A MIG-sliced pool is fine for TP=1
-        # (one slice per pod is sufficient for Qwen 0.5B).
-        nodeSelector:
-          agentpool: a100a
         # Spread the two worker replicas across hosts so the second replica's
         # P2P pull from the first goes cross-host over IB rather than intra-
-        # host loopback. Combined with the nodeSelector above, this forces
-        # both replicas onto different hosts within the same pool (same pkey,
+        # host loopback. Together with pod affinity, this keeps
+        # the replicas on different hosts within the same pool (same pkey,
         # different IB endpoints). nvidia.com/dynamo-* labels are auto-
         # applied by the operator.
         affinity:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+                - matchExpressions:
+                    - key: agentpool
+                      operator: In
+                      values: ${MX_CI_ELIGIBLE_GPU_POOLS}
           podAntiAffinity:
             requiredDuringSchedulingIgnoredDuringExecution:
               - topologyKey: kubernetes.io/hostname

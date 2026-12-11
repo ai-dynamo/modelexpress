@@ -11,18 +11,11 @@
 #   The first replica to start finds no READY source and loads from HF;
 #   subsequent replicas discover it via mx-server and pull via NIXL.
 #
-#   No anti-affinity — the goal is to saturate a100a MIG slices, not
-#   spread replicas across hosts. Multiple workers co-locate on the same
-#   node, each consuming one MIG slice. This is what makes the scale test
-#   feasible on a pool with far fewer physical nodes than workers.
+#   No anti-affinity — workers can share a host and use either full GPUs
+#   or MIG slices.
 #
-#   NIXL over TCP — MIG slices GPU but not RDMA. Each a100a node has one
-#   IB NIC, so requesting rdma/ib: 1 per pod caps schedulable replicas to
-#   the number of physical nodes, defeating the purpose of MIG. By using
-#   TCP (NIXL_UCX_TLS=tcp) we avoid requesting the rdma/ib device and let
-#   the scheduler pack many MIG-slice pods per node. The "RDMA transfer
-#   complete" log marker still fires — it is a code-level name, not a
-#   physical RDMA indicator.
+#   NIXL over TCP (NIXL_UCX_TLS=tcp,cuda_copy) avoids requesting an IB device
+#   per worker. The "RDMA transfer complete" log marker still fires for TCP.
 #
 #   No rdma/ib resource — TCP needs no IB device.
 #   MX_RDMA_NIC_PIN and UCX_RNDV_SCHEME/THRESH dropped; they are IB-only.
@@ -50,8 +43,14 @@ spec:
     spec:
       imagePullSecrets:
         - name: worker-registry
-      nodeSelector:
-        agentpool: a100a
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: agentpool
+                    operator: In
+                    values: ${MX_CI_ELIGIBLE_GPU_POOLS}
       tolerations:
         - key: nvidia.com/gpu
           operator: Exists

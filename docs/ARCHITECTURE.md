@@ -1430,14 +1430,13 @@ and parity. Standalone SGLang also has cross-node TP2, native DP2, GLM-4.7-Flash
 and Qwen3.5 EAGLE/MTP lanes. The MTP lane pins the same immutable checkpoint
 revision for the main and draft models and requires both transfers to use RDMA.
 
-Inference GPU CI uses three Azure node pools on PR and nightly runs. The
-`a100a` pool runs the smaller inference jobs, both Dynamo disaggregation jobs,
-and the 15-worker fleet test. The `a100b` pool runs one five-worker TCP
-rolling-update test at a time. The `a100c` pool runs the vLLM and SGLang
-cross-node TP2, MLA TP2, DP2, and EP2 jobs. Each of those jobs needs two full
-GPUs and two RDMA devices on each of two hosts in the same pool. Two MX
-admission slots on `a100c` limit MX to four GPUs per host alongside shared
-Dynamo CI.
+Inference GPU CI discovers eligible pools from [AKS node labels and resources](DEPLOYMENT.md#inference-ci-vcluster)
+on PR and nightly runs. RDMA workers use required pod affinity to share one
+InfiniBand domain and hostname anti-affinity to exercise cross-host traffic.
+Cross-node TP2, MLA TP2, DP2, and EP2 also require MIG disabled. Each of those
+jobs needs two full GPUs and two RDMA devices on each of two hosts. The fleet-scale and
+rolling-update workloads share an admission lane and can use hosts across IB
+domains. They transfer weights over TCP.
 
 The SGLang MTP lane disables radix caching because the pinned runtime does not
 support its default Mamba cache strategy with speculative decoding. Dynamo
@@ -1445,8 +1444,8 @@ image overlays install as root into the engine environment, then restore the
 `dynamo` runtime user. Standalone vLLM Qwen lanes cap concurrent sequences and
 CUDA-graph capture sizes at 16 to keep warmup batches within the small fixed
 cache budget while retaining compilation and cache-reuse checks. The vLLM
-jobs on `a100a` use a 70% startup reservation to leave headroom on the 10 GB
-MIG slices and retain a fixed 1 GiB KV cache. These configured lanes require
+RDMA and fleet jobs that can use MIG slices have a 70% startup reservation
+and a fixed 1 GiB KV cache to leave headroom on the 10 GB slices. These configured lanes require
 GPU CI qualification. Readiness polling accepts a successful health probe
 without requiring an immediate duplicate probe. Dynamo scenario names are
 bounded so the combined namespace/deployment Grove label fits Kubernetes'

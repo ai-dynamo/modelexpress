@@ -25,11 +25,11 @@
 #   - --trust-remote-code: allow model-provided configuration code when needed.
 #   - cpu/memory bumped to accommodate 2 GPUs of orchestration.
 #
-# CLUSTER REQUIREMENT — MUST RUN ON NON-MIG GPU NODES (agentpool: a100c).
+# CLUSTER REQUIREMENT — MUST RUN ON NON-MIG GPU NODES.
 # When nvidia.com/gpu: 2 is requested on a MIG node, K8s assigns 2 MIG slices,
 # not 2 full GPUs. NVIDIA hardware blocks NVML topology queries, NCCL P2P, and
-# NVLink across slices, so TP=2 fails during engine init. The full-GPU a100c
-# pool is also required for the VRAM sampling this job enables (in-container
+# NVLink across slices, so TP=2 fails during engine init. The full-GPU
+# configuration is also required for the VRAM sampling this job enables (in-container
 # NVML memory accounting is blocked on MIG slices).
 #
 # SGLang's MxModelLoader runs the SAME command on both source and target: the
@@ -57,12 +57,17 @@ spec:
       restartPolicy: Never
       imagePullSecrets:
         - name: worker-registry
-      # Pin to a non-MIG full-GPU pool (see CLUSTER REQUIREMENT above). The
-      # agentpool podAffinity below is redundant under this nodeSelector but is
-      # kept for self-documentation and as defense if the nodeSelector changes.
+      # Each replica needs two full GPUs on one host.
       nodeSelector:
-        agentpool: a100c
+        nvidia.com/mig.config: all-disabled
       affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: agentpool
+                    operator: In
+                    values: ${MX_CI_ELIGIBLE_GPU_POOLS}
         # Source and target on different hosts so we exercise true cross-host
         # RDMA over IB, not intra-node loopback through the same NIC.
         podAntiAffinity:

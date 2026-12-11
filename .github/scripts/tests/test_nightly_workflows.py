@@ -99,8 +99,8 @@ class NightlyWorkflowTests(unittest.TestCase):
                 result, values = execute(inference, environment)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(values["slots"]), {
-                    "a100a": [(seed + i) % 8 for i in range(20)],
-                    "a100c": [seed % 2, (seed + 1) % 2] * 4,
+                    "rdma": [(seed + i) % 8 for i in range(20)],
+                    "multi-node": [seed % 2, (seed + 1) % 2] * 4,
                 })
                 result, values = execute(validate, environment)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -169,7 +169,7 @@ class NightlyWorkflowTests(unittest.TestCase):
         self.assertIn("gpu-tests-large", jobs["status-check"]["needs"])
         gpu = workflow("modelexpress-inference-gpu-ci.yml")["jobs"]["test"]
         lane = gpu["env"]["MX_CI_GPU_LANE"]
-        self.assertIn("matrix.large && matrix.pool != 'a100c' && 'large-workload'", lane)
+        self.assertIn("matrix.large && matrix.placement != 'multi-node' && 'large-workload'", lane)
         self.assertIn(lane.removeprefix("${{ ").removesuffix(" }}"), gpu["concurrency"]["group"])
         self.assertEqual(gpu["concurrency"]["cancel-in-progress"], "false")
 
@@ -203,7 +203,7 @@ class NightlyWorkflowTests(unittest.TestCase):
                     self.assertLessEqual(len(grove_label), 63, grove_label)
         large = [case for cases in partitions.values() for case in cases if case.get("large")]
         self.assertEqual(sorted(case["fleet_size"] for case in large if case["kind"] == "fleet"), ["15", "5", "5"])
-        self.assertEqual({case["name"] for case in large if case["pool"] == "a100c"}, {
+        self.assertEqual({case["name"] for case in large if case["placement"] == "multi-node"}, {
             "P2P TP test (vllm TP=2 multi-node)",
             "P2P TP test (sglang TP=2 multi-node)",
             "P2P MLA model test (vllm TP=2)",
@@ -213,32 +213,51 @@ class NightlyWorkflowTests(unittest.TestCase):
             "P2P EP=2 test (vllm)",
             "P2P EP=2 test (sglang)",
         })
-        self.assertEqual({case["name"]: case["pool"] for case in large if case["kind"] == "dynamo"}, {
-            "P2P test with Dynamo (sglang disaggregated)": "a100a",
-            "P2P test with Dynamo (disaggregated)": "a100a",
+        self.assertEqual({case["name"]: case["placement"] for case in large if case["kind"] == "dynamo"}, {
+            "P2P test with Dynamo (sglang disaggregated)": "rdma",
+            "P2P test with Dynamo (disaggregated)": "rdma",
         })
         self.assertEqual(
-            {case["name"]: case["pool"] for case in large if case["kind"] == "fleet"},
+            {case["name"]: case["placement"] for case in large if case["kind"] == "fleet"},
             {
-                "P2P Fleet scale test (vLLM, 15 workers)": "a100a",
-                "P2P Rolling-update test (vllm, 5 workers)": "a100b",
-                "P2P Rolling-update test (sglang, 5 workers)": "a100b",
+                "P2P Fleet scale test (vLLM, 15 workers)": "fleet",
+                "P2P Rolling-update test (vllm, 5 workers)": "fleet",
+                "P2P Rolling-update test (sglang, 5 workers)": "fleet",
             },
         )
-        a100c_slots = []
-        for case in large:
-            if case["pool"] != "a100a":
-                pods = [
-                    doc["spec"]["template"]["spec"]
-                    for doc in yaml.load_all((ROOT / case["manifest"]).read_text(), Loader=yaml.BaseLoader)
-                    if doc["kind"] in {"Deployment", "Job", "StatefulSet"}
-                ]
-                self.assertTrue(pods, case["name"])
+        self.assertEqual(
+            sorted(case["gpu_slot"] for case in large if case["placement"] == "multi-node"),
+            list(range(8)),
+        )
+        fleet_step = next(step for step in test["steps"] if step.get("name") == "Run fleet test")
+        fleet_manifest = re.search(r"\|\| '([^']+)'", fleet_step["with"]["manifest"])[1]
+        for cases in partitions.values():
+            for case in cases:
+                path = case.get("manifest", fleet_manifest)
+                placement = case["placement"]
+                pods = []
+                for doc in yaml.load_all((ROOT / path).read_text(), Loader=yaml.BaseLoader):
+                    if doc["kind"] == "DynamoGraphDeployment":
+                        pods.extend(
+                            service["extraPodSpec"] for service in doc["spec"]["services"].values()
+                            if "gpu" in service.get("resources", {}).get("requests", {})
+                        )
+                    elif doc["kind"] in {"Deployment", "Job", "StatefulSet"}:
+                        pods.append(doc["spec"]["template"]["spec"])
+                self.assertTrue(pods, path)
                 for pod in pods:
-                    self.assertEqual(pod["nodeSelector"]["agentpool"], case["pool"], case["name"])
-            if case["pool"] == "a100c":
-                a100c_slots.append(case["gpu_slot"])
-        self.assertEqual(sorted(a100c_slots), list(range(8)))
+                    selector = pod.get("nodeSelector", {})
+                    self.assertNotIn("agentpool", selector, path)
+                    affinity = pod["affinity"]
+                    required = "requiredDuringSchedulingIgnoredDuringExecution"
+                    terms = affinity["nodeAffinity"][required]["nodeSelectorTerms"]
+                    self.assertEqual(terms, [{"matchExpressions": [{
+                        "key": "agentpool", "operator": "In", "values": "${MX_CI_ELIGIBLE_GPU_POOLS}",
+                    }]}], path)
+                    if placement == "multi-node":
+                        self.assertEqual(selector["nvidia.com/mig.config"], "all-disabled", path)
+                    if placement != "fleet":
+                        self.assertIn("agentpool", [rule["topologyKey"] for rule in affinity["podAffinity"][required]], path)
 
     def test_sglang_mla_uses_fixed_token_pool_and_strict_vram_parity(self):
         manifest = yaml.load(

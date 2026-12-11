@@ -11,7 +11,7 @@
 #   The first replica to start finds no READY source and loads from HF;
 #   subsequent replicas discover it via mx-server and pull via NIXL.
 #
-#   No anti-affinity — all five workers can share the a100b host because
+#   No anti-affinity — all five workers can share a host because
 #   the test exercises source lifecycle and pairing within one deployment.
 #
 #   NIXL over TCP (NIXL_UCX_TLS=tcp,cuda_copy) lets the scheduler pack five
@@ -51,8 +51,14 @@ spec:
     spec:
       imagePullSecrets:
         - name: worker-registry
-      nodeSelector:
-        agentpool: a100b
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: agentpool
+                    operator: In
+                    values: ${MX_CI_ELIGIBLE_GPU_POOLS}
       tolerations:
         - key: nvidia.com/gpu
           operator: Exists

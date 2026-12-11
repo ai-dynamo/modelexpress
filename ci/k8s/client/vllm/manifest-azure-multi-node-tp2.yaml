@@ -101,16 +101,17 @@ spec:
       restartPolicy: Always  # StatefulSet requires Always
       imagePullSecrets:
         - name: worker-registry
-      # Multi-node TP needs 4 pods (source-0/1 + target-0/1) on different
-      # hosts in the same IB partition — pin to a pool with enough hosts.
-      # The agentpool podAffinity below is redundant given this nodeSelector
-      # but kept as self-documentation. The mig.config label keeps every pod
-      # on a full GPU: on a MIG node, one nvidia.com/gpu is a MIG slice, and
-      # vLLM's startup memory check can fail there.
+      # Both ranks must use full GPUs with comparable memory.
       nodeSelector:
-        agentpool: a100c
         nvidia.com/mig.config: all-disabled
       affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: agentpool
+                    operator: In
+                    values: ${MX_CI_ELIGIBLE_GPU_POOLS}
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
             # Rule 1: spread pods within the same StatefulSet across hosts.

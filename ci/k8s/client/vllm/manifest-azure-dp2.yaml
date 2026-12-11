@@ -50,14 +50,17 @@ spec:
       restartPolicy: Never
       imagePullSecrets:
         - name: worker-registry
-      # Pin to a non-MIG GPU pool (mig.config=all-disabled, full physical
-      # GPUs per node). See header — DP=2 wants one full GPU per DP core and
-      # MIG-sliced nodes break vLLM's DP coordination at startup. The
-      # agentpool podAffinity below becomes redundant under this nodeSelector
-      # but is kept for self-documentation + as defense if it is removed.
+      # Each replica needs two full GPUs on one host.
       nodeSelector:
-        agentpool: a100c
+        nvidia.com/mig.config: all-disabled
       affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: agentpool
+                    operator: In
+                    values: ${MX_CI_ELIGIBLE_GPU_POOLS}
         # podAntiAffinity on hostname: keep source and target on different
         # physical hosts so RDMA still exercises true cross-host IB.
         podAntiAffinity:

@@ -42,11 +42,11 @@ jobs:
           if not 1 <= count <= 16:
               raise SystemExit("MX_CI_GPU_CONCURRENCY must be between 1 and 16")
           seed = int(os.environ["GITHUB_RUN_ID"] if os.environ["GITHUB_EVENT_NAME"] in {"schedule", "workflow_dispatch"} else os.environ["GITHUB_REF"].rsplit("/", 1)[1])
-          # Each a100c job needs two GPUs and two IB devices per host.
-          # Two slots leave half of each eight-GPU host for shared Dynamo CI.
+          # Each multi-node job needs two GPUs and two IB devices per host.
+          # Share two admission slots across all eligible multi-node domains.
           print("slots=" + json.dumps({
-              "a100a": [(seed + i) % count for i in range(20)],
-              "a100c": [(seed + i) % 2 for i in range(8)],
+              "rdma": [(seed + i) % count for i in range(20)],
+              "multi-node": [(seed + i) % 2 for i in range(8)],
           }))
           PYTHON
 
@@ -54,7 +54,7 @@ jobs:
     needs: admission-slots
     name: ${{ matrix.name }}
     concurrency:
-      group: ${{ format('modelexpress-gpu-{0}-{1}', matrix.pool, matrix.large && matrix.pool != 'a100c' && 'large-workload' || format('slot-{0}', fromJSON(needs.admission-slots.outputs.slots)[matrix.pool][matrix.gpu_slot])) }}
+      group: ${{ format('modelexpress-gpu-{0}-{1}', matrix.placement, matrix.large && matrix.placement != 'multi-node' && 'large-workload' || format('slot-{0}', fromJSON(needs.admission-slots.outputs.slots)[matrix.placement][matrix.gpu_slot])) }}
       queue: max
       cancel-in-progress: false
     runs-on: prod-modelexpress-builder-amd-v1
@@ -62,8 +62,8 @@ jobs:
     permissions:
       contents: read
     env:
-      MX_CI_GPU_POOL: ${{ matrix.pool }}
-      MX_CI_GPU_LANE: ${{ matrix.large && matrix.pool != 'a100c' && 'large-workload' || format('slot-{0}', fromJSON(needs.admission-slots.outputs.slots)[matrix.pool][matrix.gpu_slot]) }}
+      MX_CI_GPU_PLACEMENT: ${{ matrix.placement }}
+      MX_CI_GPU_LANE: ${{ matrix.large && matrix.placement != 'multi-node' && 'large-workload' || format('slot-{0}', fromJSON(needs.admission-slots.outputs.slots)[matrix.placement][matrix.gpu_slot]) }}
     strategy:
       fail-fast: false
       matrix:
@@ -75,53 +75,53 @@ jobs:
                   "framework": "vllm", "gpu_slot": 0, "namespace": "mx-ci-vllm", "manifest": "ci/k8s/client/vllm/manifest-azure.yaml",
                   "test_script": "ci/k8s/client/test_p2p_k8s.py", "source_extra_env": "JOB_NAME=mx-source", "extra_env": "JOB_NAME=mx-target",
                   "source_port": "8001", "worker_port": "8002", "expected_artifact_sources": "1", "expected_artifact_source_types": "torch_compile_cache",
-                  "pool": "a100a", "kind": "p2p", "name": "P2P test (vllm)"
+                  "placement": "rdma", "kind": "p2p", "name": "P2P test (vllm)"
                 },
                 {
                   "framework": "vllm", "gpu_slot": 1, "namespace": "mx-ci-vllm-mtp", "manifest": "ci/k8s/client/vllm/manifest-azure-mtp.yaml",
                   "test_script": "ci/k8s/client/test_p2p_k8s.py", "pytest_args": "--expect-mtp", "model": "Qwen/Qwen3.5-0.8B",
-                  "source_extra_env": "JOB_NAME=mx-source", "extra_env": "JOB_NAME=mx-target", "source_port": "8031", "worker_port": "8032", "pool": "a100a",
+                  "source_extra_env": "JOB_NAME=mx-source", "extra_env": "JOB_NAME=mx-target", "source_port": "8031", "worker_port": "8032", "placement": "rdma",
                   "kind": "p2p", "name": "P2P test (vllm MTP)"
                 },
                 {
                   "framework": "vllm", "gpu_slot": 4, "namespace": "mx-ci-full-manifest-same", "manifest": "ci/k8s/client/vllm/manifest-azure.yaml",
                   "test_script": "ci/k8s/client/test_p2p_k8s.py", "source_extra_env": "JOB_NAME=mx-source", "extra_env": "JOB_NAME=mx-target",
-                  "source_port": "8021", "worker_port": "8022", "mx_p2p_metadata": "0", "pool": "a100a", "kind": "p2p",
+                  "source_port": "8021", "worker_port": "8022", "mx_p2p_metadata": "0", "placement": "rdma", "kind": "p2p",
                   "name": "P2P test (vllm full-manifest same-version)"
                 },
                 {
                   "framework": "vllm", "gpu_slot": 5, "namespace": "mx-ci-full-manifest-mixed", "manifest": "ci/k8s/client/vllm/manifest-azure.yaml",
                   "test_script": "ci/k8s/client/test_p2p_k8s.py", "source_extra_env": "JOB_NAME=mx-source", "extra_env": "JOB_NAME=mx-target",
                   "source_port": "8023", "worker_port": "8024", "mx_p2p_metadata": "0", "server_image": "nvcr.io/nvidia/ai-dynamo/modelexpress-server:0.4.0",
-                  "pool": "a100a", "kind": "p2p", "name": "P2P test (vllm full-manifest mixed-version)"
+                  "placement": "rdma", "kind": "p2p", "name": "P2P test (vllm full-manifest mixed-version)"
                 },
                 {
                   "framework": "vllm", "gpu_slot": 6, "namespace": "mx-ci-full-manifest-redis-same", "manifest": "ci/k8s/client/vllm/manifest-azure.yaml",
                   "test_script": "ci/k8s/client/test_p2p_k8s.py", "source_extra_env": "JOB_NAME=mx-source", "extra_env": "JOB_NAME=mx-target",
-                  "source_port": "8025", "worker_port": "8026", "mx_p2p_metadata": "0", "server_manifest": "ci/k8s/server/mx-server-redis.yaml", "pool": "a100a",
+                  "source_port": "8025", "worker_port": "8026", "mx_p2p_metadata": "0", "server_manifest": "ci/k8s/server/mx-server-redis.yaml", "placement": "rdma",
                   "kind": "p2p", "name": "P2P test (vllm full-manifest redis same-version)"
                 },
                 {
                   "framework": "vllm", "gpu_slot": 7, "namespace": "mx-ci-full-manifest-redis-mixed", "manifest": "ci/k8s/client/vllm/manifest-azure.yaml",
                   "test_script": "ci/k8s/client/test_p2p_k8s.py", "source_extra_env": "JOB_NAME=mx-source", "extra_env": "JOB_NAME=mx-target",
                   "source_port": "8027", "worker_port": "8028", "mx_p2p_metadata": "0", "server_manifest": "ci/k8s/server/mx-server-redis.yaml",
-                  "server_image": "nvcr.io/nvidia/ai-dynamo/modelexpress-server:0.4.0", "pool": "a100a", "kind": "p2p",
+                  "server_image": "nvcr.io/nvidia/ai-dynamo/modelexpress-server:0.4.0", "placement": "rdma", "kind": "p2p",
                   "name": "P2P test (vllm full-manifest redis mixed-version)"
                 },
                 {
                   "framework": "vllm", "gpu_slot": 14, "manifest": "ci/k8s/client/vllm/manifest-azure.yaml", "namespace": "mx-ci-stale-vllm",
-                  "source_port": "8011", "pool": "a100a", "kind": "stale", "name": "P2P Stale metadata test (vllm)"
+                  "source_port": "8011", "placement": "rdma", "kind": "stale", "name": "P2P Stale metadata test (vllm)"
                 }
               ],
               "sglang": [
                 {
                   "framework": "sglang", "gpu_slot": 2, "namespace": "mx-ci-sglang", "manifest": "ci/k8s/client/sgl/manifest-azure.yaml",
                   "test_script": "ci/k8s/client/test_p2p_k8s.py", "source_extra_env": "JOB_NAME=mx-source", "extra_env": "JOB_NAME=mx-target",
-                  "source_port": "8005", "worker_port": "8006", "expected_artifact_sources": "1", "pool": "a100a", "kind": "p2p", "name": "P2P test (sglang)"
+                  "source_port": "8005", "worker_port": "8006", "expected_artifact_sources": "1", "placement": "rdma", "kind": "p2p", "name": "P2P test (sglang)"
                 },
                 {
                   "framework": "sglang", "gpu_slot": 15, "manifest": "ci/k8s/client/sgl/manifest-azure.yaml", "namespace": "mx-ci-stale-sgl",
-                  "source_port": "8012", "pool": "a100a", "kind": "stale", "name": "P2P Stale metadata test (sglang)"
+                  "source_port": "8012", "placement": "rdma", "kind": "stale", "name": "P2P Stale metadata test (sglang)"
                 },
                 {
                   "framework": "sglang",
@@ -135,7 +135,7 @@ jobs:
                   "source_port": "8033",
                   "worker_port": "8034",
                   "kind": "p2p",
-                  "pool": "a100a",
+                  "placement": "rdma",
                   "name": "P2P test (sglang MTP)"
                 }
               ],
@@ -144,14 +144,14 @@ jobs:
                   "framework": "sglang-mooncake", "gpu_slot": 3, "namespace": "mx-ci-sglang-mooncake",
                   "manifest": "ci/k8s/client/sgl/manifest-azure-mooncake.yaml", "test_script": "ci/k8s/client/test_p2p_k8s.py",
                   "pytest_args": "--p2p-marker ''SGLang MxModelLoader transfer_engine COMPLETE'' --transport transfer_engine",
-                  "source_extra_env": "JOB_NAME=mx-source", "extra_env": "JOB_NAME=mx-target", "source_port": "8007", "worker_port": "8008", "pool": "a100a",
+                  "source_extra_env": "JOB_NAME=mx-source", "extra_env": "JOB_NAME=mx-target", "source_port": "8007", "worker_port": "8008", "placement": "rdma",
                   "kind": "p2p", "name": "P2P test (sglang-mooncake)"
                 }
               ],
               "dynamo-vllm": [
                 {
                   "mode": "aggregated", "gpu_slot": 9, "manifest": "ci/k8s/client/vllm/dynamo/manifest-azure-aggregated.yaml", "namespace": "mx-ci-dynamo-agg",
-                  "dgd_name": "mx-agg", "framework": "dynamo-vllm", "pool": "a100a", "kind": "dynamo", "name": "P2P test with Dynamo (aggregated)"
+                  "dgd_name": "mx-agg", "framework": "dynamo-vllm", "placement": "rdma", "kind": "dynamo", "name": "P2P test with Dynamo (aggregated)"
                 }
               ],
               "dynamo-sglang": [
@@ -163,31 +163,31 @@ jobs:
                   "namespace": "mx-ci-dyn-sgl-agg",
                   "dgd_name": "mx-sgl-agg",
                   "kind": "dynamo",
-                  "pool": "a100a",
+                  "placement": "rdma",
                   "name": "P2P test with Dynamo (sglang aggregated)"
                 }
               ],
               "large": [
                 {
                   "framework": "vllm", "gpu_slot": 0, "namespace": "mx-ci-vllm-mla", "manifest": "ci/k8s/client/vllm/manifest-azure-tp2.yaml",
-                  "source_port": "8001", "worker_port": "8002", "pool": "a100c", "kind": "p2p", "name": "P2P MLA model test (vllm TP=2)", "tp_size": "2",
+                  "source_port": "8001", "worker_port": "8002", "placement": "multi-node", "kind": "p2p", "name": "P2P MLA model test (vllm TP=2)", "tp_size": "2",
                   "model": "zai-org/GLM-4.7-Flash", "measure_vram": "true", "test_script": "ci/k8s/client/test_p2p_k8s.py",
                   "source_extra_env": "JOB_NAME=mx-source", "extra_env": "JOB_NAME=mx-target", "large": true
                 },
                 {
                   "gpu_slot": 2, "namespace": "mx-ci-vllm-dp2", "manifest": "ci/k8s/client/vllm/manifest-azure-dp2.yaml", "tp_size": "1", "dp_size": "2",
-                  "source_port": "8001", "worker_port": "8002", "framework": "vllm", "pool": "a100c", "kind": "p2p", "name": "P2P DP=2 test (vllm)",
+                  "source_port": "8001", "worker_port": "8002", "framework": "vllm", "placement": "multi-node", "kind": "p2p", "name": "P2P DP=2 test (vllm)",
                   "test_script": "ci/k8s/client/test_p2p_k8s.py", "source_extra_env": "JOB_NAME=mx-source", "extra_env": "JOB_NAME=mx-target", "large": true
                 },
                 {
                   "gpu_slot": 3, "namespace": "mx-ci-vllm-ep2", "manifest": "ci/k8s/client/vllm/manifest-azure-ep2.yaml", "model": "zai-org/GLM-4.7-Flash",
                   "tp_size": "2", "dp_size": "1", "pod_ready_timeout_seconds": "3600", "source_port": "8003", "worker_port": "8004", "framework": "vllm",
-                  "pool": "a100c", "kind": "p2p", "name": "P2P EP=2 test (vllm)", "test_script": "ci/k8s/client/test_p2p_k8s.py",
+                  "placement": "multi-node", "kind": "p2p", "name": "P2P EP=2 test (vllm)", "test_script": "ci/k8s/client/test_p2p_k8s.py",
                   "source_extra_env": "JOB_NAME=mx-source", "extra_env": "JOB_NAME=mx-target", "large": true
                 },
                 {
                   "framework": "sglang", "gpu_slot": 1, "namespace": "mx-ci-sglang-mla", "manifest": "ci/k8s/client/sgl/manifest-azure-tp2.yaml",
-                  "source_port": "8009", "worker_port": "8010", "pool": "a100c", "kind": "p2p", "name": "P2P MLA model test (sglang TP=2)", "tp_size": "2",
+                  "source_port": "8009", "worker_port": "8010", "placement": "multi-node", "kind": "p2p", "name": "P2P MLA model test (sglang TP=2)", "tp_size": "2",
                   "model": "zai-org/GLM-4.7-Flash", "measure_vram": "true", "test_script": "ci/k8s/client/test_p2p_k8s.py", "pytest_args": "--expected-max-total-tokens 131072",
                   "source_extra_env": "JOB_NAME=mx-source", "extra_env": "JOB_NAME=mx-target", "large": true
                 },
@@ -201,7 +201,7 @@ jobs:
                   "source_port": "8015",
                   "worker_port": "8016",
                   "kind": "p2p",
-                  "pool": "a100c",
+                  "placement": "multi-node",
                   "test_script": "ci/k8s/client/test_p2p_k8s.py",
                   "source_extra_env": "JOB_NAME=mx-source",
                   "extra_env": "JOB_NAME=mx-target",
@@ -219,7 +219,7 @@ jobs:
                   "source_port": "8017",
                   "worker_port": "8018",
                   "kind": "p2p",
-                  "pool": "a100c",
+                  "placement": "multi-node",
                   "test_script": "ci/k8s/client/test_p2p_k8s.py",
                   "source_extra_env": "JOB_NAME=mx-source",
                   "extra_env": "JOB_NAME=mx-target",
@@ -227,26 +227,26 @@ jobs:
                 },
                 {
                   "framework": "vllm", "gpu_slot": 6, "tp_size": "2", "namespace": "mx-ci-vllm-multinode-tp2",
-                  "manifest": "ci/k8s/client/vllm/manifest-azure-multi-node-tp2.yaml", "source_port": "8001", "worker_port": "8002", "pool": "a100c",
+                  "manifest": "ci/k8s/client/vllm/manifest-azure-multi-node-tp2.yaml", "source_port": "8001", "worker_port": "8002", "placement": "multi-node",
                   "kind": "p2p", "name": "P2P TP test (vllm TP=2 multi-node)", "test_script": "ci/k8s/client/test_p2p_k8s.py", "large": true,
                   "source_extra_env": "JOB_NAME=mx-source", "extra_env": "JOB_NAME=mx-target"
                 },
                 {
                   "mode": "disaggregated", "gpu_slot": 10, "manifest": "ci/k8s/client/vllm/dynamo/manifest-azure-disaggregated.yaml",
-                  "namespace": "mx-ci-dynamo-disagg", "dgd_name": "mx-disagg", "framework": "dynamo-vllm", "pool": "a100a", "kind": "dynamo",
+                  "namespace": "mx-ci-dynamo-disagg", "dgd_name": "mx-disagg", "framework": "dynamo-vllm", "placement": "rdma", "kind": "dynamo",
                   "name": "P2P test with Dynamo (disaggregated)", "large": true
                 },
                 {
-                  "framework": "vllm", "pool": "a100a", "kind": "fleet", "name": "P2P Fleet scale test (vLLM, 15 workers)", "namespace": "mx-ci-fleet",
+                  "framework": "vllm", "placement": "fleet", "kind": "fleet", "name": "P2P Fleet scale test (vLLM, 15 workers)", "namespace": "mx-ci-fleet",
                   "large": true, "fleet_size": "15", "wave_sizes": "5 10 15"
                 },
                 {
-                  "framework": "vllm", "namespace": "mx-ci-rolling-vllm", "manifest": "ci/k8s/client/vllm/manifest-azure-rolling-update.yaml", "pool": "a100b",
+                  "framework": "vllm", "namespace": "mx-ci-rolling-vllm", "manifest": "ci/k8s/client/vllm/manifest-azure-rolling-update.yaml", "placement": "fleet",
                   "kind": "fleet", "name": "P2P Rolling-update test (vllm, 5 workers)", "large": true, "fleet_size": "5", "wave_sizes": "5",
                   "rolling_update": "true", "rollout_timeout_seconds": "1800", "test_script": "ci/k8s/client/test_rolling_update.py"
                 },
                 {
-                  "framework": "sglang", "namespace": "mx-ci-rolling-sglang", "manifest": "ci/k8s/client/sgl/manifest-azure-rolling-update.yaml", "pool": "a100b",
+                  "framework": "sglang", "namespace": "mx-ci-rolling-sglang", "manifest": "ci/k8s/client/sgl/manifest-azure-rolling-update.yaml", "placement": "fleet",
                   "kind": "fleet", "name": "P2P Rolling-update test (sglang, 5 workers)", "large": true, "fleet_size": "5", "wave_sizes": "5",
                   "rolling_update": "true", "rollout_timeout_seconds": "1200", "test_script": "ci/k8s/client/test_rolling_update.py"
                 },
@@ -259,7 +259,7 @@ jobs:
                   "source_port": "8013",
                   "worker_port": "8014",
                   "kind": "p2p",
-                  "pool": "a100c",
+                  "placement": "multi-node",
                   "test_script": "ci/k8s/client/test_p2p_k8s.py",
                   "source_extra_env": "JOB_NAME=mx-source",
                   "extra_env": "JOB_NAME=mx-target",
@@ -274,7 +274,7 @@ jobs:
                   "namespace": "mx-ci-dyn-sgl-dis",
                   "dgd_name": "mx-sgl-dis",
                   "kind": "dynamo",
-                  "pool": "a100a",
+                  "placement": "rdma",
                   "name": "P2P test with Dynamo (sglang disaggregated)",
                   "large": true
                 }
@@ -301,7 +301,19 @@ jobs:
           KUBECONFIG: ${{ github.workspace }}/.kubeconfig-vcluster
         run: |
           source .github/scripts/ci-kubectl.sh
-          wait_for_gpu_pool_cleanup "$MX_CI_GPU_POOL"
+          wait_for_gpu_pool_cleanup "$MX_CI_GPU_PLACEMENT"
+
+      - name: Select eligible GPU pools
+        shell: bash
+        env:
+          KUBECONFIG: ${{ github.workspace }}/.kubeconfig-vcluster
+          REQUIRED_SIZE: ${{ matrix.fleet_size || (matrix.mode == 'disaggregated' && '3') || (matrix.kind == 'stale' && '1') || '2' }}
+        run: |
+          source .github/scripts/ci-kubectl.sh
+          nodes=$(ci_kubectl get nodes -o json)
+          pools=$(python3 .github/scripts/inference-gpu-nodes.py "$MX_CI_GPU_PLACEMENT" "$REQUIRED_SIZE" <<< "$nodes")
+          echo "Eligible GPU pools: $pools"
+          echo "MX_CI_ELIGIBLE_GPU_POOLS=$pools" >> "$GITHUB_ENV"
 
       - name: Run p2p test
         if: matrix.kind == 'p2p'

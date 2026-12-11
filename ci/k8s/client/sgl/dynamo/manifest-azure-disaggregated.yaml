@@ -112,9 +112,14 @@ spec:
       extraPodSpec:
         imagePullSecrets:
         - name: worker-registry
-        nodeSelector:
-          agentpool: a100a
         affinity:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+                - matchExpressions:
+                    - key: agentpool
+                      operator: In
+                      values: ${MX_CI_ELIGIBLE_GPU_POOLS}
           podAntiAffinity:
             requiredDuringSchedulingIgnoredDuringExecution:
             - topologyKey: kubernetes.io/hostname
@@ -214,9 +219,14 @@ spec:
       extraPodSpec:
         imagePullSecrets:
         - name: worker-registry
-        nodeSelector:
-          agentpool: a100a
         affinity:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+                - matchExpressions:
+                    - key: agentpool
+                      operator: In
+                      values: ${MX_CI_ELIGIBLE_GPU_POOLS}
           podAntiAffinity:
             requiredDuringSchedulingIgnoredDuringExecution:
             - topologyKey: kubernetes.io/hostname
