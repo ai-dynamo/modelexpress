@@ -1796,13 +1796,14 @@ and `MX_REFIT_PREFER_PREPARED` controls; see [RL configuration](rl/CONFIGURATION
 
 ### Experimental SGLang cross-topology POC
 
-`MX_SGLANG_CROSS_TOPOLOGY` is an opt-in JSON configuration for dense BF16
-Qwen3 TP-to-TP loading. It bypasses the normal strategy chain: the source loads
+`MX_SGLANG_CROSS_TOPOLOGY` is an opt-in JSON configuration for HF-input
+TP-to-TP loading. It bypasses the normal strategy chain: the source loads
 from disk and the target must receive every weight over NIXL, with no disk
 fallback. Start and health-check the source before starting the target. This
 path does not elect a disk seed, discover sources, or coordinate concurrent
-cold starts. It supports PP=DP=1, evenly partitioned KV heads/vocabulary, and
-unquantized weights only. Use only trusted, isolated test networks: the
+cold starts. It currently supports PP=DP=1 and unquantized weights only. All source ranks
+must consume the same complete HF tensor catalog. Iterator order may differ
+between source ranks; the receiver replays the first source manifest's order. Use only trusted, isolated test networks: the
 explicit source HTTP endpoints expose registration metadata without auth.
 
 For a TP2 source, set:
@@ -1826,8 +1827,11 @@ files. The revision field is an operator assertion: it must match the actual
 checkpoint supplied. Each source rank serves `/manifest` on `port + rank`;
 `bind_host` defaults to `0.0.0.0`. Do not expose these endpoints publicly.
 
-The POC packs an immutable copy of each source shard, unfusing QKV/gate-up and
-packing row-parallel weights. Target ranks reuse MX's domain intersection
+During native disk loading, the POC captures each HF tensor before SGLang
+can fuse, shard, cast or mutate it. Each source rank retains a disjoint slice
+along dimension zero (scalars live on rank zero), independent of the runtime
+TP layout. Names, shapes, dtypes and order come from that captured stream;
+there is no model-specific tensor catalog or reverse-fusion code. Target ranks reuse MX's domain intersection
 planner and NIXL reshard transport to reconstruct full HF tensors. SGLang's
 native loader then handles the target layout. Source config, tensor catalog,
 domain coverage and shard SHA-256 digests are checked before installation.
@@ -1836,7 +1840,10 @@ All target ranks must finish installation before the loader returns.
 This intentionally stages a full HF weight set per target rank, bounded by
 `max_staging_bytes` (2 GiB by default), and retains it until native loading and
 GPU consumption complete. It sends a full model to each target rank; it is not
-a minimal-byte resharding path. Source staging and registration remain alive
+a minimal-byte resharding path. Source capture also enforces `max_staging_bytes` per rank (2 GiB by default).
+This retains an extra checkpoint copy distributed across the source group;
+it does not eliminate the source loader's normal disk reads. Source staging
+and registration remain alive
 until process exit. Failed transfers also retain buffers until process exit;
 restart the failed worker rather than attempting an in-process retry.
 
@@ -1850,7 +1857,8 @@ the checkpoint, and compare deterministic inference outputs. Require
 UCX used RDMA, not TCP. GPU evidence should include the pinned image, model
 revision, topology, transferred bytes, startup timing, and failure checks.
 
-The first GB200 Qwen3-0.6B check used two nodes (TP2 source, TP4 target),
+The original, pre-capture implementation at commit `03cb383e` was tested with
+GB200 Qwen3-0.6B on two nodes (TP2 source, TP4 target),
 SGLang 0.5.22, and checkpoint `c1899de289a04d12100db370d81485cdf75e47ca`.
 All 507 source domains matched checkpoint bytes. All 904 final parameter
 hashes across four target ranks matched the native TP4 disk baseline;
@@ -1867,3 +1875,23 @@ Use `examples/sglang_cross_topology/verify.py source --checkpoint
 /path/to/model.safetensors --source-urls URL0 URL1` for independent source
 checks, and `verify.py compare --baseline BASELINE_DIR --target TARGET_DIR
 --tp 4` for exact final-weight comparisons.
+
+The HF-input capture refactor was also checked on two GB200 nodes, TP2 to TP4:
+
+- Qwen3-0.6B BF16: 622 captured domains matched the checkpoint, 904 target
+  parameter hashes matched the earlier native TP4 baseline, and three prompts
+  matched text and all 93 numeric token log-probabilities. A bad shard digest
+  was rejected after a live RDMA read. Target weight loading took 3.31 s in
+  this single run; each target rank received 311 tensors / 1,503,264,768 bytes.
+  The extra tensor is an HF checkpoint entry ignored by the native loader.
+- A synthetic 1,445,120-parameter Llama with attention biases (seed 17): 58
+  captured domains matched its checkpoint, all 76 target parameter hashes
+  matched a fresh native TP4 baseline, and three token-input prompts matched
+  output tokens and all 44 numeric token log-probabilities. The target's local
+  checkpoint was removed before the P2P run.
+
+These checks establish two architectures, not universal day-zero support.
+Quantized models, production MoE models, PP/DP, and loaders with rank-specific
+checkpoint streams remain outside the validated scope. Capturing during native
+loading avoids architecture-specific reverse mapping, but the retained checkpoint
+copy and full per-target staging still need work for large models.

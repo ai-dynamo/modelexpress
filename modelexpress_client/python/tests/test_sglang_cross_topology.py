@@ -6,57 +6,33 @@ from types import SimpleNamespace
 import pytest
 import torch
 from modelexpress.engines.sglang.cross_topology import (
-    canonical_shards,
+    CheckpointCapture,
     plan_tensor,
-    qwen_shapes,
     validate_domains,
 )
 from modelexpress_rl.refit.reshard.slice_plan import Shard
 from modelexpress_rl.refit.reshard.transport.base import InMemoryReferenceTransport
 
 
-def fixture_model(rank, tp, config, weights):
-    params = {}
-    for name, weight in weights.items():
-        if weight.ndim == 1:
-            params[name] = weight.clone()
-        elif name.endswith(("o_proj.weight", "down_proj.weight")):
-            params[name] = weight.chunk(tp, dim=1)[rank].clone()
-        else:
-            params[name] = weight.chunk(tp, dim=0)[rank].clone()
-    for prefix, names, fused in [
-        ("model.layers.0.self_attn.", ["q_proj", "k_proj", "v_proj"], "qkv_proj"),
-        ("model.layers.0.mlp.", ["gate_proj", "up_proj"], "gate_up_proj"),
-    ]:
-        params[prefix + fused + ".weight"] = torch.cat(
-            [params.pop(prefix + n + ".weight") for n in names]
-        )
-    return SimpleNamespace(named_parameters=lambda: params.items())
-
-
 @pytest.mark.parametrize("tp", [1, 2, 4])
-@pytest.mark.parametrize("tied", [False, True])
-def test_runtime_shards_reconstruct_checkpoint(tp, tied):
-    config = SimpleNamespace(
-        hidden_size=8,
-        intermediate_size=16,
-        head_dim=2,
-        num_attention_heads=4,
-        num_key_value_heads=4,
-        num_hidden_layers=1,
-        vocab_size=32,
-        tie_word_embeddings=tied,
-    )
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16, torch.float16, torch.float32, torch.int64]
+)
+def test_captured_inputs_reconstruct_without_model_rules(tp, dtype):
     weights = {
-        name: torch.arange(torch.tensor(shape).prod().item(), dtype=torch.float32)
-        .reshape(shape)
-        .to(torch.bfloat16)
-        for name, shape in qwen_shapes(config).items()
+        "arbitrary.expert.weight": torch.arange(35).reshape(5, 7).to(dtype).t(),
+        "bias": torch.arange(3).to(dtype),
+        "scalar": torch.tensor(2, dtype=dtype),
     }
-    sources = [
-        canonical_shards(fixture_model(r, tp, config, weights), config, r, tp)
-        for r in range(tp)
-    ]
+    sources = []
+    for rank in range(tp):
+        capture = CheckpointCapture(rank, tp, "cpu", 10000)
+        inputs = {name: t.clone() for name, t in weights.items()}
+        for name, tensor in capture(iter(inputs.items())):
+            assert tensor is inputs[name]
+            tensor.zero_()  # Native loaders may transform inputs in place.
+        assert capture.complete
+        sources.append(capture.shards)
     transport = InMemoryReferenceTransport()
     for name, expected in weights.items():
         domains = [
@@ -65,12 +41,31 @@ def test_runtime_shards_reconstruct_checkpoint(tp, tied):
             if name in source
             for t, offset, _ in [source[name]]
         ]
-        target = torch.full_like(expected, float("nan"))
+        target = torch.zeros_like(expected).contiguous()
         transport.read(plan_tensor(name, target, domains))
         torch.testing.assert_close(target, expected, rtol=0, atol=0)
     assert transport.bytes_moved == sum(
         t.numel() * t.element_size() for t in weights.values()
     )
+
+
+def test_capture_rejects_duplicate_budget_and_incomplete_stream():
+    tensor = torch.ones(4)
+    with pytest.raises(ValueError, match="duplicate"):
+        list(CheckpointCapture(0, 1, "cpu", 100)([("x", tensor), ("x", tensor)]))
+    with pytest.raises(ValueError, match="staging budget"):
+        list(CheckpointCapture(0, 1, "cpu", 1)([("x", tensor)]))
+    capture = CheckpointCapture(0, 1, "cpu", 100)
+    stream = capture([("x", tensor)])
+    next(stream)
+    adapter = SimpleNamespace(all_gather_state=lambda state: (state,))
+    with pytest.raises(ValueError, match="complete HF stream"):
+        capture.validate_group(adapter)
+    list(stream)
+    capture.validate_group(adapter)
+    adapter.all_gather_state = lambda state: (state, (True, []))
+    with pytest.raises(ValueError, match="complete HF stream"):
+        capture.validate_group(adapter)
 
 
 @pytest.mark.parametrize(
@@ -83,7 +78,7 @@ def test_runtime_shards_reconstruct_checkpoint(tp, tied):
         ),
         ([Shard((0, 0), (5, 4), "a", 1, 2)], "out of bounds"),
         ([Shard((0,), (4,), "a", 1, 2)], "rank mismatch"),
-        ([Shard((0, 0), (4, 4), "a", 1, 4)], "invalid BF16"),
+        ([Shard((0, 0), (4, 4), "a", 1, 4)], "invalid source"),
     ],
 )
 def test_invalid_coverage_rejected(domains, error):
@@ -91,20 +86,27 @@ def test_invalid_coverage_rejected(domains, error):
         validate_domains((4, 4), domains)
 
 
-def test_receive_verifies_checksum_and_rejects_corruption(monkeypatch):
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.int64])
+def test_receive_verifies_checksum_and_rejects_corruption(monkeypatch, dtype):
     import base64
     import io
     import json
 
     from modelexpress.engines.sglang import cross_topology as cross
 
-    source = torch.arange(16, dtype=torch.bfloat16).reshape(4, 4)
+    source = torch.arange(16).to(dtype).reshape(4, 4)
     shards = [source[:2].clone(), source[2:].clone()]
     manifests = []
     for rank, shard in enumerate(shards):
         manifests.append(
             {
                 "schema": "test",
+                "catalog": [
+                    [
+                        "weight",
+                        {"shape": [4, 4], "dtype": str(dtype).removeprefix("torch.")},
+                    ]
+                ],
                 "rank": rank,
                 "tp": 2,
                 "agent": str(rank),
@@ -121,7 +123,6 @@ def test_receive_verifies_checksum_and_rejects_corruption(monkeypatch):
                 },
             }
         )
-    monkeypatch.setattr(cross, "qwen_shapes", lambda config: {"weight": (4, 4)})
     monkeypatch.setattr(
         cross,
         "urlopen",
@@ -153,19 +154,90 @@ def test_receive_verifies_checksum_and_rejects_corruption(monkeypatch):
     options = {"source_urls": ["0", "1"]}
     original_sessions = len(cross._sessions)
     try:
-        buffers, _ = cross._receive(None, adapter, options, {"schema": "test"})
+        buffers, _ = cross._receive(adapter, options, {"schema": "test"})
         torch.testing.assert_close(buffers["weight"], source, rtol=0, atol=0)
+        manifests[1]["catalog"][0][1]["shape"] = [4, 5]
+        with pytest.raises(ValueError, match="catalogs differ"):
+            cross._receive(adapter, options, {"schema": "test"})
+        manifests[1]["catalog"][0][1]["shape"] = [4, 4]
         shards[1].zero_()
         with pytest.raises(ValueError, match="checksum mismatch"):
-            cross._receive(None, adapter, options, {"schema": "test"})
+            cross._receive(adapter, options, {"schema": "test"})
         with pytest.raises(ValueError, match="staging budget"):
             cross._receive(
-                None, adapter, dict(options, max_staging_bytes=1), {"schema": "test"}
+                adapter, dict(options, max_staging_bytes=1), {"schema": "test"}
             )
         with pytest.raises(ValueError, match="checkpoint, config or group mismatch"):
-            cross._receive(None, adapter, options, {"schema": "wrong"})
+            cross._receive(adapter, options, {"schema": "wrong"})
         manifests[1]["rank"] = 0
         with pytest.raises(ValueError, match="each TP rank exactly once"):
-            cross._receive(None, adapter, options, {"schema": "test"})
+            cross._receive(adapter, options, {"schema": "test"})
     finally:
         del cross._sessions[original_sessions:]
+
+
+def test_scalar_digest_preserves_dtype():
+    from modelexpress.engines.sglang.cross_topology import tensor_digest
+
+    assert tensor_digest(torch.tensor(2.0)) == tensor_digest(torch.tensor([2.0]))
+    assert tensor_digest(torch.tensor(2.0)) != tensor_digest(torch.tensor(2))
+
+
+def test_native_loader_captures_before_postprocessing(monkeypatch):
+    import sys
+    from contextlib import nullcontext
+    from types import ModuleType
+
+    from modelexpress.engines.sglang import adapter as adapter_module
+    from modelexpress.load_strategy.context import LoadResult
+
+    config_module = ModuleType("sglang.srt.configs.load_config")
+    config_module.LoadFormat = SimpleNamespace(AUTO="auto")
+    loader_module = ModuleType("sglang.srt.model_loader.loader")
+    original = torch.arange(8, dtype=torch.float32)
+    checkpoint = original.clone()
+    model = SimpleNamespace(postprocessed=False)
+
+    class NativeLoader:
+        def __init__(self, config):
+            assert config.load_format == "auto"
+
+        def _get_all_weights(self, config, destination):
+            assert destination is model
+            yield "new_architecture.weight", checkpoint
+
+        @staticmethod
+        def load_weights_and_postprocess(destination, weights, device):
+            for name, tensor in weights:
+                destination.name = name
+                tensor.add_(100)
+            destination.postprocessed = True
+
+    loader_module.DefaultModelLoader = NativeLoader
+    monkeypatch.setitem(sys.modules, config_module.__name__, config_module)
+    monkeypatch.setitem(sys.modules, loader_module.__name__, loader_module)
+    monkeypatch.setattr(adapter_module, "capture_tensor_attrs", lambda _: nullcontext())
+    adapter = object.__new__(adapter_module.SglangAdapter)
+    adapter.load_config = SimpleNamespace(load_format="remote_instance")
+    adapter.model_config = SimpleNamespace()
+    adapter.target_device = "cpu"
+    adapter.accelerator_backend = None
+    capture = CheckpointCapture(0, 2, "cpu", 1000)
+    result = LoadResult(value=model, model=model)
+    assert adapter.load_via_native(result, weight_iter_transform=capture) is result
+    assert model.postprocessed
+    assert capture.complete
+    torch.testing.assert_close(capture.shards[model.name][0], original[:4])
+    torch.testing.assert_close(checkpoint, original + 100)
+    assert adapter.load_config.load_format == "remote_instance"
+
+
+def test_source_catalog_agreement_allows_threaded_iterator_order():
+    captures = [CheckpointCapture(rank, 2, "cpu", 1000) for rank in range(2)]
+    weights = [("a", torch.ones(4)), ("b", torch.ones(2))]
+    list(captures[0](weights))
+    list(captures[1](reversed(weights)))
+    states = tuple((capture.complete, capture.catalog) for capture in captures)
+    adapter = SimpleNamespace(all_gather_state=lambda _: states)
+    for capture in captures:
+        capture.validate_group(adapter)

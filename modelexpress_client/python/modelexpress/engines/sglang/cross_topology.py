@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Experimental BF16 Qwen3 TP-to-TP loading with explicit source endpoints.
+"""Experimental HF input capture and TP-to-TP loading with explicit endpoints.
 
 HTTP carries only immutable metadata. Weight bytes use the existing MX domain
 planner and NIXL transport. No discovery, election, refit or disk fallback.
@@ -34,89 +34,79 @@ from .adapter import SglangAdapter
 logger = logging.getLogger(__name__)
 # Also retain buffers on failed transfers: completion may be unknown.
 _sessions: list[object] = []
-_SCHEMA = "mx.sglang.qwen3.canonical.v1"
+_SCHEMA = "mx.sglang.hf-inputs.v2"
 
 
 def tensor_digest(tensor: torch.Tensor) -> str:
-    raw = tensor.detach().contiguous().view(torch.uint8).cpu().numpy().tobytes()
+    raw = (
+        tensor.detach()
+        .contiguous()
+        .reshape(-1)
+        .view(torch.uint8)
+        .cpu()
+        .numpy()
+        .tobytes()
+    )
     return hashlib.sha256(raw).hexdigest()
 
 
-def qwen_shapes(config) -> dict[str, tuple[int, ...]]:
-    h, intermediate = config.hidden_size, config.intermediate_size
-    head = config.head_dim
-    shapes = {
-        "model.embed_tokens.weight": (config.vocab_size, h),
-        "model.norm.weight": (h,),
-    }
-    if not config.tie_word_embeddings:
-        shapes["lm_head.weight"] = (config.vocab_size, h)
-    for layer in range(config.num_hidden_layers):
-        prefix = f"model.layers.{layer}."
-        for name, shape in {
-            "self_attn.q_proj.weight": (config.num_attention_heads * head, h),
-            "self_attn.k_proj.weight": (config.num_key_value_heads * head, h),
-            "self_attn.v_proj.weight": (config.num_key_value_heads * head, h),
-            "self_attn.o_proj.weight": (h, config.num_attention_heads * head),
-            "self_attn.q_norm.weight": (head,),
-            "self_attn.k_norm.weight": (head,),
-            "mlp.gate_proj.weight": (intermediate, h),
-            "mlp.up_proj.weight": (intermediate, h),
-            "mlp.down_proj.weight": (h, intermediate),
-            "input_layernorm.weight": (h,),
-            "post_attention_layernorm.weight": (h,),
-        }.items():
-            shapes[prefix + name] = shape
-    return shapes
+def checkpoint_dtype(name):
+    dtype = getattr(torch, name, None)
+    if not isinstance(dtype, torch.dtype):
+        raise TypeError(f"unsupported checkpoint dtype: {name}")
+    return dtype
 
 
-def canonical_shards(model, config, rank: int, tp: int):
-    """Unfuse Qwen3's native QKV/gate-up and pack row-parallel shards."""
-    if not 0 <= rank < tp:
-        raise ValueError("invalid source TP rank")
-    if config.num_key_value_heads % tp or config.vocab_size % tp:
-        raise ValueError("POC requires evenly sharded KV heads and vocabulary")
-    params = dict(model.named_parameters())
-    shards = {}
-    for name, shape in qwen_shapes(config).items():
-        offset = [0] * len(shape)
-        if name.endswith(("q_proj.weight", "k_proj.weight", "v_proj.weight")):
-            fused_name = name.rsplit(".", 2)[0] + ".qkv_proj.weight"
-            sizes = [config.num_attention_heads * config.head_dim // tp] + [
-                config.num_key_value_heads * config.head_dim // tp
-            ] * 2
-            index = {"q_proj": 0, "k_proj": 1, "v_proj": 2}[name.split(".")[-2]]
-            tensor = params[fused_name].split(sizes, dim=0)[index]
-            offset[0] = rank * sizes[index]
-        elif name.endswith(("gate_proj.weight", "up_proj.weight")):
-            fused_name = name.rsplit(".", 2)[0] + ".gate_up_proj.weight"
-            index = int(name.endswith("up_proj.weight"))
-            tensor = params[fused_name].chunk(2, dim=0)[index]
-            offset[0] = rank * (shape[0] // tp)
-        elif name.endswith(("o_proj.weight", "down_proj.weight")):
-            tensor = params[name]
-            offset[1] = rank * (shape[1] // tp)
-        elif name in ("model.embed_tokens.weight", "lm_head.weight"):
-            tensor = params[name]
-            # This POC rejects padded vocabularies rather than guessing domains.
-            offset[0] = rank * (shape[0] // tp)
-        else:
-            if rank != 0:
-                continue
-            tensor = params[name]
-        expected = list(shape)
-        if len(shape) == 2:
-            dim = 1 if name.endswith(("o_proj.weight", "down_proj.weight")) else 0
-            expected[dim] //= tp
-        if tuple(tensor.shape) != tuple(expected) or tensor.dtype != torch.bfloat16:
-            raise ValueError(
-                f"unsupported Qwen3 runtime tensor {name}: {tensor.shape}, {tensor.dtype}"
-            )
-        shards[name] = (tensor.detach().contiguous().clone(), tuple(offset), shape)
-    return shards
+class CheckpointCapture:
+    """Retain disjoint copies before the native loader can mutate its inputs."""
+
+    def __init__(self, rank, tp, device, max_bytes):
+        if not 0 <= rank < tp:
+            raise ValueError("invalid source TP rank")
+        self.rank, self.tp, self.device = rank, tp, device
+        self.max_bytes = max_bytes
+        self.catalog = {}
+        self.shards = {}
+        self.bytes = 0
+        self.complete = False
+
+    def __call__(self, weights):
+        for name, tensor in weights:
+            if name in self.catalog:
+                raise ValueError(f"duplicate checkpoint tensor: {name}")
+            if tensor.layout != torch.strided or tensor.numel() == 0:
+                raise ValueError(f"unsupported checkpoint tensor: {name}")
+            shape = tuple(tensor.shape)
+            self.catalog[name] = {
+                "shape": list(shape),
+                "dtype": str(tensor.dtype).removeprefix("torch."),
+            }
+            offset = [0] * tensor.ndim
+            if tensor.ndim:
+                start = shape[0] * self.rank // self.tp
+                end = shape[0] * (self.rank + 1) // self.tp
+                offset[0] = start
+                view = tensor[start:end]
+            else:
+                view = tensor if self.rank == 0 else None
+            if view is not None and view.numel():
+                self.bytes += view.numel() * view.element_size()
+                if self.bytes > self.max_bytes:
+                    raise ValueError("captured source shards exceed staging budget")
+                # copy=True protects CPU inputs too; preserve original checkpoint dtype.
+                retained = view.detach().to(device=self.device, copy=True).contiguous()
+                self.shards[name] = (retained, tuple(offset), shape)
+            yield name, tensor
+        self.complete = True
+
+    def validate_group(self, adapter):
+        state = (self.complete, self.catalog)
+        states = adapter.all_gather_state(state)
+        if not self.complete or not self.catalog or any(s != state for s in states):
+            raise ValueError("source ranks must consume the same complete HF stream")
 
 
-def validate_domains(shape, shards):
+def validate_domains(shape, shards, element_size=2):
     """Disjoint, in-bounds boxes with exact total volume cover the full tensor."""
     volume = 0
     boxes = []
@@ -139,8 +129,8 @@ def validate_domains(shape, shards):
             for old in boxes
         ):
             raise ValueError("overlapping source domains")
-        if shard.elsize != 2 or shard.addr <= 0:
-            raise ValueError("invalid BF16 source registration")
+        if shard.elsize != element_size or shard.addr <= 0:
+            raise ValueError("invalid source registration")
         boxes.append(box)
         volume += math.prod(shard.shape)
     if volume != math.prod(shape):
@@ -148,7 +138,7 @@ def validate_domains(shape, shards):
 
 
 def plan_tensor(name, tensor, shards):
-    validate_domains(tuple(tensor.shape), shards)
+    validate_domains(tuple(tensor.shape), shards, tensor.element_size())
     copy = RecordedCopy(
         name, (), name, 0, tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype
     )
@@ -171,10 +161,10 @@ def plan_tensor(name, tensor, shards):
     ]
 
 
-def _publish(model, config, adapter, options, identity):
+def _publish(capture, adapter, options, identity):
     rank = adapter.get_worker_rank()
     tp = adapter.build_identity().tensor_parallel_size
-    shards = canonical_shards(model, config, rank, tp)
+    shards = capture.shards
     tensors = {name: item[0] for name, item in shards.items()}
     torch.cuda.synchronize()
     manager = NixlTransferManager(
@@ -187,6 +177,7 @@ def _publish(model, config, adapter, options, identity):
         identity,
         rank=rank,
         tp=tp,
+        catalog=list(capture.catalog.items()),
         agent=manager.agent_name,
         device=adapter.get_device_id(),
         metadata=base64.b64encode(metadata).decode(),
@@ -232,7 +223,7 @@ def _publish(model, config, adapter, options, identity):
     )
 
 
-def _receive(config, adapter, options, identity):
+def _receive(adapter, options, identity):
     urls = options.get("source_urls", [])
     if not urls:
         raise ValueError("target requires explicit source_urls")
@@ -250,11 +241,25 @@ def _receive(config, adapter, options, identity):
         m["tp"] != len(manifests) for m in manifests
     ):
         raise ValueError("source group must contain each TP rank exactly once")
-    shapes = qwen_shapes(config)
-    if set().union(*(m["tensors"] for m in manifests)) != set(shapes):
+    # Threaded checkpoint readers may yield files in different orders per rank.
+    catalog = manifests[0]["catalog"]
+    specs = dict(catalog)
+    if not specs or any(dict(m["catalog"]) != specs for m in manifests):
+        raise ValueError("source tensor catalogs differ")
+    if any(len(dict(m["catalog"])) != len(m["catalog"]) for m in manifests):
+        raise ValueError("duplicate checkpoint tensor in catalog")
+    if set().union(*(m["tensors"] for m in manifests)) != set(specs):
         raise ValueError("source tensor catalog mismatch")
+    shapes = {name: tuple(spec["shape"]) for name, spec in specs.items()}
+    if any(any(not isinstance(n, int) or n <= 0 for n in s) for s in shapes.values()):
+        raise ValueError("invalid checkpoint shape")
+    dtypes = {name: checkpoint_dtype(spec["dtype"]) for name, spec in specs.items()}
+    sizes = {
+        name: torch.empty((), dtype=dtype).element_size()
+        for name, dtype in dtypes.items()
+    }
     budget = int(options.get("max_staging_bytes", 2 * 1024**3))
-    if sum(math.prod(s) * 2 for s in shapes.values()) > budget:
+    if sum(math.prod(shape) * sizes[name] for name, shape in shapes.items()) > budget:
         raise ValueError("full HF loader inputs exceed staging budget")
     domains = {}
     for name, shape in shapes.items():
@@ -267,14 +272,14 @@ def _receive(config, adapter, options, identity):
                 tuple(t["local_shape"]),
                 m["agent"],
                 int(t["addr"]),
-                2,
+                sizes[name],
                 t["digest"],
             )
             for m, t in entries
         ]
-        validate_domains(shape, domains[name])
+        validate_domains(shape, domains[name], sizes[name])
     buffers = {
-        name: torch.empty(shape, dtype=torch.bfloat16, device=adapter.target_device)
+        name: torch.empty(shape, dtype=dtypes[name], device=adapter.target_device)
         for name, shape in shapes.items()
     }
     manager = NixlTransferManager(
@@ -321,16 +326,13 @@ def load_cross_topology(model, load_config, model_config, device_config, raw_opt
     adapter = SglangAdapter(load_config, model_config, device_config)
     native_identity = adapter.build_identity()
     if (
-        config.model_type != "qwen3"
-        or getattr(model_config, "quantization", None)
+        getattr(model_config, "quantization", None)
         or getattr(config, "quantization_config", None)
-        or getattr(config, "attention_bias", False)
         or native_identity.pipeline_parallel_size != 1
         or torch.distributed.get_world_size() != native_identity.tensor_parallel_size
-        or model_config.dtype != torch.bfloat16
     ):
         raise ValueError(
-            "cross-topology POC supports only dense BF16 Qwen3 with TP, PP=DP=1"
+            "cross-topology POC requires unquantized models with TP, PP=DP=1"
         )
     if (
         options.get("role") not in ("source", "target")
@@ -349,14 +351,21 @@ def load_cross_topology(model, load_config, model_config, device_config, raw_opt
         "config_digest": config_digest,
         "checkpoint_revision": options["checkpoint_revision"],
         "group_id": options["group_id"],
-        "shapes": {k: list(v) for k, v in qwen_shapes(config).items()},
+        "model_dtype": str(model_config.dtype),
     }
     result = LoadResult(value=model, model=model)
     if options["role"] == "source":
-        result = adapter.load_via_native(result)
-        _publish(result.model, config, adapter, options, identity)
+        capture = CheckpointCapture(
+            adapter.get_worker_rank(),
+            native_identity.tensor_parallel_size,
+            adapter.target_device,
+            int(options.get("max_staging_bytes", 2 * 1024**3)),
+        )
+        result = adapter.load_via_native(result, weight_iter_transform=capture)
+        capture.validate_group(adapter)
+        _publish(capture, adapter, options, identity)
     else:
-        buffers, session = _receive(config, adapter, options, identity)
+        buffers, session = _receive(adapter, options, identity)
         result = adapter.apply_weight_iter(result, iter(buffers.items()))
         torch.cuda.synchronize()
         session[0].shutdown()
