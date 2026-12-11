@@ -40,9 +40,21 @@ if TYPE_CHECKING:
         TrainerStagingMode,
         WeightPayloadFormat,
     )
+    from .refit_session import (
+        ModelExpressCollectiveConfig,
+        ModelExpressRefitSession,
+        RefitBackend,
+        RefitParticipation,
+        RefitUpdate,
+    )
     from .version import MeshIdentity, TrainerTensorsMetadata, WeightVersionRef
 
 _LAZY = {
+    "ModelExpressCollectiveConfig": ".refit_session",
+    "ModelExpressRefitSession": ".refit_session",
+    "RefitBackend": ".refit_session",
+    "RefitParticipation": ".refit_session",
+    "RefitUpdate": ".refit_session",
     # Framework-facing clients.
     "ModelExpressControlClient": ".control",
     "ModelExpressGeneratorClient": ".inference",
@@ -72,6 +84,11 @@ _LAZY = {
 }
 
 __all__ = [  # noqa: RUF022 - grouped by public API role, not alphabetically.
+    "ModelExpressCollectiveConfig",
+    "ModelExpressRefitSession",
+    "RefitBackend",
+    "RefitParticipation",
+    "RefitUpdate",
     # Framework-facing clients.
     "ModelExpressControlClient",
     "ModelExpressGeneratorClient",

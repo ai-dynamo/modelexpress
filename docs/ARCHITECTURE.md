@@ -1376,6 +1376,15 @@ Optimization opportunities: contiguous regions (blocked), warm source pool, Deep
 See [`DEPLOYMENT.md`](DEPLOYMENT.md) for the full deployment guide covering server/client configuration, Docker, Kubernetes, Helm, P2P transfer setup, and debugging commands.
 
 
+## RL backend execution
+
+`modelexpress_rl.ModelExpressRefitSession` selects NIXL by default and exposes
+explicit NCCL M2N execution with a supported collective engine adapter.
+The public operation boundary preserves backend-specific scheduling and
+completion rather than mapping a collective onto one-sided reads. See
+[public backend execution](rl/ARCHITECTURE.md#public-backend-execution) for
+selection, lifecycle, ownership and framework integration requirements.
+
 ## RL staged transfer
 
 Trainer refit compiles source geometry separately from NIXL execution and installs

@@ -7,6 +7,64 @@ SPDX-License-Identifier: Apache-2.0
 
 This document describes the optional RL refit package and its server protocol, staged transfer flow, cache behavior, and failure handling. The base inference loader and P2P architecture are documented in [ModelExpress architecture](../ARCHITECTURE.md).
 
+## Public backend execution
+
+`ModelExpressRefitSession` provides rank-local execution above the existing
+versioned and collective clients. Import it, `RefitBackend`, `RefitParticipation`,
+`RefitUpdate`, and `ModelExpressCollectiveConfig` from `modelexpress_rl`. These
+exports are lazy; inspecting the API does not import either transport runtime.
+
+`initialize_trainer(config)` and `initialize_generator(config)` default to NIXL
+and take the existing `ModelExpressTrainerConfig` or
+`ModelExpressGeneratorConfig`. `bind_tensors` returns the existing trainer
+metadata. Catalog/mesh creation and retirement remain on
+`ModelExpressControlClient`; `create_update(version_id)` wraps that catalog
+identity without creating another version. `execute(update)` publishes the
+trainer contribution or stages, applies and releases the generator handle.
+The framework must acknowledge installation across its intended generators
+before it retires the version and calls `release_update` on trainer sessions.
+The existing versioned clients remain supported, including their object-storage
+APIs; the new session's NIXL path is for full-tensor worker transfers.
+
+Select M2N explicitly with `backend=RefitBackend.NCCL_M2N` and a
+`ModelExpressCollectiveConfig`. This config requires the server/model, complete
+trainer and generator slot lists, a fresh worker identity, role index, device,
+and a collective `Publisher` or `Loader` engine. It also accepts streams,
+source partitions and ordered layer groups. Versioned engine contexts are not
+automatically converted to collective adapters. Invalid selection/configuration
+combinations fail before data movement; there is no backend fallback.
+
+For collective sessions:
+
+1. Initialize the supported engine adapters and sessions on every worker.
+2. Dispatch `prepare()` concurrently on all participating ranks. It computes
+   plans, admits membership and creates the native communication resources.
+3. Have a coordinator participant call `create_update(version_id,
+   key_prefix=...)` and distribute the returned `RefitUpdate` before any
+   executions. This value carries backend, logical version, operation ID,
+   group and epoch; it does not require a NIXL catalog version.
+4. Dispatch `execute(update)` concurrently on trainers and generators. MX
+   binds the operation, prepares the current engine buffers, executes the
+   agreed groups, drains installation and reports local completion.
+5. Call `wait_for_completion(update, timeout_seconds=...)` after local success.
+   It validates the full returned identity and waits for aggregate COMPLETE.
+   A failed/aborted operation raises. The polling deadline can overrun by at
+   most one configured RPC timeout and cannot cancel blocked native work.
+6. Close the sessions when done. MX owns client, rendezvous renewal and channel
+   cleanup; existing native buffer quarantine is preserved.
+
+`participation` exposes `PUBLISH_THEN_READ` for NIXL and `CONCURRENT` for M2N.
+A local `execute` return never means every generator has installed. NIXL fleet
+installation still needs framework acknowledgements; it is deliberately not
+implemented by `wait_for_completion`. For M2N, an undelivered success report can
+be retried with `retry_report(update)` without repeating transfer or install.
+Other failures keep serving paused and follow the collective recovery contract.
+
+This boundary does not supply a production FSDP/Megatron-to-vLLM collective
+layout adapter or change existing framework configuration. Framework integration
+must preserve conversion, dtype, source freshness, engine safe points and
+coverage, and separately qualify its supported layouts.
+
 ## Refit service and version model
 
 ### refit.proto - RefitService (Redis only)
