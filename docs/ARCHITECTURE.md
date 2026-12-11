@@ -1092,6 +1092,20 @@ Before preparing the target, `RdmaStrategy` checks that the source manifest's `a
 
 During transfer, `ManifestMismatchError` is raised if source and target tensor names or sizes don't match (a likely symptom of a rolling update where pods run different image versions). The receive path converts it, like any receive failure, into a `SourceTransferError`. Before trying the next ranked source, `RdmaStrategy` clears its NIXL state and uses the engine adapter to replace a possibly mutated model with a fresh instance. If the final transfer fails after mutation, the outer strategy chain performs the same cleanup before falling through to the next strategy.
 
+A timed-out model READ retains its requests, prepared descriptors, destination
+tensors and source lease until completion or confirmed non-submission permits
+release. `PROC` and unknown request states block receiver teardown and fallback.
+NIXL 0.10.1 latches `ERR`, so it cannot subsequently report `DONE`; an aggregate
+error can coexist with unfinished UCX writes. Status queries can also raise a
+backend exception instead of returning `ERR`, which blocks cleanup as well.
+An errored READ deliberately keeps its resources until process exit and aborts
+loading. It does not rely on an
+`atexit` retry or on `release_xfer_handle()` to establish that writes have stopped.
+Completed requests follow the normal recovery path; failure to release their
+source lease is logged and does not block local cleanup. Only the lease owned by
+the pending READ is retained. This adds no cancellation or wait period and does
+not change the separate refit or artifact paths.
+
 After loading by any strategy, the worker starts a `PublisherThread` that owns initial publication retry and then periodically sends `UpdateStatus(READY)` to keep `updated_at` fresh. On clean shutdown, the publisher sends `UpdateStatus(STALE)` via an `atexit` handler. Metadata publish failures are logged and retried in the publisher thread instead of crashing the worker.
 
 Each GPU worker generates a unique `worker_id` (`uuid4().hex[:8]`) at init and publishes independently. The server only accepts a `worker_id` of at most 63 bytes made of lowercase alphanumerics, `-` and `.`, with each dot-separated segment starting and ending alphanumeric, on `PublishMetadata`, `GetMetadata` and `UpdateStatus`. Custom producers emitting anything else, uppercase included, must change their IDs; records a Redis backend stored under such an ID before this check can still be listed but no longer fetched or updated. Workers use `torch.distributed.get_rank()` as their global rank (captures both TP and PP position).
