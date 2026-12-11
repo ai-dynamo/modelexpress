@@ -34,7 +34,7 @@ from .adapter import SglangAdapter
 logger = logging.getLogger(__name__)
 # Also retain buffers on failed transfers: completion may be unknown.
 _sessions: list[object] = []
-_SCHEMA = "mx.sglang.hf-inputs.v2"
+_SCHEMA = "mx.sglang.hf-inputs.v3"
 
 
 def tensor_digest(tensor: torch.Tensor) -> str:
@@ -60,11 +60,12 @@ def checkpoint_dtype(name):
 class CheckpointCapture:
     """Retain disjoint copies before the native loader can mutate its inputs."""
 
-    def __init__(self, rank, tp, device, max_bytes):
+    def __init__(self, rank, tp, device, max_bytes, *, pin_memory=False):
         if not 0 <= rank < tp:
             raise ValueError("invalid source TP rank")
         self.rank, self.tp, self.device = rank, tp, device
         self.max_bytes = max_bytes
+        self.pin_memory = pin_memory
         self.catalog = {}
         self.shards = {}
         self.bytes = 0
@@ -93,8 +94,14 @@ class CheckpointCapture:
                 self.bytes += view.numel() * view.element_size()
                 if self.bytes > self.max_bytes:
                     raise ValueError("captured source shards exceed staging budget")
-                # copy=True protects CPU inputs too; preserve original checkpoint dtype.
-                retained = view.detach().to(device=self.device, copy=True).contiguous()
+                # Copy before the native loader can mutate the original input.
+                retained = torch.empty(
+                    view.shape,
+                    dtype=view.dtype,
+                    device=self.device,
+                    pin_memory=self.pin_memory,
+                )
+                retained.copy_(view.detach())
                 self.shards[name] = (retained, tuple(offset), shape)
             yield name, tensor
         self.complete = True
@@ -179,7 +186,8 @@ def _publish(capture, adapter, options, identity):
         tp=tp,
         catalog=list(capture.catalog.items()),
         agent=manager.agent_name,
-        device=adapter.get_device_id(),
+        device=0,
+        memory_type="DRAM",
         metadata=base64.b64encode(metadata).decode(),
         tensors={
             name: {
@@ -259,8 +267,12 @@ def _receive(adapter, options, identity):
         for name, dtype in dtypes.items()
     }
     budget = int(options.get("max_staging_bytes", 2 * 1024**3))
-    if sum(math.prod(shape) * sizes[name] for name, shape in shapes.items()) > budget:
-        raise ValueError("full HF loader inputs exceed staging budget")
+    if budget <= 0 or any(
+        math.prod(shape) * sizes[name] > budget for name, shape in shapes.items()
+    ):
+        raise ValueError("an HF loader input exceeds staging budget")
+    if any(m.get("memory_type") != "DRAM" or m["device"] != 0 for m in manifests):
+        raise ValueError("source must publish host checkpoint shards")
     domains = {}
     for name, shape in shapes.items():
         entries = [(m, m["tensors"][name]) for m in manifests if name in m["tensors"]]
@@ -278,46 +290,87 @@ def _receive(adapter, options, identity):
             for m, t in entries
         ]
         validate_domains(shape, domains[name], sizes[name])
-    buffers = {
-        name: torch.empty(shape, dtype=dtypes[name], device=adapter.target_device)
-        for name, shape in shapes.items()
-    }
     manager = NixlTransferManager(
         f"cross-target-{uuid.uuid4().hex}", adapter.get_device_id()
     )
-    session = (manager, buffers)
-    _sessions.append(session)
+    stream = ReceivedWeights(manager, shapes, dtypes, domains)
+    _sessions.append(stream)
     manager.initialize()
-    manager.register_tensors(buffers)
     agents = {
         m["agent"]: manager.add_remote_agent(
             base64.b64decode(m["metadata"], validate=True)
         )
         for m in manifests
     }
-    transport = NixlReshardTransport(
+    stream.transport = NixlReshardTransport(
         manager,
         agents,
         {m["agent"]: m["device"] for m in manifests},
+        session_to_memory={m["agent"]: m["memory_type"] for m in manifests},
+        local_mem_type="DRAM",
         timeout_seconds=60,
     )
-    start = time.perf_counter()
-    for name, tensor in buffers.items():
-        transport.read(plan_tensor(name, tensor, domains[name]))
-        for shard in domains[name]:
-            view = tensor[
-                tuple(slice(o, o + n) for o, n in zip(shard.shard_offset, shard.shape))
-            ]
-            if tensor_digest(view) != shard.digest:
-                raise ValueError(f"received shard checksum mismatch: {name}")
-    logger.info(
-        "CROSS_TOPOLOGY_RECEIVED rank=%d tensors=%d bytes=%d seconds=%.6f verified=true",
-        adapter.get_worker_rank(),
-        len(buffers),
-        transport.bytes_moved,
-        time.perf_counter() - start,
-    )
-    return buffers, session
+    return stream
+
+
+def _host_buffer(shape, dtype):
+    return torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
+
+
+class ReceivedWeights:
+    """Stream independently owned HF inputs; never overwrite a loader's views.
+
+    Only one input is registered for RDMA at a time. Native loaders may retain
+    inputs, so their memory is additional to the per-transfer staging budget.
+    Keep the pending input reachable on failure, including uncertain RDMA reads.
+    """
+
+    def __init__(self, manager, shapes, dtypes, domains):
+        self.manager = manager
+        self.shapes, self.dtypes, self.domains = shapes, dtypes, domains
+        self.transport = None
+        self.pending = None
+        self.started = self.complete = False
+        self.peak_registered_bytes = 0
+        self.receive_seconds = 0.0
+
+    def __iter__(self):
+        if self.started:
+            raise RuntimeError("checkpoint stream can only be consumed once")
+        self.started = True
+        for name, shape in self.shapes.items():
+            started = time.perf_counter()
+            tensor = self.pending = _host_buffer(shape, self.dtypes[name])
+            self.manager.register_additional_tensors({name: tensor})
+            self.peak_registered_bytes = max(
+                self.peak_registered_bytes, tensor.numel() * tensor.element_size()
+            )
+            self.transport.read(plan_tensor(name, tensor, self.domains[name]))
+            for shard in self.domains[name]:
+                view = tensor[
+                    tuple(
+                        slice(o, o + n) for o, n in zip(shard.shard_offset, shard.shape)
+                    )
+                ]
+                if tensor_digest(view) != shard.digest:
+                    raise ValueError(f"received shard checksum mismatch: {name}")
+                del view
+            self.manager.deregister_tensors([name])
+            self.receive_seconds += time.perf_counter() - started
+            yield name, tensor
+            # The native loader can launch asynchronous copies from pinned inputs.
+            torch.cuda.synchronize()
+            self.pending = None
+            del tensor
+        self.complete = True
+        logger.info(
+            "CROSS_TOPOLOGY_RECEIVED tensors=%d bytes=%d seconds=%.6f "
+            "peak_registered_bytes=%d verified=true",
+            len(self.shapes),
+            self.transport.bytes_moved,
+            self.receive_seconds,
+            self.peak_registered_bytes,
+        )
 
 
 def load_cross_topology(model, load_config, model_config, device_config, raw_options):
@@ -358,19 +411,21 @@ def load_cross_topology(model, load_config, model_config, device_config, raw_opt
         capture = CheckpointCapture(
             adapter.get_worker_rank(),
             native_identity.tensor_parallel_size,
-            adapter.target_device,
+            "cpu",
             int(options.get("max_staging_bytes", 2 * 1024**3)),
+            pin_memory=True,
         )
         result = adapter.load_via_native(result, weight_iter_transform=capture)
         capture.validate_group(adapter)
         _publish(capture, adapter, options, identity)
     else:
-        buffers, session = _receive(adapter, options, identity)
-        result = adapter.apply_weight_iter(result, iter(buffers.items()))
+        stream = _receive(adapter, options, identity)
+        result = adapter.apply_weight_iter(result, iter(stream))
+        if not stream.complete:
+            raise RuntimeError("native loader did not consume the complete checkpoint")
         torch.cuda.synchronize()
-        session[0].shutdown()
-        _sessions.remove(session)
-        buffers.clear()
+        stream.manager.shutdown()
+        _sessions.remove(stream)
         result = adapter.after_weight_iter_load(result)
         torch.cuda.synchronize()
         states = adapter.all_gather_state("installed")
