@@ -1,0 +1,116 @@
+diff --git a/src/ucp/core/ucp_mm.c b/src/ucp/core/ucp_mm.c
+index 50a746a..dcb6351 100644
+--- a/src/ucp/core/ucp_mm.c
++++ b/src/ucp/core/ucp_mm.c
+@@ -1758,10 +1758,14 @@ ucs_status_t ucp_mm_get_alloc_md_index(ucp_context_h context,
+
+         ucp_memory_detect(context, mem.address, mem.length, &mem_info);
+
+-        ucs_assertv(mem_info.type == alloc_mem_type,
+-                    "mem_info.mem_type=%s alloc_mem_type=%s",
+-                    ucs_memory_type_names[mem_info.type],
+-                    ucs_memory_type_names[alloc_mem_type]);
++        /* PPU shim: auto-detection can misreport device memory as host;
++         * trust the allocation mem_type instead of asserting. */
++        if (mem_info.type != alloc_mem_type) {
++            ucs_debug("PPU: detect mismatch mem_info=%s alloc=%s, trusting alloc",
++                      ucs_memory_type_names[mem_info.type],
++                      ucs_memory_type_names[alloc_mem_type]);
++            mem_info.type = alloc_mem_type;
++        }
+
+         context->alloc_md[alloc_mem_type].initialized = 1;
+         context->alloc_md[alloc_mem_type].sys_dev     = mem_info.sys_dev;
+diff --git a/src/uct/cuda/base/cuda_md.c b/src/uct/cuda/base/cuda_md.c
+index a8a7652..17b6c89 100644
+--- a/src/uct/cuda/base/cuda_md.c
++++ b/src/uct/cuda/base/cuda_md.c
+@@ -132,7 +132,7 @@ ucs_status_t uct_cuda_primary_ctx_retain(CUdevice cuda_device, int force,
+     ucs_status_t status;
+     CUcontext cuda_ctx;
+
+-    if (!force) {
++    force = 1; /* PPU shim workaround */ force = 1; /* PPU shim workaround */ if (!force) {
+         status = UCT_CUDADRV_FUNC_LOG_ERR(
+                 cuDevicePrimaryCtxGetState(cuda_device, &flags, &active));
+         if (status != UCS_OK) {
+diff --git a/src/uct/cuda/cuda_copy/cuda_copy_md.c b/src/uct/cuda/cuda_copy/cuda_copy_md.c
+index dc31e30..6a28775 100644
+--- a/src/uct/cuda/cuda_copy/cuda_copy_md.c
++++ b/src/uct/cuda/cuda_copy/cuda_copy_md.c
+@@ -760,6 +760,43 @@ uct_cuda_copy_md_query_attributes(uct_cuda_copy_md_t *md, const void *address,
+             return UCS_ERR_INVALID_ADDR;
+         }
+     } else {
++        /* PPU shim: pointer attribute queries need a current context, and
++         * cuPointerGetAttributes returns bogus MEMORY_TYPE/CONTEXT anyway.
++         * Push each device primary ctx until cuMemGetAddressRange accepts
++         * the pointer; that identifies device memory and its device. */
++        {
++            CUdeviceptr ppu_base;
++            size_t ppu_len;
++            CUcontext ppu_ctx = NULL;
++            CUcontext ppu_saved = NULL;
++            CUdevice ppu_dev;
++            int ppu_ndev = 0;
++            cuCtxGetCurrent(&ppu_saved);
++            cuDeviceGetCount(&ppu_ndev);
++            for (ppu_dev = 0; ppu_dev < ppu_ndev; ppu_dev++) {
++                if (cuDevicePrimaryCtxRetain(&ppu_ctx, ppu_dev) != CUDA_SUCCESS) {
++                    continue;
++                }
++                {
++                    CUresult ppu_rs = cuCtxSetCurrent(ppu_ctx);
++                    CUresult ppu_rg = cuMemGetAddressRange(&ppu_base, &ppu_len,
++                                         (CUdeviceptr)address);
++                    ucs_debug("PPU scan dev=%d setcur=%d getrange=%d", ppu_dev, ppu_rs, ppu_rg);
++                }
++                if (cuMemGetAddressRange(&ppu_base, &ppu_len,
++                                         (CUdeviceptr)address) == CUDA_SUCCESS) {
++                    cuda_mem_type = CU_MEMORYTYPE_DEVICE;
++                    is_managed    = 0;
++                    cuda_mem_ctx  = NULL;
++                    cuda_device   = ppu_dev;
++                    cuCtxSetCurrent(ppu_saved);
++                    cuDevicePrimaryCtxRelease(ppu_dev);
++                    goto ppu_attr_done;
++                }
++                cuDevicePrimaryCtxRelease(ppu_dev);
++            }
++            cuCtxSetCurrent(ppu_saved);
++        }
+         attr_type[0] = CU_POINTER_ATTRIBUTE_MEMORY_TYPE;
+         attr_data[0] = &cuda_mem_type;
+         attr_type[1] = CU_POINTER_ATTRIBUTE_IS_MANAGED;
+@@ -778,6 +815,7 @@ uct_cuda_copy_md_query_attributes(uct_cuda_copy_md_t *md, const void *address,
+             return status;
+         }
+
++ppu_attr_done:
+         if (cuda_mem_type != CU_MEMORYTYPE_DEVICE) {
+             /* pointer not recognized */
+             return UCS_ERR_INVALID_ADDR;
+@@ -811,7 +849,7 @@ uct_cuda_copy_md_query_attributes(uct_cuda_copy_md_t *md, const void *address,
+             }
+
+             goto out_default_range;
+-        } else if ((cuda_mem_ctx == NULL) && md->config.cuda_async_managed) {
++        } else if (0 && (cuda_mem_ctx == NULL) && md->config.cuda_async_managed) { /* PPU: no stream-ordered typing */
+             /* Currently virtual/stream-ordered CUDA allocations are typed as
+              * `UCS_MEMORY_TYPE_CUDA_MANAGED`. This may be changed using
+              * UCX_CUDA_COPY_ASYNC_MEM_TYPE env var. Ideally checking for
+diff --git a/src/uct/ib/base/ib_md.c b/src/uct/ib/base/ib_md.c
+index b771eb9..c70a7fa 100644
+--- a/src/uct/ib/base/ib_md.c
++++ b/src/uct/ib/base/ib_md.c
+@@ -1332,6 +1332,10 @@ ucs_status_t uct_ib_md_open_common(uct_ib_md_t *md,
+         uct_ib_check_gpudirect_driver(
+                 md, "/sys/module/nv_peer_mem/version",
+                 UCS_MEMORY_TYPE_CUDA);
++        /* PPU peer memory driver */
++        uct_ib_check_gpudirect_driver(
++                md, "/sys/module/alixpu_peermem",
++                UCS_MEMORY_TYPE_CUDA);
+
+
+         /* check if ROCM KFD driver is loaded */

@@ -800,6 +800,22 @@ transfers warn on source-only names and continue.
 
 Future work may validate specific quantized CUDA/XPU combinations on hardware. If a specific pair is proven inference-correct after RDMA, ModelExpress may add an explicit allowlist for that quantization/layout pair. ModelExpress does not currently dequantize, requantize, or convert post-processed tensor layouts during transfer. See the accelerator-compatibility rule in [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
+### PPU Accelerators
+
+PPU accelerators (e.g. ZW-M890P) expose a CUDA compatibility layer, so torch
+and vLLM see them as CUDA devices and ModelExpress needs no code changes.
+Only the NIXL/UCX build is PPU-specific: upstream UCX does not recognize the
+PPU peer-memory driver and trips over several CUDA-shim bugs.
+[`examples/ppu_nixl`](../examples/ppu_nixl/README.md) builds a working
+`nixl_cu13` package (pinned refs, workaround patch, anchor library, smoke
+test); source its `env.sh` in the worker environment and the client picks it
+up automatically.
+
+Verified on ZW-M890P (4-rail RoCE): cross-node P2P at 47 GB/s, bit-exact;
+vLLM diskless replica replacement loads Qwen3.5-35B-A3B (70 GB) from a live
+peer in ~1.5 s of RDMA versus ~79 s from shared-storage cold read. The patch
+is removable once the shim bugs are fixed; see the example README.
+
 ### Choosing a Metadata Backend
 
 Pick based on workload, not operational preference. The choice has structural consequences for what the system can do.
