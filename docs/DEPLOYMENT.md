@@ -1793,3 +1793,155 @@ See [validation, timing, and cleanup](rl/ARCHITECTURE.md#validation-timing-and-c
 RL background preparation and prepared-target priority retain their existing
 `MX_REFIT_PREFETCH`, `MX_REFIT_PREFETCH_S3_WATCH`, `MX_REFIT_PREFETCH_WORKERS`,
 and `MX_REFIT_PREFER_PREPARED` controls; see [RL configuration](rl/CONFIGURATION.md).
+
+### Experimental SGLang cross-topology POC
+
+`MX_SGLANG_CROSS_TOPOLOGY` is an opt-in JSON configuration for HF-input
+TP-to-TP loading. It bypasses the normal strategy chain: the source loads
+from disk and the target must receive every weight over NIXL, with no disk
+fallback. Start and health-check the source before starting the target. This
+path does not elect a disk seed, discover sources, or coordinate concurrent
+cold starts. It supports PP=DP=1, unquantized weights and serialized ModelOpt NVFP4
+checkpoints (`--quantization modelopt_fp4`). Online quantization, FP8 and mixed-precision
+checkpoint modes remain excluded. All source ranks
+must consume the same complete HF tensor catalog. Iterator order may differ
+between source ranks; the receiver replays the first source manifest's order. Use only trusted, isolated test networks: the
+explicit source HTTP endpoints expose registration metadata without auth.
+
+For a TP2 source, set:
+
+```sh
+export MX_SGLANG_CROSS_TOPOLOGY='{"role":"source","checkpoint_revision":"c1899de289a04d12100db370d81485cdf75e47ca","group_id":"unique-test-run","port":19000}'
+```
+
+For a TP4 target, use the same checkpoint revision and unique run ID:
+
+```sh
+export MX_SGLANG_CROSS_TOPOLOGY='{"role":"target","checkpoint_revision":"c1899de289a04d12100db370d81485cdf75e47ca","group_id":"unique-test-run","source_urls":["http://SOURCE_IP:19000/manifest","http://SOURCE_IP:19001/manifest"],"max_staging_bytes":2147483648}'
+```
+
+Both use SGLang's `--load-format remote_instance
+--remote-instance-weight-loader-backend modelexpress
+--modelexpress-config '{"transport":"nixl"}'`, with `--tp 2` or `--tp 4` and
+`--dtype bfloat16`. Point the source at the pinned Qwen3-0.6B checkpoint and the
+target at a directory containing its configuration/tokenizer but no weight
+files. The revision field is an operator assertion: it must match the actual
+checkpoint supplied. Each source rank serves `/manifest` on `port + rank`;
+`bind_host` defaults to `0.0.0.0`. Do not expose these endpoints publicly.
+
+During native disk loading, the POC captures each HF tensor before SGLang
+can fuse, shard, cast or mutate it. Each source rank retains a disjoint slice
+along dimension zero (scalars live on rank zero), independent of the runtime
+TP layout. Names, shapes, dtypes and order come from that captured stream;
+there is no model-specific tensor catalog or reverse-fusion code. Target ranks reuse MX's domain intersection
+planner and NIXL reshard transport to reconstruct full HF tensors. SGLang's
+native loader then handles the target layout. Source config, tensor catalog,
+domain coverage and shard SHA-256 digests are checked before installation.
+All target ranks must finish installation before the loader returns.
+
+Targets read one HF tensor at a time directly from source CPU chunks into GPU memory, then pass
+that independently owned input to the native loader. Only one input is registered
+for transfer at a time. `max_staging_bytes` (2 GiB by default) caps the largest
+individual target GPU input; it does not cap inputs retained by the native loader,
+its GPU destinations, or postprocessing workspace. Inputs are never overwritten
+on iterator advance, so loaders can retain tensors and views safely. SGLang consumes
+GPU inputs inline, avoiding its asynchronous CPU MoE input queue. GPU consumers
+are synchronized before releasing each input. Hash verification also uses a temporary
+CPU copy of the current source domain. The path still sends a full model
+to every target rank; it is not a minimal-byte resharding path.
+
+Source capture packs an extra checkpoint copy into pinned CPU chunks, distributed
+across the source group. Its `max_staging_bytes` caps the total captured bytes per
+source rank (also 2 GiB by default). Size host RAM explicitly before increasing
+it; this includes chunk padding. NIXL registers the chunks rather than every
+individual scale or weight. It does not eliminate normal disk reads. Source registrations remain alive
+until process exit. Failed transfers retain pending inputs and registrations;
+restart the failed worker rather than attempting an in-process retry.
+`max_manifest_bytes` caps each target HTTP metadata response (default 8 MiB;
+configurable up to 256 MiB for large catalogs). This is separate from tensor staging.
+
+For correctness runs, `examples/sglang_cross_topology/launch.py` accepts normal
+SGLang server arguments and writes final per-rank parameter digests. Its local
+`/tmp/mx-test-settings.json` specifies `mode` (`baseline`, `source`, or `target`)
+and an `output` directory. `baseline` forces native disk loading. Compare TP4
+target digests to TP4 baseline digests, validate source shard digests against
+the checkpoint, and compare deterministic inference outputs. Require
+`CROSS_TOPOLOGY_RECEIVED ... verified=true` on every target rank and verify
+UCX used RDMA, not TCP. GPU evidence should include the pinned image, model
+revision, topology, transferred bytes, startup timing, and failure checks.
+
+The original, pre-capture implementation at commit `03cb383e` was tested with
+GB200 Qwen3-0.6B on two nodes (TP2 source, TP4 target),
+SGLang 0.5.22, and checkpoint `c1899de289a04d12100db370d81485cdf75e47ca`.
+All 507 source domains matched checkpoint bytes. All 904 final parameter
+hashes across four target ranks matched the native TP4 disk baseline;
+three prompts produced identical text and 93 identical token log-probabilities.
+The target had only config/tokenizer files and no checkpoint volume. NIXL's
+UCX transports were restricted to `rc,cuda_copy,cuda_ipc` across the two nodes.
+Each target rank received 310 HF tensors / 1,192,099,840 bytes. Initial
+instrumented weight-load times were 3.37 s for cross-topology versus 7.41 s
+for native disk; transfer plus checksum verification took 1.38–1.41 s per
+rank. These are single-run observations with CUDA graphs disabled, not a
+repeatable performance benchmark. Source publication/preparation is separate.
+
+Use `examples/sglang_cross_topology/verify.py source --checkpoint
+/path/to/model.safetensors --source-urls URL0 URL1` for independent source
+checks, and `verify.py compare --baseline BASELINE_DIR --target TARGET_DIR
+--tp 4` for exact final-weight comparisons.
+
+The HF-input capture refactor was also checked on two GB200 nodes, TP2 to TP4:
+
+- Qwen3-0.6B BF16: 622 captured domains matched the checkpoint, 904 target
+  parameter hashes matched the earlier native TP4 baseline, and three prompts
+  matched text and all 93 numeric token log-probabilities. A bad shard digest
+  was rejected after a live RDMA read. Target weight loading took 3.31 s in
+  this single run; each target rank received 311 tensors / 1,503,264,768 bytes.
+  The extra tensor is an HF checkpoint entry ignored by the native loader.
+- A synthetic 1,445,120-parameter Llama with attention biases (seed 17): 58
+  captured domains matched its checkpoint, all 76 target parameter hashes
+  matched a fresh native TP4 baseline, and three token-input prompts matched
+  output tokens and all 44 numeric token log-probabilities. The target's local
+  checkpoint was removed before the P2P run.
+
+These early checks covered two architectures. Capturing during native loading
+avoids architecture-specific reverse mapping; host staging, native input retention
+and manifest sizes still need sizing for each model. PP/DP, other quantization
+modes and loaders with rank-specific checkpoint streams remain unqualified.
+
+The bounded-input path also passed TP2-to-TP4 GB200 checks with a synthetic
+2,233,856-parameter Qwen3Moe (84 final parameter hashes and 44 numeric
+log-probabilities) and a ModelOpt-exported NVFP4 Llama (248 final parameter/buffer
+hashes and 44 numeric log-probabilities). For the NVFP4 case, each target received
+1,002,096 bytes while registering at most 131,072 bytes under a 256 KiB cap.
+Both targets matched native TP4 disk loading after their checkpoint files were
+removed. These are small regression fixtures, not full-model qualification.
+Set `include_buffers: true` in the test launcher's local settings to audit
+registered buffers as well as parameters for quantized models.
+
+Full `RadixArk/GLM-5.3-NVFP4` was qualified on December 11, 2026 with checkpoint
+`6e389189d564d9d3e4ea7fa284fe91f136d8ae2a` and SGLang 0.5.22. A TP4 source on
+one four-GPU GB200 node served a TP8 target on two other four-GPU nodes. The
+target pods had config/tokenizer files only, no checkpoint volume, and offline
+HF loading enabled. All 20,288 final parameter/buffer hashes matched native TP8
+loading exactly. Three greedy-generation requests matched text, output tokens,
+92 numeric token log-probabilities and all requested top-log-probability lists.
+
+| Full GLM TP8 observation | Native disk | P2P from TP4 |
+| --- | --- | --- |
+| Instrumented weight load, slowest rank | 1,440 s | 840 s |
+| Target checkpoint access | Read-only PVC | None |
+
+These are single runs including final hash audits, with CUDA graphs disabled.
+The disk reference overlapped source preparation; this is not a controlled
+performance benchmark. P2P transfer/registration/checksum work took 614–734 s
+per rank. Each target received 232,385 tensors / 464,795,267,072 bytes, with at
+most 1,903,165,440 bytes registered under a 2 GiB input cap. Target pod host-memory
+peaks were 20.47 and 18.86 GB. Source capture required about 120.07 GB of registered
+CPU storage per rank under a 128 GiB cap; its pod peaked near 680 GiB including
+native loading and file cache. Metadata responses used a 128 MiB cap.
+
+NIXL UCX transports were restricted to `rc,cuda_copy,cuda_ipc`. SGLang TP
+collectives used RoCE through NCCL NET/IB. Pods lacked IMEX access, so both TP8
+runs set `NCCL_MNNVL_ENABLE=0`, `NCCL_CUMEM_ENABLE=0`, and the NCCL/Gloo socket
+interfaces to `eth0`. This qualifies the specified NVFP4 checkpoint and topology,
+not every GLM precision or model family.

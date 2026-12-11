@@ -1,0 +1,403 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+from modelexpress.engines.sglang.cross_topology import (
+    CheckpointCapture,
+    plan_tensor,
+    validate_domains,
+)
+from modelexpress_rl.refit.reshard.slice_plan import Shard
+from modelexpress_rl.refit.reshard.transport.base import InMemoryReferenceTransport
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4])
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16, torch.float16, torch.float32, torch.int64]
+)
+def test_captured_inputs_reconstruct_without_model_rules(tp, dtype):
+    weights = {
+        "arbitrary.expert.weight": torch.arange(35).reshape(5, 7).to(dtype).t(),
+        "bias": torch.arange(3).to(dtype),
+        "scalar": torch.tensor(2, dtype=dtype),
+    }
+    sources = []
+    for rank in range(tp):
+        capture = CheckpointCapture(rank, tp, "cpu", 10000)
+        inputs = {name: t.clone() for name, t in weights.items()}
+        for name, tensor in capture(iter(inputs.items())):
+            assert tensor is inputs[name]
+            tensor.zero_()  # Native loaders may transform inputs in place.
+        assert capture.complete
+        sources.append(capture.shards)
+    transport = InMemoryReferenceTransport()
+    for name, expected in weights.items():
+        domains = [
+            Shard(offset, tuple(t.shape), str(rank), t.data_ptr(), t.element_size())
+            for rank, source in enumerate(sources)
+            if name in source
+            for t, offset, _ in [source[name]]
+        ]
+        target = torch.zeros_like(expected).contiguous()
+        transport.read(plan_tensor(name, target, domains))
+        torch.testing.assert_close(target, expected, rtol=0, atol=0)
+    assert transport.bytes_moved == sum(
+        t.numel() * t.element_size() for t in weights.values()
+    )
+
+
+def test_capture_rejects_duplicate_budget_and_incomplete_stream():
+    tensor = torch.ones(4)
+    with pytest.raises(ValueError, match="duplicate"):
+        list(CheckpointCapture(0, 1, "cpu", 100)([("x", tensor), ("x", tensor)]))
+    with pytest.raises(ValueError, match="staging budget"):
+        list(CheckpointCapture(0, 1, "cpu", 1)([("x", tensor)]))
+    capture = CheckpointCapture(0, 1, "cpu", 100)
+    stream = capture([("x", tensor)])
+    next(stream)
+    adapter = SimpleNamespace(all_gather_state=lambda state: (state,))
+    with pytest.raises(ValueError, match="complete HF stream"):
+        capture.validate_group(adapter)
+    list(stream)
+    capture.validate_group(adapter)
+    adapter.all_gather_state = lambda state: (state, (True, []))
+    with pytest.raises(ValueError, match="complete HF stream"):
+        capture.validate_group(adapter)
+
+
+@pytest.mark.parametrize(
+    "domains,error",
+    [
+        ([Shard((0, 0), (2, 4), "a", 1, 2)], "incomplete"),
+        (
+            [Shard((0, 0), (3, 4), "a", 1, 2), Shard((2, 0), (2, 4), "b", 2, 2)],
+            "overlapping",
+        ),
+        ([Shard((0, 0), (5, 4), "a", 1, 2)], "out of bounds"),
+        ([Shard((0,), (4,), "a", 1, 2)], "rank mismatch"),
+        ([Shard((0, 0), (4, 4), "a", 1, 4)], "invalid source"),
+    ],
+)
+def test_invalid_coverage_rejected(domains, error):
+    with pytest.raises(ValueError, match=error):
+        validate_domains((4, 4), domains)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.int64])
+def test_receive_verifies_checksum_and_rejects_corruption(monkeypatch, dtype):
+    import base64
+    import io
+    import json
+
+    from modelexpress.engines.sglang import cross_topology as cross
+
+    source = torch.arange(16).to(dtype).reshape(4, 4)
+    shards = [source[:2].clone(), source[2:].clone()]
+    manifests = []
+    for rank, shard in enumerate(shards):
+        manifests.append(
+            {
+                "schema": "test",
+                "catalog": [
+                    [
+                        "weight",
+                        {"shape": [4, 4], "dtype": str(dtype).removeprefix("torch.")},
+                    ]
+                ],
+                "rank": rank,
+                "tp": 2,
+                "agent": str(rank),
+                "device": 0,
+                "memory_type": "DRAM",
+                "metadata": base64.b64encode(b"metadata").decode(),
+                "tensors": {
+                    "weight": {
+                        "shape": [4, 4],
+                        "offset": [rank * 2, 0],
+                        "local_shape": [2, 4],
+                        "addr": shard.data_ptr(),
+                        "digest": cross.tensor_digest(shard),
+                    }
+                },
+            }
+        )
+    monkeypatch.setattr(
+        cross,
+        "urlopen",
+        lambda url, timeout: io.BytesIO(json.dumps(manifests[int(url)]).encode()),
+    )
+
+    class Manager:
+        def __init__(self, *args):
+            pass
+
+        def initialize(self):
+            pass
+
+        def register_additional_tensors(self, buffers):
+            pass
+
+        def deregister_tensors(self, names):
+            pass
+
+        def add_remote_agent(self, metadata):
+            return "remote"
+
+    monkeypatch.setattr(cross, "NixlTransferManager", Manager)
+    monkeypatch.setattr(
+        cross,
+        "_receive_buffer",
+        lambda shape, dtype, device: torch.empty(shape, dtype=dtype, device=device),
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(
+        cross,
+        "NixlReshardTransport",
+        lambda *args, **kwargs: InMemoryReferenceTransport(),
+    )
+    adapter = SimpleNamespace(
+        target_device="cpu", get_device_id=lambda: 0, get_worker_rank=lambda: 0
+    )
+    options = {"source_urls": ["0", "1"]}
+    original_sessions = len(cross._sessions)
+    try:
+        stream = cross._receive(adapter, options, {"schema": "test"})
+        buffers = dict(stream)
+        assert stream.complete
+        torch.testing.assert_close(buffers["weight"], source, rtol=0, atol=0)
+        manifests[1]["catalog"][0][1]["shape"] = [4, 5]
+        with pytest.raises(ValueError, match="catalogs differ"):
+            cross._receive(adapter, options, {"schema": "test"})
+        manifests[1]["catalog"][0][1]["shape"] = [4, 4]
+        shards[1].zero_()
+        with pytest.raises(ValueError, match="checksum mismatch"):
+            dict(cross._receive(adapter, options, {"schema": "test"}))
+        with pytest.raises(ValueError, match="staging budget"):
+            cross._receive(
+                adapter, dict(options, max_staging_bytes=1), {"schema": "test"}
+            )
+        with pytest.raises(ValueError, match="checkpoint, config or group mismatch"):
+            cross._receive(adapter, options, {"schema": "wrong"})
+        manifests[1]["rank"] = 0
+        with pytest.raises(ValueError, match="each TP rank exactly once"):
+            cross._receive(adapter, options, {"schema": "test"})
+    finally:
+        del cross._sessions[original_sessions:]
+
+
+def test_scalar_digest_preserves_dtype():
+    from modelexpress.engines.sglang.cross_topology import tensor_digest
+
+    assert tensor_digest(torch.tensor(2.0)) == tensor_digest(torch.tensor([2.0]))
+    assert tensor_digest(torch.tensor(2.0)) != tensor_digest(torch.tensor(2))
+
+
+def test_native_loader_captures_before_postprocessing(monkeypatch):
+    import sys
+    from contextlib import nullcontext
+    from types import ModuleType
+
+    from modelexpress.engines.sglang import adapter as adapter_module
+    from modelexpress.load_strategy.context import LoadResult
+
+    config_module = ModuleType("sglang.srt.configs.load_config")
+    config_module.LoadFormat = SimpleNamespace(AUTO="auto")
+    loader_module = ModuleType("sglang.srt.model_loader.loader")
+    original = torch.arange(8, dtype=torch.float32)
+    checkpoint = original.clone()
+    model = SimpleNamespace(postprocessed=False)
+
+    class NativeLoader:
+        def __init__(self, config):
+            assert config.load_format == "auto"
+
+        def _get_all_weights(self, config, destination):
+            assert destination is model
+            yield "new_architecture.weight", checkpoint
+
+        @staticmethod
+        def load_weights_and_postprocess(destination, weights, device):
+            for name, tensor in weights:
+                destination.name = name
+                tensor.add_(100)
+            destination.postprocessed = True
+
+    loader_module.DefaultModelLoader = NativeLoader
+    monkeypatch.setitem(sys.modules, config_module.__name__, config_module)
+    monkeypatch.setitem(sys.modules, loader_module.__name__, loader_module)
+    monkeypatch.setattr(adapter_module, "capture_tensor_attrs", lambda _: nullcontext())
+    adapter = object.__new__(adapter_module.SglangAdapter)
+    adapter.load_config = SimpleNamespace(load_format="remote_instance")
+    adapter.model_config = SimpleNamespace()
+    adapter.target_device = "cpu"
+    adapter.accelerator_backend = None
+    capture = CheckpointCapture(0, 2, "cpu", 1000)
+    result = LoadResult(value=model, model=model)
+    assert adapter.load_via_native(result, weight_iter_transform=capture) is result
+    assert model.postprocessed
+    assert capture.complete
+    torch.testing.assert_close(capture.shards[model.name][0], original[:4])
+    torch.testing.assert_close(checkpoint, original + 100)
+    assert adapter.load_config.load_format == "remote_instance"
+
+
+def test_source_catalog_agreement_allows_threaded_iterator_order():
+    captures = [CheckpointCapture(rank, 2, "cpu", 1000) for rank in range(2)]
+    weights = [("a", torch.ones(4)), ("b", torch.ones(2))]
+    list(captures[0](weights))
+    list(captures[1](reversed(weights)))
+    states = tuple((capture.complete, capture.catalog) for capture in captures)
+    adapter = SimpleNamespace(all_gather_state=lambda _: states)
+    for capture in captures:
+        capture.validate_group(adapter)
+
+
+def test_stream_preserves_retained_views_and_bounds_registration(monkeypatch):
+    from modelexpress.engines.sglang import cross_topology as cross
+
+    source = {f"weight{i}": torch.full((8,), float(i)) for i in range(3)}
+    domains = {
+        name: [Shard((0,), (8,), "source", t.data_ptr(), 4, cross.tensor_digest(t))]
+        for name, t in source.items()
+    }
+    registered = {}
+
+    class Manager:
+        def register_additional_tensors(self, tensors):
+            assert not registered
+            registered.update(tensors)
+
+        def deregister_tensors(self, names):
+            for name in names:
+                del registered[name]
+
+    monkeypatch.setattr(
+        cross,
+        "_receive_buffer",
+        lambda shape, dtype, device: torch.empty(shape, dtype=dtype, device=device),
+    )
+    fences = []
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: fences.append(True))
+    stream = cross.ReceivedWeights(
+        Manager(),
+        {k: v.shape for k, v in source.items()},
+        {k: v.dtype for k, v in source.items()},
+        domains,
+    )
+    stream.transport = InMemoryReferenceTransport()
+    views = {}
+    for name, tensor in stream:
+        assert not registered
+        views[name] = tensor[2:]  # Native MoE loaders may keep aliases for later.
+    assert stream.complete and stream.pending is None
+    assert len(fences) == 3
+    assert stream.peak_registered_bytes == 32
+    assert stream.transport.bytes_moved == 96
+    for name, view in views.items():
+        torch.testing.assert_close(view, source[name][2:])
+    with pytest.raises(RuntimeError, match="only be consumed once"):
+        list(stream)
+
+
+def test_failed_read_keeps_pending_registered_input(monkeypatch):
+    from modelexpress.engines.sglang import cross_topology as cross
+
+    registered = {}
+    manager = SimpleNamespace(register_additional_tensors=registered.update)
+    stream = cross.ReceivedWeights(
+        manager,
+        {"x": (4,)},
+        {"x": torch.float32},
+        {"x": [Shard((0,), (4,), "source", 1, 4)]},
+    )
+
+    def fail_read(descriptors):
+        raise TimeoutError("completion unknown")
+
+    stream.transport = SimpleNamespace(read=fail_read)
+    monkeypatch.setattr(
+        cross,
+        "_receive_buffer",
+        lambda shape, dtype, device: torch.empty(shape, dtype=dtype, device=device),
+    )
+    with pytest.raises(TimeoutError, match="completion unknown"):
+        list(stream)
+    assert not stream.complete
+    assert registered["x"] is stream.pending
+
+
+def test_capture_packs_registrations_and_counts_padding(monkeypatch):
+    from modelexpress.engines.sglang import cross_topology as cross
+
+    monkeypatch.setattr(cross, "_CAPTURE_CHUNK_BYTES", 512)
+    capture = CheckpointCapture(0, 1, "cpu", 1024)
+    weights = [(f"scale{i}", torch.tensor(float(i))) for i in range(4)]
+    list(capture(weights))
+    assert len(capture.arenas) == 2
+    assert capture.allocated_bytes == 1024
+    assert capture.bytes == 16
+    for name, original in weights:
+        tensor = capture.shards[name][0]
+        torch.testing.assert_close(tensor, original)
+        assert any(
+            a.data_ptr() <= tensor.data_ptr() < a.data_ptr() + a.numel()
+            for a in capture.arenas
+        )
+    with pytest.raises(ValueError, match="allocation exceeds staging budget"):
+        list(
+            CheckpointCapture(0, 1, "cpu", 1024)(
+                weights + [("extra", torch.tensor(5.0))]
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "engine,checkpoint,accepted",
+    [
+        (None, None, True),
+        ("modelopt_fp4", {"quant_method": "modelopt_fp4", "quant_algo": "NVFP4"}, True),
+        ("modelopt_fp4", {"quant_method": "modelopt", "quant_algo": "NVFP4"}, True),
+        ("modelopt_fp4", None, False),
+        (
+            "modelopt_fp4",
+            {"quant_method": "modelopt", "quant_algo": "MIXED_PRECISION"},
+            False,
+        ),
+        (None, {"quant_method": "modelopt", "quant_algo": "NVFP4"}, False),
+        ("fp8", {"quant_method": "fp8"}, False),
+    ],
+)
+def test_only_explicit_serialized_nvfp4_is_enabled(engine, checkpoint, accepted):
+    from modelexpress.engines.sglang.cross_topology import checkpoint_quantization
+
+    config = SimpleNamespace(
+        quantization=engine, hf_config=SimpleNamespace(quantization_config=checkpoint)
+    )
+    if accepted:
+        assert checkpoint_quantization(config) == engine
+    else:
+        with pytest.raises(ValueError, match="serialized ModelOpt NVFP4"):
+            checkpoint_quantization(config)
+
+
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.float8_e4m3fn])
+def test_packed_weights_and_scales_keep_exact_bytes(dtype):
+    from modelexpress.engines.sglang.cross_topology import tensor_digest
+
+    original = torch.arange(35).reshape(5, 7).to(dtype)
+    captures = [CheckpointCapture(rank, 2, "cpu", 2048) for rank in range(2)]
+    for capture in captures:
+        list(capture([("packed.weight_or_scale", original)]))
+    shards = [
+        Shard(offset, tuple(t.shape), str(rank), t.data_ptr(), t.element_size())
+        for rank, capture in enumerate(captures)
+        for t, offset, _ in capture.shards.values()
+    ]
+    target = torch.empty_like(original)
+    InMemoryReferenceTransport().read(
+        plan_tensor("packed.weight_or_scale", target, shards)
+    )
+    assert tensor_digest(target) == tensor_digest(original)

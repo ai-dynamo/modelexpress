@@ -300,7 +300,7 @@ class SglangAdapter(EngineAdapter):
         with capture_tensor_attrs(self.accelerator_backend):
             return self._process_weights_after_loading(result)
 
-    def load_via_native(self, result: LoadResult) -> LoadResult:
+    def load_via_native(self, result: LoadResult, *, weight_iter_transform=None) -> LoadResult:
         if result.model is None:
             raise RuntimeError("SGLang native loading requires result.model")
 
@@ -311,6 +311,8 @@ class SglangAdapter(EngineAdapter):
         disk_config.load_format = LoadFormat.AUTO
         disk_loader = DefaultModelLoader(disk_config)
         weights_iter = disk_loader._get_all_weights(self.model_config, result.model)
+        if weight_iter_transform is not None:
+            weights_iter = weight_iter_transform(weights_iter)
         # Same capture as the target path so the source publishes the derived
         # MLA tensors under matching buffer names (symmetric manifest).
         with capture_tensor_attrs(self.accelerator_backend):

@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     MX_LOAD_PLUGIN_BEFORE: str
     MX_LOAD_STRATEGY_CHAIN: str
     MX_P2P_METADATA: str
+    MX_SGLANG_CROSS_TOPOLOGY: str
     MX_P2P_COLD_START: bool
     MX_P2P_COLD_START_WAIT_TIMEOUT_SECS: float
     MX_DISABLE_DRAFT_P2P: bool
@@ -290,6 +291,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MX_DRAFT_PORT_OFFSET": lambda: _env_int("MX_DRAFT_PORT_OFFSET", 10000),
     "MX_WORKER_HOST": lambda: os.environ.get("MX_WORKER_HOST", ""),
     "MX_HEARTBEAT_INTERVAL_SECS": lambda: _env_int("MX_HEARTBEAT_INTERVAL_SECS", 30),
+    "MX_SGLANG_CROSS_TOPOLOGY": lambda: os.environ.get("MX_SGLANG_CROSS_TOPOLOGY", ""),
     "MX_P2P_COLD_START": lambda: _env_bool("MX_P2P_COLD_START", False),
     "MX_P2P_COLD_START_WAIT_TIMEOUT_SECS": _cold_start_wait_timeout,
     "MX_PUBLISH_TIMEOUT_SECS": lambda: _env_int("MX_PUBLISH_TIMEOUT_SECS", 30 * 60),
