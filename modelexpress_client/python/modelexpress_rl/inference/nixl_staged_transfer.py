@@ -30,7 +30,10 @@ from modelexpress.nixl_transfer import (
     NixlTransferManager,
 )
 from modelexpress_rl.refit.reshard import throughput
-from modelexpress_rl.refit.reshard.alloc_scope import registered_buffer_alloc_scope
+from modelexpress_rl.refit.reshard.alloc_scope import (
+    registered_buffer_alloc_scope,
+    release_registered_buffer_pool,
+)
 from modelexpress_rl.refit.reshard.rendezvous import (
     build_sources,
     merge_shard_tables,
@@ -171,6 +174,10 @@ class _PreparedBoundedTransfer:
     @property
     def replay_id(self):
         return self.batches[0].transfer_plan.replay_id
+
+
+def _arena_name(index: int) -> str:
+    return f"__bounded_arena_{index}__"
 
 
 def _required_agent_metadata(
@@ -333,6 +340,29 @@ class _NixlStagedTransfer:
             )
         with self._registered_alloc_scope():
             return torch.empty(nbytes, dtype=torch.uint8, device=self._device)
+
+    def release_staging(self) -> None:
+        """Free device arenas after an update when release_after_update is set.
+
+        The agent, its source connections and the compiled plan stay; the next
+        update allocates the arenas again and rebuilds the descriptors.
+        """
+        if self._streaming is None or not self._streaming.release_after_update:
+            return
+        if not self._staging_arenas:
+            return
+        self._synchronize()
+        self._invalidate_descriptors()
+        self._manager.deregister_tensors(
+            [_arena_name(index) for index in range(len(self._staging_arenas))]
+        )
+        self._full_buffers.clear()
+        self._staging_arenas.clear()
+        self._staging_device = None
+        # The freed arenas stay cached in the pool they came from until it's dropped.
+        backend = self._backend
+        if backend is not None:
+            release_registered_buffer_pool(backend)
 
     def reset_workspace(self) -> None:
         """Discard released or failed preparation after disconnecting its agent."""
@@ -667,10 +697,13 @@ class _NixlStagedTransfer:
                     self._staging_registrations.append(
                         self._manager.register_dram_buffer(arena)
                     )
-                else:
-                    self._manager.register_tensors(
-                        {f"__bounded_arena_{index}__": arena}
+                elif streaming.release_after_update:
+                    # Appended registrations can be released without the agent.
+                    self._manager.register_additional_tensors(
+                        {_arena_name(index): arena}
                     )
+                else:
+                    self._manager.register_tensors({_arena_name(index): arena})
 
     @staticmethod
     def _carve_bounded(

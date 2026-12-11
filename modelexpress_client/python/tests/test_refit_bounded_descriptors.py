@@ -91,6 +91,15 @@ def harness(monkeypatch, request) -> Iterator[SimpleNamespace]:
             events.append("register")
             self.registered.update(tensors)
 
+        def register_additional_tensors(self, tensors):
+            events.append("register")
+            self.registered.update(tensors)
+
+        def deregister_tensors(self, names):
+            events.append("deregister")
+            for name in names:
+                del self.registered[name]
+
         def register_dram_buffer(self, tensor):
             events.append("register")
             handle = object()
@@ -278,6 +287,48 @@ def test_warm_descriptors_still_transfer_new_values(
     )
     assert first.transport.posts == second.transport.posts
     assert second.transport.awaited == second.transport.posted
+
+
+@pytest.mark.parametrize(
+    "harness",
+    [
+        StreamingSettings(1024, "cuda", count, release_after_update=release)
+        for count in (1, 2)
+        for release in (False, True)
+    ],
+    indirect=True,
+)
+def test_released_device_arenas_are_allocated_again_for_the_next_update(
+    harness, monkeypatch
+) -> None:
+    transfer = harness.transfer
+    release = harness.streaming.release_after_update
+    pools_released = []
+    monkeypatch.setattr(
+        module,
+        "release_registered_buffer_pool",
+        lambda backend: pools_released.append(backend.name),
+    )
+    _, installed = harness.collect(harness.prepare())
+    _check_values(harness, installed)
+    arenas = len(transfer._staging_arenas)
+
+    transfer.release_staging()
+    kept = 0 if release else arenas
+    assert len(transfer._staging_arenas) == len(transfer._manager.registered) == kept
+    assert pools_released == (["cuda"] if release else [])
+
+    for values in harness.sources.values():
+        values.add_(3)
+    second = harness.prepare()
+    metrics, installed = harness.collect(second)
+    _check_values(harness, installed)
+    assert len(transfer._staging_arenas) == arenas
+    assert metrics["descriptor_builds"] == (len(second.batches) if release else 0)
+    # The agent, its source connections and the plan stay.
+    assert "shutdown" not in harness.events
+    assert sum(event.startswith("connect:") for event in harness.events) == 1
+    assert len(harness.captures) == 1
 
 
 @pytest.mark.parametrize("harness", [None], indirect=True)

@@ -39,6 +39,8 @@ class StreamingSettings:
     # None places arenas on the engine device; otherwise "cpu" or that device's type.
     staging_device: str | None = None
     staging_buffers: int = 1
+    # Free device arenas after each update; the next update allocates them again.
+    release_after_update: bool = False
 
 
 class WeightSource(str, Enum):

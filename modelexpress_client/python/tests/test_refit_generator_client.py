@@ -846,6 +846,9 @@ def test_generator_handles_mesh_change_with_configured_peer_fallback(
         class Transfer:
             bounded_staging = True
 
+            def release_staging(self):
+                pass
+
             def prepare(self, **_kwargs) -> SimpleNamespace:
                 return SimpleNamespace(
                     metrics={},
@@ -1938,6 +1941,9 @@ def test_streaming_client_holds_lease_and_fences_partial_install(
     class Transfer:
         bounded_staging = True
 
+        def release_staging(self):
+            pass
+
         def prepare(self, **kwargs) -> SimpleNamespace:
             assert service.active_leases
             prepare_calls.append(kwargs)
@@ -2520,6 +2526,15 @@ def test_generator_closes_adapter_when_registration_fails(monkeypatch):
         ({"staging_buffers_count": 0}, "staging_buffers_count"),
         ({"staging_buffers_count": True}, "staging_buffers_count"),
         ({"staging_buffer_bytes": 0}, "staging_buffer_bytes"),
+        ({"release_staging_after_update": True}, "release_staging_after_update"),
+        (
+            {
+                "release_staging_after_update": True,
+                "staging_buffer_bytes": 1024,
+                "staging_device": "cpu",
+            },
+            "release_staging_after_update",
+        ),
     ],
 )
 def test_streaming_rejects_invalid_staging_options_before_leasing(kwargs, match):
@@ -2528,6 +2543,36 @@ def test_streaming_rejects_invalid_staging_options_before_leasing(kwargs, match)
             engine_context=VllmGeneratorContext(model=object(), vllm_config=object()),
             **kwargs,
         )
+
+
+@pytest.mark.parametrize("release", [False, True])
+def test_release_staging_after_update_reaches_the_streaming_settings(
+    monkeypatch, release
+):
+    runtime_kwargs = {}
+
+    def initialize_runtime(**kwargs):
+        runtime_kwargs.update(kwargs)
+        raise RuntimeError("stop after the runtime settings")
+
+    monkeypatch.setattr(
+        client_module, "initialize_generator_runtime", initialize_runtime
+    )
+    with pytest.raises(RuntimeError, match="stop after the runtime settings"):
+        ModelExpressGeneratorClient.initialize(
+            ModelExpressGeneratorConfig(
+                engine_context=VllmGeneratorContext(
+                    model=object(), vllm_config=object()
+                ),
+                model_name="test/model",
+                worker_id="generator-0",
+                server_url="localhost:1",
+                staging_buffer_bytes=1024,
+                release_staging_after_update=release,
+            )
+        )
+
+    assert runtime_kwargs["streaming"].release_after_update is release
 
 
 @pytest.mark.parametrize("staging_device", [None, "cuda", "xpu", "cpu"])
@@ -2612,6 +2657,9 @@ def test_generic_streaming_client_preserves_ownership_and_guard_scope(
 
     class Transfer:
         bounded_staging = True
+
+        def release_staging(self):
+            pass
 
         def __init__(self):
             self.arena = arena
@@ -2832,6 +2880,9 @@ def test_streaming_creates_and_emits_one_timing_cycle(
 
     class Transfer:
         bounded_staging = True
+
+        def release_staging(self):
+            pass
 
         def prepare(self, **kwargs) -> SimpleNamespace:
             observe_cycle()

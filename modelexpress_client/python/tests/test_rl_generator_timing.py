@@ -132,6 +132,9 @@ def test_transfer_timing_reports_cache_reuse_and_consumed_bytes(bounded, outcome
     class Transfer:
         bounded_staging = bounded
 
+        def release_staging(self):
+            pass
+
         def __init__(self) -> None:
             self.hits = iter((0, 1))
 

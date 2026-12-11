@@ -48,4 +48,12 @@ def registered_buffer_alloc_scope(
     return nullcontext()
 
 
-__all__ = ["registered_buffer_alloc_scope"]
+def release_registered_buffer_pool(backend: "AcceleratorBackend") -> None:
+    """Return the idle memory of ``backend``'s registered-buffer pool to the device."""
+    if backend.requires_classic_alloc_pool() and backend.name == "cuda":
+        from modelexpress_rl.refit.reshard.cuda_pool import release_pool
+
+        release_pool()
+
+
+__all__ = ["registered_buffer_alloc_scope", "release_registered_buffer_pool"]

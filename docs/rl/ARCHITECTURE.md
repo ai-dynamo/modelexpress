@@ -370,7 +370,8 @@ incremental bucket submissions, a worker failure prevents publication. Use
 capacity per arena, and `staging_buffers_count` defaults to one. The streaming
 client uses their product as its total staging limit. `staging_device` selects
 engine-device (`None`, or the engine's device type) or pinned host (`"cpu"`)
-receive memory.
+receive memory. `release_staging_after_update` frees device arenas after each
+update instead of keeping them (see [Bounded GPU refit](#bounded-gpu-refit)).
 
 For trainer sources, `stage_weight()` prepares a complete private copy unless
 bounded staging is configured. In bounded mode it defers reads to `apply_weight()`;
@@ -1397,7 +1398,7 @@ policy described below.
 | --- | --- |
 | Trainer storage | Set `ModelExpressTrainerConfig.staging_mode` explicitly. Prefer `IN_PLACE` when its lifetime and dtype requirements hold; otherwise start with `COPY_TO_HOST`. |
 | Generator installation | Use `stage_weight()` followed by `apply_weight()`, then release the handle. Bounded staging defers batch reads until apply. |
-| Receiver memory | Set `ModelExpressGeneratorConfig.staging_buffer_bytes` per buffer and `staging_buffers_count` for bounded installation. `staging_device` selects host or device receive memory. |
+| Receiver memory | Set `ModelExpressGeneratorConfig.staging_buffer_bytes` per buffer and `staging_buffers_count` for bounded installation. `staging_device` selects host or device receive memory, and `release_staging_after_update` frees device arenas between updates. |
 
 For unquantized vLLM models whose weights leave insufficient memory for a second
 complete weight copy, initialize the generator with
@@ -1444,6 +1445,16 @@ hardware and the relative transfer and installation times; it does not guarantee
 that the copy is hidden. Host arenas are an option for VRAM-constrained
 deployments. Changing either option between updates is a workspace switch (see
 below).
+
+Device arenas are kept from the first update until `close()` by default.
+`release_staging_after_update=True` frees them when the update handle is
+released: they are deregistered and their memory returns to the device, while
+the NIXL agent, its source connections and the transfer plan stay. The next
+update allocates and registers them again and rebuilds its descriptors. The
+engine keeps the arena memory between updates, at the cost of that setup on
+every update. The caller must have enough device memory free when each update
+starts, such as the activation memory of a paused engine. The option requires
+bounded device staging.
 
 Any failure requires keeping the deployment paused and restarting its engines.
 Some modules may already contain the new version, so a failed operation cannot
