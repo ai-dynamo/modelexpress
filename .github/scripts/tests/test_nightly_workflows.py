@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import graphlib
 import io
 import json
 import os
@@ -399,6 +400,99 @@ g++() { echo compiler-ready; }
         gate = workflow("nightly-ci.yml")["jobs"]["trigger-gitlab-release"]
         self.assertIn("needs.manual-release-approval.outputs.approved_attempt == github.run_attempt", gate["if"])
         self.assertIn("github.event_name == 'schedule' && github.run_attempt == '1'", gate["if"])
+
+    def test_release_approval_waits_for_every_job_the_handoff_requires(self):
+        jobs = workflow("nightly-ci.yml")["jobs"]
+        approval = jobs["manual-release-approval"]
+        handoff = set(jobs["trigger-gitlab-release"]["needs"]) - {"manual-release-approval", "notify-slack-start"}
+        # "Re-run failed jobs" reruns only the failed jobs and their dependents.
+        self.assertLessEqual(handoff, set(approval["needs"]))
+        condition = approval["if"]
+        self.assertTrue(condition.startswith("${{ !cancelled() &&"), condition)
+        self.assertIn("inputs.skip_gitlab_pipeline != true", condition)
+        self.assertIn("(github.event_name != 'schedule' || github.run_attempt != '1')", condition)
+        tests_only = re.search(r"\(needs\.preflight\.outputs\.run_tests != 'true' \|\|.*?\)\) &&", condition, re.S)
+        self.assertIsNotNone(tests_only, condition)
+        always = condition.replace(tests_only.group(0), "")
+        results = {job: {"result": "success"} for job in handoff}
+        for job in sorted(handoff - {"preflight"}):
+            for run_tests, text in [("false", always), ("true", condition)]:
+                environment = {
+                    "RELEASE": "true", "RUN_TESTS": run_tests,
+                    "RESULTS": json.dumps({**results, job: {"result": "skipped"}}),
+                }
+                result, _ = execute("bash .github/scripts/check-nightly-results.sh release", environment)
+                with self.subTest(job=job, run_tests=run_tests):
+                    self.assertEqual(result.returncode != 0, f"needs.{job}.result == 'success'" in text)
+
+    def test_jobs_read_only_the_jobs_they_need(self):
+        for path in sorted(WORKFLOWS.glob("*.y*ml")):
+            jobs = workflow(path.name)["jobs"]
+            graph = {}
+            for name, job in jobs.items():
+                needs = job.get("needs", [])
+                graph[name] = {needs} if isinstance(needs, str) else set(needs)
+                used = set(re.findall(r"needs\.([A-Za-z0-9_-]+)\.", json.dumps(job)))
+                with self.subTest(workflow=path.name, job=name):
+                    self.assertLessEqual(graph[name], set(jobs))
+                    self.assertLessEqual(used, graph[name])
+            with self.subTest(workflow=path.name):
+                tuple(graphlib.TopologicalSorter(graph).static_order())
+
+    def test_rerun_triggers_gitlab_at_most_once_per_run(self):
+        job = workflow("nightly-ci.yml")["jobs"]["trigger-gitlab-release"]
+        self.assertEqual(job["permissions"]["actions"], "read")
+        steps = job["steps"]
+        guard = next(step for step in steps if step.get("id") == "earlier")
+        trigger = next(step for step in steps if step.get("id") == "trigger")
+        slack = next(step for step in steps if step.get("name") == "Post GitLab trigger reply on Slack thread")
+        self.assertLess(steps.index(guard), steps.index(trigger))
+        self.assertEqual(guard["if"], "github.run_attempt != '1'")
+        self.assertEqual(guard["env"]["TRIGGER_JOB_NAME"], job["name"])
+        self.assertEqual(guard["env"]["TRIGGER_STEP_NAME"], trigger["name"])
+        for step in [trigger, slack]:
+            self.assertIn("steps.earlier.outputs.handed_off != 'true'", step["if"])
+        mock = (
+            'curl() { local url="${!#}"; [ -z "${FAIL}" ] || return 22; [ -z "${BAD}" ] || { echo "${BAD}"; return; }\n'
+            '  cat "${PAGES}/${url##*page=}" 2>/dev/null || echo \'{"total_count": 0, "jobs": []}\'; }\n'
+        )
+
+        def record(name, attempt, posted):
+            return {"name": name, "run_attempt": attempt,
+                    "steps": [] if posted is None else [{"name": trigger["name"], "conclusion": posted}]}
+
+        def check(jobs, attempt=3, fail=False, bad=""):
+            with tempfile.TemporaryDirectory() as directory:
+                for number, start in enumerate(range(0, len(jobs), 50), start=1):
+                    page = {"total_count": len(jobs), "jobs": jobs[start:start + 50]}
+                    Path(directory, str(number)).write_text(json.dumps(page))
+                environment = {
+                    **guard["env"],
+                    "GITHUB_API_URL": "https://api.invalid", "GITHUB_REPOSITORY": "ai-dynamo/modelexpress",
+                    "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": str(attempt),
+                    "PAGES": directory, "FAIL": "1" if fail else "", "BAD": bad,
+                }
+                return execute(mock + guard["run"], environment)
+
+        filler = [record("Stage crates", attempt, None) for attempt in [1, 2, 3] for _ in range(20)]
+        cases = {
+            "posted in attempt 1, on page 2": ([*filler, record(job["name"], 1, "success")], "true"),
+            "no trigger job": (filler, "false"),
+            "earlier trigger skipped or failed": (
+                [*filler, record(job["name"], 1, None), record(job["name"], 2, "failure")], "false"),
+            "posted only in this attempt": ([*filler, record(job["name"], 3, "success")], "false"),
+            "same step name in another job": ([*filler, record("Other job", 1, "success")], "false"),
+        }
+        for case, (jobs, expected) in cases.items():
+            with self.subTest(case=case):
+                result, values = check(jobs)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(values.get("handed_off"), expected)
+        for failure in [{"fail": True}, {"bad": '{"message": "Server Error"}'}, {"bad": '{"total_count": 1}'}]:
+            with self.subTest(failure=failure):
+                result, values = check(filler, **failure)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("handed_off", values)
 
 
 class StageReleaseRcWorkflowTests(unittest.TestCase):

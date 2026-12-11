@@ -12,7 +12,7 @@ on:
         description: >-
           Stage the artifacts (NGC, Artifactory) and hand them to GitLab
           release-automation, which publishes them to NGC and PyPI.
-          Requires manual-release-approval.
+          The GitLab handoff requires manual-release-approval.
         required: false
         type: boolean
         default: false
@@ -133,13 +133,41 @@ jobs:
             echo "run_tests=${RUN_TESTS}"
           } | tee -a "$GITHUB_OUTPUT"
 
+  # Needs every job that the release requires, so a rerun of any of them
+  # reruns this job and asks for approval again.
   manual-release-approval:
     name: Manual release approval
     runs-on: prod-modelexpress-builder-amd-v1
-    needs: [preflight]
+    needs:
+      - preflight
+      - core-tests
+      - inference-tests
+      - rl-tests
+      - build-server-image
+      - assemble-server-manifest
+      - package-helm-chart
+      - stage-containers-ngc
+      - build-wheels
+      - stage-crates
+      - stage-helm-ngc
+      - compliance
     if: >-
-      ${{ needs.preflight.outputs.release == 'true' &&
-          (github.event_name != 'schedule' || github.run_attempt != '1') }}
+      ${{ !cancelled() &&
+          needs.preflight.outputs.release == 'true' &&
+          inputs.skip_gitlab_pipeline != true &&
+          (github.event_name != 'schedule' || github.run_attempt != '1') &&
+          needs.core-tests.result == 'success' &&
+          (needs.preflight.outputs.run_tests != 'true' ||
+           (needs.inference-tests.result == 'success' &&
+            needs.rl-tests.result == 'success')) &&
+          needs.build-server-image.result == 'success' &&
+          needs.assemble-server-manifest.result == 'success' &&
+          needs.package-helm-chart.result == 'success' &&
+          needs.stage-containers-ngc.result == 'success' &&
+          needs.build-wheels.result == 'success' &&
+          needs.stage-crates.result == 'success' &&
+          needs.stage-helm-ngc.result == 'success' &&
+          needs.compliance.result == 'success' }}
     environment: manual-release-approval
     timeout-minutes: 20
     permissions:
@@ -358,14 +386,8 @@ jobs:
 
   build-wheels:
     name: Client wheels
-    needs: [preflight, manual-release-approval]
-    if: >-
-      ${{ !cancelled() &&
-          needs.preflight.result == 'success' &&
-          (needs.preflight.outputs.release != 'true' ||
-           (github.event_name == 'schedule' && github.run_attempt == '1') ||
-           (needs.manual-release-approval.result == 'success' &&
-            needs.manual-release-approval.outputs.approved_attempt == github.run_attempt)) }}
+    needs: [preflight]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' }}
     uses: ./.github/workflows/build-wheels.yml
     with:
       wheel_version: ${{ needs.preflight.outputs.wheel_version }}
@@ -545,14 +567,8 @@ jobs:
   stage-crates:
     name: Stage crates
     runs-on: prod-modelexpress-builder-amd-v1
-    needs: [preflight, manual-release-approval]
-    if: >-
-      ${{ !cancelled() &&
-          needs.preflight.result == 'success' &&
-          (needs.preflight.outputs.release != 'true' ||
-           (github.event_name == 'schedule' && github.run_attempt == '1') ||
-           (needs.manual-release-approval.result == 'success' &&
-            needs.manual-release-approval.outputs.approved_attempt == github.run_attempt)) }}
+    needs: [preflight]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' }}
     environment: ${{ needs.preflight.outputs.release == 'true' && 'automated-release' || '' }}
     timeout-minutes: 45
     outputs:
@@ -643,15 +659,12 @@ jobs:
   stage-helm-ngc:
     name: Stage helm chart to NGC
     runs-on: prod-modelexpress-builder-amd-v1
-    needs: [preflight, package-helm-chart, stage-containers-ngc, manual-release-approval]
+    needs: [preflight, package-helm-chart, stage-containers-ngc]
     if: >-
       ${{ !cancelled() &&
           needs.preflight.outputs.release == 'true' &&
           needs.package-helm-chart.result == 'success' &&
-          needs.stage-containers-ngc.result == 'success' &&
-          ((github.event_name == 'schedule' && github.run_attempt == '1') ||
-           (needs.manual-release-approval.result == 'success' &&
-            needs.manual-release-approval.outputs.approved_attempt == github.run_attempt)) }}
+          needs.stage-containers-ngc.result == 'success' }}
     environment: automated-release
     timeout-minutes: 20
     outputs:
@@ -711,14 +724,11 @@ jobs:
   stage-containers-ngc:
     name: Stage containers to NGC
     runs-on: prod-modelexpress-builder-amd-v1
-    needs: [preflight, build-server-image, assemble-server-manifest, manual-release-approval]
+    needs: [preflight, build-server-image, assemble-server-manifest]
     if: >-
       ${{ !cancelled() &&
           needs.preflight.outputs.release == 'true' &&
-          needs.assemble-server-manifest.result == 'success' &&
-          ((github.event_name == 'schedule' && github.run_attempt == '1') ||
-           (needs.manual-release-approval.result == 'success' &&
-            needs.manual-release-approval.outputs.approved_attempt == github.run_attempt)) }}
+          needs.assemble-server-manifest.result == 'success' }}
     environment: automated-release
     timeout-minutes: 45
     permissions:
@@ -879,6 +889,7 @@ jobs:
     environment: automated-release
     timeout-minutes: 15
     permissions:
+      actions: read
       contents: read
     steps:
       - name: Checkout
@@ -893,8 +904,50 @@ jobs:
           RUN_TESTS: ${{ needs.preflight.outputs.run_tests }}
         run: bash .github/scripts/check-nightly-results.sh release
 
+      # Post at most once per run. A rerun can reach this job after an earlier
+      # attempt posted: GitHub has rerun a passed "Client wheels", and with it
+      # the approval and this job.
+      - name: Skip if an earlier attempt triggered GitLab
+        id: earlier
+        if: github.run_attempt != '1'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TRIGGER_JOB_NAME: Trigger GitLab release pipeline
+          TRIGGER_STEP_NAME: Trigger GitLab pipeline
+        run: |
+          set -euo pipefail
+          URL="${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=all&per_page=50"
+          PAGE=1
+          SEEN=0
+          TOTAL=1
+          HANDED_OFF=false
+          while [ "${SEEN}" -lt "${TOTAL}" ]; do
+            # Pages of 100 jobs often return HTTP 502.
+            BODY="$(curl -fsS --retry 4 --retry-delay 10 \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "${URL}&page=${PAGE}")"
+            TOTAL="$(jq -er '.total_count | numbers' <<<"${BODY}")"
+            COUNT="$(jq -er '.jobs | arrays | length' <<<"${BODY}")"
+            [ "${COUNT}" -gt 0 ] || break
+            if jq -e --arg job "${TRIGGER_JOB_NAME}" --arg step "${TRIGGER_STEP_NAME}" \
+                --argjson attempt "${GITHUB_RUN_ATTEMPT}" \
+                '[.jobs[] | select(.name == $job and .run_attempt < $attempt)
+                  | .steps[]? | select(.name == $step and .conclusion == "success")] | length > 0' \
+                <<<"${BODY}" >/dev/null; then
+              HANDED_OFF=true
+            fi
+            SEEN=$((SEEN + COUNT))
+            PAGE=$((PAGE + 1))
+          done
+          echo "handed_off=${HANDED_OFF}" >> "$GITHUB_OUTPUT"
+          if [ "${HANDED_OFF}" = true ]; then
+            echo "::notice::An earlier attempt of this run already triggered GitLab release-automation. Skipping the handoff."
+          fi
+
       - name: Trigger GitLab pipeline
         id: trigger
+        if: steps.earlier.outputs.handed_off != 'true'
         env:
           GITLAB_TRIGGER_URL: ${{ secrets.GITLAB_PIPELINE_URL }}
           GITLAB_TRIGGER_TOKEN: ${{ secrets.GITLAB_TRIGGER_TOKEN }}
@@ -979,7 +1032,7 @@ jobs:
           esac
 
       - name: Post GitLab trigger reply on Slack thread
-        if: ${{ !cancelled() && needs.notify-slack-start.outputs.thread_ts != '' }}
+        if: ${{ !cancelled() && needs.notify-slack-start.outputs.thread_ts != '' && steps.earlier.outputs.handed_off != 'true' }}
         continue-on-error: true
         env:
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_RELEASE_BOT_TOKEN }}
