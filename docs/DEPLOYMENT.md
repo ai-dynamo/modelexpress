@@ -1903,12 +1903,10 @@ The HF-input capture refactor was also checked on two GB200 nodes, TP2 to TP4:
   output tokens and all 44 numeric token log-probabilities. The target's local
   checkpoint was removed before the P2P run.
 
-These checks establish two architectures, not universal day-zero support.
-Production MoE models, other quantization modes, PP/DP, and loaders with rank-specific
-checkpoint streams remain outside the validated scope. Capturing during native
-loading avoids architecture-specific reverse mapping, but the retained checkpoint
-copy, native input retention and manifest scaling still
-need qualification for large models.
+These early checks covered two architectures. Capturing during native loading
+avoids architecture-specific reverse mapping; host staging, native input retention
+and manifest sizes still need sizing for each model. PP/DP, other quantization
+modes and loaders with rank-specific checkpoint streams remain unqualified.
 
 The bounded-input path also passed TP2-to-TP4 GB200 checks with a synthetic
 2,233,856-parameter Qwen3Moe (84 final parameter hashes and 44 numeric
@@ -1919,3 +1917,31 @@ Both targets matched native TP4 disk loading after their checkpoint files were
 removed. These are small regression fixtures, not full-model qualification.
 Set `include_buffers: true` in the test launcher's local settings to audit
 registered buffers as well as parameters for quantized models.
+
+Full `RadixArk/GLM-5.3-NVFP4` was qualified on December 11, 2026 with checkpoint
+`6e389189d564d9d3e4ea7fa284fe91f136d8ae2a` and SGLang 0.5.22. A TP4 source on
+one four-GPU GB200 node served a TP8 target on two other four-GPU nodes. The
+target pods had config/tokenizer files only, no checkpoint volume, and offline
+HF loading enabled. All 20,288 final parameter/buffer hashes matched native TP8
+loading exactly. Three greedy-generation requests matched text, output tokens,
+92 numeric token log-probabilities and all requested top-log-probability lists.
+
+| Full GLM TP8 observation | Native disk | P2P from TP4 |
+| --- | --- | --- |
+| Instrumented weight load, slowest rank | 1,440 s | 840 s |
+| Target checkpoint access | Read-only PVC | None |
+
+These are single runs including final hash audits, with CUDA graphs disabled.
+The disk reference overlapped source preparation; this is not a controlled
+performance benchmark. P2P transfer/registration/checksum work took 614–734 s
+per rank. Each target received 232,385 tensors / 464,795,267,072 bytes, with at
+most 1,903,165,440 bytes registered under a 2 GiB input cap. Target pod host-memory
+peaks were 20.47 and 18.86 GB. Source capture required about 120.07 GB of registered
+CPU storage per rank under a 128 GiB cap; its pod peaked near 680 GiB including
+native loading and file cache. Metadata responses used a 128 MiB cap.
+
+NIXL UCX transports were restricted to `rc,cuda_copy,cuda_ipc`. SGLang TP
+collectives used RoCE through NCCL NET/IB. Pods lacked IMEX access, so both TP8
+runs set `NCCL_MNNVL_ENABLE=0`, `NCCL_CUMEM_ENABLE=0`, and the NCCL/Gloo socket
+interfaces to `eth0`. This qualifies the specified NVFP4 checkpoint and topology,
+not every GLM precision or model family.
