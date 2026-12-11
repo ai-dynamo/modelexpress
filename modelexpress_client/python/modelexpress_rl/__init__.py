@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     # Static types for the lazy exports below. Never executed at runtime, so
     # importing this package still pulls in neither refit path's dependencies.
+    from .collective_engines import FSDPCollectivePublisher, VllmCollectiveLoader
     from .control import (
         ModelExpressControlClient,
         TrainerMesh,
@@ -30,6 +31,13 @@ if TYPE_CHECKING:
         WeightSource,
     )
     from .object_storage import ObjectStorageSource, ObjectStorageType
+    from .refit_session import (
+        ModelExpressCollectiveConfig,
+        ModelExpressRefitSession,
+        RefitBackend,
+        RefitParticipation,
+        RefitUpdate,
+    )
     from .train import (
         FSDPTrainerContext,
         MegatronTrainerContext,
@@ -40,16 +48,11 @@ if TYPE_CHECKING:
         TrainerStagingMode,
         WeightPayloadFormat,
     )
-    from .refit_session import (
-        ModelExpressCollectiveConfig,
-        ModelExpressRefitSession,
-        RefitBackend,
-        RefitParticipation,
-        RefitUpdate,
-    )
     from .version import MeshIdentity, TrainerTensorsMetadata, WeightVersionRef
 
 _LAZY = {
+    "FSDPCollectivePublisher": ".collective_engines",
+    "VllmCollectiveLoader": ".collective_engines",
     "ModelExpressCollectiveConfig": ".refit_session",
     "ModelExpressRefitSession": ".refit_session",
     "RefitBackend": ".refit_session",
@@ -83,35 +86,37 @@ _LAZY = {
     "WeightVersionState": ".control",
 }
 
-__all__ = [  # noqa: RUF022 - grouped by public API role, not alphabetically.
+__all__ = [
+    "FSDPCollectivePublisher",
+    "FSDPTrainerContext",
+    "MegatronTrainerContext",
+    # Version values shared across the control, trainer, and generator clients.
+    "MeshIdentity",
     "ModelExpressCollectiveConfig",
-    "ModelExpressRefitSession",
-    "RefitBackend",
-    "RefitParticipation",
-    "RefitUpdate",
     # Framework-facing clients.
     "ModelExpressControlClient",
     "ModelExpressGeneratorClient",
-    "ModelExpressTrainerClient",
     # Configuration fixed when a worker client is initialized.
     "ModelExpressGeneratorConfig",
+    "ModelExpressRefitSession",
+    "ModelExpressTrainerClient",
     "ModelExpressTrainerConfig",
-    "FSDPTrainerContext",
-    "MegatronTrainerContext",
     "ObjectStorageConfig",
     "ObjectStorageGeneratorConfig",
-    "SglangGeneratorContext",
-    "TrainerStagingMode",
-    "TrainerEngineContext",
-    "WeightPayloadFormat",
-    "WeightSource",
-    "VllmGeneratorContext",
-    # Version values shared across the control, trainer, and generator clients.
-    "MeshIdentity",
     "ObjectStorageSource",
     "ObjectStorageType",
+    "RefitBackend",
+    "RefitParticipation",
+    "RefitUpdate",
+    "SglangGeneratorContext",
+    "TrainerEngineContext",
     "TrainerMesh",
+    "TrainerStagingMode",
     "TrainerTensorsMetadata",
+    "VllmCollectiveLoader",
+    "VllmGeneratorContext",
+    "WeightPayloadFormat",
+    "WeightSource",
     "WeightVersion",
     "WeightVersionRef",
     "WeightVersionState",
