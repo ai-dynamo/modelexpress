@@ -321,3 +321,28 @@ def test_failed_read_keeps_pending_registered_input(monkeypatch):
         list(stream)
     assert not stream.complete
     assert registered["x"] is stream.pending
+
+
+def test_capture_packs_registrations_and_counts_padding(monkeypatch):
+    from modelexpress.engines.sglang import cross_topology as cross
+
+    monkeypatch.setattr(cross, "_CAPTURE_CHUNK_BYTES", 512)
+    capture = CheckpointCapture(0, 1, "cpu", 1024)
+    weights = [(f"scale{i}", torch.tensor(float(i))) for i in range(4)]
+    list(capture(weights))
+    assert len(capture.arenas) == 2
+    assert capture.allocated_bytes == 1024
+    assert capture.bytes == 16
+    for name, original in weights:
+        tensor = capture.shards[name][0]
+        torch.testing.assert_close(tensor, original)
+        assert any(
+            a.data_ptr() <= tensor.data_ptr() < a.data_ptr() + a.numel()
+            for a in capture.arenas
+        )
+    with pytest.raises(ValueError, match="allocation exceeds staging budget"):
+        list(
+            CheckpointCapture(0, 1, "cpu", 1024)(
+                weights + [("extra", torch.tensor(5.0))]
+            )
+        )
