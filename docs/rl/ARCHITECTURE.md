@@ -60,10 +60,29 @@ implemented by `wait_for_completion`. For M2N, an undelivered success report can
 be retried with `retry_report(update)` without repeating transfer or install.
 Other failures keep serving paused and follow the collective recovery contract.
 
-This boundary does not supply a production FSDP/Megatron-to-vLLM collective
-layout adapter or change existing framework configuration. Framework integration
-must preserve conversion, dtype, source freshness, engine safe points and
-coverage, and separately qualify its supported layouts.
+### FSDP and vLLM collective adapters
+
+`FSDPCollectivePublisher` captures regular, evenly sharded one-dimensional FSDP
+sources and copies their current GPU values into wire-format buffers on each
+`refresh`. FP32 overrides are explicit; otherwise the wire dtype is BF16.
+The `LocalParamSpec` objects remain stable while their buffers change. Call
+`release` only after aggregate completion, then refresh before another round.
+Geometry or source-dtype changes require a new group. CPU staging, multi-axis
+meshes, partial and strided placements are rejected.
+
+`VllmCollectiveLoader` receives full source tensors on every generator and uses
+the existing MX vLLM source-replay installer, including native-to-HF conversion,
+coverage checks, layerwise reload and graph-bound storage preservation. This
+avoids maintaining another vLLM loader in the framework. Every generator needs
+GPU memory for the entire logical update; `max_receive_bytes` rejects updates
+that exceed the requested budget. It does not enable bounded streaming.
+Quantized models are rejected. Use exactly one layer group containing all names.
+
+These are initial full-update adapters, not a qualification of every FSDP/vLLM
+model or topology. Frameworks must keep engines paused through installation,
+use fixed membership, dispatch all ranks concurrently and qualify their model
+before deployment. Selective receive shards, bounded buffers and Megatron
+layouts remain separate work.
 
 ## Refit service and version model
 

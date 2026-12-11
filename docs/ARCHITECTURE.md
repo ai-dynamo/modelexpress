@@ -1405,6 +1405,8 @@ See [`DEPLOYMENT.md`](DEPLOYMENT.md) for the full deployment guide covering serv
 
 `modelexpress_rl.ModelExpressRefitSession` selects NIXL by default and exposes
 explicit NCCL M2N execution with a supported collective engine adapter.
+`FSDPCollectivePublisher` and `VllmCollectiveLoader` provide an initial
+full-update path using the same vLLM installer as the NIXL path.
 The public operation boundary preserves backend-specific scheduling and
 completion rather than mapping a collective onto one-sided reads. See
 [public backend execution](rl/ARCHITECTURE.md#public-backend-execution) for
