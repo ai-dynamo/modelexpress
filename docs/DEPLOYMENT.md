@@ -1846,12 +1846,15 @@ on iterator advance, so loaders can retain tensors and views safely. GPU copies
 are synchronized before releasing each input. The path still sends a full model
 to every target rank; it is not a minimal-byte resharding path.
 
-Source capture retains an extra checkpoint copy in pinned CPU memory, distributed
+Source capture packs an extra checkpoint copy into pinned CPU chunks, distributed
 across the source group. Its `max_staging_bytes` caps the total captured bytes per
 source rank (also 2 GiB by default). Size host RAM explicitly before increasing
-it. It does not eliminate normal disk reads. Source registrations remain alive
+it; this includes chunk padding. NIXL registers the chunks rather than every
+individual scale or weight. It does not eliminate normal disk reads. Source registrations remain alive
 until process exit. Failed transfers retain pending inputs and registrations;
 restart the failed worker rather than attempting an in-process retry.
+`max_manifest_bytes` caps each target HTTP metadata response (default 8 MiB;
+configurable up to 256 MiB for large catalogs). This is separate from tensor staging.
 
 For correctness runs, `examples/sglang_cross_topology/launch.py` accepts normal
 SGLang server arguments and writes final per-rank parameter digests. Its local
