@@ -664,7 +664,8 @@ class VllmAdapter(EngineAdapter):
         return result
 
     def source_model_attributes(self, result: LoadResult) -> dict[str, str]:
-        """EAGLE ownership flags that vLLM sets only inside load_weights()."""
+        """The draft's weight-ownership flags (vLLM's SupportsEagleBase), which
+        vLLM sets only inside load_weights()."""
         model = result.model
         if model is None or not _is_speculative_draft(self.vllm_config, self.model_config):
             return {}
@@ -677,7 +678,8 @@ class VllmAdapter(EngineAdapter):
     def apply_source_model_attributes(
         self, result: LoadResult, attributes: Mapping[str, str]
     ) -> None:
-        """Set the EAGLE ownership flags vLLM reads before sharing target weights.
+        """Restore the draft's weight-ownership flags (vLLM's SupportsEagleBase),
+        which vLLM reads before sharing the target's lm_head or embeddings.
 
         An RDMA receive bypasses load_weights(), so without the source's flags
         vLLM replaces the draft's own lm_head or embedding with the target's.
