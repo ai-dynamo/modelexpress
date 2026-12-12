@@ -24,6 +24,7 @@ from ... import envs
 from ...adapter import EngineAdapter
 from ...accelerators import accelerator_backend_for
 from ...load_strategy.context import LoadContext, LoadResult
+from ...metadata.artifact_lifecycle import _is_loopback
 from ...metadata.client_factory import create_metadata_client
 from ...rank_utils import get_global_rank
 from ...tensor_utils import adopt_hidden_tensors, capture_tensor_attrs, collect_module_tensors
@@ -1087,6 +1088,119 @@ def _get_vllm_device_id(target_device: torch.device) -> int:
     return device_id
 
 
+def _int_attr(obj: object, name: str, default: int) -> int:
+    value = getattr(obj, name, default)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return default
+    return value
+
+
+def _uses_ray_executor(parallel_config) -> bool:
+    if getattr(parallel_config, "use_ray", False) is True:
+        return True
+    backend = getattr(parallel_config, "distributed_executor_backend", None)
+    return backend == "ray" or (
+        isinstance(backend, type) and getattr(backend, "uses_ray", False) is True
+    )
+
+
+def _get_local_device_count() -> int:
+    try:
+        from vllm.platforms import current_platform
+    except ImportError:
+        current_platform = None
+    if current_platform is not None:
+        device_count = getattr(current_platform, "device_count", None)
+        if callable(device_count):
+            try:
+                count = device_count()
+            except RuntimeError:
+                logger.debug("vllm current_platform.device_count() failed", exc_info=True)
+            else:
+                if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+                    return count
+    if torch.cuda.is_available():
+        count = torch.cuda.device_count()
+        if isinstance(count, int) and count > 0:
+            return count
+    return 0
+
+
+def _get_vllm_node_rank(
+    parallel_config,
+    *,
+    global_rank: int,
+    local_rank: int,
+) -> int:
+    """Resolve the node index for vLLM artifact matching.
+
+    vLLM only populates ``parallel_config.node_rank`` for the ``mp`` executor;
+    under Ray every node sees the default ``0``. Derive the node index from the
+    worker's rank placement (flattened across DP replicas) so each node maps to
+    its own rank slice in ``torch_compile_cache``.
+    """
+    configured = _int_attr(parallel_config, "node_rank", 0)
+    if configured != 0 or not _uses_ray_executor(parallel_config):
+        return configured
+
+    dp_size = max(_int_attr(parallel_config, "data_parallel_size", 1), 1)
+    dp_rank = max(_int_attr(parallel_config, "data_parallel_rank", 0), 0)
+    world_size = _int_attr(parallel_config, "world_size", 0)
+    if world_size <= 0:
+        tp_size = max(_int_attr(parallel_config, "tensor_parallel_size", 1), 1)
+        pp_size = max(_int_attr(parallel_config, "pipeline_parallel_size", 1), 1)
+        world_size = tp_size * pp_size
+
+    dp_offset = dp_rank * world_size if dp_size > 1 and world_size > 0 else 0
+    # Standard DP offsets torch.distributed rank by dp_offset; per-DP groups
+    # (e.g. elastic EP) keep global_rank within [0, world_size).
+    if dp_offset > 0 and global_rank < world_size:
+        rank_within_dp = global_rank
+        flat_rank = dp_offset + global_rank
+    else:
+        rank_within_dp = max(global_rank - dp_offset, 0)
+        flat_rank = global_rank
+    node_base_within_dp = max(rank_within_dp - local_rank, 0)
+    node_base = flat_rank - local_rank
+    if node_base <= 0:
+        return 0
+
+    ranks_per_node = _get_local_device_count()
+    # When node_base_within_dp == 0, multiple small DP replicas may share one
+    # node; when > 0, this worker is on a non-head node of its DP replica, so
+    # only divide if evenly aligned (avoids collapsing partial-GPU nodes to 0).
+    if ranks_per_node > 0 and (
+        node_base_within_dp == 0
+        or (
+            node_base_within_dp % ranks_per_node == 0
+            and node_base % ranks_per_node == 0
+        )
+    ):
+        return node_base // ranks_per_node
+    return node_base
+
+
+def _get_vllm_head_addr(parallel_config, *, node_rank: int) -> str | None:
+    """Resolve the engine head address for readiness probes.
+
+    vLLM defaults ``parallel_config.master_addr`` to ``127.0.0.1`` and only
+    updates it for ``mp``. On non-head Ray nodes, ignore that loopback default
+    so readiness falls back to ``data_parallel_master_ip`` or
+    ``LWS_LEADER_ADDRESS`` instead of probing the headless worker's loopback.
+    """
+    master_addr = getattr(parallel_config, "master_addr", None)
+    if not isinstance(master_addr, str):
+        master_addr = None
+    if not _uses_ray_executor(parallel_config) or node_rank == 0:
+        return master_addr
+    if master_addr and not _is_loopback(master_addr):
+        return master_addr
+    dp_master_ip = getattr(parallel_config, "data_parallel_master_ip", None)
+    if isinstance(dp_master_ip, str) and dp_master_ip and not _is_loopback(dp_master_ip):
+        return dp_master_ip
+    return None
+
+
 def build_vllm_load_context(vllm_config, model_config) -> LoadContext:
     """Build a LoadContext from vLLM config objects."""
 
@@ -1100,20 +1214,28 @@ def build_vllm_load_context(vllm_config, model_config) -> LoadContext:
     identity = adapter.build_identity()
     checkpoint_identity = type(identity)()
     checkpoint_identity.CopyFrom(identity)
+    local_rank = int(get_world_group().local_rank)
+    parallel_config = vllm_config.parallel_config
+    node_rank = _get_vllm_node_rank(
+        parallel_config,
+        global_rank=global_rank,
+        local_rank=local_rank,
+    )
+    head_addr = _get_vllm_head_addr(parallel_config, node_rank=node_rank)
     ctx = LoadContext(
         model_config=model_config,
         load_config=vllm_config.load_config,
         target_device=adapter.get_target_device(),
         global_rank=global_rank,
         worker_rank=worker_rank,
-        local_rank=int(get_world_group().local_rank),
+        local_rank=local_rank,
         device_id=adapter.get_device_id(),
         identity=identity,
         mx_client=create_metadata_client(worker_rank=worker_rank),
         worker_id=uuid.uuid4().hex[:8],
         checkpoint_identity=checkpoint_identity,
-        node_rank=int(getattr(vllm_config.parallel_config, "node_rank", 0)),
-        head_addr=getattr(vllm_config.parallel_config, "master_addr", None),
+        node_rank=node_rank,
+        head_addr=head_addr,
         adapter=adapter,
         accelerator_backend=adapter.accelerator_backend,
     )
