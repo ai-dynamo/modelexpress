@@ -879,6 +879,40 @@ def test_fetch_worker_metadata_fetches_missing_manifest(monkeypatch):
     )
 
 
+def test_draft_fetch_worker_metadata_keeps_source_model_attributes(monkeypatch):
+    strat = RdmaStrategy()
+    # A k8s-service response already carries tensors, but not the source's
+    # model attributes, so the draft still asks the source worker.
+    worker = p2p_pb2.WorkerMetadata(
+        worker_grpc_endpoint="service:6555",
+        tensor_source=p2p_pb2.TensorSourceMetadata(
+            tensors=[p2p_pb2.TensorDescriptor(name="mx_draft::w")],
+        ),
+    )
+    ctx = MagicMock(global_rank=0, p2p_role="draft", publication_namespace="")
+    ctx.mx_client.get_metadata.return_value = p2p_pb2.GetMetadataResponse(
+        found=True,
+        worker=worker,
+    )
+    fetch_manifest = MagicMock(
+        return_value=p2p_pb2.GetTensorManifestResponse(
+            tensors=[p2p_pb2.TensorDescriptor(name="mx_draft::w")],
+            model_attributes={"mx_draft::has_own_lm_head": "true"},
+        )
+    )
+    monkeypatch.setattr(
+        "modelexpress.metadata.worker_server.fetch_tensor_manifest",
+        fetch_manifest,
+    )
+
+    strat._fetch_worker_metadata(ctx, "source-123", "")
+
+    fetch_manifest.assert_called_once()
+    assert strat._source_model_attributes[("source-123", "")] == {
+        "mx_draft::has_own_lm_head": "true"
+    }
+
+
 def test_fetch_worker_metadata_reuses_empty_worker_id_manifest(monkeypatch):
     strat = RdmaStrategy()
     worker = p2p_pb2.WorkerMetadata(

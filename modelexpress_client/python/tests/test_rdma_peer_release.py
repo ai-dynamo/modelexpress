@@ -78,15 +78,23 @@ def _source_worker(p2p: bool):
     )
 
 
-def _receive(manager, p2p=True, ctx=None, leased=True, register=None):
+def _receive(
+    manager, p2p=True, ctx=None, leased=True, register=None, model_attributes=None,
+    result=None,
+):
     strategy = RdmaStrategy()
     strategy.requires_tensor_read_lease = leased
+    if not leased:
+        strategy._source_model_attributes[("src-1", "source-worker-1")] = dict(
+            model_attributes or {}
+        )
 
     class _Lease:
         manifest = SimpleNamespace(
             tensors=[_descriptor()],
             metadata_endpoint="10.0.18.37:5555",
             agent_name=P2P_AGENT,
+            model_attributes=dict(model_attributes or {}),
         )
 
         def __enter__(self):
@@ -113,7 +121,7 @@ def _receive(manager, p2p=True, ctx=None, leased=True, register=None):
         ),
     ):
         strategy._receive_from_peer(
-            MagicMock(),
+            result or MagicMock(),
             ctx or _ctx(manager),
             _source_worker(p2p),
             "src-1",
@@ -325,6 +333,59 @@ def test_draft_preparation_uses_model_names_before_namespaced_registration():
     args = ctx.adapter.prepare_rdma_target_from_manifest.call_args.args
     assert [t.name for t in args[1]] == ["w0"]
     assert manager.receive_from_source.call_args.kwargs["source_tensors"][0].name == name
+
+
+@pytest.mark.parametrize("leased", [True, False])
+def test_draft_receive_applies_its_namespaced_source_attributes(leased):
+    manager = _manager()
+    ctx = _ctx(manager)
+    ctx.p2p_role = "draft"
+    ctx.draft_tensor_namespace = "mx_draft::abc::"
+    ctx.tensors = {}
+    name = ctx.draft_tensor_namespace + "w0"
+    result = MagicMock()
+    with patch(__name__ + "._descriptor", return_value=_descriptor(name)):
+        _receive(
+            manager, ctx=ctx, leased=leased, result=result,
+            register=lambda *args: ctx.tensors.update({name: object()}),
+            model_attributes={
+                "mx_draft::abc::has_own_lm_head": "true",
+                "mx_draft::other::has_own_lm_head": "false",
+                "has_own_embed_tokens": "false",
+            },
+        )
+    ctx.adapter.apply_source_model_attributes.assert_called_once_with(
+        result, {"has_own_lm_head": "true"}
+    )
+
+
+def test_main_receive_ignores_source_attributes():
+    manager = _manager()
+    ctx = _ctx(manager)
+    _receive(manager, ctx=ctx, model_attributes={"mx_draft::has_own_lm_head": "true"})
+    ctx.adapter.apply_source_model_attributes.assert_not_called()
+
+
+def test_independent_draft_receive_ignores_source_attributes():
+    manager = _manager()
+    ctx = _ctx(manager)
+    ctx.p2p_role = "draft"
+    ctx.publication_namespace = "sglang-draft-0"
+    _receive(manager, ctx=ctx, model_attributes={"mx_draft::has_own_lm_head": "true"})
+    ctx.adapter.apply_source_model_attributes.assert_not_called()
+
+
+def test_draft_receive_without_source_attributes_keeps_engine_defaults():
+    manager = _manager()
+    ctx = _ctx(manager)
+    ctx.p2p_role = "draft"
+    ctx.draft_tensor_namespace = "mx_draft::abc::"
+    ctx.tensors = {}
+    name = ctx.draft_tensor_namespace + "w0"
+    with patch(__name__ + "._descriptor", return_value=_descriptor(name)):
+        _receive(manager, ctx=ctx,
+                 register=lambda *args: ctx.tensors.update({name: object()}))
+    ctx.adapter.apply_source_model_attributes.assert_not_called()
 
 
 def test_prepare_failure_releases_lease_without_handshake():

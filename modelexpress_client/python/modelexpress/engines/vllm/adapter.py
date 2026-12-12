@@ -16,6 +16,7 @@ import re
 import tempfile
 import uuid
 from contextlib import contextmanager
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Callable, Iterator
 
 import torch
@@ -51,6 +52,7 @@ _VLLM_POST_RDMA_FINALIZER_NAMES = (
 )
 
 _SAFETENSORS_INDEX_NAME = "model.safetensors.index.json"
+_DRAFT_LOAD_FLAGS = ("has_own_lm_head", "has_own_embed_tokens")
 
 # Registries on compilation_config that vLLM keys by layer name.
 _LAYER_REGISTRY_FIELDS: tuple[str, ...] = (
@@ -660,6 +662,35 @@ class VllmAdapter(EngineAdapter):
         self.accelerator_backend.synchronize()
         self.accelerator_backend.empty_cache()
         return result
+
+    def source_model_attributes(self, result: LoadResult) -> dict[str, str]:
+        """The draft's weight-ownership flags (vLLM's SupportsEagleBase), which
+        vLLM sets only inside load_weights()."""
+        model = result.model
+        if model is None or not _is_speculative_draft(self.vllm_config, self.model_config):
+            return {}
+        return {
+            flag: "true" if getattr(model, flag) else "false"
+            for flag in _DRAFT_LOAD_FLAGS
+            if hasattr(model, flag)
+        }
+
+    def apply_source_model_attributes(
+        self, result: LoadResult, attributes: Mapping[str, str]
+    ) -> None:
+        """Restore the draft's weight-ownership flags (vLLM's SupportsEagleBase),
+        which vLLM reads before sharing the target's lm_head or embeddings.
+
+        An RDMA receive bypasses load_weights(), so without the source's flags
+        vLLM replaces the draft's own lm_head or embedding with the target's.
+        """
+        model = result.model
+        if model is None:
+            return
+        for flag in _DRAFT_LOAD_FLAGS:
+            value = attributes.get(flag)
+            if value in ("true", "false") and hasattr(model, flag):
+                setattr(model, flag, value == "true")
 
     def apply_weight_iter(
         self,

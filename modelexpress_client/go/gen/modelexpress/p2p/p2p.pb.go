@@ -1289,9 +1289,14 @@ type GetTensorManifestResponse struct {
 	Accelerator string `protobuf:"bytes,6,opt,name=accelerator,proto3" json:"accelerator,omitempty"`
 	// Runtime generation of the process serving this manifest. New sources
 	// always set it; absence identifies a legacy source during rolling upgrade.
-	WorkerId      *string `protobuf:"bytes,7,opt,name=worker_id,json=workerId,proto3,oneof" json:"worker_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	WorkerId *string `protobuf:"bytes,7,opt,name=worker_id,json=workerId,proto3,oneof" json:"worker_id,omitempty"`
+	// Model state a source set while loading weights, which a target cannot
+	// derive from tensors alone (e.g. whether a speculative draft owns its
+	// lm_head). Keys carry the same namespace prefix as the tensors they
+	// describe. Empty for legacy sources.
+	ModelAttributes map[string]string `protobuf:"bytes,8,rep,name=model_attributes,json=modelAttributes,proto3" json:"model_attributes,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *GetTensorManifestResponse) Reset() {
@@ -1371,6 +1376,13 @@ func (x *GetTensorManifestResponse) GetWorkerId() string {
 		return *x.WorkerId
 	}
 	return ""
+}
+
+func (x *GetTensorManifestResponse) GetModelAttributes() map[string]string {
+	if x != nil {
+		return x.ModelAttributes
+	}
+	return nil
 }
 
 type PrepareTensorReadRequest struct {
@@ -3251,7 +3263,7 @@ const file_p2p_proto_rawDesc = "" +
 	"mxSourceId\x12 \n" +
 	"\tworker_id\x18\x02 \x01(\tH\x00R\bworkerId\x88\x01\x01B\f\n" +
 	"\n" +
-	"_worker_id\"\xbb\x02\n" +
+	"_worker_id\"\xed\x03\n" +
 	"\x19GetTensorManifestResponse\x12=\n" +
 	"\atensors\x18\x01 \x03(\v2#.model_express.p2p.TensorDescriptorR\atensors\x12 \n" +
 	"\fmx_source_id\x18\x02 \x01(\tR\n" +
@@ -3262,7 +3274,11 @@ const file_p2p_proto_rawDesc = "" +
 	"\vworker_rank\x18\x05 \x01(\rR\n" +
 	"workerRank\x12 \n" +
 	"\vaccelerator\x18\x06 \x01(\tR\vaccelerator\x12 \n" +
-	"\tworker_id\x18\a \x01(\tH\x00R\bworkerId\x88\x01\x01B\f\n" +
+	"\tworker_id\x18\a \x01(\tH\x00R\bworkerId\x88\x01\x01\x12l\n" +
+	"\x10model_attributes\x18\b \x03(\v2A.model_express.p2p.GetTensorManifestResponse.ModelAttributesEntryR\x0fmodelAttributes\x1aB\n" +
+	"\x14ModelAttributesEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\f\n" +
 	"\n" +
 	"_worker_id\"l\n" +
 	"\x18PrepareTensorReadRequest\x12 \n" +
@@ -3504,7 +3520,7 @@ func file_p2p_proto_rawDescGZIP() []byte {
 }
 
 var file_p2p_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
-var file_p2p_proto_msgTypes = make([]protoimpl.MessageInfo, 37)
+var file_p2p_proto_msgTypes = make([]protoimpl.MessageInfo, 38)
 var file_p2p_proto_goTypes = []any{
 	(BackendFramework)(0),                     // 0: model_express.p2p.BackendFramework
 	(MxSourceType)(0),                         // 1: model_express.p2p.MxSourceType
@@ -3547,7 +3563,8 @@ var file_p2p_proto_goTypes = []any{
 	(*DonorLeaseResponse)(nil),                // 38: model_express.p2p.DonorLeaseResponse
 	nil,                                       // 39: model_express.p2p.SourceIdentity.ExtraParametersEntry
 	nil,                                       // 40: model_express.p2p.WorkerMetadata.TopologyEntry
-	nil,                                       // 41: model_express.p2p.SourceInstanceRef.TopologyEntry
+	nil,                                       // 41: model_express.p2p.GetTensorManifestResponse.ModelAttributesEntry
+	nil,                                       // 42: model_express.p2p.SourceInstanceRef.TopologyEntry
 }
 var file_p2p_proto_depIdxs = []int32{
 	1,  // 0: model_express.p2p.SourceIdentity.mx_source_type:type_name -> model_express.p2p.MxSourceType
@@ -3564,53 +3581,54 @@ var file_p2p_proto_depIdxs = []int32{
 	8,  // 11: model_express.p2p.WorkerMetadata.tensor_source:type_name -> model_express.p2p.TensorSourceMetadata
 	7,  // 12: model_express.p2p.WorkerMetadata.artifact_source:type_name -> model_express.p2p.ArtifactSourceMetadata
 	6,  // 13: model_express.p2p.GetTensorManifestResponse.tensors:type_name -> model_express.p2p.TensorDescriptor
-	14, // 14: model_express.p2p.PrepareTensorReadResponse.manifest:type_name -> model_express.p2p.GetTensorManifestResponse
-	1,  // 15: model_express.p2p.GetArtifactManifestHeaderResponse.mx_source_type:type_name -> model_express.p2p.MxSourceType
-	10, // 16: model_express.p2p.GetArtifactManifestHeaderResponse.files:type_name -> model_express.p2p.ArtifactManifestFile
-	11, // 17: model_express.p2p.GetArtifactManifestChunksResponse.chunks:type_name -> model_express.p2p.ArtifactManifestChunk
-	11, // 18: model_express.p2p.PrepareArtifactChunkResponse.chunk:type_name -> model_express.p2p.ArtifactManifestChunk
-	23, // 19: model_express.p2p.PrepareArtifactChunkResponse.source:type_name -> model_express.p2p.ArtifactChunkTransferDescriptor
-	11, // 20: model_express.p2p.ReleaseArtifactChunkResponse.chunk:type_name -> model_express.p2p.ArtifactManifestChunk
-	5,  // 21: model_express.p2p.PublishMetadataRequest.identity:type_name -> model_express.p2p.SourceIdentity
-	12, // 22: model_express.p2p.PublishMetadataRequest.worker:type_name -> model_express.p2p.WorkerMetadata
-	41, // 23: model_express.p2p.SourceInstanceRef.topology:type_name -> model_express.p2p.SourceInstanceRef.TopologyEntry
-	5,  // 24: model_express.p2p.ListSourcesRequest.identity:type_name -> model_express.p2p.SourceIdentity
-	3,  // 25: model_express.p2p.ListSourcesRequest.status_filter:type_name -> model_express.p2p.SourceStatus
-	30, // 26: model_express.p2p.ListSourcesResponse.instances:type_name -> model_express.p2p.SourceInstanceRef
-	12, // 27: model_express.p2p.GetMetadataResponse.worker:type_name -> model_express.p2p.WorkerMetadata
-	5,  // 28: model_express.p2p.GetMetadataResponse.identity:type_name -> model_express.p2p.SourceIdentity
-	3,  // 29: model_express.p2p.UpdateStatusRequest.status:type_name -> model_express.p2p.SourceStatus
-	5,  // 30: model_express.p2p.DonorLeaseRequest.identity:type_name -> model_express.p2p.SourceIdentity
-	4,  // 31: model_express.p2p.DonorLeaseRequest.action:type_name -> model_express.p2p.DonorLeaseAction
-	37, // 32: model_express.p2p.P2pService.DonorLease:input_type -> model_express.p2p.DonorLeaseRequest
-	28, // 33: model_express.p2p.P2pService.PublishMetadata:input_type -> model_express.p2p.PublishMetadataRequest
-	31, // 34: model_express.p2p.P2pService.ListSources:input_type -> model_express.p2p.ListSourcesRequest
-	33, // 35: model_express.p2p.P2pService.GetMetadata:input_type -> model_express.p2p.GetMetadataRequest
-	35, // 36: model_express.p2p.P2pService.UpdateStatus:input_type -> model_express.p2p.UpdateStatusRequest
-	13, // 37: model_express.p2p.WorkerService.GetTensorManifest:input_type -> model_express.p2p.GetTensorManifestRequest
-	15, // 38: model_express.p2p.WorkerService.PrepareTensorRead:input_type -> model_express.p2p.PrepareTensorReadRequest
-	17, // 39: model_express.p2p.WorkerService.ReleaseTensorRead:input_type -> model_express.p2p.ReleaseTensorReadRequest
-	19, // 40: model_express.p2p.WorkerService.GetArtifactManifestHeader:input_type -> model_express.p2p.GetArtifactManifestHeaderRequest
-	21, // 41: model_express.p2p.WorkerService.GetArtifactManifestChunks:input_type -> model_express.p2p.GetArtifactManifestChunksRequest
-	24, // 42: model_express.p2p.WorkerService.PrepareArtifactChunk:input_type -> model_express.p2p.PrepareArtifactChunkRequest
-	26, // 43: model_express.p2p.WorkerService.ReleaseArtifactChunk:input_type -> model_express.p2p.ReleaseArtifactChunkRequest
-	38, // 44: model_express.p2p.P2pService.DonorLease:output_type -> model_express.p2p.DonorLeaseResponse
-	29, // 45: model_express.p2p.P2pService.PublishMetadata:output_type -> model_express.p2p.PublishMetadataResponse
-	32, // 46: model_express.p2p.P2pService.ListSources:output_type -> model_express.p2p.ListSourcesResponse
-	34, // 47: model_express.p2p.P2pService.GetMetadata:output_type -> model_express.p2p.GetMetadataResponse
-	36, // 48: model_express.p2p.P2pService.UpdateStatus:output_type -> model_express.p2p.UpdateStatusResponse
-	14, // 49: model_express.p2p.WorkerService.GetTensorManifest:output_type -> model_express.p2p.GetTensorManifestResponse
-	16, // 50: model_express.p2p.WorkerService.PrepareTensorRead:output_type -> model_express.p2p.PrepareTensorReadResponse
-	18, // 51: model_express.p2p.WorkerService.ReleaseTensorRead:output_type -> model_express.p2p.ReleaseTensorReadResponse
-	20, // 52: model_express.p2p.WorkerService.GetArtifactManifestHeader:output_type -> model_express.p2p.GetArtifactManifestHeaderResponse
-	22, // 53: model_express.p2p.WorkerService.GetArtifactManifestChunks:output_type -> model_express.p2p.GetArtifactManifestChunksResponse
-	25, // 54: model_express.p2p.WorkerService.PrepareArtifactChunk:output_type -> model_express.p2p.PrepareArtifactChunkResponse
-	27, // 55: model_express.p2p.WorkerService.ReleaseArtifactChunk:output_type -> model_express.p2p.ReleaseArtifactChunkResponse
-	44, // [44:56] is the sub-list for method output_type
-	32, // [32:44] is the sub-list for method input_type
-	32, // [32:32] is the sub-list for extension type_name
-	32, // [32:32] is the sub-list for extension extendee
-	0,  // [0:32] is the sub-list for field type_name
+	41, // 14: model_express.p2p.GetTensorManifestResponse.model_attributes:type_name -> model_express.p2p.GetTensorManifestResponse.ModelAttributesEntry
+	14, // 15: model_express.p2p.PrepareTensorReadResponse.manifest:type_name -> model_express.p2p.GetTensorManifestResponse
+	1,  // 16: model_express.p2p.GetArtifactManifestHeaderResponse.mx_source_type:type_name -> model_express.p2p.MxSourceType
+	10, // 17: model_express.p2p.GetArtifactManifestHeaderResponse.files:type_name -> model_express.p2p.ArtifactManifestFile
+	11, // 18: model_express.p2p.GetArtifactManifestChunksResponse.chunks:type_name -> model_express.p2p.ArtifactManifestChunk
+	11, // 19: model_express.p2p.PrepareArtifactChunkResponse.chunk:type_name -> model_express.p2p.ArtifactManifestChunk
+	23, // 20: model_express.p2p.PrepareArtifactChunkResponse.source:type_name -> model_express.p2p.ArtifactChunkTransferDescriptor
+	11, // 21: model_express.p2p.ReleaseArtifactChunkResponse.chunk:type_name -> model_express.p2p.ArtifactManifestChunk
+	5,  // 22: model_express.p2p.PublishMetadataRequest.identity:type_name -> model_express.p2p.SourceIdentity
+	12, // 23: model_express.p2p.PublishMetadataRequest.worker:type_name -> model_express.p2p.WorkerMetadata
+	42, // 24: model_express.p2p.SourceInstanceRef.topology:type_name -> model_express.p2p.SourceInstanceRef.TopologyEntry
+	5,  // 25: model_express.p2p.ListSourcesRequest.identity:type_name -> model_express.p2p.SourceIdentity
+	3,  // 26: model_express.p2p.ListSourcesRequest.status_filter:type_name -> model_express.p2p.SourceStatus
+	30, // 27: model_express.p2p.ListSourcesResponse.instances:type_name -> model_express.p2p.SourceInstanceRef
+	12, // 28: model_express.p2p.GetMetadataResponse.worker:type_name -> model_express.p2p.WorkerMetadata
+	5,  // 29: model_express.p2p.GetMetadataResponse.identity:type_name -> model_express.p2p.SourceIdentity
+	3,  // 30: model_express.p2p.UpdateStatusRequest.status:type_name -> model_express.p2p.SourceStatus
+	5,  // 31: model_express.p2p.DonorLeaseRequest.identity:type_name -> model_express.p2p.SourceIdentity
+	4,  // 32: model_express.p2p.DonorLeaseRequest.action:type_name -> model_express.p2p.DonorLeaseAction
+	37, // 33: model_express.p2p.P2pService.DonorLease:input_type -> model_express.p2p.DonorLeaseRequest
+	28, // 34: model_express.p2p.P2pService.PublishMetadata:input_type -> model_express.p2p.PublishMetadataRequest
+	31, // 35: model_express.p2p.P2pService.ListSources:input_type -> model_express.p2p.ListSourcesRequest
+	33, // 36: model_express.p2p.P2pService.GetMetadata:input_type -> model_express.p2p.GetMetadataRequest
+	35, // 37: model_express.p2p.P2pService.UpdateStatus:input_type -> model_express.p2p.UpdateStatusRequest
+	13, // 38: model_express.p2p.WorkerService.GetTensorManifest:input_type -> model_express.p2p.GetTensorManifestRequest
+	15, // 39: model_express.p2p.WorkerService.PrepareTensorRead:input_type -> model_express.p2p.PrepareTensorReadRequest
+	17, // 40: model_express.p2p.WorkerService.ReleaseTensorRead:input_type -> model_express.p2p.ReleaseTensorReadRequest
+	19, // 41: model_express.p2p.WorkerService.GetArtifactManifestHeader:input_type -> model_express.p2p.GetArtifactManifestHeaderRequest
+	21, // 42: model_express.p2p.WorkerService.GetArtifactManifestChunks:input_type -> model_express.p2p.GetArtifactManifestChunksRequest
+	24, // 43: model_express.p2p.WorkerService.PrepareArtifactChunk:input_type -> model_express.p2p.PrepareArtifactChunkRequest
+	26, // 44: model_express.p2p.WorkerService.ReleaseArtifactChunk:input_type -> model_express.p2p.ReleaseArtifactChunkRequest
+	38, // 45: model_express.p2p.P2pService.DonorLease:output_type -> model_express.p2p.DonorLeaseResponse
+	29, // 46: model_express.p2p.P2pService.PublishMetadata:output_type -> model_express.p2p.PublishMetadataResponse
+	32, // 47: model_express.p2p.P2pService.ListSources:output_type -> model_express.p2p.ListSourcesResponse
+	34, // 48: model_express.p2p.P2pService.GetMetadata:output_type -> model_express.p2p.GetMetadataResponse
+	36, // 49: model_express.p2p.P2pService.UpdateStatus:output_type -> model_express.p2p.UpdateStatusResponse
+	14, // 50: model_express.p2p.WorkerService.GetTensorManifest:output_type -> model_express.p2p.GetTensorManifestResponse
+	16, // 51: model_express.p2p.WorkerService.PrepareTensorRead:output_type -> model_express.p2p.PrepareTensorReadResponse
+	18, // 52: model_express.p2p.WorkerService.ReleaseTensorRead:output_type -> model_express.p2p.ReleaseTensorReadResponse
+	20, // 53: model_express.p2p.WorkerService.GetArtifactManifestHeader:output_type -> model_express.p2p.GetArtifactManifestHeaderResponse
+	22, // 54: model_express.p2p.WorkerService.GetArtifactManifestChunks:output_type -> model_express.p2p.GetArtifactManifestChunksResponse
+	25, // 55: model_express.p2p.WorkerService.PrepareArtifactChunk:output_type -> model_express.p2p.PrepareArtifactChunkResponse
+	27, // 56: model_express.p2p.WorkerService.ReleaseArtifactChunk:output_type -> model_express.p2p.ReleaseArtifactChunkResponse
+	45, // [45:57] is the sub-list for method output_type
+	33, // [33:45] is the sub-list for method input_type
+	33, // [33:33] is the sub-list for extension type_name
+	33, // [33:33] is the sub-list for extension extendee
+	0,  // [0:33] is the sub-list for field type_name
 }
 
 func init() { file_p2p_proto_init() }
@@ -3637,7 +3655,7 @@ func file_p2p_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_p2p_proto_rawDesc), len(file_p2p_proto_rawDesc)),
 			NumEnums:      5,
-			NumMessages:   37,
+			NumMessages:   38,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

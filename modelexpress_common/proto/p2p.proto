@@ -378,6 +378,12 @@ message GetTensorManifestResponse {
   // Runtime generation of the process serving this manifest. New sources
   // always set it; absence identifies a legacy source during rolling upgrade.
   optional string worker_id = 7;
+
+  // Model state a source set while loading weights, which a target cannot
+  // derive from tensors alone (e.g. whether a speculative draft owns its
+  // lm_head). Keys carry the same namespace prefix as the tensors they
+  // describe. Empty for legacy sources.
+  map<string, string> model_attributes = 8;
 }
 
 message PrepareTensorReadRequest {

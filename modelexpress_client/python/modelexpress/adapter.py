@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import functools
 import os
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Iterator
 
 import torch
@@ -241,6 +242,19 @@ class EngineAdapter:
     def after_rdma_receive(self, result: LoadResult) -> LoadResult:
         """Run engine post-processing after RDMA weights have been received."""
         return result
+
+    def source_model_attributes(self, result: LoadResult) -> dict[str, str]:
+        """Model state set while loading weights that RDMA targets cannot derive.
+
+        Published with the source's P2P tensor manifest.
+        """
+        return {}
+
+    def apply_source_model_attributes(
+        self, result: LoadResult, attributes: Mapping[str, str]
+    ) -> None:
+        """Restore attributes from source_model_attributes() after RDMA receive."""
+        return None
 
     def after_weight_iter_load(self, result: LoadResult) -> LoadResult:
         """Run engine post-processing after apply_weight_iter() succeeds."""
