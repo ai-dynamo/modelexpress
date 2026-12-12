@@ -1980,6 +1980,27 @@ runs set `NCCL_MNNVL_ENABLE=0`, `NCCL_CUMEM_ENABLE=0`, and the NCCL/Gloo socket
 interfaces to `eth0`. This qualifies the specified NVFP4 checkpoint and topology,
 not every GLM precision or model family.
 
+For stage profiling, set `profile_loading: true` in the cross-topology test
+launcher's `/tmp/mx-test-settings.json`. It writes `profile-<rank>.json` next to
+weight hashes, excluding the final audit. Timings cover metadata setup, buffer
+allocation/registration, planning, read submission, completion polling (including
+poll sleeps), checksum work, deregistration, native input consumption, CUDA
+fences, postprocessing, and group agreement. Sum **exclusive** times across
+stages; inclusive times overlap. These are host wall timings on the loading
+thread. Completion latency includes software polling and is not pure wire time.
+Input counts and phase timings are also grouped by input size.
+
+`examples/sglang_cross_topology/bulk_probe.py` runs under `torchrun` on the same
+target placement using `MX_SGLANG_CROSS_TOPOLOGY` target options. Pass `--output`
+for a result directory and optionally `--repeats` (default 20). It reads the
+largest captured HF input repeatedly with registration and planning outside the
+timed loop, first with one reader and then all ranks. Checksums run before and
+after; three trials report aggregate payload throughput and per-port counter
+deltas. Counter values are host-visible and may include unrelated traffic;
+standard IB data counters count four-byte words. This is an observed bulk-read
+baseline for the same memory path, not a hardware line-rate guarantee or an
+end-to-end model load benchmark.
+
 ### Experimental vLLM checkpoint load plans
 
 Set `VLLM_RELOAD_MODE=direct` before cold start and
