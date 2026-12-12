@@ -9,6 +9,7 @@ file selects a native-disk baseline or the opt-in cross-topology path.
 import json
 import logging
 import runpy
+from contextlib import nullcontext
 from pathlib import Path
 
 from modelexpress.engines.sglang.adapter import SglangAdapter
@@ -25,13 +26,28 @@ def audited_load(self, *, model, model_config, device_config):
 
     settings = json.loads(Path("/tmp/mx-test-settings.json").read_text())
     adapter = SglangAdapter(self.load_config, model_config, device_config)
-    if settings["mode"] == "baseline":
-        result = adapter.load_via_native(LoadResult(value=model, model=model)).model
-    else:
-        result = _original(
-            self, model=model, model_config=model_config, device_config=device_config
+    profile = None
+    if settings.get("profile_loading"):
+        from loading_profile import LoadingProfile
+
+        profile = LoadingProfile()
+    with profile.instrument() if profile else nullcontext():
+        if settings["mode"] == "baseline":
+            result = adapter.load_via_native(LoadResult(value=model, model=model)).model
+        else:
+            result = _original(
+                self,
+                model=model,
+                model_config=model_config,
+                device_config=device_config,
+            )
+        torch.cuda.synchronize()
+    if profile:
+        output = Path(settings["output"])
+        output.mkdir(parents=True, exist_ok=True)
+        (output / f"profile-{adapter.get_worker_rank()}.json").write_text(
+            json.dumps(profile.payload(), indent=2)
         )
-    torch.cuda.synchronize()
     logger.info("CROSS_TOPOLOGY_AUDIT native load complete; hashing final tensors")
     payload = {}
     for index, (name, tensor) in enumerate(result.named_parameters()):
