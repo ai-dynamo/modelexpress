@@ -907,6 +907,47 @@ def test_rdma_lifecycle_discovers_prepared_tensors_and_finalizes_received_weight
     ]
 
 
+def test_deepseek_v4_rebuilds_mhc_broadcast_after_rdma(
+    monkeypatch, mock_accelerator_backend_cls,
+):
+    layer_cls = type("DeepseekV4DecoderLayer", (torch.nn.Module,), {
+        "__module__": "vllm.models.deepseek_v4.nvidia.model",
+    })
+
+    class Model(torch.nn.Module):
+        def __init__(self, value):
+            super().__init__()
+            self.layer = layer_cls()
+            self.layer.register_buffer("hc_attn_fn", torch.full((2, 3), value))
+            self.layer.hc_attn_fn_broadcast = None
+
+        def finalize_mhc_broadcast_weights(self):
+            broadcast = self.layer.hc_attn_fn.sum(dim=0)
+            if self.layer.hc_attn_fn_broadcast is None:
+                self.layer.hc_attn_fn_broadcast = broadcast
+            else:
+                self.layer.hc_attn_fn_broadcast.copy_(broadcast)
+
+    _stub_vllm_process_weights_after_loading(
+        monkeypatch, lambda model, *_: model.finalize_mhc_broadcast_weights()
+    )
+    adapter = VllmAdapter(_context_config(load_device="cpu"), _model_config())
+    adapter.accelerator_backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+    source, target = Model(7), Model(0)
+    # Native load_weights creates the tensor before vLLM's post-load hook.
+    source.finalize_mhc_broadcast_weights()
+    src = adapter.after_native_load(LoadResult(source, source))
+    dst = adapter.before_rdma_receive(LoadResult(target, target))
+    published = adapter.discover_tensors(src)
+    local = adapter.discover_tensors(dst)
+    assert published.keys() == local.keys() == {"layer.hc_attn_fn"}
+    local["layer.hc_attn_fn"].copy_(published["layer.hc_attn_fn"])
+    adapter.after_rdma_receive(dst)
+    torch.testing.assert_close(
+        target.layer.hc_attn_fn_broadcast, source.layer.hc_attn_fn_broadcast
+    )
+
+
 def test_finalize_model_specific_weights_requires_explicit_names_and_model():
     adapter = VllmAdapter(_context_config(load_device="cpu"), _model_config())
 

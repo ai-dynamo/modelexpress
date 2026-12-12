@@ -94,6 +94,8 @@ def _local_runtime_tensors(model: torch.nn.Module) -> list[torch.Tensor]:
     tensors = []
     for module in model.modules():
         local_fields = {
+            ("vllm.models.deepseek_v4.nvidia.model",
+             "DeepseekV4DecoderLayer"): "hc_attn_fn_broadcast",
             ("vllm.models.kimi_k3.nvidia.latent_moe_runner",
              "LatentMoERunner"): "_zero_residual",
             ("vllm.model_executor.models.kimi_k25_vit",
