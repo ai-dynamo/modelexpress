@@ -31,6 +31,11 @@ from .runtime_state import finalize_runtime_state, prepare_runtime_tensors
 
 logger = logging.getLogger("modelexpress.engines.sglang.adapter")
 
+_SGLANG_PRE_RDMA_FINALIZER_NAMES = {
+    # Qwen3.5 exposes the same hook but defers it to graph capture.
+    "Qwen4ExpForConditionalGeneration": ("finalize_fused_in_proj",),
+}
+
 if TYPE_CHECKING:
     from sglang.srt.configs.device_config import DeviceConfig
     from sglang.srt.configs.load_config import LoadConfig
@@ -176,6 +181,9 @@ class SglangAdapter(EngineAdapter):
 
     def before_rdma_receive(self, result: LoadResult) -> LoadResult:
         with capture_tensor_attrs(self.accelerator_backend):
+            result = self._finalize_model_specific_weights(
+                result, _SGLANG_PRE_RDMA_FINALIZER_NAMES
+            )
             result = self._post_load_weights(result)
             return self._process_weights_after_loading(result)
 
@@ -408,6 +416,31 @@ class SglangAdapter(EngineAdapter):
             if quant_method is not None:
                 with device_loading_context(module, self.target_device):
                     quant_method.process_weights_after_loading(module)
+        return result
+
+    def _finalize_model_specific_weights(
+        self,
+        result: LoadResult,
+        finalizers_by_model: dict[str, tuple[str, ...]],
+    ) -> LoadResult:
+        """Replay native load_weights hooks before SGLang post-processing."""
+        model = result.model
+        if model is None:
+            raise RuntimeError("SGLang RDMA post-load processing requires result.model")
+        finalizer_names = finalizers_by_model.get(type(model).__name__)
+        if not finalizer_names:
+            return result
+
+        # named_modules visits each subtree in order. A parent hook owns its children.
+        skip_prefix = None
+        for path, module in model.named_modules():
+            if skip_prefix is not None and path.startswith(skip_prefix):
+                continue
+            for name in finalizer_names:
+                finalize = getattr(module, name, None)
+                if callable(finalize):
+                    finalize()
+                    skip_prefix = f"{path}." if path else ""
         return result
 
     def _post_load_weights(self, result: LoadResult) -> LoadResult:

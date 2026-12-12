@@ -7,7 +7,7 @@ import ctypes
 import os
 import sys
 import weakref
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -351,6 +351,77 @@ def test_capture_then_collect_registers_bare_tensor_assign(
 
     assert "w_kc" in dict(model.self_attn.named_buffers())
     assert "self_attn.w_kc" in adapter.discover_tensors(SimpleNamespace(model=model))
+
+
+def test_qwen4_exp_receive_matches_fused_input_projection(mock_accelerator_backend_cls):
+    from modelexpress.tensor_utils import capture_tensor_attrs
+
+    class Attention(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.in_proj_qkvz = nn.Linear(3, 4, bias=False)
+            self.in_proj_ba = nn.Linear(3, 2, bias=False)
+            self._fused_in_proj_weight = None
+
+        def finalize_fused_in_proj(self):
+            qkvz, ba = self.in_proj_qkvz.weight, self.in_proj_ba.weight
+            fused = torch.cat([qkvz.data, ba.data])
+            qkvz.data, ba.data = fused[:4], fused[4:]
+            self._fused_in_proj_weight = fused
+
+    class Qwen4ExpForConditionalGeneration(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear_attn = Attention()
+
+    adapter = SglangAdapter(_load_config(), _model_config(), _device_config())
+    adapter.accelerator_backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+    source = Qwen4ExpForConditionalGeneration()
+    target = Qwen4ExpForConditionalGeneration()
+    with capture_tensor_attrs(adapter.accelerator_backend):
+        source.linear_attn.finalize_fused_in_proj()
+    with patch.object(adapter, "_process_weights_after_loading", side_effect=lambda r: r):
+        result = adapter.before_rdma_receive(LoadResult(target, target))
+    published = adapter.discover_tensors(LoadResult(source, source))
+    local = adapter.discover_tensors(result)
+    assert published.keys() == local.keys()
+    name = "linear_attn._fused_in_proj_weight"
+    local[name].copy_(published[name])
+    for layer in ("in_proj_qkvz", "in_proj_ba"):
+        torch.testing.assert_close(
+            getattr(target.linear_attn, layer).weight, getattr(source.linear_attn, layer).weight
+        )
+
+
+@pytest.mark.parametrize(
+    "architecture, expected",
+    [
+        ("Qwen4ExpForConditionalGeneration", ["parent", "sibling", "post_load", "quant"]),
+        ("Qwen3_5ForConditionalGeneration", ["post_load", "quant"]),
+    ],
+)
+def test_sglang_receive_runs_native_finalizers_once(monkeypatch, architecture, expected):
+    events = []
+    model = type(architecture, (nn.Module,), {})()
+    model.parent = nn.Module()
+    model.parent.child = nn.Module()
+    model.parent.child.finalize_fused_in_proj = lambda: events.append("child")
+    model.parent.finalize_fused_in_proj = lambda: events.append("parent")
+    model.sibling = nn.Module()
+    model.sibling.finalize_fused_in_proj = lambda: events.append("sibling")
+    model.post_load_weights = lambda: events.append("post_load")
+    model.quant_method = SimpleNamespace(
+        process_weights_after_loading=lambda _: events.append("quant")
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.model_loader.loader",
+        SimpleNamespace(device_loading_context=lambda *_: nullcontext()),
+    )
+
+    adapter = SglangAdapter(_load_config(), _model_config(), _device_config())
+    adapter.before_rdma_receive(LoadResult(model, model))
+    assert events == expected
 
 
 def test_sglang_adapter_discovery_uses_backend_predicate(
