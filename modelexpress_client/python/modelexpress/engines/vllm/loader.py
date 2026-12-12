@@ -280,9 +280,8 @@ class MxModelLoader(BaseModelLoader):
         against this existing instance instead of building a fresh one via
         `initialize_model()`. Each strategy decides what a reload changes for
         it: those that stream weights through vLLM's load_weights() run inside
-        `initialize_layerwise_reload`/`finalize_layerwise_reload` to avoid
-        transient double-materialization, while RDMA writes into the existing
-        buffers and must not have them deferred to meta.
+        vLLM's selected reload mode (direct or layerwise), while RDMA writes
+        processed weights into the existing buffers without entering that mode.
 
         Peers must not read weights while they are being overwritten, so P2P
         source-serving stops first unless a prior sleep() already stopped it.

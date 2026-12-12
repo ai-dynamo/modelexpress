@@ -652,6 +652,8 @@ class VllmAdapter(EngineAdapter):
             return
 
         if callable(direct_reload_active) and direct_reload_active(result.model) is True:
+            # vLLM has no public direct-abort hook. Clear attempt state without
+            # post-processing partial weights; the next strategy reloads in full.
             result.model.__dict__.pop("_direct_reload_begun", None)
             result.model.__dict__.pop("_loaded_params", None)
             lifecycle._weight_update_active = False

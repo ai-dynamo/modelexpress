@@ -107,9 +107,9 @@ class LoadStrategy(ABC):
 
         The default suits strategies that hand weights to the engine through
         its own load_weights() callbacks. A cold load needs nothing here. A
-        reload enters the engine's layerwise reload, which puts parameters
-        back on the meta device and materializes each layer as its weights
-        arrive, so a reload never transiently holds two copies of the model.
+        reload enters the engine's selected reload mode. Layerwise reload
+        materializes parameters as weights arrive; direct reload exposes the
+        checkpoint layout in the existing storage.
 
         Works on ``result`` in place: it is the stable envelope the chain
         holds for the whole attempt.
@@ -122,9 +122,9 @@ class LoadStrategy(ABC):
         """Bring the loaded weights to their final runtime layout.
 
         Runs only after `load` succeeded. On a cold load that is
-        :meth:`post_process`. On a reload, leaving the layerwise reload
-        entered by :meth:`prepare` already processed each layer as it
-        materialized, so post-processing must not run again.
+        :meth:`post_process`. On a reload, the engine's finish hook owns
+        post-processing for the mode entered by :meth:`prepare`, so it must
+        not run again here.
 
         Then registers the model's tensors with NIXL. Tensor discovery has to
         see the model in its final layout, which is only true from here on.
@@ -145,9 +145,10 @@ class LoadStrategy(ABC):
     def abort(self, result: LoadResult, ctx: LoadContext) -> None:
         """Undo whatever :meth:`prepare` started, after `load` failed.
 
-        Runs instead of :meth:`finalize`. A reload has to leave the layerwise
-        reload here too, so a fallback never starts against a model still
-        deferred to meta.
+        Runs instead of :meth:`finalize`. The engine's abort hook releases
+        reload state without requiring a complete update. This is not a
+        rollback of weight values: the next strategy must overwrite the model
+        in full, and the caller must not resume inference after a failed reload.
         """
         if ctx.is_reload:
             with mutates_model():
