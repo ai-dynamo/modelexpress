@@ -393,20 +393,67 @@ class ReceivedWeights:
         )
 
 
+def _serialized_mxfp4(checkpoint):
+    if (
+        checkpoint.get("quant_method") != "compressed-tensors"
+        or checkpoint.get("format") != "mxfp4-pack-quantized"
+        or checkpoint.get("quantization_status") != "compressed"
+        or checkpoint.get("kv_cache_scheme") is not None
+    ):
+        return False
+    groups = checkpoint.get("config_groups")
+    if not isinstance(groups, dict) or not groups:
+        return False
+    for group in groups.values():
+        if not isinstance(group, dict):
+            return False
+        weights = group.get("weights")
+        if (
+            group.get("format", checkpoint["format"]) != checkpoint["format"]
+            or group.get("input_activations") is not None
+            or group.get("output_activations") is not None
+            or not isinstance(weights, dict)
+            or weights.get("num_bits") != 4
+            or weights.get("type") != "float"
+            or weights.get("strategy") != "group"
+            or weights.get("group_size") != 32
+            or weights.get("symmetric") is not True
+            or weights.get("dynamic", False) is not False
+        ):
+            return False
+    return True
+
+
 def checkpoint_quantization(model_config):
     quantization = getattr(model_config, "quantization", None)
-    checkpoint = getattr(model_config.hf_config, "quantization_config", None)
+    config = model_config.hf_config
+    checkpoint = getattr(config, "quantization_config", None)
+    text_config = getattr(model_config, "hf_text_config", None)
+    if text_config is None:
+        text_config = getattr(config, "text_config", None)
+    nested = (
+        text_config.get("quantization_config")
+        if isinstance(text_config, dict)
+        else getattr(text_config, "quantization_config", None)
+    )
+    if checkpoint is not None and nested is not None and checkpoint != nested:
+        raise ValueError("conflicting root and text checkpoint quantization")
+    if checkpoint is None:
+        checkpoint = nested
     if quantization is None and not checkpoint:
         return None
-    if (
-        quantization == "modelopt_fp4"
-        and isinstance(checkpoint, dict)
-        and checkpoint.get("quant_method") in ("modelopt", "modelopt_fp4")
-        and checkpoint.get("quant_algo") == "NVFP4"
-    ):
-        return quantization
+    if isinstance(checkpoint, dict):
+        if (
+            quantization == "modelopt_fp4"
+            and checkpoint.get("quant_method") in ("modelopt", "modelopt_fp4")
+            and checkpoint.get("quant_algo") == "NVFP4"
+        ):
+            return quantization
+        if quantization == "compressed-tensors" and _serialized_mxfp4(checkpoint):
+            return quantization
     raise ValueError(
-        "cross-topology POC supports unquantized or serialized ModelOpt NVFP4 checkpoints"
+        "cross-topology POC supports unquantized, serialized ModelOpt NVFP4, "
+        "or serialized compressed-tensors MXFP4 checkpoints"
     )
 
 

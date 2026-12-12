@@ -1808,9 +1808,20 @@ from disk and the target must receive every weight over NIXL, with no disk
 fallback. Start and health-check the source before starting the target. This
 path does not elect a disk seed, discover sources, or coordinate concurrent
 cold starts. It supports PP=DP=1, unquantized weights and serialized ModelOpt NVFP4
-checkpoints (`--quantization modelopt_fp4`). Online quantization, FP8 and mixed-precision
-checkpoint modes remain excluded. All source ranks
-must consume the same complete HF tensor catalog. Iterator order may differ
+checkpoints (`--quantization modelopt_fp4`), and serialized compressed-tensors
+MXFP4 checkpoints (`mxfp4-pack-quantized`, static symmetric 4-bit float weights
+with groups of 32). Packed weights and scales are captured before native
+transforms and replayed through the target native loader; MX does not repack
+them. Nested text-model quantization is checked for multimodal configurations.
+Online quantization, FP8, activation/KV quantization and other mixed-precision
+checkpoint modes remain excluded. Kimi-K3.1 requires a runtime that registers
+`KimiK31ForConditionalGeneration`; a generic Transformers fallback is not a
+qualified substitute. Format support alone does not qualify every model or
+parallel layout. A reduced Kimi-K3.1-Pro checkpoint (four layers, 32 experts)
+was validated on GB200 with a TP2 source and TP1 target on separate nodes:
+all 296 final tensors and three greedy generations, including log probabilities,
+matched native loading exactly. This does not qualify the full 1.56 TB model.
+All source ranks must consume the same complete HF tensor catalog. Iterator order may differ
 between source ranks; the receiver replays the first source manifest's order. Use only trusted, isolated test networks: the
 explicit source HTTP endpoints expose registration metadata without auth.
 

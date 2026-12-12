@@ -387,7 +387,7 @@ def test_only_explicit_serialized_nvfp4_is_enabled(engine, checkpoint, accepted)
 def test_packed_weights_and_scales_keep_exact_bytes(dtype):
     from modelexpress.engines.sglang.cross_topology import tensor_digest
 
-    original = torch.arange(35).reshape(5, 7).to(dtype)
+    original = (torch.arange(35) * 7).reshape(5, 7).to(dtype)
     captures = [CheckpointCapture(rank, 2, "cpu", 2048) for rank in range(2)]
     for capture in captures:
         list(capture([("packed.weight_or_scale", original)]))
@@ -401,3 +401,94 @@ def test_packed_weights_and_scales_keep_exact_bytes(dtype):
         plan_tensor("packed.weight_or_scale", target, shards)
     )
     assert tensor_digest(target) == tensor_digest(original)
+
+
+def mxfp4_checkpoint():
+    return {
+        "quant_method": "compressed-tensors",
+        "format": "mxfp4-pack-quantized",
+        "quantization_status": "compressed",
+        "config_groups": {
+            "group_0": {
+                "targets": ["Linear"],
+                "weights": {
+                    "num_bits": 4,
+                    "type": "float",
+                    "strategy": "group",
+                    "group_size": 32,
+                    "symmetric": True,
+                    "dynamic": False,
+                },
+            },
+        },
+    }
+
+
+@pytest.mark.parametrize("location", ["root", "text", "text_dict", "hf_text", "both"])
+def test_serialized_mxfp4_in_multimodal_config(location):
+    from modelexpress.engines.sglang.cross_topology import checkpoint_quantization
+
+    checkpoint = mxfp4_checkpoint()
+    root = SimpleNamespace()
+    config = SimpleNamespace(quantization="compressed-tensors", hf_config=root)
+    if location in ("root", "both"):
+        root.quantization_config = checkpoint
+    if location in ("text", "both"):
+        root.text_config = SimpleNamespace(quantization_config=checkpoint)
+    elif location == "text_dict":
+        root.text_config = {"quantization_config": checkpoint}
+    elif location == "hf_text":
+        config.hf_text_config = SimpleNamespace(quantization_config=checkpoint)
+    assert checkpoint_quantization(config) == "compressed-tensors"
+    config.quantization = None
+    with pytest.raises(ValueError, match="serialized compressed-tensors MXFP4"):
+        checkpoint_quantization(config)
+
+
+@pytest.mark.parametrize(
+    "scope,key,value",
+    [
+        ("root", "format", "pack-quantized"),
+        ("root", "quantization_status", "frozen"),
+        ("root", "quant_method", "mxfp4"),
+        ("root", "kv_cache_scheme", {"num_bits": 8}),
+        ("root", "config_groups", {}),
+        ("group", "input_activations", {"num_bits": 8}),
+        ("group", "output_activations", {"num_bits": 8}),
+        ("group", "format", "float-quantized"),
+        ("group", "weights", None),
+        ("weight", "num_bits", 8),
+        ("weight", "type", "int"),
+        ("weight", "group_size", 64),
+        ("weight", "strategy", "channel"),
+        ("weight", "symmetric", False),
+        ("weight", "dynamic", True),
+    ],
+)
+def test_mxfp4_rejects_unsupported_schemes(scope, key, value):
+    from modelexpress.engines.sglang.cross_topology import checkpoint_quantization
+
+    checkpoint = mxfp4_checkpoint()
+    group = checkpoint["config_groups"]["group_0"]
+    target = {"root": checkpoint, "group": group, "weight": group["weights"]}[scope]
+    target[key] = value
+    config = SimpleNamespace(
+        quantization="compressed-tensors",
+        hf_config=SimpleNamespace(quantization_config=checkpoint),
+    )
+    with pytest.raises(ValueError, match="serialized compressed-tensors MXFP4"):
+        checkpoint_quantization(config)
+
+
+def test_conflicting_multimodal_quantization_fails_closed():
+    from modelexpress.engines.sglang.cross_topology import checkpoint_quantization
+
+    config = SimpleNamespace(
+        quantization="compressed-tensors",
+        hf_config=SimpleNamespace(
+            quantization_config=mxfp4_checkpoint(),
+            text_config=SimpleNamespace(quantization_config={"quant_method": "fp8"}),
+        ),
+    )
+    with pytest.raises(ValueError, match="conflicting"):
+        checkpoint_quantization(config)
