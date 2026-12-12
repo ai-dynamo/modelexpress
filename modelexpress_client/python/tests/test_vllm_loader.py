@@ -774,10 +774,22 @@ class TestSleepWakeReloadHooks:
                 )
                 is model
             )
-        with pytest.raises(ValueError, match="is_checkpoint_format=False"):
-            loader.reload_model(
-                MagicMock(), MagicMock(), model, is_checkpoint_format=False
-            )
+
+    @pytest.mark.parametrize("last_sleep_level", [None, 1, 2])
+    def test_reload_model_rejects_runtime_format_before_changing_state(
+        self, last_sleep_level
+    ):
+        loader = _make_loader()
+        loader._last_sleep_level = last_sleep_level
+        with patch.object(loader, "_stop_serving") as stop, \
+             patch.object(loader, "_load_or_reload_model") as load:
+            with pytest.raises(ValueError, match="is_checkpoint_format=False"):
+                loader.reload_model(
+                    MagicMock(), MagicMock(), MagicMock(), is_checkpoint_format=False
+                )
+        stop.assert_not_called()
+        load.assert_not_called()
+        assert loader._last_sleep_level == last_sleep_level
 
     @pytest.mark.parametrize("last_sleep_level", [1, 2])
     def test_on_wake_up_clears_sleep_level_when_weights_woken(self, last_sleep_level):
