@@ -1818,3 +1818,24 @@ in the preserved-base record, so a sibling request can restore the still-serving
 base before activation. Preparation, install and cache-head locks
 protect the served base; a background target never advances again before activation.
 The shared stage-process supervisor handles startup, replacement, and shutdown.
+
+The optional in-place checkpoint installer uses `inference/staging.py` for
+nonzero XOR offsets and values, and vLLM `inplace.py` / `sparse_experts.py` for
+layout-aware installation. It preserves live addresses and zero-initializes
+reload temporaries, including padding. Peers agree on sparse layouts and drain
+remaining collective reads on local failure; failed installs are not atomic.
+
+In-place installation retains its validated `StagedDelta` mapping through the
+install and final rank agreement. The installer accepts that mapping directly,
+so validation and installation cannot diverge on a second open. Standalone and
+overlay mappings are opened in a coordinated phase before install preflight;
+locally owned mappings close on every exit, after GPU synchronization on success.
+Ranks also agree on backend eligibility and staging-reader allocation before
+any staged-byte gather or live write. A local setup failure closes pending readers
+and makes every rank use the checkpoint reload fallback.
+
+The opt-in GPU regression `MX_TEST_INDEXER_PAIR_RELOAD=1 pytest tests/gpu/test_indexer_pair_reload.py`
+(from `modelexpress_client/python`) exercises real vLLM FP8 pair loading and
+layerwise reload accounting for completed and stranded pairs, including final
+fused values, one-time processing, and original storage preservation. It requires
+CUDA and vLLM; a skipped local run does not qualify these paths.

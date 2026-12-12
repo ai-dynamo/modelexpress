@@ -382,3 +382,23 @@ delta can require a full checkpoint copy. Budget disk capacity and serving I/O
 accordingly. This path does not enable in-place installation, surgical reload, or
 full-checkpoint streaming. An explicit staging integration should disable
 autonomous discovery when it needs sole control over staging schedules.
+
+`MX_REFIT_INPLACE` (default `false`) stages verified XOR bytes for supported vLLM
+installations. Checkpoint files are still fully materialized before activation.
+The installer selects expert, generic XOR, or target-value reload paths according
+to kernel capabilities; unsupported configurations retain checkpoint reloads.
+GPU/host input placement is automatic. SGLang never stages these artifacts.
+After a failed live install the replica must stop serving and recover every rank
+from a verified checkpoint before accepting more traffic.
+
+Optional XOR collection uses a host-memory budget derived from available memory
+and cgroup limits. Exhaustion discards the entire partial staging result while
+checkpoint materialization continues; installation then uses the verified
+checkpoint reload. Non-expert reload correction keeps its snapshots on the host
+and transfers bounded chunks instead of cloning whole groups on the GPU. If the
+snapshots do not fit the host budget, ranks agree to use checkpoint reload before
+any in-place writes. Ranks also agree on staging availability and validity before
+entering staged-byte collectives and agree again before a post-install reload
+fallback. A fatal installation error fails all participating ranks instead of
+resuming only the successful ones. With `MX_REFIT_INPLACE=false`, these additional
+in-place collectives are skipped.
