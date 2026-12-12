@@ -1522,3 +1522,21 @@ client staging path rather than launching another worker. See the
 ## RL refit CI harness
 
 The RL refit CI harness and its scenario lifecycle are described in the [RL refit architecture](rl/ARCHITECTURE.md#rl-refit-ci-harness).
+
+## M2N prepared descriptor geometry
+
+When an explicit native handle provides `prepare_reshard`, the collective half
+prepares both sides of each active parameter from the admitted plan. Templates
+carry fixed local shapes, dtype, mesh and placements, with no tensor buffers.
+Preparation is atomic: failure destroys the unused handle, or quarantines it
+if destruction fails, while preserving the original error.
+
+Each submission resolves fresh descriptors from the current staging buffers and
+rejects shape or dtype changes before calling `Handle.reshard(..., prepared=...)`.
+The cache belongs to one half, plan and handle; abort or close clears it, and a
+new session/plan gets a new cache. CUDA buffers still follow the existing
+completion and quarantine rules. Older wrappers without this optional API use
+the existing functional reshard path. Group ordering, watchdogs and timers are
+unchanged. This optional integration requires the corresponding proposed native
+API; installed-runtime GPU correctness and matched timing must be qualified
+before adopting it in a deployment.

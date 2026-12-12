@@ -21,6 +21,7 @@ import threading
 import time
 from collections import OrderedDict, deque
 from contextlib import nullcontext
+from dataclasses import dataclass
 from typing import Any
 
 from . import envs
@@ -418,6 +419,87 @@ def _reshard(
         reshard(src, dst, comm.handle, **kwargs)
 
 
+@dataclass(frozen=True)
+class _PreparedEntry:
+    src: Any
+    dst: Any
+    src_placements: tuple[Any, ...]
+    dst_placements: tuple[Any, ...]
+    native: Any
+
+
+def _prepare_entry(handle: Any, entry: ParamPlan) -> _PreparedEntry:
+    from nccl.m2n import DistTensor, Mesh, Replicate, Shard
+
+    templates, placements = [], []
+    for side in ("src", "dst"):
+        mesh = getattr(entry, f"{side}_mesh")
+        layout = getattr(entry, f"{side}_placements")
+        shape = list(entry.global_shape)
+        native_placements = []
+        for extent, placement in zip(mesh.shape, layout, strict=True):
+            dim = placement.dim
+            if dim is None:
+                native_placements.append(Replicate())
+            else:
+                if shape[dim] % extent:
+                    raise ValueError(
+                        f"{entry.name}: {side} shape is not divisible by its mesh"
+                    )
+                shape[dim] //= extent
+                native_placements.append(Shard(dim))
+        placements.append(tuple(native_placements))
+        templates.append(
+            DistTensor(
+                None,
+                local_shape=tuple(shape),
+                dtype=entry.dtype,
+                mesh=Mesh(mesh.shape, start_rank=mesh.rank_offset),
+                placements=native_placements,
+            )
+        )
+    return _PreparedEntry(*templates, *placements, handle.prepare_reshard(*templates))
+
+
+def _prepared_reshard(
+    *,
+    comm: LaneCommunicator,
+    entry: ParamPlan,
+    src: Any,
+    dst: Any,
+    handle: Any,
+    metadata: _PreparedEntry,
+) -> None:
+    from nccl.m2n import DistTensor
+
+    descriptors = []
+    for side, buffer, template, placements in (
+        ("src", src, metadata.src, metadata.src_placements),
+        ("dst", dst, metadata.dst, metadata.dst_placements),
+    ):
+        if buffer is None:
+            descriptors.append(template)
+            continue
+        # Infer from the current buffer rather than overriding its geometry:
+        # a resized or retyped tensor must never reuse the admitted plan.
+        descriptor = DistTensor(buffer, mesh=template.mesh, placements=placements)
+        if (
+            descriptor.local_shape != template.local_shape
+            or descriptor.dtype != template.dtype
+        ):
+            raise ValueError(
+                f"{entry.name}: current {side} buffer does not match the admitted plan"
+            )
+        descriptors.append(descriptor)
+    with _M2N_CALL_LOCK:
+        handle.reshard(
+            comm.handle,
+            *descriptors,
+            stream=stream_handle(comm.stream) if comm.stream is not None else None,
+            prepared=metadata.native,
+        )
+
+
 class _CollectiveHalf:
     """Shared plan walking, layer grouping and lane bookkeeping."""
 
@@ -493,6 +575,7 @@ class _CollectiveHalf:
         # This half's explicit M2N handle. One per half, and a half is one group
         # at one epoch, so the handle never outlives the lanes it was used on.
         self._m2n_handle: Any | None = None
+        self._prepared_entries: dict[str, _PreparedEntry] = {}
         self._closed = False
 
     @property
@@ -506,7 +589,26 @@ class _CollectiveHalf:
                 f"{self._epoch} was aborted or closed; compute_plan must run again"
             )
         if self._m2n_handle is None:
-            self._m2n_handle = _m2n_init()
+            handle = _m2n_init()
+            prepared = {}
+            try:
+                if callable(getattr(handle, "prepare_reshard", None)):
+                    with _M2N_CALL_LOCK:
+                        prepared = {
+                            entry.name: _prepare_entry(handle, entry)
+                            for entry in self._bulk
+                        }
+            except BaseException:
+                try:
+                    _m2n_destroy(handle)
+                except Exception:
+                    _QUARANTINED_M2N_HANDLES.append(handle)
+                    logger.exception(
+                        "failed to destroy unused M2N handle after preparation; quarantined"
+                    )
+                raise
+            self._prepared_entries = prepared
+            self._m2n_handle = handle
         return self._m2n_handle
 
     def _lanes_quiesced(self, quiesce_s: float) -> bool:
@@ -553,6 +655,7 @@ class _CollectiveHalf:
         """
         handle = self._m2n_handle
         self._m2n_handle = None
+        self._prepared_entries.clear()
         if handle is None:
             return
         if not self._lanes_quiesced(quiesce_s):
@@ -571,8 +674,7 @@ class _CollectiveHalf:
         except Exception:  # noqa: BLE001 - the lanes must still be torn down
             _QUARANTINED_M2N_HANDLES.append(handle)
             logger.exception(
-                "destroying the M2N handle of group %s at epoch %s failed; "
-                "quarantined",
+                "destroying the M2N handle of group %s at epoch %s failed; quarantined",
                 self._group_id,
                 self._epoch,
             )
@@ -734,9 +836,7 @@ class _CollectiveHalf:
         if wedged is not None:
             # The kernel the abort could not stop may still use these buffers,
             # so they are quarantined, never freed; new containers replace them.
-            _QUARANTINED_REFIT_BUFFERS.append(
-                (self._pending_contexts, self._in_flight)
-            )
+            _QUARANTINED_REFIT_BUFFERS.append((self._pending_contexts, self._in_flight))
             self._pending_contexts = []
             self._in_flight = OrderedDict()
         self._active_lanes.clear()
@@ -773,9 +873,7 @@ class _CollectiveHalf:
         for lane in lanes:
             remaining = self._remaining()
             try:
-                lane.synchronize(
-                    timeout_s=None if remaining == math.inf else remaining
-                )
+                lane.synchronize(timeout_s=None if remaining == math.inf else remaining)
             except TimeoutError:
                 self._fail_deadline()
         self._active_lanes.clear()
@@ -853,9 +951,13 @@ class _CollectiveHalf:
         # Each per-call reshard takes the lock itself, so the windowed path
         # does not hold it across the window waits.
         group_lock = _M2N_CALL_LOCK if window is None else nullcontext()
-        with group_lock, _blocked_reshard_watch(
-            ordered[0], next(iter(lanes.values())), started, calls=len(ordered)
-        ), (m2n.group() if grouped else nullcontext()):
+        with (
+            group_lock,
+            _blocked_reshard_watch(
+                ordered[0], next(iter(lanes.values())), started, calls=len(ordered)
+            ),
+            m2n.group() if grouped else nullcontext(),
+        ):
             for entry in ordered:
                 if not grouped:
                     # Each per-call reshard is issued on its own, so the
@@ -872,13 +974,24 @@ class _CollectiveHalf:
                 self._pending_contexts.append(ctx)
                 checked = len(regions)
                 _check_storage(regions, entry, src(ctx), dst(ctx))
-                _reshard(
-                    comm=lane,
-                    entry=entry,
-                    src=src(ctx),
-                    dst=dst(ctx),
-                    handle=handle,
-                )
+                metadata = self._prepared_entries.get(entry.name)
+                if metadata is None:
+                    _reshard(
+                        comm=lane,
+                        entry=entry,
+                        src=src(ctx),
+                        dst=dst(ctx),
+                        handle=handle,
+                    )
+                else:
+                    _prepared_reshard(
+                        comm=lane,
+                        entry=entry,
+                        src=src(ctx),
+                        dst=dst(ctx),
+                        handle=handle,
+                        metadata=metadata,
+                    )
                 if window is None:
                     staged.append((entry, lane, spec, ctx))
                     continue
