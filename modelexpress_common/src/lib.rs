@@ -48,6 +48,9 @@ pub mod grpc {
     pub mod refit_collective {
         tonic::include_proto!("model_express.refit_collective");
     }
+    pub mod fanout {
+        tonic::include_proto!("model_express.fanout");
+    }
 }
 
 /// Defines the shared response format between server and client (legacy HTTP)
