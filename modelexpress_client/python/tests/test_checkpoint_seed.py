@@ -178,6 +178,55 @@ def test_merge_rejects_mixed_or_duplicate_seeds():
         cs.merge_manifests([dict(base, fingerprint="a", files=[bad])])
 
 
+def test_merge_rejects_an_incomplete_set_of_seeds():
+    def seed(agent, names, listed=("a.safetensors", "b.safetensors")):
+        files = [{"name": n, "addr": 1, "data_bytes": 4, "tensors": [[n + ".x", "F32", [1], 0, 4]]} for n in names]
+        return {"schema": cs.MANIFEST_SCHEMA, "fingerprint": "fp", "checkpoint_files": list(listed), "agent": agent,
+                "metadata": "", "files": files}
+
+    both = cs.merge_manifests([seed("s0", ["a.safetensors"]), seed("s1", ["b.safetensors"])])
+    assert [f.entry.name for f in both] == ["a.safetensors", "b.safetensors"]
+    with pytest.raises(ValueError, match="no seed serves 1 checkpoint file"):
+        cs.merge_manifests([seed("s0", ["a.safetensors"])])
+    with pytest.raises(ValueError, match="different checkpoint files"):
+        cs.merge_manifests([seed("s0", ["a.safetensors"]), seed("s1", ["b.safetensors"], listed=["b.safetensors"])])
+
+
+@pytest.mark.parametrize("stop", ["close", "raise"])
+def test_stream_waits_for_the_read_in_flight_when_stopped_early(stop):
+    entry = cs.FileEntry("a.safetensors", 0, 8, (cs.TensorEntry("x", "F32", (1,), 0, 4), cs.TensorEntry("y", "F32", (1,), 4, 8)))
+    chunks = cs.plan_chunks([cs.SeedFile("s0", 0, entry)], 4)
+    assert len(chunks) == 2
+    staging = [torch.zeros(4 + cs.STAGING_ALIGN, dtype=torch.uint8) for _ in range(2)]
+    posted, waited = [], []
+
+    def post_read(chunk, buffer):
+        posted.append(chunk)
+        return len(posted)
+
+    stream = cs.iterate_chunks(chunks, staging, post_read, waited.append, lambda v: v.clone())
+    assert next(stream)[0] == "x"
+    assert posted == chunks and waited == [1]
+    if stop == "close":
+        stream.close()
+    else:
+        with pytest.raises(RuntimeError):
+            stream.throw(RuntimeError("loader failed"))
+    assert waited == [1, 2]
+
+
+def test_local_fingerprint_is_none_without_local_weight_files(tmp_path):
+    from types import SimpleNamespace
+
+    from modelexpress.load_strategy.checkpoint_seed_strategy import _local_fingerprint
+
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"x": "a.safetensors"}}))
+    assert _local_fingerprint(SimpleNamespace(model_config=SimpleNamespace(model=str(tmp_path)))) is None
+    _checkpoint(tmp_path)
+    expected = cs.checkpoint_fingerprint(cs.checkpoint_files(tmp_path))
+    assert _local_fingerprint(SimpleNamespace(model_config=SimpleNamespace(model=str(tmp_path)))) == expected
+
+
 def test_strategy_is_off_without_seed_urls(monkeypatch):
     from types import SimpleNamespace
 

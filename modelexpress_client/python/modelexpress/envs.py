@@ -351,12 +351,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MX_MS_DISTRIBUTED": lambda: (
         os.environ.get("MX_MS_DISTRIBUTED", "1").lower() in ("1", "true")
     ),
-    # ── InstantTensor loader ───────────────────────────────────────────────
-    # Enabled by default; the strategy is still gated on the instanttensor
-    # package and a CUDA device, so opting out is only needed to force a
-    # different local-load path. Set MX_INSTANT_TENSOR=0 to disable.
-    # Checkpoint seeds (python -m modelexpress.checkpoint_seed) to stream the
-    # raw checkpoint from, comma-separated; any TP/EP/PP layout can read them.
+    # ── Checkpoint seeds ───────────────────────────────────────────────────
+    # Seeds (python -m modelexpress.checkpoint_seed) to stream the raw
+    # checkpoint from, comma-separated; any TP/EP/PP layout can read them.
     "MX_CHECKPOINT_SEED_URLS": lambda: [
         u.strip()
         for u in os.environ.get("MX_CHECKPOINT_SEED_URLS", "").split(",")
@@ -365,6 +362,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MX_CHECKPOINT_SEED_STAGING_BYTES": lambda: _env_int(
         "MX_CHECKPOINT_SEED_STAGING_BYTES", 4 << 30
     ),
+    # ── InstantTensor loader ───────────────────────────────────────────────
+    # Enabled by default; the strategy is still gated on the instanttensor
+    # package and a CUDA device, so opting out is only needed to force a
+    # different local-load path. Set MX_INSTANT_TENSOR=0 to disable.
     "MX_INSTANT_TENSOR": lambda: (
         os.environ.get("MX_INSTANT_TENSOR", "1").lower() in ("1", "true")
     ),

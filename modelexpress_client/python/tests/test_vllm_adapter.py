@@ -2236,6 +2236,11 @@ class TestSelectCheckpointTensors:
             "lm.layers.0.attn.weight",
         }
 
+    def test_an_empty_selection_loads_nothing(self, monkeypatch):
+        self._install(monkeypatch, None)
+        model = SimpleNamespace(is_unused_checkpoint_weight=lambda name: True)
+        assert self._adapter().select_checkpoint_tensors(LoadResult(value=model, model=model), self.NAMES) == set()
+
     def test_loads_everything_without_ep_filter_or_model_rule(self, monkeypatch):
         self._install(monkeypatch, None)
         model = SimpleNamespace()

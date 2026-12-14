@@ -222,10 +222,12 @@ class CheckpointSeed:
             if buffer.numel():
                 self._registrations.append(self.manager.register_dram_buffer(buffer))
 
-    def manifest(self, fingerprint: str) -> dict:
+    def manifest(self, fingerprint: str, checkpoint_files: Sequence[str]) -> dict:
+        """``checkpoint_files`` names every file of the checkpoint, so a worker can tell when a seed is missing."""
         return {
             "schema": MANIFEST_SCHEMA,
             "fingerprint": fingerprint,
+            "checkpoint_files": sorted(checkpoint_files),
             "agent": self.manager.agent_name,
             "metadata": base64.b64encode(self.manager.nixl_metadata).decode(),
             "files": [
@@ -281,7 +283,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     logger.info("CHECKPOINT_SEED_LOADED files=%d bytes=%d seconds=%.1f GB/s=%.2f",
                 len(seed.entries), total, seconds, total / max(seconds, 1e-9) / 1e9)
     seed.register()
-    payload = json.dumps(seed.manifest(fingerprint), separators=(",", ":")).encode()
+    payload = json.dumps(seed.manifest(fingerprint, [p.name for p in all_files]), separators=(",", ":")).encode()
     serve_manifest(payload, args.port, args.host)
     url = f"http://{os.uname().nodename}:{args.port}"
     logger.info("CHECKPOINT_SEED_READY url=%s fingerprint=%s shard=%s manifest_bytes=%d",
@@ -336,6 +338,13 @@ def merge_manifests(manifests: Sequence[dict], expected_fingerprint: str | None 
             for t in tensors:
                 torch_dtype(t.dtype)
             files[f["name"]] = SeedFile(m["agent"], int(f["addr"]), FileEntry(f["name"], 0, int(f["data_bytes"]), tensors))
+    listed = {tuple(m["checkpoint_files"]) for m in manifests if "checkpoint_files" in m}
+    if len(listed) > 1:
+        raise ValueError("checkpoint seeds list different checkpoint files")
+    if listed and (missing := sorted(set(next(iter(listed))) - files.keys())):
+        raise ValueError(
+            f"no seed serves {len(missing)} checkpoint file(s), e.g. {missing[0]}: list every seed in MX_CHECKPOINT_SEED_URLS"
+        )
     return [files[n] for n in sorted(files)]
 
 
@@ -411,17 +420,25 @@ def iterate_chunks(
     if not chunks:
         return
     pending = post_read(chunks[0], staging[0])
-    for k, chunk in enumerate(chunks):
-        buffer = staging[k % len(staging)]
-        wait(pending)
-        pending = None
-        if k + 1 < len(chunks):
-            before_reuse()
-            pending = post_read(chunks[k + 1], staging[(k + 1) % len(staging)])
-        for t, offset in chunk.tensors:
-            raw = buffer[offset : offset + t.nbytes]
-            view = raw.view(torch_dtype(t.dtype)).reshape(t.shape)
-            yield t.name, copy_out(view)
+    try:
+        for k, chunk in enumerate(chunks):
+            buffer = staging[k % len(staging)]
+            wait(pending)
+            pending = None
+            if k + 1 < len(chunks):
+                before_reuse()
+                pending = post_read(chunks[k + 1], staging[(k + 1) % len(staging)])
+            for t, offset in chunk.tensors:
+                raw = buffer[offset : offset + t.nbytes]
+                view = raw.view(torch_dtype(t.dtype)).reshape(t.shape)
+                yield t.name, copy_out(view)
+    finally:
+        # A read still in flight would write into staging after the caller frees it.
+        if pending is not None:
+            try:
+                wait(pending)
+            except Exception as e:
+                logger.warning("checkpoint stream stopped with a read in flight that did not complete: %s", e)
 
 
 def stream_from_seeds(

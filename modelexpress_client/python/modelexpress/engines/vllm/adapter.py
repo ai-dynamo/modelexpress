@@ -735,7 +735,7 @@ class VllmAdapter(EngineAdapter):
                 return False
             return local_expert_ids is None or not should_skip_weight(name, local_expert_ids)
 
-        return {n for n in names if wanted(n)} or None
+        return {n for n in names if wanted(n)}
 
     def _local_expert_ids(self, model) -> set[int] | None:
         """The experts vLLM's own loader would read on this rank, or None for all."""
