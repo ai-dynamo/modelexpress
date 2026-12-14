@@ -244,7 +244,30 @@ def _publish(capture, adapter, options, identity):
     )
 
 
+def receive_settings(options):
+    verify = options.get("verify_checksums", False)
+    if not isinstance(verify, bool):
+        raise TypeError("verify_checksums must be a JSON boolean")
+    mode = options.get("receive_mode", "batched")
+    if mode not in ("per_tensor", "tiny", "batched"):
+        raise ValueError("receive_mode must be per_tensor, tiny or batched")
+    settings = {"verify_checksums": verify, "receive_mode": mode}
+    for name, default in (
+        ("max_staging_bytes", 2 * 1024**3),
+        ("max_batch_bytes", 64 * 1024**2),
+        ("max_batch_descriptors", 4096),
+    ):
+        value = options.get(name, default)
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"{name} must be a positive integer")
+        settings[name] = value
+    if settings["max_batch_descriptors"] > 65536:
+        raise ValueError("max_batch_descriptors must not exceed 65536")
+    return settings
+
+
 def _receive(adapter, options, identity):
+    settings = receive_settings(options)
     urls = options.get("source_urls", [])
     if not urls:
         raise ValueError("target requires explicit source_urls")
@@ -309,7 +332,9 @@ def _receive(adapter, options, identity):
     manager = NixlTransferManager(
         f"cross-target-{uuid.uuid4().hex}", adapter.get_device_id()
     )
-    stream = ReceivedWeights(manager, shapes, dtypes, domains, adapter.target_device)
+    stream = ReceivedWeights(
+        manager, shapes, dtypes, domains, adapter.target_device, **settings
+    )
     _sessions.append(stream)
     manager.initialize()
     agents = {
@@ -334,62 +359,209 @@ def _receive_buffer(shape, dtype, device):
 
 
 class ReceivedWeights:
-    """Stream independently owned HF inputs; never overwrite a loader's views.
+    """Preserve native input ownership while amortizing RDMA registrations.
 
-    Only one GPU input is registered for RDMA at a time. SGLang consumes GPU
-    inputs inline instead of queuing CPU MoE inputs. Native loaders may retain
-    inputs, so their memory is additional to the per-transfer staging budget.
-    Keep the pending input reachable on failure, including uncertain RDMA reads.
+    Tiny slots are never reused. General arena inputs are copied into independent
+    storage before native handoff. Failed reads retain all arenas through the
+    session owner because releasing a transfer handle does not prove completion.
     """
 
-    def __init__(self, manager, shapes, dtypes, domains, device="cpu"):
+    def __init__(
+        self,
+        manager,
+        shapes,
+        dtypes,
+        domains,
+        device="cpu",
+        *,
+        verify_checksums=False,
+        receive_mode="per_tensor",
+        max_staging_bytes=2 * 1024**3,
+        max_batch_bytes=64 * 1024**2,
+        max_batch_descriptors=4096,
+    ):
         self.manager = manager
         self.device = device
         self.shapes, self.dtypes, self.domains = shapes, dtypes, domains
+        self.verify_checksums = verify_checksums
+        self.receive_mode = receive_mode
+        self.max_staging_bytes = max_staging_bytes
+        self.max_batch_bytes = max_batch_bytes
+        self.max_batch_descriptors = max_batch_descriptors
         self.transport = None
         self.pending = None
+        self.arenas = {}
+        self.tiny_views = {}
+        self.arena_names = {}
         self.started = self.complete = False
         self.peak_registered_bytes = 0
         self.receive_seconds = 0.0
+        self.copy_seconds = 0.0
+        self.read_batches = self.verified_inputs = self.registration_calls = 0
+
+    def _verify(self, name, tensor):
+        if not self.verify_checksums:
+            return
+        for shard in self.domains[name]:
+            view = tensor[
+                tuple(slice(o, o + n) for o, n in zip(shard.shard_offset, shard.shape))
+            ]
+            if tensor_digest(view) != shard.digest:
+                raise ValueError(f"received shard checksum mismatch: {name}")
+        self.verified_inputs += 1
+
+    def _size(self, name):
+        return math.prod(self.shapes[name]) * self.dtypes[name].itemsize
+
+    def _view(self, arena, name, offset):
+        return (
+            arena[offset : offset + self._size(name)]
+            .view(self.dtypes[name])
+            .reshape(self.shapes[name])
+        )
+
+    def _prepare_arenas(self):
+        largest = max(self._size(name) for name in self.shapes)
+        if largest > self.max_staging_bytes:
+            raise ValueError("an HF loader input exceeds staging budget")
+        limit = min(16 * 1024**2, self.max_staging_bytes - largest)
+        offsets = {}
+        used = 0
+        for name in self.shapes:
+            size = self._size(name)
+            if size > 8:
+                continue
+            alignment = self.dtypes[name].itemsize
+            offset = (used + alignment - 1) // alignment * alignment
+            if offset + size <= limit:
+                offsets[name] = offset
+                used = offset + size
+        if used:
+            self.arenas["tiny"] = _receive_buffer((used,), torch.uint8, self.device)
+            self.tiny_views = {
+                name: self._view(self.arenas["tiny"], name, offset)
+                for name, offset in offsets.items()
+            }
+        remaining = [name for name in self.shapes if name not in self.tiny_views]
+        if remaining and self.receive_mode == "batched":
+            capacity = min(
+                self.max_staging_bytes - used,
+                max(self.max_batch_bytes, max(self._size(n) for n in remaining)),
+            )
+            self.arenas["receive"] = _receive_buffer(
+                (capacity,), torch.uint8, self.device
+            )
+        if self.arenas:
+            prefix = f"mx-arena-{uuid.uuid4().hex}-"
+            self.arena_names = {name: prefix + name for name in self.arenas}
+            if any(name in self.shapes for name in self.arena_names.values()):
+                raise ValueError("arena registration name collides with input")
+            self.manager.register_additional_tensors(
+                {self.arena_names[name]: tensor for name, tensor in self.arenas.items()}
+            )
+            self.registration_calls += 1
+            self.peak_registered_bytes = sum(t.numel() for t in self.arenas.values())
+        self._read_views(self.tiny_views.items())
+
+    def _read_views(self, items):
+        descriptors = []
+        for name, tensor in items:
+            for descriptor in plan_tensor(name, tensor, self.domains[name]):
+                descriptors.append(descriptor)
+                if len(descriptors) == self.max_batch_descriptors:
+                    self.transport.read(descriptors)
+                    self.read_batches += 1
+                    descriptors = []
+        if descriptors:
+            self.transport.read(descriptors)
+            self.read_batches += 1
+
+    def _batches(self):
+        arena = self.arenas.get("receive")
+        if arena is None:
+            return
+        used = 0
+        views = {}
+        for name in self.shapes:
+            if name in self.tiny_views:
+                continue
+            alignment = self.dtypes[name].itemsize
+            offset = (used + alignment - 1) // alignment * alignment
+            size = self._size(name)
+            if views and offset + size > min(arena.numel(), self.max_batch_bytes):
+                self._read_views(views.items())
+                yield views
+                views, used, offset = {}, 0, 0
+            views[name] = self._view(arena, name, offset)
+            used = offset + size
+        if views:
+            self._read_views(views.items())
+            yield views
+
+    def _copy_owned(self, view):
+        started = time.perf_counter()
+        tensor = view.clone()
+        torch.cuda.synchronize()
+        self.copy_seconds += time.perf_counter() - started
+        return tensor
 
     def __iter__(self):
         if self.started:
             raise RuntimeError("checkpoint stream can only be consumed once")
         self.started = True
+        started = time.perf_counter()
+        if self.receive_mode != "per_tensor":
+            self._prepare_arenas()
+        self.receive_seconds += time.perf_counter() - started
+        batches = self._batches()
+        batch = {}
         for name, shape in self.shapes.items():
             started = time.perf_counter()
-            tensor = self.pending = _receive_buffer(
-                shape, self.dtypes[name], self.device
-            )
-            self.manager.register_additional_tensors({name: tensor})
-            self.peak_registered_bytes = max(
-                self.peak_registered_bytes, tensor.numel() * tensor.element_size()
-            )
-            self.transport.read(plan_tensor(name, tensor, self.domains[name]))
-            for shard in self.domains[name]:
-                view = tensor[
-                    tuple(
-                        slice(o, o + n) for o, n in zip(shard.shard_offset, shard.shape)
-                    )
-                ]
-                if tensor_digest(view) != shard.digest:
-                    raise ValueError(f"received shard checksum mismatch: {name}")
-                del view
-            self.manager.deregister_tensors([name])
+            if name in self.tiny_views:
+                tensor = self.tiny_views[name]
+                self._verify(name, tensor)
+            elif self.receive_mode == "batched":
+                if name not in batch:
+                    batch = next(batches)
+                view = batch.pop(name)
+                self._verify(name, view)
+                tensor = self._copy_owned(view)
+            else:
+                tensor = self.pending = _receive_buffer(
+                    shape, self.dtypes[name], self.device
+                )
+                self.manager.register_additional_tensors({name: tensor})
+                self.registration_calls += 1
+                self.peak_registered_bytes = max(
+                    self.peak_registered_bytes,
+                    tensor.numel() * tensor.element_size()
+                    + sum(t.numel() for t in self.arenas.values()),
+                )
+                self._read_views([(name, tensor)])
+                self._verify(name, tensor)
+                self.manager.deregister_tensors([name])
             self.receive_seconds += time.perf_counter() - started
             yield name, tensor
-            # Fence native GPU consumers before releasing this input.
             torch.cuda.synchronize()
             self.pending = None
             del tensor
+        if self.arenas:
+            self.manager.deregister_tensors(list(self.arena_names.values()))
         self.complete = True
         logger.info(
             "CROSS_TOPOLOGY_RECEIVED tensors=%d bytes=%d seconds=%.6f "
-            "peak_registered_bytes=%d verified=true",
+            "peak_registered_bytes=%d verified=%s verified_inputs=%d "
+            "receive_mode=%s registration_calls=%d read_batches=%d copy_seconds=%.6f",
             len(self.shapes),
             self.transport.bytes_moved,
             self.receive_seconds,
             self.peak_registered_bytes,
+            str(self.verify_checksums).lower(),
+            self.verified_inputs,
+            self.receive_mode,
+            self.registration_calls,
+            self.read_batches,
+            self.copy_seconds,
         )
 
 
@@ -501,6 +673,10 @@ def load_cross_topology(model, load_config, model_config, device_config, raw_opt
         capture.validate_group(adapter)
         _publish(capture, adapter, options, identity)
     else:
+        settings = receive_settings(options)
+        states = adapter.all_gather_state(settings)
+        if any(state != settings for state in states):
+            raise ValueError("target receive settings differ across ranks")
         stream = _receive(adapter, options, identity)
         result = adapter.apply_weight_iter(result, iter(stream))
         if not stream.complete:

@@ -1881,19 +1881,41 @@ TP layout. Names, shapes, dtypes and order come from that captured stream;
 there is no model-specific tensor catalog or reverse-fusion code. Target ranks reuse MX's domain intersection
 planner and NIXL reshard transport to reconstruct full HF tensors. SGLang's
 native loader then handles the target layout. Source config, tensor catalog,
-domain coverage and shard SHA-256 digests are checked before installation.
+and domain coverage are always checked before installation. Optional shard
+SHA-256 validation is controlled by `verify_checksums`.
 All target ranks must finish installation before the loader returns.
 
-Targets read one HF tensor at a time directly from source CPU chunks into GPU memory, then pass
-that independently owned input to the native loader. Only one input is registered
-for transfer at a time. `max_staging_bytes` (2 GiB by default) caps the largest
-individual target GPU input; it does not cap inputs retained by the native loader,
-its GPU destinations, or postprocessing workspace. Inputs are never overwritten
-on iterator advance, so loaders can retain tensors and views safely. SGLang consumes
-GPU inputs inline, avoiding its asynchronous CPU MoE input queue. GPU consumers
-are synchronized before releasing each input. Hash verification also uses a temporary
-CPU copy of the current source domain. The path still sends a full model
-to every target rank; it is not a minimal-byte resharding path.
+Target options in the same JSON control verification and receive batching:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `verify_checksums` | `false` | Strict JSON boolean; verify each reconstructed source shard before native consumption. Enable for correctness qualification. |
+| `receive_mode` | `batched` | `batched` uses persistent tiny-input and reusable general GPU arenas; `tiny` only batches tiny inputs; `per_tensor` retains the original registration path for comparison. |
+| `max_staging_bytes` | `2147483648` | Aggregate target receive-arena capacity, including alignment, or the live input plus tiny arena in `tiny` mode. |
+| `max_batch_bytes` | `67108864` | Target size for general batches; a larger individual input is allowed if it fits the staging budget. |
+| `max_batch_descriptors` | `4096` | Maximum descriptor ranges per read set, from 1 to 65536. |
+
+Source digests remain in the manifest regardless of target verification mode.
+Disabling verification skips target hashing and its GPU-to-CPU copies; it does
+not disable revision/config/group identity, domain coverage, transfer completion,
+or installation agreement. Receive logs report the effective verification mode.
+All target ranks must use the same receive settings.
+
+Tiny inputs occupy disjoint slots in a persistent registered GPU arena. Other
+inputs are read in bounded batches into a reusable registered arena, then copied
+into independently owned GPU tensors before native handoff. SGLang receives the
+original catalog order and may retain or mutate those inputs. Staging reuse waits
+for GPU copies/consumers; uncertain transfers retain all potentially live arenas.
+The existing completion polling policy is unchanged: batching reduces the number
+of separate read/wait sets. The path still sends a full model to every target rank;
+it is not a minimal-byte resharding path.
+
+The staging cap does not include independently owned handoff tensors, inputs
+retained by the native loader, GPU model destinations or postprocessing workspace.
+Allow headroom for those allocations and for the extra device-to-device copy.
+The largest input reserves capacity before selecting tiny slots; when it occupies
+the entire staging budget, tiny prefetch is disabled rather than exceeding the cap.
+For verified runs, hashing additionally uses a temporary CPU copy of each domain.
 
 Source capture packs an extra checkpoint copy into pinned CPU chunks, distributed
 across the source group. Its `max_staging_bytes` caps the total captured bytes per

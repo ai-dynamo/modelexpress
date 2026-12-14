@@ -31,6 +31,7 @@ class LoadingProfile:
         self.bucket = "setup"
         self.stats = defaultdict(lambda: [0, 0.0, 0.0])
         self.inputs = defaultdict(lambda: [0, 0])
+        self.allocations = defaultdict(lambda: [0, 0])
 
     @contextmanager
     def span(self, name):
@@ -89,6 +90,9 @@ class LoadingProfile:
                 }
                 for (bucket, stage), row in sorted(self.stats.items())
             ],
+            "allocations": {
+                k: {"count": v[0], "bytes": v[1]} for k, v in self.allocations.items()
+            },
             "inputs": {
                 k: {"count": v[0], "bytes": v[1]} for k, v in self.inputs.items()
             },
@@ -105,6 +109,8 @@ class LoadingProfile:
         transport = ct.NixlReshardTransport
         original_iter = ct.ReceivedWeights.__iter__
         original_buffer = ct._receive_buffer
+        original_verify = ct.ReceivedWeights._verify
+        original_reads = ct.ReceivedWeights._read_views
         original_sync = torch.cuda.synchronize
         original_cpu = torch.Tensor.cpu
         original_hashlib = ct.hashlib
@@ -113,10 +119,25 @@ class LoadingProfile:
         def allocate(shape, dtype, device):
             nbytes = math.prod(shape) * dtype.itemsize
             profile.bucket = size_bucket(nbytes)
-            profile.inputs[profile.bucket][0] += 1
-            profile.inputs[profile.bucket][1] += nbytes
+            profile.allocations[profile.bucket][0] += 1
+            profile.allocations[profile.bucket][1] += nbytes
             with profile.span("allocate"):
                 return original_buffer(shape, dtype, device)
+
+        def verify(stream, name, tensor):
+            nbytes = tensor.numel() * tensor.element_size()
+            profile.bucket = size_bucket(nbytes)
+            profile.inputs[profile.bucket][0] += 1
+            profile.inputs[profile.bucket][1] += nbytes
+            return original_verify(stream, name, tensor)
+
+        def reads(stream, items):
+            previous = profile.bucket
+            profile.bucket = "batch"
+            try:
+                return original_reads(stream, items)
+            finally:
+                profile.bucket = previous
 
         def synchronize(*args, **kwargs):
             parent = profile.stack[-1][3] if profile.stack else ""
@@ -152,6 +173,7 @@ class LoadingProfile:
             (ct, "_receive", "manifest_setup"),
             (ct, "plan_tensor", "planning"),
             (ct, "tensor_digest", "checksum"),
+            (ct.ReceivedWeights, "_copy_owned", "handoff_copy"),
             (manager, "initialize", "agent_init"),
             (manager, "add_remote_agent", "remote_metadata"),
             (manager, "register_additional_tensors", "registration"),
@@ -174,6 +196,10 @@ class LoadingProfile:
                     patch.object(obj, attr, self.wrap(stage, getattr(obj, attr)))
                 )
             patches.enter_context(patch.object(ct, "_receive_buffer", allocate))
+            patches.enter_context(patch.object(ct.ReceivedWeights, "_verify", verify))
+            patches.enter_context(
+                patch.object(ct.ReceivedWeights, "_read_views", reads)
+            )
             patches.enter_context(patch.object(nixl_transfer, "time", ClockProxy()))
             patches.enter_context(
                 patch.object(

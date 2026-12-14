@@ -161,7 +161,11 @@ def test_receive_verifies_checksum_and_rejects_corruption(monkeypatch, dtype):
     adapter = SimpleNamespace(
         target_device="cpu", get_device_id=lambda: 0, get_worker_rank=lambda: 0
     )
-    options = {"source_urls": ["0", "1"]}
+    options = {
+        "source_urls": ["0", "1"],
+        "verify_checksums": True,
+        "receive_mode": "per_tensor",
+    }
     original_sessions = len(cross._sessions)
     try:
         stream = cross._receive(adapter, options, {"schema": "test"})
@@ -492,3 +496,205 @@ def test_conflicting_multimodal_quantization_fails_closed():
     )
     with pytest.raises(ValueError, match="conflicting"):
         checkpoint_quantization(config)
+
+
+@pytest.mark.parametrize("value", ["false", "true", 0, 1, None, []])
+def test_checksum_option_requires_boolean(value):
+    from modelexpress.engines.sglang.cross_topology import receive_settings
+
+    with pytest.raises(TypeError, match="JSON boolean"):
+        receive_settings({"verify_checksums": value})
+
+
+def test_receive_settings_defaults_and_limits():
+    from modelexpress.engines.sglang.cross_topology import receive_settings
+
+    assert receive_settings({})["verify_checksums"] is False
+    assert receive_settings({})["receive_mode"] == "batched"
+    for option in ("max_staging_bytes", "max_batch_bytes", "max_batch_descriptors"):
+        for value in (0, -1, True, "64"):
+            with pytest.raises(ValueError, match="positive integer"):
+                receive_settings({option: value})
+    with pytest.raises(ValueError, match="65536"):
+        receive_settings({"max_batch_descriptors": 65537})
+    with pytest.raises(ValueError, match="receive_mode"):
+        receive_settings({"receive_mode": "unknown"})
+
+
+def arena_stream(monkeypatch, *, mode="batched", verify=True, budget=128):
+    from modelexpress.engines.sglang import cross_topology as cross
+
+    source = {
+        "tiny": torch.tensor(3.0),
+        "first": torch.arange(12, dtype=torch.float32).reshape(3, 4),
+        "scale": torch.tensor(7, dtype=torch.int64),
+        "receive": torch.arange(20, dtype=torch.bfloat16),
+        "last": torch.arange(16, dtype=torch.uint8),
+    }
+    domains = {
+        name: [
+            Shard(
+                (0,) * t.ndim,
+                tuple(t.shape),
+                "peer",
+                t.data_ptr(),
+                t.element_size(),
+                cross.tensor_digest(t),
+            )
+        ]
+        for name, t in source.items()
+    }
+    registered = {}
+    calls = []
+
+    class Manager:
+        def register_additional_tensors(self, tensors):
+            assert not registered.keys() & tensors.keys()
+            registered.update(tensors)
+            assert (
+                sum(t.numel() * t.element_size() for t in registered.values()) <= budget
+            )
+            calls.append(tuple(tensors))
+
+        def deregister_tensors(self, names):
+            for name in names:
+                del registered[name]
+
+    class Transport(InMemoryReferenceTransport):
+        batch_sizes = None
+
+        def read(self, descriptors):
+            if self.batch_sizes is None:
+                self.batch_sizes = []
+            self.batch_sizes.append(len(descriptors))
+            assert 0 < len(descriptors) <= 2
+            for d in descriptors:
+                assert any(
+                    t.data_ptr() <= d.dst_addr
+                    and d.dst_addr + d.nbytes
+                    <= t.data_ptr() + t.numel() * t.element_size()
+                    for t in registered.values()
+                )
+            super().read(descriptors)
+
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    stream = cross.ReceivedWeights(
+        Manager(),
+        {n: t.shape for n, t in source.items()},
+        {n: t.dtype for n, t in source.items()},
+        domains,
+        verify_checksums=verify,
+        receive_mode=mode,
+        max_staging_bytes=budget,
+        max_batch_bytes=64,
+        max_batch_descriptors=2,
+    )
+    stream.transport = Transport()
+    return stream, source, registered, calls
+
+
+@pytest.mark.parametrize("mode", ["per_tensor", "tiny", "batched"])
+@pytest.mark.parametrize("verify", [False, True])
+def test_arena_reconstruction_and_retained_inputs(monkeypatch, mode, verify):
+    from modelexpress.engines.sglang import cross_topology as cross
+
+    stream, source, registered, calls = arena_stream(
+        monkeypatch, mode=mode, verify=verify
+    )
+    if not verify:
+
+        def unexpected_digest(tensor):
+            raise AssertionError("verification must not run")
+
+        monkeypatch.setattr(cross, "tensor_digest", unexpected_digest)
+    outputs = {}
+    for name, value in stream:
+        torch.testing.assert_close(value, source[name], rtol=0, atol=0)
+        outputs[name] = value
+        value.add_(1)  # A native loader may retain and mutate its input.
+    assert list(outputs) == list(source)
+    for name, value in outputs.items():
+        torch.testing.assert_close(value, source[name] + 1, rtol=0, atol=0)
+    assert not registered and stream.complete
+    assert stream.verified_inputs == (len(source) if verify else 0)
+    assert stream.transport.bytes_moved == sum(
+        t.numel() * t.element_size() for t in source.values()
+    )
+    if mode == "batched":
+        assert len(calls) == 1
+        assert stream.read_batches < len(source)
+    assert stream.peak_registered_bytes <= stream.max_staging_bytes
+
+
+def test_arena_largest_input_fits_exact_budget(monkeypatch):
+    stream, source, registered, _ = arena_stream(monkeypatch, budget=48)
+    values = dict(stream)
+    assert not stream.tiny_views
+    assert stream.peak_registered_bytes == 48
+    assert not registered
+    for name, value in values.items():
+        torch.testing.assert_close(value, source[name], rtol=0, atol=0)
+
+
+def test_arena_corruption_rejected_before_handoff(monkeypatch):
+    stream, source, registered, _ = arena_stream(monkeypatch)
+    source["tiny"].zero_()
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        next(iter(stream))
+    assert not stream.complete
+    assert registered and stream.arenas
+
+
+def test_arena_partial_read_failure_retains_all_destinations(monkeypatch):
+    stream, source, registered, _ = arena_stream(monkeypatch)
+    read = stream.transport.read
+    calls = 0
+
+    def fail_later(descriptors):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise TimeoutError("completion uncertain")
+        read(descriptors)
+
+    stream.transport.read = fail_later
+    with pytest.raises(TimeoutError, match="uncertain"):
+        list(stream)
+    assert source["tiny"].item() == 3.0
+    assert calls == 2
+    assert not stream.complete
+    assert len(registered) == len(stream.arenas) == 2
+
+
+def test_arena_early_iterator_close_keeps_storage(monkeypatch):
+    stream, source, registered, _ = arena_stream(monkeypatch)
+    iterator = iter(stream)
+    _, retained = next(iterator)
+    iterator.close()
+    assert not stream.complete
+    assert registered and stream.arenas
+    assert retained.item() == source["tiny"].item()
+
+
+def test_batched_input_split_across_descriptor_sets(monkeypatch):
+    from modelexpress.engines.sglang import cross_topology as cross
+
+    stream, source, registered, _ = arena_stream(monkeypatch)
+    original = source["first"]
+    shards = [original[i : i + 1].clone() for i in range(3)]
+    stream.domains["first"] = [
+        Shard(
+            (i, 0),
+            tuple(t.shape),
+            str(i),
+            t.data_ptr(),
+            t.element_size(),
+            cross.tensor_digest(t),
+        )
+        for i, t in enumerate(shards)
+    ]
+    result = dict(stream)
+    torch.testing.assert_close(result["first"], original, rtol=0, atol=0)
+    assert max(stream.transport.batch_sizes) == 2
+    assert stream.verified_inputs == len(source)
+    assert not registered
