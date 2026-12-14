@@ -724,7 +724,8 @@ def test_expert_layers_install_from_one_reader(monkeypatch, tmp_path):
     ("failure", "expected"),
     [
         ("layer", inplace_module.InPlaceUnsupported),
-        ("read", OSError),
+        ("positions", OSError),
+        ("values", OSError),
         ("gather", torch.OutOfMemoryError),
     ],
 )
@@ -736,15 +737,21 @@ def test_a_rank_that_fails_partway_still_gathers_every_run(
     peers = [exchange.peers(rank) for rank in range(2)]
     stageds = [staged, StagedDelta(tmp_path / "staging")]
     read_into, gather, calls = stageds[1].read_into, peers[1].all_gather, []
-    # Rank 1 cannot read its share of the values from row 2 on.
-    unreadable = staged.byte_ranges(2, 3)[1][0]
+    before = [param.detach().clone() for param in model.parameters()]
+    # Rank 1 cannot read its share of one file from row 2 on.
+    positions, values = staged.byte_ranges(2, 3)
+    unreadable_file, unreadable = (
+        (POSITIONS_FILE, positions[0])
+        if failure == "positions"
+        else (VALUES_FILE, values[0])
+    )
 
     def fail_layer(_layer, _staged, _names, _metadata, runs):
         next(runs)
         raise inplace_module.InPlaceUnsupported("layout differs")
 
     def fail_read(file, offset, out):
-        if file == VALUES_FILE and offset >= unreadable:
+        if file == unreadable_file and offset >= unreadable:
             raise OSError(errno.EIO, "Input/output error")
         read_into(file, offset, out)
 
@@ -755,10 +762,11 @@ def test_a_rank_that_fails_partway_still_gathers_every_run(
             raise torch.OutOfMemoryError("CUDA out of memory")
         return gather(tensor)
 
-    if failure == "read":
+    if failure in ("positions", "values"):
         monkeypatch.setattr(stageds[1], "read_into", fail_read)
     if failure == "gather":
         peers[1] = dataclasses.replace(peers[1], all_gather=fail_gather)
+    replicas = [model, copy.deepcopy(model)]
     installers = [
         inplace_module.InPlaceInstaller(
             replica,
@@ -766,7 +774,7 @@ def test_a_rank_that_fails_partway_still_gathers_every_run(
             generic_reload=lambda load: None,
             peers=peer,
         )
-        for replica, peer in zip((model, copy.deepcopy(model)), peers)
+        for replica, peer in zip(replicas, peers)
     ]
     if failure == "layer":
         monkeypatch.setattr(installers[1], "_install_experts", fail_layer)
@@ -786,10 +794,18 @@ def test_a_rank_that_fails_partway_still_gathers_every_run(
     for thread in threads:
         thread.join(timeout=60)
 
-    # Neither rank is left waiting, and only the failing one raises, with its own error.
     assert not any(thread.is_alive() for thread in threads)
-    assert isinstance(outcomes[0], dict)
     assert isinstance(outcomes[1], expected)
+    if failure == "layer":
+        # Every run was valid, so the other rank can finish its local install.
+        assert isinstance(outcomes[0], dict)
+    else:
+        assert isinstance(outcomes[0], RuntimeError)
+        assert "incomplete staged run" in str(outcomes[0])
+        # The invalid run belongs to the first layer. Neither layer can be applied.
+        for replica in replicas:
+            for param, original in zip(replica.parameters(), before, strict=True):
+                assert torch.equal(param, original)
     # The ranks gather every run together, in the same order.
     runs = inplace_module.staged_runs(staged, 0, 6) + inplace_module.staged_runs(
         staged, 6, 12

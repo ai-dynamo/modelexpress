@@ -352,11 +352,15 @@ class StagedRunReader:
             (share.positions_part + share.values_part for share in self._shares),
             default=0,
         )
+        # A valid share starts with a one. Keep the payload 16-byte aligned.
+        self._header = 16 if peers is not None else 0
         pin = device.type == "cuda"
         self._buffers = [
-            torch.empty(capacity, dtype=torch.uint8, pin_memory=pin)
+            torch.empty(capacity + self._header, dtype=torch.uint8, pin_memory=pin)
             for _ in range(min(depth, len(runs)))
         ]
+        for buffer in self._buffers:
+            buffer[: self._header].fill_(1)
         # The copy out of each buffer, which a read into it must wait for.
         self._copies: list[torch.cuda.Event | None] = [None] * len(self._buffers)
         self._pool = ThreadPoolExecutor(threads, thread_name_prefix="mx-staged-read")
@@ -393,7 +397,7 @@ class StagedRunReader:
         self._submitted += 1
         slot = index % len(self._buffers)
         share = self._shares[index]
-        view = memoryview(self._buffers[slot].numpy())
+        view = memoryview(self._buffers[slot].numpy())[self._header :]
         copy = self._copies[slot]
         reads = []
         for file, (low, high), start in (
@@ -436,7 +440,7 @@ class StagedRunReader:
             self._gathered += 1
             empty = torch.empty(0, dtype=torch.uint8, device=self._device)
             return StagedRun(begin, end, empty.view(torch.int32), empty)
-        host = self._buffers[slot][:width]
+        host = self._buffers[slot][: self._header + width]
         if self._device.type == "cuda":
             local = host.to(self._device, non_blocking=True)
             # Readers sleep on it rather than spin, leaving the CPU to processing.
@@ -448,7 +452,13 @@ class StagedRunReader:
         self._submit(index + len(self._buffers))
         gathered = self._peers.all_gather(local) if self._peers else local
         self._gathered += 1
-        rows = gathered.view(-1, width)
+        rows = gathered.view(-1, self._header + width)
+        if self._peers is not None:
+            if not rows[:, 0].all().item():
+                raise RuntimeError(
+                    f"incomplete staged run {index} from a tensor-parallel peer"
+                )
+            rows = rows[:, self._header :]
         positions_bytes, values_bytes = share.run_bytes
         offsets = rows[:, : share.positions_part].reshape(-1)[:positions_bytes]
         values = rows[:, share.positions_part :].reshape(-1)[:values_bytes]
@@ -462,8 +472,8 @@ class StagedRunReader:
     def drain(self) -> None:
         """Take part in the gathers of the runs left, discarding the runs.
 
-        A run whose delivery failed before its gather goes out as zeros, so
-        peers gather the same runs in the same order whatever failed here.
+        A zero header marks a failed share so peers reject the entire run
+        before using any of its offsets or values.
         """
         if self._peers is None:
             return
@@ -479,7 +489,9 @@ class StagedRunReader:
             width = share.positions_part + share.values_part
             if width:
                 self._peers.all_gather(
-                    torch.zeros(width, dtype=torch.uint8, device=self._device)
+                    torch.zeros(
+                        self._header + width, dtype=torch.uint8, device=self._device
+                    )
                 )
             self._gathered += 1
 

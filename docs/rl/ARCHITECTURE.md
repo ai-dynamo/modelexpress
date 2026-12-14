@@ -1826,7 +1826,9 @@ The optional in-place checkpoint installer uses `inference/staging.py` for
 nonzero XOR offsets and values, and vLLM `inplace.py` / `sparse_experts.py` for
 layout-aware installation. It preserves live addresses and zero-initializes
 reload temporaries, including padding. Peers agree on sparse layouts and drain
-remaining collective reads on local failure; failed installs are not atomic.
+remaining collective reads on local failure. Each nonempty TP gather carries
+a validity flag per rank. If a rank cannot supply its share, peers reject the
+run before using its offsets or values. Earlier writes are not rolled back.
 
 In-place installation retains its validated `StagedDelta` mapping through the
 install and final rank agreement. The installer accepts that mapping directly,
