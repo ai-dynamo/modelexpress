@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Live AsyncLLM streaming pause A/B; no HTTP, S3 staging or trainer timing.
@@ -24,7 +24,7 @@ PROMPTS = [
 
 
 async def main(args):
-    os.environ["MX_REFIT_CHECKPOINT_LOAD_PLAN"] = "false"
+    # winter_call selects native versus planned installation via use_plan.
     os.environ["VLLM_RELOAD_MODE"] = "direct"
     from vllm import SamplingParams
     from vllm.engine.arg_utils import AsyncEngineArgs

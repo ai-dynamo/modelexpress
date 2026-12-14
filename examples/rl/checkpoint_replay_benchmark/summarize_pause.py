@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Aggregate complete paired streaming trials; never include pilot/warmup rows."""
@@ -17,12 +17,16 @@ starts = []
 controls = []
 reference_hashes = None
 for run in range(1, a.runs + 1):
-    rows = [
-        json.loads(x)
-        for x in (a.directory / f"pause-run{run}.jsonl").read_text().splitlines()
-    ]
-    complete = next(x for x in rows if x["kind"] == "complete")
-    q = next(x for x in rows if x["kind"] == "qualification")
+    path = a.directory / f"pause-run{run}.jsonl"
+    try:
+        rows = [json.loads(x) for x in path.read_text().splitlines()]
+    except FileNotFoundError as error:
+        raise ValueError(f"run {run}: missing {path.name}") from error
+    complete = next((x for x in rows if x["kind"] == "complete"), None)
+    q = next((x for x in rows if x["kind"] == "qualification"), None)
+    if complete is None or q is None:
+        missing = "complete" if complete is None else "qualification"
+        raise ValueError(f"run {run}: missing {missing} row in {path.name}")
     if q["result"] != "PASS":
         raise ValueError("qualification failed")
     if reference_hashes is None:

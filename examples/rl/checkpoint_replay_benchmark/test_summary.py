@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """CPU-only checks for paired aggregation; these are not GPU measurements."""
@@ -70,6 +70,27 @@ class SummaryTests(unittest.TestCase):
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse((Path(d) / "pause-summary.json").exists())
+
+    def test_rejects_missing_run_or_required_rows(self):
+        for missing in ("file", "complete", "qualification"):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                self.fixture(root)
+                path = root / "pause-run2.jsonl"
+                if missing == "file":
+                    path.unlink()
+                else:
+                    rows = [json.loads(line) for line in path.read_text().splitlines()]
+                    path.write_text("".join(
+                        json.dumps(row) + "\n" for row in rows if row["kind"] != missing
+                    ))
+                result = subprocess.run(
+                    ["python3", str(SCRIPT), d], capture_output=True, text=True, check=False
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("ValueError: run 2: missing", result.stderr)
+                self.assertIn("pause-run2.jsonl", result.stderr)
+                self.assertFalse((root / "pause-summary.json").exists())
 
 
 if __name__ == "__main__":

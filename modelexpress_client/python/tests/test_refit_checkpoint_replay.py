@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Checkpoint source ownership and orchestration of public vLLM reload APIs."""
@@ -162,3 +162,40 @@ def test_opt_in_routes_to_direct_install(case, monkeypatch):
     monkeypatch.setenv("MX_REFIT_CHECKPOINT_LOAD_PLAN", "invalid")
     with pytest.raises(ValueError):
         target.install_checkpoint(path)
+
+
+@pytest.mark.parametrize("outcome", ["success", "unsupported", "failed"])
+def test_delta_install_precedes_checkpoint_load_plan(case, monkeypatch, outcome):
+    from modelexpress_rl.inference.plan import PreparedCheckpointArtifact
+    from modelexpress_rl.inference.receiver import PreparedCheckpoint
+
+    target, api, path = case
+    monkeypatch.setenv("MX_REFIT_CHECKPOINT_LOAD_PLAN", "true")
+    monkeypatch.setenv("MX_REFIT_DELTA_SURGICAL", "false")
+    target.record_live_version("v0")
+    checkpoint = PreparedCheckpoint(target_version="v1", path=path, metrics={})
+
+    def inplace(prepared, *, live_version):
+        assert prepared is checkpoint
+        assert live_version == "v0"
+        if outcome == "failed":
+            raise RuntimeError("live delta failed")
+        return {"delta_installed": 1.0} if outcome == "success" else None
+
+    monkeypatch.setattr(target, "_install_in_place", inplace)
+    artifact = PreparedCheckpointArtifact(checkpoint=checkpoint)
+    if outcome == "failed":
+        with pytest.raises(RuntimeError, match="live delta failed"):
+            target.install(artifact)
+        assert target._live_version is None
+        assert api.events == []
+    else:
+        metrics = target.install(artifact)
+        assert target._live_version == "v1"
+        if outcome == "success":
+            assert metrics["delta_installed"] == 1
+            assert "installation_checkpoint_load_plan" not in metrics
+            assert api.events == []
+        else:
+            assert metrics["installation_checkpoint_load_plan"] == 1
+            assert "load" in api.events

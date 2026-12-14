@@ -1830,6 +1830,11 @@ required recovery after a failed live install.
 
 ### Experimental vLLM checkpoint load plans
 
+When both options are enabled, `MX_REFIT_INPLACE` gets the first attempt for
+eligible staged deltas. Checkpoint load plans apply only when installation reaches
+the full-checkpoint path; streaming and surgical routes retain their own installers.
+A failed live installation must propagate, not fall through to another installer.
+
 Set `VLLM_RELOAD_MODE=direct` before engine cold start and
 `MX_REFIT_CHECKPOINT_LOAD_PLAN=true` on the receiver to install materialized full
 checkpoints using vLLM's public load plans. The MX option defaults to `false`.
