@@ -754,7 +754,7 @@ For RL cold start and active refit, see the [RL Dynamo deployment guide](../exam
 
 ## P2P GPU Weight Transfers
 
-ModelExpress supports GPU-to-GPU model weight transfers between supported inference instances using NVIDIA NIXL over RDMA. vLLM 0.23.0 and newer recognize `--load-format modelexpress` natively, which runs the fixed priority chain P2P RDMA -> server cache -> checkpoint seed -> InstantTensor -> ModelStreamer -> GDS -> native loader; the ModelExpress Python package must still be installed, and `mx` remains a backward-compatible alias. SGLang uses `remote_instance` with the `modelexpress` backend; see [SGLang Clients](#sglang-clients).
+ModelExpress supports GPU-to-GPU model weight transfers between supported inference instances using NVIDIA NIXL over RDMA. vLLM 0.23.0 and newer recognize `--load-format modelexpress` natively, which runs the fixed priority chain P2P RDMA -> server cache -> cross-topology -> checkpoint seed -> InstantTensor -> ModelStreamer -> GDS -> native loader; the ModelExpress Python package must still be installed, and `mx` remains a backward-compatible alias. SGLang uses `remote_instance` with the `modelexpress` backend; see [SGLang Clients](#sglang-clients).
 
 ### Cross-Vendor (CUDA/XPU) Compatibility
 
@@ -844,7 +844,7 @@ export MX_PLUGIN_DIR=/opt/modelexpress/plugins
 export MX_LOAD_PLUGIN=example
 ```
 
-Set `MX_LOAD_PLUGIN_BEFORE` to insert the plugin immediately before a built-in strategy: `rdma`, `server-cache`, `checkpoint_seed`, `instant_tensor`, `model_streamer`, `gds`, or `default`. The default is `server-cache`. For example, `export MX_LOAD_PLUGIN_BEFORE=rdma` tries the plugin first. Built-in strategies retain their relative order. Unknown or empty target names fail before discovery or weight loading; the setting is ignored when no plugin is selected.
+Set `MX_LOAD_PLUGIN_BEFORE` to insert the plugin immediately before a built-in strategy: `rdma`, `server-cache`, `cross_topology`, `checkpoint_seed`, `instant_tensor`, `model_streamer`, `gds`, or `default`. The default is `server-cache`. For example, `export MX_LOAD_PLUGIN_BEFORE=rdma` tries the plugin first. Built-in strategies retain their relative order. Unknown or empty target names fail before discovery or weight loading; the setting is ignored when no plugin is selected.
 
 The directory must contain `mx_plugin_example.py`, whose no-argument `register_plugin()` returns a strategy class named `example`. No inference-engine code or `PYTHONPATH` changes are required. Multiple entries may be mounted; all are imported and validated, but only the selected class is instantiated. Entry imports, registration, and construction must not download or load weights.
 
@@ -1473,6 +1473,21 @@ Point workers at the seeds:
 | `MX_CHECKPOINT_SEED_STAGING_BYTES` | `4294967296` | GPU staging per worker, split into two buffers so the next read overlaps the loader. Raised automatically to hold the largest single tensor; released when loading finishes. |
 
 Each worker transfers only the tensors its engine would read from disk. On vLLM that excludes weights the model marks unused (for example the vision tower under `--language-model-only`) and, when `--enable-ep-weight-filter` is set with expert parallelism, the routed experts other ranks own; other engines read the whole checkpoint and keep what their layout needs. Seeds serve the main model only; draft models fall through to the next strategy. When the worker has the checkpoint's files locally, it compares their names and safetensors headers with the seed's fingerprint and refuses a seed that serves a different checkpoint. The manifest endpoint has no authentication and exposes memory registration metadata: run seeds only on trusted networks.
+
+### Cross-Topology Loading (Experimental)
+
+A checkpoint seed holds raw bytes in host memory, so every worker still post-processes the whole model. Cross-topology loading starts a worker from a running vLLM engine with a different tensor or expert parallel layout instead. A routed expert's row in an expert-parallel MoE parameter is the same bytes in any layout, so the worker reads each of its experts GPU to GPU from the source rank that holds it, after post-processing, and skips their load and transform. Every other tensor streams from the sources' host memory through the engine's own loader, as from a checkpoint seed.
+
+Each expert-parallel rank of the source publishes itself after its engine has loaded, with `modelexpress.cross_topology.publish_vllm_source(model, model_path, port_base)`, which serves a seed manifest at `http://<host>:<port_base + rank>/manifest`. The rank's share of the non-expert tensors is read from the checkpoint into pinned host memory; its routed-expert parameters are registered where they are. There is no command-line entry point yet; call it from the worker process.
+
+| Variable | Default | Description |
+|---|---|---|
+| `MX_CROSS_TOPOLOGY_URLS` | unset | Comma-separated source URLs, one per expert-parallel rank of the source engine. Enables the cross-topology strategy, which runs before the checkpoint-seed strategy. |
+| `MX_CROSS_TOPOLOGY_PEER_PORT` | `0` | First of one localhost port per GPU on the node. When set, the node's workers split the non-expert tensors: each pulls one share from the sources into its own routed-expert parameters, which are not loaded yet, and reads the others' shares from its peers over NVLink, so the sources serve each byte once per node instead of once per worker. Sharing allocates no GPU memory, and the experts overwrite the shares once every peer has read them. A tensor larger than the largest expert parameter (for example the embedding) is still read from the sources by every worker. Every worker on the node must use the strategy. `0` reads every tensor from the sources. |
+
+The worker refuses sources that are not one complete set of ranks serving one checkpoint, or whose expert layout (row size, shape or dtype per parameter) differs from its own, before it changes any weight. Experts move GPU to GPU only in MoE layers that expose vLLM's EPLB expert views (`get_expert_weights()`, `experts_start_idx`, `num_local_experts`, `num_experts`) with contiguous, non-redundant local experts, as vLLM's DeepGEMM MegaMoE layer does; the target post-processes before the experts arrive, so those views must already be in their final layout. A source whose model has no such layer (a dense model, or a MoE backend without these attributes) serves its routed experts as checkpoint bytes, and the worker loads them through its own loader as from a checkpoint seed. A worker whose expert layers differ from the sources' refuses them and falls through to the next strategy. A model must not mix the two kinds of MoE layer: the routed experts of a layer without the views would not be served. The strategy serves cold main-model loads only. The manifest and peer endpoints have no authentication and expose memory registration metadata: run them only on trusted networks.
+
+Use NIXL 1.6.0 or later on the workers. Older NIXL bundles a UCX whose CUDA IPC cache keeps each source's GPU memory mapped in the worker until the worker exits, so a source that stops does not return its GPU memory. The strategy logs a warning when it loads an older NIXL.
 
 ### InstantTensor (Fast Local Safetensors)
 

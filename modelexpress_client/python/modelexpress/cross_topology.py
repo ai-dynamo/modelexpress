@@ -1,0 +1,719 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Cross-topology loading: routed experts GPU to GPU, every other tensor as raw checkpoint bytes.
+
+An expert-parallel MoE layer keeps one row per local expert in each routed-expert
+parameter, already in the kernel layout (the views vLLM's EPLB moves between ranks).
+An expert's row is the same bytes whatever the tensor or expert parallel size, so a
+target reads each of its experts from the source rank that holds it and skips their
+loading and post-processing. Every other tensor is sharded or fused per layout, so the
+target loads those through its own loader from raw checkpoint tensors. A model without
+such layers serves its routed experts as raw checkpoint tensors too.
+
+A source engine publishes one checkpoint-seed manifest per expert-parallel rank:
+
+* ``files``: one virtual file holding this rank's share of the non-expert checkpoint
+  tensors in pinned host memory, which the seed client streams like any seed file;
+* ``cross_topology``: the rank's routed-expert parameters, registered in GPU memory.
+
+With node peers, the ranks of a target node split the non-expert tensors: each pulls
+one share from the sources into its not yet loaded routed-expert parameters and reads
+the others' shares over NVLink, so the sources serve each byte once per node instead
+of once per rank.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import logging
+import os
+import re
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
+from typing import Callable, Iterator, Sequence
+
+import torch
+
+from .checkpoint_seed import (
+    MANIFEST_PATH,
+    MANIFEST_SCHEMA,
+    STAGING_ALIGN,
+    Chunk,
+    TensorEntry,
+    _read_into,
+    checkpoint_files,
+    checkpoint_fingerprint,
+    iterate_chunks,
+    merge_manifests,
+    plan_chunks,
+    read_safetensors_header,
+    serve_manifest,
+)
+
+logger = logging.getLogger("modelexpress.cross_topology")
+
+SCHEMA = "mx.cross_topology.v1"
+PEER_SCHEMA = "mx.cross_topology.node_share.v1"
+DRAM, VRAM = "DRAM", "VRAM"
+_ROUTED_EXPERT = re.compile(r"\.experts\.\d+\.")
+# Sources stay alive for the life of the worker process that published them.
+_PUBLISHED: list["CrossTopologySource"] = []
+
+
+def is_routed_expert(name: str) -> bool:
+    return _ROUTED_EXPERT.search(name) is not None
+
+
+def warn_if_old_nixl() -> None:
+    """NIXL before 1.6.0 bundles a UCX whose CUDA IPC cache keeps remote GPU memory mapped until exit."""
+    for dist in ("nixl", "nixl-cu13", "nixl-cu12"):
+        try:
+            installed = version(dist)
+        except PackageNotFoundError:
+            continue
+        m = re.match(r"(\d+)\.(\d+)", installed)
+        if m and (int(m[1]), int(m[2])) < (1, 6):
+            logger.warning(
+                "NIXL %s keeps each source's GPU memory mapped in this worker after the source frees it "
+                "or exits; use NIXL 1.6.0 or later",
+                installed,
+            )
+        return
+
+
+# --------------------------------------------------------------------------- experts
+
+
+@dataclass(frozen=True)
+class ExpertParam:
+    name: str
+    view: torch.Tensor  # (local experts, row elements), contiguous
+    row_shape: tuple[int, ...]
+
+    @property
+    def row_bytes(self) -> int:
+        return self.view.shape[1] * self.view.element_size()
+
+
+@dataclass(frozen=True)
+class ExpertLayer:
+    prefix: str
+    num_experts: int
+    start: int
+    count: int
+    params: tuple[ExpertParam, ...]
+
+
+def expert_layers(model: torch.nn.Module) -> list[ExpertLayer]:
+    """Every expert-parallel layer whose routed parameters hold one row per local expert."""
+    layers = []
+    for prefix, module in model.named_modules():
+        get = getattr(module, "get_expert_weights", None)
+        if not callable(get) or not all(
+            hasattr(module, a) for a in ("experts_start_idx", "num_local_experts", "num_experts")
+        ):
+            continue
+        params = [(n, p) for n, p in module.named_parameters(recurse=False) if not n.startswith("shared_")]
+        views = list(get())
+        if len(views) != len(params):
+            raise ValueError(f"{prefix}: {len(views)} expert views for {len(params)} routed parameters")
+        num_experts, count = int(module.num_experts), int(module.num_local_experts)
+        if int(getattr(module, "num_logical_experts", num_experts)) != num_experts:
+            raise ValueError(f"{prefix}: redundant (EPLB) experts are not supported")
+        for (name, _), view in zip(params, views):
+            if view.dim() != 2 or view.shape[0] != count or not view.is_contiguous():
+                raise ValueError(f"{prefix}.{name}: expert view {tuple(view.shape)} is not one row per expert")
+        layers.append(
+            ExpertLayer(
+                prefix,
+                num_experts,
+                int(module.experts_start_idx),
+                count,
+                tuple(ExpertParam(n, v, tuple(p.shape[1:])) for (n, p), v in zip(params, views)),
+            )
+        )
+    return layers
+
+
+def describe_expert_layers(layers: Sequence[ExpertLayer]) -> list[dict]:
+    return [
+        {
+            "prefix": layer.prefix,
+            "num_experts": layer.num_experts,
+            "start": layer.start,
+            "count": layer.count,
+            "params": [
+                {
+                    "name": p.name,
+                    "addr": p.view.data_ptr(),
+                    "row_bytes": p.row_bytes,
+                    "row_shape": list(p.row_shape),
+                    "dtype": str(p.view.dtype),
+                }
+                for p in layer.params
+            ],
+        }
+        for layer in layers
+    ]
+
+
+@dataclass(frozen=True)
+class ExpertRead:
+    agent: str
+    remote_addr: int
+    local_addr: int
+    nbytes: int
+    remote_device: int
+
+
+def check_sources(manifests: Sequence[dict]) -> int:
+    """The sources are the ranks 0..world-1 of one engine, each once; returns world."""
+    infos = [m.get("cross_topology") for m in manifests]
+    if not infos or any(not i or i.get("schema") != SCHEMA for i in infos):
+        raise ValueError("not a cross-topology source manifest")
+    world = infos[0]["world"]
+    if any(i["world"] != world for i in infos) or sorted(i["rank"] for i in infos) != list(range(world)):
+        raise ValueError(f"sources must be ranks 0..{world - 1} of one engine, each once")
+    if len({m["fingerprint"] for m in manifests}) != 1:
+        raise ValueError("sources serve different checkpoints")
+    return world
+
+
+def plan_expert_reads(local: Sequence[ExpertLayer], manifests: Sequence[dict]) -> list[ExpertRead]:
+    """For each local expert row, one read from the source rank that holds it.
+
+    Rows of consecutive experts on one source rank are one read per parameter.
+    """
+    held: dict[str, list[tuple[dict, dict]]] = defaultdict(list)
+    for m in manifests:
+        for layer in m["cross_topology"]["experts"]:
+            held[layer["prefix"]].append((m, layer))
+    # The sources do not serve these experts as checkpoint bytes, so nothing else would load them.
+    if missing := sorted(held.keys() - {layer.prefix for layer in local}):
+        raise ValueError(f"target has no expert-parallel layer for source layers {missing[:3]}")
+    reads = []
+    for layer in local:
+        sources = sorted(held.get(layer.prefix, []), key=lambda ms: ms[1]["start"])
+        if not sources:
+            raise ValueError(f"no source serves {layer.prefix}")
+        end = 0
+        for _, s in sources:
+            if s["num_experts"] != layer.num_experts:
+                raise ValueError(f"{layer.prefix}: source has {s['num_experts']} experts, target {layer.num_experts}")
+            if s["start"] != end:
+                raise ValueError(f"{layer.prefix}: sources leave a gap or overlap at expert {end}")
+            end = s["start"] + s["count"]
+        if end != layer.num_experts:
+            raise ValueError(f"{layer.prefix}: sources hold experts 0..{end - 1} of {layer.num_experts}")
+        lo_need, hi_need = layer.start, layer.start + layer.count
+        for m, s in sources:
+            lo, hi = max(lo_need, s["start"]), min(hi_need, s["start"] + s["count"])
+            if lo >= hi:
+                continue
+            remote = {p["name"]: p for p in s["params"]}
+            if set(remote) != {p.name for p in layer.params}:
+                raise ValueError(f"{layer.prefix}: source parameters {sorted(remote)} differ from the target's")
+            for p in layer.params:
+                r = remote[p.name]
+                if (r["row_bytes"], tuple(r["row_shape"]), r["dtype"]) != (p.row_bytes, p.row_shape, str(p.view.dtype)):
+                    raise ValueError(f"{layer.prefix}.{p.name}: source expert layout differs from the target's")
+                reads.append(
+                    ExpertRead(
+                        m["agent"],
+                        r["addr"] + (lo - s["start"]) * p.row_bytes,
+                        p.view.data_ptr() + (lo - layer.start) * p.row_bytes,
+                        (hi - lo) * p.row_bytes,
+                        m["cross_topology"]["device_id"],
+                    )
+                )
+    return reads
+
+
+def pull_experts(
+    model: torch.nn.Module,
+    manifests: Sequence[dict],
+    manager,
+    agents: dict[str, str],
+    timeout: float = 600,
+) -> dict:
+    """Read every local routed-expert row from the sources' GPUs into the model.
+
+    ``agents`` maps each source manifest's agent to the name ``manager`` added it under.
+    """
+    layers = expert_layers(model)
+    reads = plan_expert_reads(layers, manifests)
+    t0 = time.perf_counter()
+    manager.register_additional_tensors(
+        {f"xtopo.experts.{layer.prefix}.{p.name}": p.view for layer in layers for p in layer.params}
+    )
+    t1 = time.perf_counter()
+    by_agent: dict[str, list[tuple[int, int, int, int]]] = defaultdict(list)
+    for r in reads:
+        by_agent[r.agent].append((r.remote_addr, r.local_addr, r.nbytes, r.remote_device))
+    posted = [manager.post_read_batch(agents[a], ranges, mem_type=VRAM) for a, ranges in by_agent.items()]
+    moved, count, _ = manager.await_read_batches(posted, timeout_seconds=timeout)
+    return {
+        "bytes": moved,
+        "reads": count,
+        "sources": len(by_agent),
+        "layers": len(layers),
+        "register_seconds": t1 - t0,
+        "seconds": time.perf_counter() - t1,
+    }
+
+
+# --------------------------------------------------------------------------- non-expert tensors
+
+
+@dataclass(frozen=True)
+class DenseTensor:
+    path: Path
+    file_offset: int  # absolute offset of the tensor's bytes in the file
+    entry: TensorEntry
+
+
+def dense_tensors(files: Sequence[Path], skip_routed: bool = True) -> list[DenseTensor]:
+    """The checkpoint's tensors in file order, without the routed experts when ``skip_routed``."""
+    out = []
+    for path in files:
+        header = read_safetensors_header(path)
+        out += [
+            DenseTensor(path, header.data_offset + t.start, t)
+            for t in header.tensors
+            if not (skip_routed and is_routed_expert(t.name))
+        ]
+    return out
+
+
+def partition(tensors: Sequence[DenseTensor], parts: int) -> list[list[DenseTensor]]:
+    """Consecutive runs of ``tensors`` with about equal bytes each; every rank computes the same split."""
+    total = sum(t.entry.nbytes for t in tensors) or 1
+    out: list[list[DenseTensor]] = [[] for _ in range(parts)]
+    done = 0
+    for t in tensors:
+        out[min(parts - 1, done * parts // total)].append(t)
+        done += t.entry.nbytes
+    return out
+
+
+def pack(tensors: Sequence[DenseTensor]) -> tuple[list[tuple[DenseTensor, int]], int]:
+    """Offsets of the tensors in one buffer, each aligned like a staging buffer."""
+    placed, used = [], 0
+    for t in tensors:
+        offset = -(-used // STAGING_ALIGN) * STAGING_ALIGN
+        placed.append((t, offset))
+        used = offset + t.entry.nbytes
+    return placed, used
+
+
+def read_dense(placed: Sequence[tuple[DenseTensor, int]], buffer: torch.Tensor, threads: int = 16) -> None:
+    with ThreadPoolExecutor(threads) as pool:
+        list(pool.map(lambda to: _read_into(to[0].path, to[0].file_offset, buffer[to[1] : to[1] + to[0].entry.nbytes]), placed))
+
+
+def dense_file(rank: int, placed: Sequence[tuple[DenseTensor, int]], addr: int, used: int) -> dict:
+    """This rank's share as one checkpoint-seed manifest file."""
+    return {
+        "name": f"cross-topology-rank{rank}",
+        "addr": addr,
+        "data_bytes": used,
+        "tensors": [[t.entry.name, t.entry.dtype, list(t.entry.shape), off, off + t.entry.nbytes] for t, off in placed],
+    }
+
+
+# --------------------------------------------------------------------------- target dense stream
+
+
+def node_place() -> tuple[int, int]:
+    """This process's GPU index on its node and the node's GPU count.
+
+    vLLM may narrow CUDA_VISIBLE_DEVICES to one GPU per data-parallel engine, so the
+    index comes from that list and the count from NVML.
+    """
+    current = torch.cuda.current_device()
+    visible = [v.strip() for v in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if v.strip()]
+    if visible and not all(v.isdigit() for v in visible):
+        raise ValueError("node sharing needs CUDA_VISIBLE_DEVICES to list GPU indices")
+    index = int(visible[current]) if visible else current
+    try:
+        import pynvml
+
+        pynvml.nvmlInit()
+        size = pynvml.nvmlDeviceGetCount()
+    except Exception:
+        size = torch.cuda.device_count()
+    if not 0 <= index < size:
+        raise ValueError(f"GPU index {index} outside the node's {size} GPUs")
+    return index, size
+
+
+def chunk_extent(chunk: Chunk) -> int:
+    return max(off + t.nbytes for t, off in chunk.tensors)
+
+
+@dataclass(frozen=True)
+class DensePlan:
+    """Every served tensor in chunks. A shared chunk has an owner among the node ranks
+    and a place ``(region, offset)`` in that rank's regions; any other chunk is read
+    from the sources by every rank."""
+
+    chunks: tuple[Chunk, ...]
+    owners: tuple[int | None, ...]
+    places: tuple[tuple[int, int] | None, ...]
+    share_bytes: tuple[int, ...]
+    digest: str
+
+
+def plan_dense(
+    files,
+    chunk_bytes: int,
+    node_size: int,
+    selected: Callable[[str], bool] | None = None,
+    region_sizes: Sequence[int] = (),
+) -> DensePlan:
+    """Split the chunks across ``node_size`` ranks whose regions have ``region_sizes``.
+
+    Node ranks may select different tensors, so a shared plan covers all of them, in
+    chunks no larger than the largest region. A chunk that fits no region of its
+    owner stays with the sources.
+    """
+    shared = node_size > 1 and bool(region_sizes)
+    chunks = plan_chunks(files, min(chunk_bytes, max(region_sizes)) if shared else chunk_bytes, None if shared else selected)
+    owners: list[int | None] = [None] * len(chunks)
+    places: list[tuple[int, int] | None] = [None] * len(chunks)
+    used = [[0] * len(region_sizes) for _ in range(node_size if shared else 0)]
+    if shared:
+        sizes = [chunk_extent(c) for c in chunks]
+        fits = [n <= max(region_sizes) for n in sizes]
+        total = sum(n for n, ok in zip(sizes, fits) if ok) or 1
+        done = 0
+        for i, (n, ok) in enumerate(zip(sizes, fits)):
+            if not ok:
+                continue
+            k = min(node_size - 1, done * node_size // total)
+            done += n
+            for r, cap in enumerate(region_sizes):
+                off = -(-used[k][r] // STAGING_ALIGN) * STAGING_ALIGN
+                if off + n <= cap:
+                    owners[i], places[i] = k, (r, off)
+                    used[k][r] = off + n
+                    break
+    layout = [[c.file.entry.name, c.file.agent, c.file.addr, [list(r) for r in c.runs]] for c in chunks]
+    digest = hashlib.sha256(json.dumps([layout, owners, places, list(region_sizes)]).encode()).hexdigest()
+    share = tuple(
+        sum(chunk_extent(c) for c, o in zip(chunks, owners) if o == k) for k in range(len(used))
+    )
+    return DensePlan(tuple(chunks), tuple(owners), tuple(places), share, digest)
+
+
+class _StateServer:
+    """Serve a JSON state that the owner updates in place."""
+
+    def __init__(self, port: int, host: str = "127.0.0.1"):
+        self.state: dict = {}
+        server = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path != MANIFEST_PATH:
+                    self.send_error(404)
+                    return
+                payload = json.dumps(server.state).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format, *args):
+                pass
+
+        self.httpd = ThreadingHTTPServer((host, port), Handler)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+def _peer_states(
+    urls: Sequence[str],
+    ready: Callable[[dict | None], bool],
+    timeout: float,
+    started: bool = False,
+) -> list[dict | None]:
+    """Poll each peer until ``ready`` accepts its state.
+
+    Once peers have ``started`` serving, a refused connection means the peer stopped
+    and its state is None; before that it means the peer is not up yet.
+    """
+    deadline = time.monotonic() + timeout
+    states: list[dict | None] = [None] * len(urls)
+    pending = set(range(len(urls)))
+    while pending:
+        for i in sorted(pending):
+            try:
+                with urllib.request.urlopen(urls[i] + MANIFEST_PATH, timeout=5) as response:
+                    states[i] = json.loads(response.read())
+            except (urllib.error.URLError, ConnectionError) as exc:
+                refused = isinstance(getattr(exc, "reason", exc), ConnectionRefusedError)
+                if not (started and refused):
+                    continue
+                states[i] = None
+            except OSError:
+                continue
+            if ready(states[i]):
+                pending.discard(i)
+        if pending:
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"node peers {sorted(pending)} not ready after {timeout:.0f} s")
+            time.sleep(0.05)
+    return states
+
+
+class DenseStream:
+    """Stream the sources' non-expert tensors into the loader in checkpoint order.
+
+    Without node peers every chunk is read straight from a source's host memory. With
+    them, each node rank first pulls the chunks it owns into ``regions``, GPU memory it
+    does not need until every peer has read them, then reads the other ranks' chunks
+    from their regions. The cross-topology loader passes the routed-expert parameters,
+    which are read last: nothing is allocated or freed for sharing, so no peer's
+    mapping of it can pin freed memory. ``release`` returns once every node peer has
+    finished reading; ``close`` drops the staging buffers, which stay registered with
+    ``manager`` until it shuts down.
+    """
+
+    def __init__(
+        self,
+        manifests: Sequence[dict],
+        manager,
+        agents: dict[str, str],
+        device: torch.device,
+        device_id: int,
+        staging_bytes: int,
+        expected_fingerprint: str | None = None,
+        select: Callable[[list[str]], set[str] | None] | None = None,
+        node: tuple[int, int] = (0, 1),
+        peer_port: int = 0,
+        regions: Sequence[torch.Tensor] = (),
+        peer_host: str = "127.0.0.1",
+        timeout: float = 600,
+    ):
+        self.manager, self.agents, self.device, self.device_id = manager, agents, device, device_id
+        self.files = merge_manifests(manifests, expected_fingerprint)
+        names = [t.name for f in self.files for t in f.entry.tensors]
+        keep = select(names) if select is not None else None
+        self.wanted = (lambda _: True) if keep is None else keep.__contains__
+        largest = max((t.nbytes for f in self.files for t in f.entry.tensors), default=0)
+        self.chunk_bytes = max(staging_bytes // 2, largest + STAGING_ALIGN)
+        self.index, size = node if peer_port and regions else (0, 1)
+        if any(r.dtype != torch.uint8 or r.dim() != 1 or r.data_ptr() % STAGING_ALIGN for r in regions):
+            raise ValueError(f"node share regions must be flat uint8 views aligned to {STAGING_ALIGN} bytes")
+        self.regions = list(regions) if size > 1 else []
+        self.plan = plan_dense(self.files, self.chunk_bytes, size, self.wanted, [r.numel() for r in self.regions])
+        self.peer_urls = [f"http://{peer_host}:{peer_port + i}" for i in range(size)] if size > 1 else []
+        self.peer_host, self.peer_port, self.timeout = peer_host, peer_port, timeout
+        self.staging: list[torch.Tensor] = []
+        self.server: _StateServer | None = None
+        self.stats: dict = {}
+        self._sync = torch.cuda.synchronize if device.type == "cuda" else (lambda *a: None)
+
+    def _pull_share(self) -> None:
+        t0 = time.perf_counter()
+        self.manager.register_additional_tensors({f"xtopo.region.{i}": r for i, r in enumerate(self.regions)})
+        addrs = [r.data_ptr() for r in self.regions]
+        t_reg = time.perf_counter()
+        by_agent: dict[str, list[tuple[int, int, int, int]]] = defaultdict(list)
+        for chunk, owner, place in zip(self.plan.chunks, self.plan.owners, self.plan.places):
+            if owner == self.index:
+                base = addrs[place[0]] + place[1]
+                for lo, hi, off in chunk.runs:
+                    by_agent[chunk.file.agent].append((chunk.file.addr + lo, base + off, hi - lo, 0))
+        posted = [
+            self.manager.post_read_batch(self.agents[a], r, mem_type=DRAM, local_mem_type=VRAM)
+            for a, r in by_agent.items()
+        ]
+        moved, _, _ = self.manager.await_read_batches(posted, timeout_seconds=self.timeout)
+        t1 = time.perf_counter()
+        self.server = _StateServer(self.peer_port + self.index, self.peer_host)
+        self.server.state = {
+            "schema": PEER_SCHEMA,
+            "plan": self.plan.digest,
+            "index": self.index,
+            "agent": self.manager.agent_name,
+            "metadata": base64.b64encode(self.manager.refresh_agent_metadata()).decode(),
+            "device_id": self.device_id,
+            "regions": addrs,
+            "done": False,
+        }
+        states = _peer_states(self.peer_urls, lambda s: s is not None, self.timeout)
+        for i, s in enumerate(states):
+            if s.get("schema") != PEER_SCHEMA or s.get("plan") != self.plan.digest or s.get("index") != i:
+                raise ValueError(f"node peer {i} serves a different dense plan")
+        self.peers = [
+            None
+            if i == self.index
+            else (self.manager.add_remote_agent(base64.b64decode(s["metadata"])), s["regions"], s["device_id"])
+            for i, s in enumerate(states)
+        ]
+        self.stats.update(
+            share_bytes=moved,
+            region_register_seconds=t_reg - t0,
+            share_seconds=t1 - t_reg,
+            peer_wait_seconds=time.perf_counter() - t1,
+        )
+
+    def __iter__(self) -> Iterator[tuple[str, torch.Tensor]]:
+        staging = [torch.empty(self.chunk_bytes + STAGING_ALIGN, dtype=torch.uint8, device=self.device) for _ in range(2)]
+        self.manager.register_tensors({f"xtopo.staging.{i}": s for i, s in enumerate(staging)})
+        self.staging = staging
+        if self.peer_urls:
+            self._pull_share()
+        where = {id(c): (o, p) for c, o, p in zip(self.plan.chunks, self.plan.owners, self.plan.places)}
+        spent = {"wait": 0.0, "consumer": 0.0}
+        moved = {"source": 0, "peer": 0, "local": 0}
+        t0 = time.perf_counter()
+
+        def post_read(chunk: Chunk, buffer: torch.Tensor):
+            owner, place = where[id(chunk)]
+            if owner is None:
+                moved["source"] += chunk.nbytes
+                ranges = [(chunk.file.addr + lo, buffer.data_ptr() + off, hi - lo, 0) for lo, hi, off in chunk.runs]
+                return self.manager.post_read_batch(self.agents[chunk.file.agent], ranges, mem_type=DRAM, local_mem_type=VRAM)
+            n = chunk_extent(chunk)
+            region, off = place
+            if owner == self.index:
+                moved["local"] += n
+                buffer[:n].copy_(self.regions[region][off : off + n])
+                return None
+            moved["peer"] += n
+            agent, addrs, device = self.peers[owner]
+            return self.manager.post_read_batch(agent, [(addrs[region] + off, buffer.data_ptr(), n, device)], mem_type=VRAM)
+
+        def wait(posted) -> None:
+            if posted is not None:
+                t = time.perf_counter()
+                self.manager.await_read_batches([posted], timeout_seconds=self.timeout)
+                spent["wait"] += time.perf_counter() - t
+
+        sent = 0
+        for name, view in iterate_chunks(self.plan.chunks, staging, post_read, wait, lambda v: v, self._sync):
+            if not self.wanted(name):
+                continue
+            tensor = view.clone()
+            t = time.perf_counter()
+            yield name, tensor
+            spent["consumer"] += time.perf_counter() - t
+            sent += 1
+        self._sync()
+        self.stats.update(
+            bytes=sum(moved.values()),
+            source_bytes=moved["source"],
+            peer_bytes=moved["peer"],
+            local_bytes=moved["local"],
+            tensors=sent,
+            chunks=len(self.plan.chunks),
+            seconds=time.perf_counter() - t0,
+            wait_seconds=spent["wait"],
+            consumer_seconds=spent["consumer"],
+        )
+
+    def release(self) -> None:
+        """Return once every node peer has read what it needs from this rank's regions."""
+        if self.server is not None:
+            t = time.perf_counter()
+            self.server.state = {**self.server.state, "done": True}
+            _peer_states(self.peer_urls, lambda s: s is None or s.get("done") is True, self.timeout, started=True)
+            self.stats["release_wait_seconds"] = time.perf_counter() - t
+        if self.server is not None:
+            self.server.close()
+            self.server = None
+
+    def close(self) -> None:
+        self.staging = []
+
+
+# --------------------------------------------------------------------------- source
+
+
+class CrossTopologySource:
+    """Publish one engine rank's routed experts (GPU) and share of the other tensors (host)."""
+
+    def __init__(self, model: torch.nn.Module, model_path: Path, rank: int, world: int, device_id: int):
+        self.model, self.model_path = model, model_path
+        self.rank, self.world, self.device_id = rank, world, device_id
+        self.manager = None
+        self.buffer: torch.Tensor | None = None
+        self.server = None
+
+    def start(self, port: int, host: str = "0.0.0.0", read_threads: int = 16) -> dict:
+        import json
+
+        from .nixl_transfer import NixlTransferManager
+
+        t0 = time.perf_counter()
+        files = checkpoint_files(self.model_path)
+        layers = expert_layers(self.model)
+        placed, used = pack(partition(dense_tensors(files, skip_routed=bool(layers)), self.world)[self.rank])
+        self.buffer = torch.empty(max(used, 1), dtype=torch.uint8, pin_memory=True)
+        read_dense(placed, self.buffer, read_threads)
+        t1 = time.perf_counter()
+        self.manager = NixlTransferManager(f"mx-xtopo-source-{uuid.uuid4().hex[:8]}", self.device_id)
+        self.manager.initialize()
+        self.manager.register_dram_buffer(self.buffer)
+        self.manager.register_tensors(
+            {f"{layer.prefix}.{p.name}": p.view for layer in layers for p in layer.params},
+            force_per_tensor=True,
+        )
+        manifest = {
+            "schema": MANIFEST_SCHEMA,
+            "fingerprint": checkpoint_fingerprint(files),
+            "agent": self.manager.agent_name,
+            "metadata": base64.b64encode(self.manager.refresh_agent_metadata()).decode(),
+            "files": [dense_file(self.rank, placed, self.buffer.data_ptr(), used)] if placed else [],
+            "cross_topology": {
+                "schema": SCHEMA,
+                "rank": self.rank,
+                "world": self.world,
+                "device_id": self.device_id,
+                "experts": describe_expert_layers(layers),
+            },
+        }
+        self.server = serve_manifest(json.dumps(manifest).encode(), port, host)
+        stats = {
+            "dense_tensors": len(placed),
+            "dense_bytes": used,
+            "dense_read_seconds": t1 - t0,
+            "expert_layers": len(layers),
+            "expert_bytes": sum(p.view.numel() * p.view.element_size() for layer in layers for p in layer.params),
+            "seconds": time.perf_counter() - t0,
+        }
+        logger.info("CROSS_TOPOLOGY_SOURCE rank=%d/%d port=%d %s", self.rank, self.world, port, stats)
+        return stats
+
+
+def publish_vllm_source(model: torch.nn.Module, model_path: str, port_base: int) -> dict:
+    """Serve this vLLM worker's rank on ``port_base + expert-parallel rank``."""
+    from vllm.distributed import get_ep_group
+
+    group = get_ep_group()
+    source = CrossTopologySource(
+        model, Path(model_path), group.rank_in_group, group.world_size, torch.cuda.current_device()
+    )
+    port = port_base + group.rank_in_group
+    stats = source.start(port)
+    _PUBLISHED.append(source)
+    return {"rank": group.rank_in_group, "world": group.world_size, "port": port, **stats}
