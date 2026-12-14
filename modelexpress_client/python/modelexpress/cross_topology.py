@@ -114,6 +114,37 @@ class ExpertLayer:
     start: int
     count: int
     params: tuple[ExpertParam, ...]
+    kind: str = ""  # layer class and quantization method class
+
+
+# Packages whose version decides how post-processed expert weights are laid out on the GPU.
+EXPERT_FORMAT_PACKAGES = ("vllm", "sglang", "deep_gemm", "flashinfer-python")
+
+
+def expert_format() -> dict[str, str]:
+    """Installed versions of the packages that decide the routed experts' kernel layout."""
+    found = {}
+    for dist in EXPERT_FORMAT_PACKAGES:
+        try:
+            found[dist] = version(dist)
+        except PackageNotFoundError:
+            pass
+    return found
+
+
+def check_expert_format(manifests: Sequence[dict], local: dict[str, str]) -> None:
+    """Raw-byte expert copies need the sources to lay experts out exactly as this engine does."""
+    if not any(m["cross_topology"]["experts"] for m in manifests):
+        return
+    for m in manifests:
+        remote = m["cross_topology"].get("format")
+        if remote != local:
+            raise ValueError(f"source expert kernel packages {remote} differ from this engine's {local}")
+
+
+def _layer_kind(module: torch.nn.Module) -> str:
+    quant = getattr(module, "quant_method", None)
+    return f"{type(module).__qualname__}/{type(quant).__qualname__ if quant is not None else '-'}"
 
 
 def expert_layers(model: torch.nn.Module) -> list[ExpertLayer]:
@@ -142,6 +173,7 @@ def expert_layers(model: torch.nn.Module) -> list[ExpertLayer]:
                 int(module.experts_start_idx),
                 count,
                 tuple(ExpertParam(n, v, tuple(p.shape[1:])) for (n, p), v in zip(params, views)),
+                _layer_kind(module),
             )
         )
     return layers
@@ -151,6 +183,7 @@ def describe_expert_layers(layers: Sequence[ExpertLayer]) -> list[dict]:
     return [
         {
             "prefix": layer.prefix,
+            "kind": layer.kind,
             "num_experts": layer.num_experts,
             "start": layer.start,
             "count": layer.count,
@@ -210,6 +243,8 @@ def plan_expert_reads(local: Sequence[ExpertLayer], manifests: Sequence[dict]) -
             raise ValueError(f"no source serves {layer.prefix}")
         end = 0
         for _, s in sources:
+            if s.get("kind") != layer.kind:
+                raise ValueError(f"{layer.prefix}: source expert kernel {s.get('kind')} differs from {layer.kind}")
             if s["num_experts"] != layer.num_experts:
                 raise ValueError(f"{layer.prefix}: source has {s['num_experts']} experts, target {layer.num_experts}")
             if s["start"] != end:
@@ -689,6 +724,7 @@ class CrossTopologySource:
                 "rank": self.rank,
                 "world": self.world,
                 "device_id": self.device_id,
+                "format": expert_format(),
                 "experts": describe_expert_layers(layers),
             },
         }

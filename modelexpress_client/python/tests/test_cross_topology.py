@@ -69,7 +69,7 @@ def _fill(model):
                 rows[k] = torch.randint(0, 256, (rows.shape[1],), generator=g, dtype=torch.uint8)
 
 
-def _manifest(model, rank, world, fingerprint="fp"):
+def _manifest(model, rank, world, fingerprint="fp", fmt=None):
     return json.loads(
         json.dumps(
             {
@@ -83,6 +83,7 @@ def _manifest(model, rank, world, fingerprint="fp"):
                     "rank": rank,
                     "world": world,
                     "device_id": 0,
+                    "format": xt.expert_format() if fmt is None else fmt,
                     "experts": xt.describe_expert_layers(xt.expert_layers(model)),
                 },
             }
@@ -213,6 +214,35 @@ def test_plan_rejects_layout_mismatch_and_incomplete_sources():
         xt.plan_expert_reads(xt.expert_layers(_model(8, 0, 4, layers=1)), manifests)
     with pytest.raises(ValueError, match="no expert-parallel layer"):
         xt.plan_expert_reads([], manifests)
+
+
+class OtherKernelExperts(FakeExperts):
+    """Same parameter names, shapes and dtypes as FakeExperts, but another kernel's byte layout."""
+
+
+def test_plan_rejects_another_expert_kernel():
+    manifests = [_manifest(_model(8, r, 2), r, 2) for r in range(2)]
+    target = _model(8, 0, 4)
+    for block in target["layers"]:
+        block.experts.__class__ = OtherKernelExperts
+    with pytest.raises(ValueError, match="expert kernel"):
+        xt.plan_expert_reads(xt.expert_layers(target), manifests)
+
+
+def test_check_expert_format_needs_the_same_kernel_packages():
+    local = {"vllm": "0.24.0", "deep_gemm": "2.3.0"}
+    xt.check_expert_format([_manifest(_model(8, r, 2), r, 2, fmt=local) for r in range(2)], local)
+    newer = {"vllm": "0.24.0", "deep_gemm": "2.4.0"}
+    with pytest.raises(ValueError, match="differ from this engine"):
+        xt.check_expert_format([_manifest(_model(8, r, 2), r, 2, fmt=newer) for r in range(2)], local)
+    old = [_manifest(_model(8, r, 2), r, 2) for r in range(2)]
+    for m in old:
+        del m["cross_topology"]["format"]
+    with pytest.raises(ValueError, match="differ from this engine"):
+        xt.check_expert_format(old, local)
+    # Sources without expert layers serve checkpoint bytes, which the target's own loader reformats.
+    dense = [_manifest(torch.nn.Linear(2, 2), r, 2, fmt=newer) for r in range(2)]
+    xt.check_expert_format(dense, local)
 
 
 def test_check_sources_needs_each_rank_once_and_one_checkpoint():
@@ -642,5 +672,11 @@ def test_strategy_shares_one_agent_and_pulls_experts_after_post_processing(monke
     monkeypatch.setattr(checkpoint_seed, "fetch_manifests", lambda urls: manifests[:1])
     bad = _model(8, 0, 4)
     with pytest.raises(StrategyFailed) as failed:
+        module.CrossTopologyStrategy().load(LoadResult(value=bad, model=bad), ctx)
+    assert not failed.value.mutated
+
+    other = [_manifest(s, r, 2, fmt={"vllm": "0.0.0-other"}) for r, s in enumerate(sources)]
+    monkeypatch.setattr(checkpoint_seed, "fetch_manifests", lambda urls: other)
+    with pytest.raises(StrategyFailed, match="kernel packages") as failed:
         module.CrossTopologyStrategy().load(LoadResult(value=bad, model=bad), ctx)
     assert not failed.value.mutated

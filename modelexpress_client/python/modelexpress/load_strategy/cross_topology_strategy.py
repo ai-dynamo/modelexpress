@@ -74,7 +74,9 @@ class CrossTopologyStrategy(WeightsIteratorLoadStrategy):
         from ..checkpoint_seed import fetch_manifests
         from ..cross_topology import (
             DenseStream,
+            check_expert_format,
             check_sources,
+            expert_format,
             expert_layers,
             node_place,
             plan_expert_reads,
@@ -87,6 +89,7 @@ class CrossTopologyStrategy(WeightsIteratorLoadStrategy):
         try:
             manifests = fetch_manifests(envs.MX_CROSS_TOPOLOGY_URLS)
             check_sources(manifests)
+            check_expert_format(manifests, expert_format())
             layers = expert_layers(result.model)
             plan_expert_reads(layers, manifests)
             fingerprint = _local_fingerprint(ctx)
