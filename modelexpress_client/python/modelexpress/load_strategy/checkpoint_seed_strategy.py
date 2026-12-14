@@ -31,11 +31,11 @@ def _local_fingerprint(ctx: LoadContext) -> str | None:
     for attr in ("model_path", "model", "model_weights"):
         value = getattr(ctx.model_config, attr, None)
         if value and Path(str(value)).is_dir():
+            # Index without weight files (a snapshot that skipped weights): nothing local to compare.
             try:
-                files = checkpoint_files(Path(str(value)))
+                return checkpoint_fingerprint(checkpoint_files(Path(str(value))))
             except FileNotFoundError:
                 return None
-            return checkpoint_fingerprint(files)
     return None
 
 
