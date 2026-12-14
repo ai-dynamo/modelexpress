@@ -19,7 +19,7 @@ from modelexpress.metadata.source_id import compute_mx_source_id
 
 @pytest.fixture(autouse=True)
 def isolated_publications(monkeypatch):
-    for name in ("_heartbeat_threads", "_worker_servers", "_central_manifests"):
+    for name in ("_heartbeat_threads", "_worker_servers"):
         monkeypatch.setattr(publication, name, {})
     monkeypatch.setenv("MX_WORKER_GRPC_PORT", "6555")
     monkeypatch.setenv("MX_METADATA_BACKEND", "central")
@@ -102,11 +102,14 @@ def test_publication_and_cleanup_are_isolated_on_same_rank(p2p_metadata, monkeyp
     if p2p_metadata == "1":
         assert [worker.options["port"] for worker in workers] == [6555, 16555]
         assert set(publication._worker_servers) == {0, (0, "draft-0")}
-        assert not publication._central_manifests
     else:
         assert not workers
         assert not publication._worker_servers
-        assert set(publication._central_manifests) == {0, (0, "draft-0")}
+        for ctx in (main, draft):
+            identity, worker, worker_id = ctx.mx_client.publish_metadata.call_args.args
+            assert identity == ctx.identity
+            assert worker_id == ctx.worker_id
+            assert [t.name for t in worker.tensors] == ["weight"]
     unpublish_metadata(draft)
     publishers[1].stop.assert_called_once()
     publishers[0].stop.assert_not_called()
@@ -115,8 +118,6 @@ def test_publication_and_cleanup_are_isolated_on_same_rank(p2p_metadata, monkeyp
         assert set(publication._worker_servers) == {0}
         workers[1].stop.assert_called_once()
         workers[0].stop.assert_not_called()
-    else:
-        assert set(publication._central_manifests) == {0}
 
 
 @pytest.mark.parametrize("draft", [False, True])

@@ -13,8 +13,8 @@ def instrument_loader(loader_type):
     original = loader_type._load_model
 
     @functools.wraps(original)
-    def load_model(self, vllm_config, model_config, prefix, ctx, is_speculative_draft, model=None):
-        model = original(self, vllm_config, model_config, prefix, ctx, is_speculative_draft, model)
+    def load_model(self, vllm_config, model_config, prefix, ctx, model=None):
+        model = original(self, vllm_config, model_config, prefix, ctx, model)
         if os.environ.get("MX_CI_WEIGHT_DIGESTS") == "1":
             import torch
             tensors = ctx.tensors
@@ -29,7 +29,8 @@ def instrument_loader(loader_type):
                 for name, tensor in tensors.items()
             }
             for name in sorted(digests):
-                print("[MX-CI-WEIGHTS] " + json.dumps({name: digests[name]}, sort_keys=True), flush=True)
+                key = f"{ctx.p2p_role}.{name}"
+                print("[MX-CI-WEIGHTS] " + json.dumps({key: digests[name]}, sort_keys=True), flush=True)
         return model
 
     loader_type._load_model = load_model

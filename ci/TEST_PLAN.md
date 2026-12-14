@@ -101,6 +101,8 @@ AIPerf startup and dataset loading, but exclude deployment and model startup.
 MTP lanes also execute two 128-token chat
 requests per worker with EOS stopping disabled; this checks sustained decoding
 without requiring identical wording.
+The vLLM and SGLang MTP tests expect two NIXL agents per source rank and
+replica, one for the target and one for the draft.
 Instrumented vLLM base/MTP workers separately compare SHA-256 hashes of their
 registered main/draft transfer catalogs. Temporary draft embeddings replaced
 by vLLM's main-model sharing are excluded by the native MX catalog. This gate

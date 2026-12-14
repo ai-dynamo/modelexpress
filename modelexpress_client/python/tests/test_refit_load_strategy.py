@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch.nn as nn
 
+from modelexpress import p2p_pb2
 from modelexpress.adapter import EngineAdapter, StrategyFailed, StrategyRecoveryError
 from modelexpress.engines.vllm.adapter import VllmAdapter
 from modelexpress.load_strategy import LoadResult
@@ -56,8 +57,9 @@ def _context():
     """Build a default load context for cold-start strategy tests."""
     ctx = MagicMock()
     ctx.global_rank = 0
-    ctx.identity.model_name = "test-model"
-    ctx.identity.revision = "base"
+    ctx.identity = p2p_pb2.SourceIdentity(model_name="test-model", revision="base")
+    ctx.checkpoint_identity = None
+    ctx.version_model_name = None
     ctx.mx_server_url = "http://mx:8001"
     ctx.local_rank = 0
     ctx.desired_version_uid = rl_envs.MX_REFIT_DESIRED_VERSION_UID
@@ -405,9 +407,8 @@ def test_desired_p2p_loads_a_draft_under_its_target_version(
     ctx.p2p_role = "draft"
     if separate_checkpoint:
         ctx.identity.model_name = "draft-model"
-        ctx.p2p_source_identity = SimpleNamespace(model_name="test-model")
-    else:
-        ctx.p2p_source_identity = None
+        ctx.version_model_name = "test-model"
+    ctx.checkpoint_identity = ctx.identity
     result = LoadResult(value=nn.Linear(1, 1))
     client = MagicMock()
     client.__enter__.return_value = client
@@ -425,6 +426,8 @@ def test_desired_p2p_loads_a_draft_under_its_target_version(
         assert DesiredVersionP2PStrategy().load(result, ctx) is result
 
     load.assert_called_once_with(result, ctx)
+    assert ctx.identity.revision == "version-7"
+    assert ctx.identity.extra_parameters["draft_checkpoint_revision"] == "base"
 
 
 def test_desired_p2p_rejects_a_draft_whose_target_has_another_model_name(monkeypatch):
@@ -432,7 +435,7 @@ def test_desired_p2p_rejects_a_draft_whose_target_has_another_model_name(monkeyp
     ctx = _context()
     ctx.p2p_role = "draft"
     ctx.identity.model_name = "test-model"
-    ctx.p2p_source_identity = SimpleNamespace(model_name="other-target")
+    ctx.version_model_name = "other-target"
     result = LoadResult(value=nn.Linear(1, 1))
     client = MagicMock()
     client.__enter__.return_value = client

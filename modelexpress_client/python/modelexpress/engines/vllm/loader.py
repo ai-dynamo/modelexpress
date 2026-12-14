@@ -26,8 +26,6 @@ Usage:
 
 from __future__ import annotations
 
-import hashlib
-import json
 import logging
 import time
 
@@ -44,13 +42,12 @@ from ...load_strategy import (
     validate_load_strategy_chain,
     unpublish_metadata,
 )
-from ...load_strategy.draft_gate import DraftPublicationGate
+from ...load_strategy.context import versioned_source_identity
 from ...metrics import enable_metrics, metrics
 from ...nixl_transfer import NixlTransferManager
 from ...tensor_utils import adopt_bare_tensors
 from ...vmm.runtime import log_arena_post_load, maybe_enter_vmm_arena
 from .adapter import (
-    _is_speculative_draft,
     _native_load_config,
     build_vllm_load_context,
     cold_start_expected_workers,
@@ -59,11 +56,14 @@ from .adapter import (
 )
 from .artifacts import (
     _vllm_health_ready,
-    _vllm_version,
     install_vllm_cache_artifacts,
     schedule_vllm_cache_artifact_publish,
 )
-from .source_identity import build_source_identity, is_pinned_revision
+from .source_identity import (
+    _is_speculative_draft,
+    is_pinned_revision,
+    speculative_target_config,
+)
 
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.load import LoadConfig
@@ -75,12 +75,7 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 logger = logging.getLogger(__name__)
 
 
-# Global storage for tensor metadata, keyed by device_id (local CUDA ordinal).
-_tensor_registry: dict[int, dict[str, torch.Tensor]] = {}
-_nixl_managers: dict[int, NixlTransferManager] = {}
-_loader_registry: dict[int, MxModelLoader] = {}
-# Main-pass publication gates awaiting this device's speculative draft pass.
-_draft_publication_gates: dict[int, DraftPublicationGate] = {}
+_loader_registry: dict[tuple[int, str], MxModelLoader] = {}
 # Set once the sleep-hook guard has explained itself in this process.
 _sleep_hook_guard_warned = False
 
@@ -150,83 +145,9 @@ def _guard_sleep_without_hooks(load_config, model_config, ctx: LoadContext) -> N
         )
 
 
-def _checkpoint_config(model_config) -> tuple[str, str]:
-    def value(name):
-        v = getattr(model_config, name, None)
-        return v if isinstance(v, str) else ""
-
-    return value("model"), value("model_weights")
-
-
-def _same_checkpoint(target_config, draft_config) -> bool:
-    target_model, target_weights = _checkpoint_config(target_config)
-    draft_model, draft_weights = _checkpoint_config(draft_config)
-    target_paths = {target_model, target_weights} - {""}
-    return (draft_weights or draft_model) in target_paths
-
-
-def _draft_namespace(ctx: LoadContext, vllm_config) -> str | None:
-    """Scope a separate draft to its checkpoint and runtime configuration."""
-    return _checkpoint_namespace(ctx.model_config, ctx.identity, vllm_config)
-
-
-def _checkpoint_namespace(model_config, identity, vllm_config) -> str | None:
-    model, weights = _checkpoint_config(model_config)
-    revision = getattr(model_config, "revision", None)
-    version = _vllm_version()
-    if not model or not isinstance(revision, str) or not revision or not version:
-        return None
-    speculative = getattr(vllm_config, "speculative_config", None)
-    method = getattr(speculative, "method", None)
-    if not isinstance(method, str) or not method:
-        return None
-    signature = json.dumps(
-        {
-            "identity": identity.SerializeToString(deterministic=True).hex(),
-            "model": model,
-            "weights": weights,
-            "revision": revision,
-            "vllm": version,
-            "method": method,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode()
-    return f"mx_draft::{hashlib.sha256(signature).hexdigest()}::"
-
-
-def _model_weights_path(model_config) -> str:
-    return getattr(model_config, "model_weights", None) or model_config.model
-
-
-def _expects_draft_pass(vllm_config, ctx: LoadContext) -> bool:
-    """Wait only for an MX draft that can join the main P2P publication."""
-    spec = getattr(vllm_config, "speculative_config", None)
-    draft = getattr(spec, "draft_model_config", None)
-    if (
-        not _is_speculative_draft(vllm_config, draft)
-        or not ctx.p2p_enabled
-        or envs.MX_DISABLE_DRAFT_P2P
-    ):
-        return False
-
-    draft_load = getattr(spec, "draft_load_config", None)
-    if getattr(draft_load, "load_format", None) not in (None, "mx", "modelexpress"):
-        return False
-
-    draft_identity = build_source_identity(vllm_config, draft)
-    draft_identity.model_name = envs.MX_MODEL_NAME_OVERRIDE or draft.model
-    if draft_identity == ctx.identity and _same_checkpoint(ctx.model_config, draft):
-        return True
-    return (
-        envs.MX_ENABLE_SEPARATE_DRAFT_P2P
-        and _checkpoint_namespace(draft, draft_identity, vllm_config) is not None
-    )
-
-
-def get_model_loader(device_id: int) -> MxModelLoader | None:
-    """Return the ModelExpress loader that completed this device's main load."""
-    return _loader_registry.get(device_id)
+def get_model_loader(device_id: int, role: str = "main") -> MxModelLoader | None:
+    """Return the loader for a completed model session on this device."""
+    return _loader_registry.get((device_id, role))
 
 
 class MxModelLoader(BaseModelLoader):
@@ -329,16 +250,24 @@ class MxModelLoader(BaseModelLoader):
         self._validate_load_policy(is_speculative_draft=is_speculative_draft)
 
         ctx = build_vllm_load_context(vllm_config, model_config)
-        ctx.p2p_role = "draft" if is_speculative_draft else "main"
         ctx.is_reload = model is not None
-        if not is_speculative_draft:
-            # A draft follows its main model, judged below once main_ctx is known.
+        if is_speculative_draft:
+            # vLLM delivers both sessions' sleep hooks through the main loader.
+            main = get_model_loader(ctx.device_id)
+            if main is not None:
+                ctx.serve_p2p_source = main._ctx.serve_p2p_source
+            elif (
+                getattr(speculative_target_config(vllm_config), "enable_sleep_mode", False) is True
+                or getattr(model_config, "enable_sleep_mode", False) is True
+            ):
+                ctx.serve_p2p_source = False
+        else:
             _guard_sleep_without_hooks(self.load_config, model_config, ctx)
         if ctx.is_reload and self._ctx is not None:
             # Snapshot: a refit rewrites the live identity's revision in place.
             ctx.loaded_identity = p2p_pb2.SourceIdentity()
             ctx.loaded_identity.CopyFrom(self._ctx.identity)
-        elif ctx.is_reload and restore and not is_pinned_revision(model_config):
+        elif ctx.is_reload and restore and not is_pinned_revision(vllm_config, model_config):
             logger.info(
                 f"[Worker {ctx.global_rank}] Restore needs a revision that pins "
                 f"the checkpoint, not {ctx.identity.revision!r}; skipping RDMA"
@@ -348,61 +277,8 @@ class MxModelLoader(BaseModelLoader):
             ctx.loaded_identity.CopyFrom(ctx.identity)
             ctx.require_exact_tensor_catalog = True
             adopt_bare_tensors(model, ctx.accelerator_backend)
-        draft_gate: DraftPublicationGate | None = None
-        main_ctx = None
-        if is_speculative_draft:
-            main_loader = _loader_registry.get(ctx.device_id)
-            main_ctx = main_loader._ctx if main_loader is not None else None
-            if main_ctx is not None:
-                # The draft's tensors join the main source, so it serves only
-                # when the main model does.
-                ctx.serve_p2p_source = main_ctx.serve_p2p_source
-            target_config = (
-                main_ctx.model_config
-                if main_ctx is not None
-                else getattr(vllm_config.speculative_config, "target_model_config", None)
-            )
-            same_checkpoint = target_config is not None and _same_checkpoint(
-                target_config, ctx.model_config
-            )
-            if not same_checkpoint:
-                ctx.model_streamer_uri = _model_weights_path(ctx.model_config)
-            target_identity = (
-                main_ctx.checkpoint_identity or main_ctx.identity
-                if main_ctx is not None
-                else None
-            )
-            separate_draft = (
-                main_ctx is None or target_identity != ctx.identity or not same_checkpoint
-            )
-            namespace = _draft_namespace(ctx, vllm_config) if separate_draft else None
-            if (
-                envs.MX_DISABLE_DRAFT_P2P
-                or main_ctx is None
-                or not main_ctx.p2p_enabled
-                or not ctx.p2p_enabled
-                or (separate_draft and not envs.MX_ENABLE_SEPARATE_DRAFT_P2P)
-            ):
-                ctx.p2p_enabled = False
-            elif not separate_draft or namespace is not None:
-                ctx.shared_nixl_manager = _nixl_managers.get(ctx.device_id)
-                if separate_draft:
-                    ctx.p2p_source_identity = main_ctx.identity
-                    ctx.draft_tensor_namespace = namespace
-            else:
-                logger.info("Separate draft identity is incomplete; skipping P2P")
-                ctx.p2p_enabled = False
-            draft_gate = _draft_publication_gates.pop(ctx.device_id, None)
         if envs.MX_ARTIFACT_READY_URL.strip():
-            # The engine is not healthy until the draft has loaded too, so this
-            # already keeps the main publication hidden until then.
             ctx.source_ready_fn = lambda: _vllm_health_ready(ctx)
-        elif ctx.p2p_role == "main" and _expects_draft_pass(vllm_config, ctx):
-            main_gate = DraftPublicationGate()
-            _draft_publication_gates[ctx.device_id] = main_gate
-            ctx.source_ready_fn = main_gate.is_open
-        if ctx.p2p_role == "main" and ctx.p2p_enabled:
-            self._ctx = ctx
 
         logger.info(
             f"[Worker {ctx.global_rank}] MxModelLoader starting "
@@ -411,20 +287,21 @@ class MxModelLoader(BaseModelLoader):
         )
         try:
             model = self._load_model(
-                vllm_config, model_config, prefix, ctx, is_speculative_draft, model
+                vllm_config, model_config, prefix, ctx, model
             )
         except BaseException:
             if ctx.donor_lease is not None:
                 ctx.donor_lease.stop()
-            if main_ctx is not None and main_ctx.donor_lease is not None:
-                main_ctx.donor_lease.stop()
+            if is_speculative_draft and envs.MX_P2P_COLD_START:
+                # A fatal draft load aborts worker startup before the donor is healthy.
+                main = get_model_loader(ctx.device_id)
+                if main is not None and main._ctx.donor_lease is not None:
+                    main._ctx.donor_lease.stop()
             raise
-        finally:
-            if draft_gate is not None:
-                draft_gate.release()
-            main_gate_pending = _draft_publication_gates.get(ctx.device_id)
-            if ctx.p2p_role == "main" and main_gate_pending is not None:
-                main_gate_pending.arm()
+
+        if ctx.p2p_enabled:
+            self._ctx = ctx
+            _loader_registry[ctx.device_id, ctx.p2p_role] = self
 
         total_time = time.perf_counter() - load_start
         logger.info(
@@ -439,22 +316,13 @@ class MxModelLoader(BaseModelLoader):
         model_config: ModelConfig,
         prefix: str,
         ctx: LoadContext,
-        is_speculative_draft: bool,
         model: nn.Module | None = None,
     ) -> nn.Module:
-        # A speculative draft loads through this same path and finishes far
-        # sooner than the model the user asked for, so timing them together
-        # makes the p99 of neither meaningful. Asked directly rather than
-        # inferred from p2p_enabled: that flag happens to agree today, but it is
-        # a capability switch and any future reason to clear it would silently
-        # relabel real loads as drafts.
-        model_role = "draft" if is_speculative_draft else "main"
-
         # L0 wraps everything below, and the four L1 phases inside it are
         # disjoint, so their sum is bounded by the total by construction. The
         # timers only bracket existing calls; nothing here changes load order.
         model_id = ctx.identity.model_name
-        with metrics.time_load("vllm", model_id, model_role):
+        with metrics.time_load("vllm", model_id, ctx.p2p_role):
             # vLLM sleep mode loads inside its own memory pool, where torch
             # before 2.13 cannot destroy the arena's pool on exit.
             release_idle = True
@@ -492,20 +360,7 @@ class MxModelLoader(BaseModelLoader):
                     with metrics.time_load_phase("vllm", model_id, "chain"):
                         model = self._run_load_strategy_chain(model, ctx)
 
-                    if ctx.p2p_enabled and ctx.p2p_role == "draft":
-                        if ctx.nixl_manager is not None:
-                            # Extend the main load's manifest.
-                            _tensor_registry.setdefault(ctx.device_id, {}).update(
-                                ctx.tensors
-                            )
-                    elif ctx.p2p_enabled:
-                        _loader_registry[ctx.device_id] = self
-                        _tensor_registry[ctx.device_id] = ctx.tensors
-                        if ctx.nixl_manager is not None:
-                            _nixl_managers[ctx.device_id] = ctx.nixl_manager
-                        else:
-                            _nixl_managers.pop(ctx.device_id, None)
-
+                    if ctx.p2p_enabled and ctx.p2p_role == "main":
                         # Scheduling the publish, not completing it: the work is
                         # handed to a background thread, so this phase measures
                         # the handoff and never the upload.
@@ -553,6 +408,14 @@ class MxModelLoader(BaseModelLoader):
         disk_config = cold_start_load_config(self.load_config)
         DefaultModelLoader(disk_config).load_weights(model, model_config)
 
+    def _worker_loaders(self):
+        """vLLM delivers worker-wide lifecycle hooks to the main loader."""
+        yield self
+        if self._ctx is not None and self._ctx.p2p_role == "main":
+            draft = get_model_loader(self._ctx.device_id, "draft")
+            if draft is not None and draft is not self:
+                yield draft
+
     def on_sleep(self, level: int) -> None:
         """Stop P2P source-serving before vLLM's sleep() invalidates the GPU
         memory this loader registered with NIXL.
@@ -564,8 +427,9 @@ class MxModelLoader(BaseModelLoader):
         """
         if envs.MX_P2P_COLD_START:
             raise RuntimeError("MX cold start does not support sleep/wake")
-        self._last_sleep_level = level
-        self._stop_serving()
+        for loader in self._worker_loaders():
+            loader._last_sleep_level = level
+            loader._stop_serving()
 
     def on_wake_up(self, tags: list[str] | None) -> None:
         """Resume P2P source-serving once vLLM's wake_up() has restored
@@ -582,6 +446,10 @@ class MxModelLoader(BaseModelLoader):
         if not wake_weights:
             return
 
+        for loader in self._worker_loaders():
+            loader._wake_weights()
+
+    def _wake_weights(self) -> None:
         last_sleep_level = self._last_sleep_level
         self._last_sleep_level = None
         if self._ctx is None or last_sleep_level != 1:
@@ -620,22 +488,30 @@ class MxModelLoader(BaseModelLoader):
 
     @property
     def worker_id(self) -> str | None:
-        """Return the inference P2P worker ID after a completed main load."""
+        """Return the inference P2P worker ID for this model session."""
         if self._ctx is not None:
             return self._ctx.worker_id
         return None
 
     def unpublish_runtime_tensors(self) -> None:
-        """Withdraw this loader's runtime tensors before an active refit."""
-        if self._ctx is not None:
-            drain_tensor_readers(
-                self._ctx,
-                timeout=envs.MX_TRANSFER_TIMEOUT,
-            )
-            unpublish_metadata(self._ctx)
+        """Withdraw the worker's versioned publications before an active refit."""
+        withdrawn = []
+        try:
+            for loader in self._worker_loaders():
+                ctx = loader._ctx
+                if ctx is not None:
+                    drain_tensor_readers(ctx, timeout=envs.MX_TRANSFER_TIMEOUT)
+                    unpublish_metadata(ctx)
+                    withdrawn.append(ctx)
+        except BaseException:
+            for ctx in withdrawn:
+                publish_metadata(ctx)
+            raise
 
     def publish_runtime_tensors(self, version_id: str) -> None:
-        """Publish this loader's installed runtime tensors at an exact version."""
-        if self._ctx is not None:
-            self._ctx.identity.revision = version_id
-            publish_metadata(self._ctx)
+        """Publish each session under the installed target version."""
+        for loader in self._worker_loaders():
+            ctx = loader._ctx
+            if ctx is not None:
+                ctx.identity.CopyFrom(versioned_source_identity(ctx, version_id))
+                publish_metadata(ctx)

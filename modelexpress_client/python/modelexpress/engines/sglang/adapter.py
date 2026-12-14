@@ -19,6 +19,7 @@ from ...accelerators import accelerator_backend_for
 from ...adapter import EngineAdapter
 from ...load_strategy.context import LoadContext, LoadResult
 from ...metadata.client_factory import create_metadata_client
+from ...metadata.publish import draft_port_offset
 from ...tensor_utils import (
     adopt_hidden_tensors,
     capture_tensor_attrs,
@@ -29,6 +30,11 @@ from .readiness import sglang_server_readiness
 from .runtime_state import finalize_runtime_state, prepare_runtime_tensors
 
 logger = logging.getLogger("modelexpress.engines.sglang.adapter")
+
+_SGLANG_PRE_RDMA_FINALIZER_NAMES = {
+    # Qwen3.5 exposes the same hook but defers it to graph capture.
+    "Qwen4ExpForConditionalGeneration": ("finalize_fused_in_proj",),
+}
 
 if TYPE_CHECKING:
     from sglang.srt.configs.device_config import DeviceConfig
@@ -175,6 +181,9 @@ class SglangAdapter(EngineAdapter):
 
     def before_rdma_receive(self, result: LoadResult) -> LoadResult:
         with capture_tensor_attrs(self.accelerator_backend):
+            result = self._finalize_model_specific_weights(
+                result, _SGLANG_PRE_RDMA_FINALIZER_NAMES
+            )
             result = self._post_load_weights(result)
             return self._process_weights_after_loading(result)
 
@@ -409,6 +418,31 @@ class SglangAdapter(EngineAdapter):
                     quant_method.process_weights_after_loading(module)
         return result
 
+    def _finalize_model_specific_weights(
+        self,
+        result: LoadResult,
+        finalizers_by_model: dict[str, tuple[str, ...]],
+    ) -> LoadResult:
+        """Replay native load_weights hooks before SGLang post-processing."""
+        model = result.model
+        if model is None:
+            raise RuntimeError("SGLang RDMA post-load processing requires result.model")
+        finalizer_names = finalizers_by_model.get(type(model).__name__)
+        if not finalizer_names:
+            return result
+
+        # named_modules visits each subtree in order. A parent hook owns its children.
+        skip_prefix = None
+        for path, module in model.named_modules():
+            if skip_prefix is not None and path.startswith(skip_prefix):
+                continue
+            for name in finalizer_names:
+                finalize = getattr(module, name, None)
+                if callable(finalize):
+                    finalize()
+                    skip_prefix = f"{path}." if path else ""
+        return result
+
     def _post_load_weights(self, result: LoadResult) -> LoadResult:
         if result.model is None:
             raise RuntimeError("SGLang post-load fixup requires result.model")
@@ -471,23 +505,6 @@ def _draft_model_index(load_config: LoadConfig | None) -> int:
     if isinstance(index, bool) or not isinstance(index, int) or index < 0:
         raise ValueError("draft_model_idx must be a non-negative integer")
     return index
-
-
-def _draft_port_offset(load_config: LoadConfig, index: int, device_id: int) -> int:
-    if getattr(load_config, "modelexpress_transport", "nixl") != "nixl":
-        return 0
-
-    stride = envs.MX_DRAFT_PORT_OFFSET
-    device_count = max(device_id + 1, torch.cuda.device_count())
-    if stride <= abs(envs.MX_METADATA_PORT - envs.MX_WORKER_GRPC_PORT) + device_count:
-        raise ValueError("MX_DRAFT_PORT_OFFSET must separate the per-model port ranges")
-    offset = stride * (index + 1)
-    for base in (envs.MX_METADATA_PORT, envs.MX_WORKER_GRPC_PORT):
-        if not 0 < base + offset + device_id < 65536:
-            raise ValueError(
-                "Draft metadata port is outside 1..65535; adjust MX_DRAFT_PORT_OFFSET"
-            )
-    return offset
 
 
 def build_sglang_source_identity(
@@ -653,7 +670,9 @@ def build_sglang_load_context(
     is_draft = is_sglang_draft_model(model_config)
     index = _draft_model_index(load_config) if is_draft else 0
     p2p_enabled = not (is_draft and envs.MX_DISABLE_DRAFT_P2P)
-    port_offset = _draft_port_offset(load_config, index, device_id) if is_draft and p2p_enabled else 0
+    port_offset = 0
+    if is_draft and p2p_enabled and getattr(load_config, "modelexpress_transport", "nixl") == "nixl":
+        port_offset = draft_port_offset(device_id, index)
     ctx = LoadContext(
         model_config=model_config,
         load_config=load_config,

@@ -59,7 +59,6 @@ def isolated_sessions(monkeypatch, mock_accelerator_backend_cls):
         (loader_mod, "_nixl_managers"),
         (publication, "_heartbeat_threads"),
         (publication, "_worker_servers"),
-        (publication, "_central_manifests"),
     ):
         monkeypatch.setattr(module, name, {})
     monkeypatch.setattr(
@@ -196,7 +195,6 @@ def test_draft_can_load_before_main_and_without_model_whitelist():
     run_nixl(ctx, nn.Linear(2, 2), lambda model, ctx: model)
     assert ctx.p2p_enabled
     assert ctx.identity.revision == ""
-    assert ctx.shared_nixl_manager is None
 
 
 @pytest.mark.parametrize("index", [0, 1, 2])
@@ -994,11 +992,9 @@ def test_nixl_draft_receives_with_exact_catalog_policy_and_own_manager():
 
     received = manager.receive_from_source.call_args.kwargs
     assert received["require_exact_match"] is True
-    assert received["destination_tensors"] is None  # The manager owns only this draft.
     assert {t.name for t in received["source_tensors"]} == set(tensors)
     assert set(ctx.tensors) == set(tensors)
     manager.register_tensors.assert_called_once()
-    manager.register_additional_tensors.assert_not_called()
 
 
 @pytest.mark.parametrize("change", [{"path": "org/other"}, {"revision": "other-sha"}])

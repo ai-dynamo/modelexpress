@@ -19,7 +19,6 @@ from ..adapter import EngineAdapter, StrategyFailed
 from ..nixl_transfer import is_nixl_available
 from ..tensor_utils import log_tensor_summary, undiscovered_parameters
 from ..metadata.publish import (
-    extend_published_tensors,
     publication_key,
     publish_metadata_and_ready,
 )
@@ -300,19 +299,6 @@ def register_tensors(
         return
     if ctx.adapter is None:
         raise RuntimeError("NIXL registration requires an engine adapter")
-    if (
-        ctx.shares_main_publication
-        and ctx.nixl_manager is None
-        and ctx.shared_nixl_manager is None
-    ):
-        # Without the main load's agent there is no publication to extend,
-        # and binding a fresh agent would reuse MX_METADATA_PORT + device_id.
-        logger.info(
-            f"[Worker {ctx.global_rank}] Speculative draft pass has no main-load "
-            "NIXL agent to share, skipping NIXL registration"
-        )
-        return
-
     try:
         if reuse_discovered and ctx.tensors:
             logger.info(
@@ -343,54 +329,29 @@ def register_tensors(
                 )
 
             ctx.tensors = ctx.adapter.discover_tensors(result)
-            if ctx.shares_main_publication:
-                ctx.tensors = {
-                    ctx.draft_tensor_namespace + name: tensor
-                    for name, tensor in ctx.tensors.items()
-                }
             log_tensor_summary(ctx.tensors, ctx.global_rank, "Registering tensors")
 
         if ctx.nixl_manager is None:
-            if ctx.shared_nixl_manager is not None:
-                # Draft pass: rebinding MX_METADATA_PORT + device_id is what
-                # produced "Address already in use [98]". Register into the
-                # agent the main load already bound.
-                ctx.nixl_manager = ctx.shared_nixl_manager
-            else:
-                base_port = envs.MX_METADATA_PORT
-                listen_port = base_port + ctx.port_offset + ctx.device_id
-                try:
-                    ctx.nixl_manager = _init_nixl_manager(
-                        ctx.global_rank,
-                        ctx.device_id,
-                        "auto",
-                        listen_port,
-                        ctx.accelerator_backend,
-                    )
-                except Exception as e:
-                    offset_term = f" + port_offset ({ctx.port_offset})" if ctx.port_offset else ""
-                    raise RuntimeError(
-                        f"NIXL agent with listen port {listen_port} = "
-                        f"MX_METADATA_PORT ({base_port}){offset_term} + device_id "
-                        f"({ctx.device_id}) failed to start; if the port is "
-                        f"taken by another service, change MX_METADATA_PORT: {e}"
-                    ) from e
+            base_port = envs.MX_METADATA_PORT
+            listen_port = base_port + ctx.port_offset + ctx.device_id
+            try:
+                ctx.nixl_manager = _init_nixl_manager(
+                    ctx.global_rank,
+                    ctx.device_id,
+                    "auto",
+                    listen_port,
+                    ctx.accelerator_backend,
+                )
+            except Exception as e:
+                offset_term = f" + port_offset ({ctx.port_offset})" if ctx.port_offset else ""
+                raise RuntimeError(
+                    f"NIXL agent with listen port {listen_port} = "
+                    f"MX_METADATA_PORT ({base_port}){offset_term} + device_id "
+                    f"({ctx.device_id}) failed to start; if the port is "
+                    f"taken by another service, change MX_METADATA_PORT: {e}"
+                ) from e
 
-        if ctx.shares_main_publication:
-            # Reusing the target's manager means tensor_descriptors is already
-            # populated; the draft must still register its own tensors, and
-            # append rather than replace the target's catalog. Per-tensor (not
-            # register_arena) because the arena MR range was captured at the
-            # target's registration and cannot be grown without invalidating
-            # the rkey peers already hold.
-            # TODO: register_arena_extend (a second MR over the adjacent
-            # sub-range of the arena reserve) would restore single-MR here.
-            logger.debug(
-                f"[Worker {ctx.global_rank}] Appending draft tensors to the "
-                "shared NIXL registration..."
-            )
-            ctx.nixl_manager.register_additional_tensors(ctx.tensors)
-        elif not ctx.nixl_manager.tensor_descriptors:
+        if not ctx.nixl_manager.tensor_descriptors:
             if ctx.vmm_arena is not None:
                 logger.debug(
                     f"[Worker {ctx.global_rank}] Registering arena with NIXL "
@@ -402,11 +363,7 @@ def register_tensors(
                 ctx.nixl_manager.register_tensors(ctx.tensors)
             logger.debug(f"[Worker {ctx.global_rank}] Tensors registered with NIXL")
     except Exception as e:
-        if ctx.shares_main_publication:
-            # Never publish draft descriptors that are not registered; the
-            # shared agent itself stays with the main load.
-            ctx.nixl_manager = None
-        elif ctx.nixl_manager is not None:
+        if ctx.nixl_manager is not None:
             # Registration failed, so there is nothing for this worker to serve.
             # Drop the manager instead of leaving it half-initialized, for two
             # reasons:
@@ -460,44 +417,15 @@ def publish_metadata(ctx: LoadContext) -> None:
             f"[Worker {ctx.global_rank}] No MX server configured, skipping metadata publish"
         )
         return
-    if ctx.shares_main_publication:
-        # Same checkpoint, same SourceIdentity: extend the main load's
-        # publication instead of starting a second worker gRPC server on
-        # MX_WORKER_GRPC_PORT + device_id under a colliding mx_source_id.
-        try:
-            extended = extend_published_tensors(
-                ctx.tensors,
-                device_id=ctx.device_id,
-                worker_rank=ctx.worker_rank,
-                accelerator_backend=ctx.accelerator_backend,
-            )
-        except Exception as e:
-            logger.warning(
-                f"[Worker {ctx.global_rank}] Failed to extend the main "
-                f"publication with draft tensors: {e}"
-            )
-            return
-        if not extended:
-            logger.info(
-                f"[Worker {ctx.global_rank}] No main publication on device "
-                f"{ctx.device_id} to extend, draft tensors are not served"
-            )
-        else:
-            ctx.draft_published = True
-        return
     try:
-        session_options = (
-            {"publication_namespace": ctx.publication_namespace,
-             "port_offset": ctx.port_offset}
-            if ctx.publication_namespace else {}
-        )
         publish_metadata_and_ready(
             ctx.mx_client, ctx.nixl_manager, ctx.tensors,
             ctx.worker_rank, ctx.device_id, ctx.identity, ctx.worker_id,
             accelerator=ctx.accelerator_backend.name,
             ready_fn=ctx.source_ready_fn,
             accelerator_backend=ctx.accelerator_backend,
-            **session_options,
+            publication_namespace=ctx.publication_namespace,
+            port_offset=ctx.port_offset,
         )
     except Exception as e:
         logger.warning(
@@ -524,7 +452,7 @@ def unpublish_metadata(ctx: LoadContext) -> None:
     unpublish_metadata_for_worker(
         worker_rank=ctx.worker_rank,
         device_id=ctx.device_id,
-        **({"publication_namespace": ctx.publication_namespace} if ctx.publication_namespace else {}),
+        publication_namespace=ctx.publication_namespace,
     )
 
 
@@ -550,12 +478,10 @@ def unpublish_metadata_for_worker(
 ) -> None:
     """Stop one worker's publication without requiring a boot-load context."""
     from ..metadata.publish import (
-        _central_manifests,
         _heartbeat_threads,
         _worker_servers,
     )
 
-    _central_manifests.pop(publication_key(device_id, publication_namespace), None)
     hb = _heartbeat_threads.pop(publication_key(worker_rank, publication_namespace), None)
     if hb is not None:
         try:

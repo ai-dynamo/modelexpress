@@ -289,25 +289,6 @@ class TestRawDescriptorMemType:
         assert f"[0x{base:x}, 0x{base + 8:x})" in message
         mgr._agent.register_memory.assert_not_called()
 
-    def test_draft_view_inside_registered_pool_reuses_main_registration(
-        self, monkeypatch
-    ):
-        monkeypatch.setenv("MX_POOL_REG", "1")
-        backing = torch.zeros(8, dtype=torch.float32)
-        main = MagicMock(wraps=backing[:2])
-        main.is_cuda = True
-        draft = backing[4:6]
-        mgr = self._make_manager()
-        mgr._find_cuda_allocations = MagicMock(
-            return_value=[(backing.data_ptr(), backing.numel() * backing.element_size())]
-        )
-
-        mgr.register_tensors({"main": main})
-        assert mgr.register_additional_tensors({"draft": draft}) == b"metadata"
-
-        assert [item.name for item in mgr.tensor_descriptors] == ["main", "draft"]
-        mgr._agent.register_memory.assert_called_once()
-
     def test_host_sources_bypass_cuda_pool_discovery(self, monkeypatch):
         monkeypatch.setenv("MX_POOL_REG", "1")
         tensor = torch.zeros(4, dtype=torch.float32)
@@ -421,112 +402,6 @@ class TestRawDescriptorMemType:
             mem_type=NIXL_ACCELERATOR_MEM_TYPE,
             backends=["UCX"],
         )
-
-    def test_draft_view_inside_registered_arena_reuses_main_registration(self):
-        main = torch.zeros(8, dtype=torch.float32)
-        draft = main[2:4]
-
-        class FakeArena:
-            live_allocation_count = 1
-
-            def registered_range(self):
-                return main.data_ptr(), main.numel() * main.element_size()
-
-        mgr = self._make_manager()
-        mgr.register_arena(FakeArena(), {"main": main})
-
-        assert mgr.register_additional_tensors({"draft": draft}) == b"metadata"
-        assert [item.name for item in mgr.tensor_descriptors] == ["main", "draft"]
-        mgr._agent.register_memory.assert_called_once()
-
-        mgr.deregister_tensors(["draft"])
-        assert [item.name for item in mgr.tensor_descriptors] == ["main"]
-        mgr._agent.deregister_memory.assert_not_called()
-
-    def test_draft_tensor_outside_main_registration_gets_its_own_range(self):
-        main = torch.zeros(8, dtype=torch.float32)
-        draft = torch.ones(8, dtype=torch.float32)
-        mgr = self._make_manager()
-        mgr.register_tensors({"main": main})
-
-        assert mgr.register_additional_tensors({"draft": draft}) == b"metadata"
-        assert [item.name for item in mgr.tensor_descriptors] == ["main", "draft"]
-        assert mgr._agent.register_memory.call_count == 2
-
-    def test_appended_subview_reuses_registration_until_last_name_is_removed(self):
-        main = torch.zeros(8, dtype=torch.float32)
-        draft = torch.ones(8, dtype=torch.float32)
-        draft_alias = draft[2:4]
-        base_handle, draft_handle, duplicate_handle = object(), object(), object()
-        mgr = self._make_manager()
-        mgr._agent.register_memory.side_effect = [
-            base_handle,
-            draft_handle,
-            duplicate_handle,
-        ]
-
-        mgr.register_tensors({"main": main})
-        mgr.register_additional_tensors({"draft": draft})
-        mgr.register_additional_tensors({"draft_alias": draft_alias})
-
-        assert [item.name for item in mgr.tensor_descriptors] == [
-            "main",
-            "draft",
-            "draft_alias",
-        ]
-        assert mgr._agent.register_memory.call_count == 2
-
-        mgr.deregister_tensors(["draft"])
-        assert [item.name for item in mgr.tensor_descriptors] == [
-            "main",
-            "draft_alias",
-        ]
-        mgr._agent.deregister_memory.assert_not_called()
-
-        mgr.deregister_tensors(["draft_alias"])
-        mgr._agent.deregister_memory.assert_called_once_with(draft_handle)
-
-    def test_appended_batch_registers_parent_once_even_when_view_is_first(self):
-        main = torch.zeros(8, dtype=torch.float32)
-        draft = torch.ones(8, dtype=torch.float32)
-        draft_alias = draft[2:4]
-        mgr = self._make_manager()
-        mgr._agent.register_memory.side_effect = [object(), object(), object()]
-
-        mgr.register_tensors({"main": main})
-        mgr.register_additional_tensors(
-            {"draft_alias": draft_alias, "draft": draft}
-        )
-
-        assert [item.name for item in mgr.tensor_descriptors] == [
-            "main",
-            "draft_alias",
-            "draft",
-        ]
-        assert mgr._agent.register_memory.call_count == 2
-        registered = mgr._agent.register_memory.call_args.args[0]
-        assert len(registered) == 1
-        assert registered[0] is draft
-
-    def test_appended_sibling_reuses_range_after_parent_name_is_removed(self):
-        main = torch.zeros(8, dtype=torch.float32)
-        draft = torch.ones(8, dtype=torch.float32)
-        first_view = draft[1:3]
-        second_view = draft[5:7]
-        mgr = self._make_manager()
-        mgr._agent.register_memory.side_effect = [object(), object(), object()]
-
-        mgr.register_tensors({"main": main})
-        mgr.register_additional_tensors({"draft": draft, "first_view": first_view})
-        mgr.deregister_tensors(["draft"])
-        mgr.register_additional_tensors({"second_view": second_view})
-
-        assert [item.name for item in mgr.tensor_descriptors] == [
-            "main",
-            "first_view",
-            "second_view",
-        ]
-        assert mgr._agent.register_memory.call_count == 2
 
     def test_arena_registration_falls_back_when_tensor_uncovered(self):
         # A tensor outside [base, base+used) must not be served by the single MR.
@@ -717,9 +592,6 @@ class TestPerTensorAliasedRegistration:
             [parent], backends=["UCX"]
         )
         assert {d.name for d in mgr.tensor_descriptors} == {"view", "parent"}
-        assert mgr._base_registration_ranges == [
-            (parent.data_ptr(), parent.data_ptr() + parent.nbytes)
-        ]
 
     def test_nonoverlapping_views_still_register_separately(self, monkeypatch):
         monkeypatch.setenv("MX_POOL_REG", "0")
@@ -964,7 +836,6 @@ class TestHostMemoryRegistration:
             call([(gpu.data_ptr(), 16, 3, "")], mem_type="VRAM", backends=["UCX"]),
             call([(host.data_ptr(), 8, 0, "")], mem_type="DRAM", backends=["UCX"]),
         ]
-        assert (host.data_ptr(), host.data_ptr() + 8) in mgr._base_registration_ranges
 
     def test_arena_keeps_single_mr_beside_host_tensors(self):
         gpu = self._gpu_stand_in()
@@ -1006,43 +877,6 @@ class TestHostMemoryRegistration:
         assert dram_calls[0].args[0] == [(host.data_ptr(), host.nbytes, 0, "")]
         names = {d.name for d in mgr._tensor_descriptors}
         assert {"gpu", "h1", "h2"} <= names
-
-    def test_appended_host_tensor_registers_and_deregisters_as_dram(self, monkeypatch):
-        monkeypatch.setenv("MX_POOL_REG", "0")
-        gpu = self._gpu_stand_in()
-        host = torch.zeros(2, dtype=torch.float32)
-        mgr = self._make_manager()
-        mgr.register_tensors({"gpu": gpu})
-        mgr._agent.register_memory.reset_mock()
-        handle = MagicMock()
-        mgr._agent.register_memory.return_value = handle
-
-        mgr.register_additional_tensors({"draft.host": host})
-
-        mgr._agent.register_memory.assert_called_once_with(
-            [(host.data_ptr(), 8, 0, "")], mem_type="DRAM", backends=["UCX"]
-        )
-        mgr.deregister_tensors(["draft.host"])
-        mgr._agent.deregister_memory.assert_called_once_with(handle)
-        assert handle not in mgr._registered_memory
-
-    def test_appended_rollback_releases_every_new_registration(self, monkeypatch):
-        monkeypatch.setenv("MX_POOL_REG", "0")
-        mgr = self._make_manager()
-        mgr.register_tensors({"gpu": self._gpu_stand_in()})
-        vram_handle, dram_handle = MagicMock(), MagicMock()
-        mgr._agent.register_memory.side_effect = [vram_handle, dram_handle]
-        mgr._agent.get_agent_metadata.side_effect = RuntimeError("metadata")
-
-        with pytest.raises(RuntimeError, match="metadata"):
-            mgr.register_additional_tensors(
-                {"draft.gpu": self._gpu_stand_in(8), "draft.host": torch.zeros(2)}
-            )
-
-        assert mgr._agent.deregister_memory.call_args_list == [
-            call(vram_handle),
-            call(dram_handle),
-        ]
 
 
 class TestReceiveFromSourceManifestValidation:
@@ -1676,47 +1510,6 @@ class TestAddresslessTensorTransfers:
 
         target._agent.prep_xfer_dlist.assert_not_called()
         assert outcomes == ["complete"]
-
-    @pytest.mark.parametrize("kind", ["empty", "meta", "noncontiguous_meta"])
-    def test_appended_no_payload_tensor_needs_no_registration(self, monkeypatch, kind):
-        tensors = {
-            "empty": torch.empty(0),
-            "meta": torch.empty(1, device="meta"),
-            "noncontiguous_meta": torch.empty((2, 3), device="meta").T,
-        }
-        tensor = tensors[kind]
-        target = self._manager(monkeypatch, {"main": torch.ones(1)})
-        target._agent.register_memory.reset_mock()
-
-        assert target.register_additional_tensors({"draft": tensor}) == b"metadata"
-
-        target._agent.register_memory.assert_not_called()
-        assert target._tensors["draft"] is tensor
-        assert target.tensor_descriptors[-1] == TensorDescriptor(
-            name="draft",
-            addr=tensor.data_ptr(),
-            size=tensor.numel() * tensor.element_size(),
-            device_id=0,
-            dtype=str(tensor.dtype),
-        )
-        assert target._appended_registrations["draft"] is None
-        target.deregister_tensors(["draft"])
-        target._agent.deregister_memory.assert_not_called()
-        assert list(target._tensors) == ["main"]
-
-    def test_appending_mixed_tensors_registers_only_allocated_storage(self, monkeypatch):
-        target = self._manager(monkeypatch, {"main": torch.ones(1)})
-        target._agent.register_memory.reset_mock()
-        live = torch.ones(2)
-
-        target.register_additional_tensors(
-            {"unallocated": torch.empty(1, device="meta"), "live": live}
-        )
-
-        target._agent.register_memory.assert_called_once_with([live], backends=["UCX"])
-        assert target._appended_registrations["unallocated"] is None
-        assert list(target._tensors) == ["main", "unallocated", "live"]
-
 
 class TestReceiveOutcomeLabelsAtTheCallSite:
     """Pins which label each ``record_nixl_*`` call site in the receive path picks.

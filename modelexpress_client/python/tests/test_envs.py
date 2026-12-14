@@ -19,7 +19,6 @@ def test_defaults_when_unset(monkeypatch):
         "MX_MS_DISTRIBUTED",
         "MX_LOAD_STRATEGY_CHAIN",
         "MX_DISABLE_DRAFT_P2P",
-        "MX_ENABLE_SEPARATE_DRAFT_P2P",
         "MX_DRAFT_MODEL_URI",
         "MX_DRAFT_MODEL_REVISION",
         "MX_DRAFT_PORT_OFFSET",
@@ -52,7 +51,6 @@ def test_defaults_when_unset(monkeypatch):
     assert envs.MX_MS_DISTRIBUTED is True
     assert envs.MX_LOAD_STRATEGY_CHAIN == "INFERENCE"
     assert envs.MX_DISABLE_DRAFT_P2P is False
-    assert envs.MX_ENABLE_SEPARATE_DRAFT_P2P is False
     assert envs.MX_PLUGIN_DIR == "/opt/modelexpress/plugins"
     assert envs.MX_LOAD_PLUGIN is None
     assert envs.MX_LOAD_PLUGIN_BEFORE == "server-cache"
@@ -113,10 +111,6 @@ def test_bool_parsing(monkeypatch, caplog):
     assert envs.MX_DISABLE_DRAFT_P2P is True
     monkeypatch.setenv("MX_DISABLE_DRAFT_P2P", "0")
     assert envs.MX_DISABLE_DRAFT_P2P is False
-    monkeypatch.setenv("MX_ENABLE_SEPARATE_DRAFT_P2P", "1")
-    assert envs.MX_ENABLE_SEPARATE_DRAFT_P2P is True
-    monkeypatch.setenv("MX_ENABLE_SEPARATE_DRAFT_P2P", "0")
-    assert envs.MX_ENABLE_SEPARATE_DRAFT_P2P is False
     monkeypatch.setenv("MX_POOL_REG", "1")
     assert envs.MX_POOL_REG is True
     monkeypatch.setenv("MX_POOL_REG", "0")
