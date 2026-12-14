@@ -17,6 +17,7 @@ import math
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import urlopen
 
@@ -156,19 +157,23 @@ def validate_domains(shape, shards, element_size=2):
         raise ValueError("incomplete source domains")
 
 
-def plan_tensor(name, tensor, shards):
-    validate_domains(tuple(tensor.shape), shards, tensor.element_size())
+def plan_tensor(name, tensor, shards, window=None):
+    shape = tuple(tensor.shape) if window is None else window.shape
+    ops = () if window is None else (("narrow", (0, window.start, window.count), ()),)
+    validate_domains(shape, shards, tensor.element_size())
     copy = RecordedCopy(
-        name, (), name, 0, tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype
+        name, ops, name, 0, tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype
     )
-    runs = plan_pull(
-        copy,
-        tensor.shape,
-        tensor.dtype,
-        tensor.element_size(),
-        shards,
-        buffer_indices=tuple(range(len(shards))),
-    )
+    # Meta replay needs view tracking even when the server uses inference mode.
+    with torch.inference_mode(False) if window is not None else nullcontext():
+        runs = plan_pull(
+            copy,
+            shape,
+            tensor.dtype,
+            tensor.element_size(),
+            shards,
+            buffer_indices=tuple(range(len(shards))),
+        )
     return [
         ReadDescriptor(
             shards[r.source_buffer].session,
@@ -392,6 +397,7 @@ class ReceivedWeights:
         self.pending = None
         self.arenas = {}
         self.tiny_views = {}
+        self.windows = {}
         self.arena_names = {}
         self.started = self.complete = False
         self.peak_registered_bytes = 0
@@ -410,14 +416,20 @@ class ReceivedWeights:
                 raise ValueError(f"received shard checksum mismatch: {name}")
         self.verified_inputs += 1
 
+    def _receive_shape(self, name):
+        window = self.windows.get(name)
+        if window is None:
+            return self.shapes[name]
+        return (window.count, window.shape[1])
+
     def _size(self, name):
-        return math.prod(self.shapes[name]) * self.dtypes[name].itemsize
+        return math.prod(self._receive_shape(name)) * self.dtypes[name].itemsize
 
     def _view(self, arena, name, offset):
         return (
             arena[offset : offset + self._size(name)]
             .view(self.dtypes[name])
-            .reshape(self.shapes[name])
+            .reshape(self._receive_shape(name))
         )
 
     def _prepare_arenas(self):
@@ -466,7 +478,9 @@ class ReceivedWeights:
     def _read_views(self, items):
         descriptors = []
         for name, tensor in items:
-            for descriptor in plan_tensor(name, tensor, self.domains[name]):
+            for descriptor in plan_tensor(
+                name, tensor, self.domains[name], self.windows.get(name)
+            ):
                 descriptors.append(descriptor)
                 if len(descriptors) == self.max_batch_descriptors:
                     self.transport.read(descriptors)
@@ -541,7 +555,15 @@ class ReceivedWeights:
                 self._verify(name, tensor)
                 self.manager.deregister_tensors([name])
             self.receive_seconds += time.perf_counter() - started
-            yield name, tensor
+            if name in self.windows:
+                from .expert_rows import ExpertRows
+
+                tensor = ExpertRows(tensor, self.windows[name])
+                yield name, tensor
+                if not tensor.consumed:
+                    raise RuntimeError(f"native loader skipped selected rows: {name}")
+            else:
+                yield name, tensor
             torch.cuda.synchronize()
             self.pending = None
             del tensor
@@ -649,37 +671,59 @@ def _target_policy(adapter, options):
 def _try_selective_install(adapter, model, stream, quantization):
     from modelexpress_rl.refit.reshard.types import UnsupportedReshard
 
+    from .expert_rows import plan_expert_rows
     from .selective_install import install, plan_install
 
-    plan = None
-    error = None
-    reason = None
-    if stream.verify_checksums:
-        reason = "whole-shard verification requested"
-    elif (
-        quantization is not None
-        or type(model).__module__ != "sglang.srt.models.qwen3"
-        or type(model).__name__ != "Qwen3ForCausalLM"
-        or any(dtype != torch.bfloat16 for dtype in stream.dtypes.values())
-    ):
-        reason = "unsupported loader or dtype"
-    else:
-        from sglang.srt.model_loader.weight_utils import default_weight_loader
+    plan = windows = None
+    error = reason = None
+    try:
+        if stream.verify_checksums:
+            raise UnsupportedReshard("whole-shard verification requested")
+        if quantization is not None:
+            windows = plan_expert_rows(
+                model,
+                stream,
+                quantization,
+                adapter.get_global_rank(),
+                torch.distributed.get_world_size(),
+            )
+        elif (
+            type(model).__module__ == "sglang.srt.models.qwen3"
+            and type(model).__name__ == "Qwen3ForCausalLM"
+            and all(dtype == torch.bfloat16 for dtype in stream.dtypes.values())
+        ):
+            from sglang.srt.model_loader.weight_utils import default_weight_loader
 
-        try:
             plan = plan_install(model, stream, default_weight_loader)
-        except UnsupportedReshard as exc:
-            reason = str(exc)
-        except Exception as exc:  # noqa: BLE001
-            # A peer must not enter the read phase after a local planning failure.
-            error = f"{type(exc).__name__}: {exc}"
-    states = adapter.all_gather_state((error, reason))
-    for failure, _ in states:
+        else:
+            raise UnsupportedReshard("unsupported loader or dtype")
+    except UnsupportedReshard as exc:
+        reason = str(exc)
+    except Exception as exc:  # noqa: BLE001
+        # A peer must not enter the read phase after a local planning failure.
+        error = f"{type(exc).__name__}: {exc}"
+    route = ("direct", 0)
+    if windows:
+        # Compare keys, not offsets. Each TP rank requests different rows.
+        route = (
+            "expert_rows",
+            hashlib.sha256(json.dumps(list(windows)).encode()).hexdigest(),
+        )
+    states = adapter.all_gather_state((error, reason, route))
+    for failure, _, _ in states:
         if failure is not None:
             raise RuntimeError(f"selective installation planning failed: {failure}")
-    reasons = [reason for _, reason in states]
-    if any(r is not None for r in reasons):
-        logger.info("CROSS_TOPOLOGY native fallback reasons=%s", reasons)
+    reasons = [reason for _, reason, _ in states]
+    if any(r is not None for r in reasons) or any(
+        peer != route for _, _, peer in states
+    ):
+        logger.info("CROSS_TOPOLOGY native fallback states=%s", states)
+        return False
+    if windows:
+        # Keep the native iterator and quantization hooks. Only the receive
+        # buffers shrink. The planner still uses the original source domains.
+        stream.windows = windows
+        logger.info("CROSS_TOPOLOGY selective expert matrices=%d", len(windows))
         return False
     install(stream, *plan)
     logger.info(

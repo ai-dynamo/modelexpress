@@ -178,7 +178,10 @@ def test_shadow_keeps_tied_head_without_aliasing_live_weights():
 @pytest.mark.parametrize("error", [None, "peer trace failed"])
 def test_peer_preflight_blocks_writes(monkeypatch, error):
     adapter = Mock()
-    adapter.all_gather_state.return_value = [(None, None), (error, "unsupported")]
+    adapter.all_gather_state.return_value = [
+        (None, None, ("direct", 0)),
+        (error, "unsupported", ("direct", 0)),
+    ]
     stream = Mock(verify_checksums=False)
     monkeypatch.setattr(
         selective, "install", lambda *args: pytest.fail("unexpected write")
@@ -224,3 +227,110 @@ def test_only_tied_checkpoint_head_can_be_ignored():
     model.lm_head = torch.nn.Embedding(2, 2)
     with pytest.raises(UnsupportedReshard, match="incomplete source"):
         selective.plan_install(model, stream, loader)
+
+
+def _packed_expert(monkeypatch, kimi=False, rank=0):
+    if kimi:
+        module, cls, quant = (
+            "kimi_k3",
+            "KimiK31ForConditionalGeneration",
+            "compressed-tensors",
+        )
+        name = (
+            "language_model.model.layers.1.block_sparse_moe.experts.0.w3.weight_packed"
+        )
+    else:
+        module, cls, quant = "glm4_moe", "GlmMoeDsaForCausalLM", "modelopt_fp4"
+        name = "model.layers.1.mlp.experts.0.gate_proj.weight"
+    model = type(cls, (), {"__module__": "sglang.srt.models." + module})()
+    experts = SimpleNamespace(
+        moe_tp_size=2,
+        moe_tp_rank=rank,
+        moe_ep_size=1,
+        use_presharded_weights=False,
+        use_triton_kernels=False,
+    )
+    path = name.split(".0.")[0].replace("block_sparse_moe", "mlp")
+    model.named_modules = lambda: [(path, experts)]
+    src = torch.arange(48, dtype=torch.uint8).reshape(12, 4)
+    # Source TP3 -> target TP2. Each window crosses a source boundary.
+    domains = {
+        name: [Shard((i, 0), (4, 4), str(i), src[i].data_ptr(), 1) for i in (0, 4, 8)]
+    }
+    stream = cross.ReceivedWeights(
+        Mock(),
+        {name: tuple(src.shape)},
+        {name: src.dtype},
+        domains,
+        receive_mode="batched",
+        max_staging_bytes=64,
+    )
+    stream.transport = InMemoryReferenceTransport()
+    adapter = Mock()
+    adapter.get_global_rank.return_value = rank
+    adapter.all_gather_state.side_effect = lambda state: [state, state]
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+
+    def prepare():
+        # Packed experts always use the native iterator for final placement.
+        assert not cross._try_selective_install(adapter, model, stream, quant)
+
+    return stream, prepare, adapter, experts, src, name
+
+
+@pytest.mark.parametrize("kimi", [True, False])
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("inference", [False, True])
+def test_packed_expert_selective_read(monkeypatch, kimi, rank, inference):
+    stream, prepare, _, _, src, name = _packed_expert(monkeypatch, kimi, rank)
+    with torch.inference_mode(inference):
+        prepare()
+        iterator = iter(stream)
+        key, weight = next(iterator)
+        assert key == name and weight.shape == src.shape
+        assert stream.transport.bytes_moved == 24
+        with pytest.raises(RuntimeError, match="unexpected packed expert"):
+            weight.narrow(0, (1 - rank) * 6, 6)
+        with pytest.raises(RuntimeError, match="unexpected packed expert"):
+            weight.clone()
+        assert torch.equal(weight.narrow(0, rank * 6, 6), src.chunk(2)[rank])
+        assert not list(iterator)
+        assert stream.complete
+
+
+@pytest.mark.parametrize(
+    "reason", ["ep", "checksums", "presharded", "mode", "peer", "dtype", "uneven"]
+)
+def test_expert_fallback_preserves_full_inputs(monkeypatch, reason):
+    stream, prepare, adapter, experts, _, name = _packed_expert(monkeypatch)
+    if reason == "ep":
+        experts.moe_ep_size = 2
+    elif reason == "checksums":
+        stream.verify_checksums = True
+    elif reason == "presharded":
+        experts.use_presharded_weights = True
+    elif reason == "mode":
+        stream.receive_mode = "per_tensor"
+    elif reason == "peer":
+        adapter.all_gather_state.side_effect = lambda state: [
+            state,
+            (None, None, ("expert_rows", "different")),
+        ]
+    elif reason == "dtype":
+        stream.dtypes[name] = torch.float32
+    elif reason == "uneven":
+        stream.shapes[name] = (11, 4)
+    before = stream.shapes.copy()
+    prepare()
+    assert not stream.windows
+    assert stream.shapes == before
+    assert not stream.started
+
+
+def test_loader_must_consume_selected_rows(monkeypatch):
+    stream, prepare, *_ = _packed_expert(monkeypatch)
+    prepare()
+    with pytest.raises(RuntimeError, match="skipped selected rows"):
+        list(stream)
+    assert not stream.complete

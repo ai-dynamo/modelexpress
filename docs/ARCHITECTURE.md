@@ -1561,5 +1561,11 @@ parameters using the RL LazyWeight recorder. The domain planner intersects the
 recorded slices with the same published host shards. Before direct NIXL reads,
 each rank checks that the plan covers every parameter byte exactly once. All
 ranks agree on the route and retain the normal post-load and readiness steps.
-There is no source all-gather. See the
+
+For packed GLM NVFP4 and Kimi MXFP4 experts the same flag keeps SGLang's
+native loader. MX plans a dimension-zero narrow against the original source
+domains and stages the rank's rows for each supported gate or up projection.
+A tensor wrapper exposes the checkpoint shape and accepts only the expected
+TP narrow. A skipped or different slice aborts the load. Other inputs retain
+their normal representation. There is no source all-gather. See the
 experimental cross-topology section in `DEPLOYMENT.md` for scope and validation.

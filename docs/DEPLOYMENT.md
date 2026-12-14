@@ -1851,7 +1851,7 @@ can fuse, shard, cast or mutate it. Each source rank retains a disjoint slice
 along dimension zero (scalars live on rank zero), independent of the runtime
 TP layout. Names, shapes, dtypes and order come from that captured stream;
 there is no model-specific tensor catalog or reverse-fusion code. Target ranks reuse MX's domain intersection
-planner and NIXL reshard transport to reconstruct full HF tensors. SGLang's
+planner and NIXL reshard transport to reconstruct full HF tensors by default. SGLang's
 native loader then handles the target layout. Source config, tensor catalog,
 and domain coverage are always checked before installation. Optional shard
 SHA-256 validation is controlled by `verify_checksums`.
@@ -1862,7 +1862,7 @@ Target options in the same JSON control verification and receive batching:
 | Option | Default | Meaning |
 |---|---|---|
 | `verify_checksums` | `false` | Strict JSON boolean; verify each reconstructed source shard before native consumption. Enable for correctness qualification. |
-| `optimized_install` | `false` | Target-only JSON boolean. Try selective reads into dense BF16 Qwen3 parameters. |
+| `optimized_install` | `false` | Target-only JSON boolean. Try direct Qwen3 placement or selective packed expert reads. |
 | `receive_mode` | `batched` | `batched` uses persistent tiny-input and reusable general GPU arenas; `tiny` only batches tiny inputs; `per_tensor` retains the original registration path for comparison. |
 | `max_staging_bytes` | `2147483648` | Aggregate target receive-arena capacity, including alignment, or the live input plus tiny arena in `tiny` mode. |
 | `max_batch_bytes` | `67108864` | Target size for general batches; a larger individual input is allowed if it fits the staging budget. |
@@ -1870,12 +1870,35 @@ Target options in the same JSON control verification and receive batching:
 
 With `optimized_install` omitted or false, the full HF stream goes through
 SGLang's native loader. With it enabled, all ranks must agree before writing.
-Unsupported models, quantized checkpoints, unsupported mappings and
-`verify_checksums: true` select the native path for the entire group.
-Direct installation registers the model parameters themselves and uses
-`max_batch_descriptors` for read submission. Receive arenas and
-`max_batch_bytes` apply to the native path. A failed direct read aborts loading.
-Check the logs for `CROSS_TOPOLOGY direct install` or `CROSS_TOPOLOGY native fallback`.
+The target chooses one of two optimizations based on the runtime model.
+
+- **Dense BF16 Qwen3** traces the loader and reads directly into registered GPU
+  parameters. This path uses `max_batch_descriptors` for submission.
+- **GLM-5.3 ModelOpt NVFP4 and Kimi-K3.1-Pro compressed-tensors MXFP4** use
+  `receive_mode: "batched"`, TP greater than one and EP1. Each target reads
+  only its contiguous rows of routed expert gate and up matrices (Kimi
+  `w1` and `w3` when present). Down projections, scales and other inputs
+  still arrive in full. SGLang handles fusion, packing and placement.
+  This path uses the same receive arenas and batch limits as native loading.
+
+Unsupported models or layouts detected during planning and
+`verify_checksums: true` select full native loading for the entire group.
+A failed read or unexpected expert slice after planning aborts loading.
+Look for `CROSS_TOPOLOGY direct install`, `CROSS_TOPOLOGY selective expert matrices`
+or `CROSS_TOPOLOGY native fallback` in each rank's log.
+
+GB200 validation on December 14, 2026 used EP1, batched reads and a separate
+post-install audit against native target disk loading. Each test matched all
+final parameter and buffer hashes, plus text, token IDs and log probabilities
+for three greedy prompts. Bytes below use decimal GB per target rank.
+
+| Checkpoint | TP source → target | Full inputs | Selective reads | Matching hashes across ranks |
+| --- | --- | ---: | ---: | ---: |
+| GLM-5.3 NVFP4 | 4 → 8 | 464.80 GB | 253.40 GB | 20,288 |
+| Kimi-K3.1-Pro MXFP4, four layers and 32 experts | 1 → 2 | 12.98 GB | 12.45 GB | 598 |
+
+The Kimi fixture checks the loader contract only. Full Kimi and expert-parallel
+targets remain unqualified for selective reads.
 
 Source digests remain in the manifest regardless of target verification mode.
 Disabling verification skips target hashing and its GPU-to-CPU copies; it does
@@ -1889,8 +1912,7 @@ into independently owned GPU tensors before native handoff. SGLang receives the
 original catalog order and may retain or mutate those inputs. Staging reuse waits
 for GPU copies/consumers; uncertain transfers retain all potentially live arenas.
 The existing completion polling policy is unchanged: batching reduces the number
-of separate read/wait sets. The path still sends a full model to every target rank;
-it is not a minimal-byte resharding path.
+of separate read/wait sets. With optimization off, every target rank still reads the entire model.
 
 The staging cap does not include independently owned handoff tensors, inputs
 retained by the native loader, GPU model destinations or postprocessing workspace.
