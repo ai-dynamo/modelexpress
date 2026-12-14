@@ -2019,3 +2019,165 @@ def test_exclude_predicate_tolerates_non_string_module():
             return "proxied"
 
     assert VllmAdapter._exclude_hidden_tensor_object(Proxy()) is False
+
+
+def test_streaming_reload_prefers_start_and_finish_reload(monkeypatch):
+    model_config = _model_config()
+    vllm_config = _context_config(load_device="cpu")
+    adapter = VllmAdapter(vllm_config, model_config)
+    model = nn.Linear(2, 2)
+    result = LoadResult(value=model, model=model)
+
+    reload_mod = ModuleType("vllm.model_executor.model_loader.reload")
+    start_mock = MagicMock()
+    finish_mock = MagicMock()
+    reload_mod.start_reload = start_mock
+    reload_mod.finish_reload = finish_mock
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.reload", reload_mod)
+
+    adapter.begin_streaming_reload(result)
+    adapter.end_streaming_reload(result)
+
+    start_mock.assert_called_once_with(model)
+    finish_mock.assert_called_once_with(model, model_config, adapter.target_device)
+
+
+def test_streaming_reload_falls_back_to_layerwise_when_start_reload_absent(monkeypatch):
+    model_config = _model_config()
+    vllm_config = _context_config(load_device="cpu")
+    adapter = VllmAdapter(vllm_config, model_config)
+    model = nn.Linear(2, 2)
+    result = LoadResult(value=model, model=model)
+
+    reload_mod = ModuleType("vllm.model_executor.model_loader.reload")
+    init_lw = MagicMock()
+    fin_lw = MagicMock()
+    reload_mod.initialize_layerwise_reload = init_lw
+    reload_mod.finalize_layerwise_reload = fin_lw
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.reload", reload_mod)
+
+    adapter.begin_streaming_reload(result)
+    adapter.end_streaming_reload(result)
+
+    init_lw.assert_called_once_with(model)
+    fin_lw.assert_called_once_with(model, model_config)
+
+
+def test_abort_streaming_reload_resets_direct_reload_without_finishing(monkeypatch):
+    model_config = _model_config()
+    vllm_config = _context_config(load_device="cpu")
+    adapter = VllmAdapter(vllm_config, model_config)
+    model = nn.Linear(2, 2)
+    model._direct_reload_begun = True
+    model._loaded_params = {"weight"}
+    result = LoadResult(value=model, model=model)
+
+    reload_mod = ModuleType("vllm.model_executor.model_loader.reload")
+    finish_mock = MagicMock()
+    lifecycle_mod = SimpleNamespace(_weight_update_active=True)
+    direct_mod = ModuleType("vllm.model_executor.model_loader.reload.direct")
+    direct_mod.direct_reload_active = lambda m: getattr(m, "_direct_reload_begun", False)
+    reload_mod.finish_reload = finish_mock
+    reload_mod.lifecycle = lifecycle_mod
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.reload", reload_mod)
+    monkeypatch.setitem(
+        sys.modules, "vllm.model_executor.model_loader.reload.direct", direct_mod
+    )
+
+    adapter.abort_streaming_reload(result)
+
+    finish_mock.assert_not_called()
+    assert "_direct_reload_begun" not in model.__dict__
+    assert "_loaded_params" not in model.__dict__
+    assert lifecycle_mod._weight_update_active is False
+
+
+@pytest.mark.parametrize("fail_retry", [False, True])
+def test_direct_reload_partial_failure_retries_without_publishing(monkeypatch, fail_retry):
+    """A failed stream is aborted, never finalized or published as ready."""
+    from modelexpress.adapter import StrategyFailed
+    from modelexpress.load_strategy import execute_load_strategies
+    from modelexpress.load_strategy.base import LoadStrategy
+
+    adapter = VllmAdapter(_context_config(load_device="cpu"), _model_config())
+    model = nn.Linear(2, 2)
+    pointers = [p.data_ptr() for p in model.parameters()]
+    events = []
+    lifecycle = SimpleNamespace(_weight_update_active=False)
+    reload_mod = ModuleType("vllm.model_executor.model_loader.reload")
+    direct_mod = ModuleType("vllm.model_executor.model_loader.reload.direct")
+    direct_mod.direct_reload_active = lambda m: getattr(m, "_direct_reload_begun", False)
+    reload_mod.lifecycle = lifecycle
+
+    def start(m):
+        assert m is model
+        assert not lifecycle._weight_update_active
+        assert not direct_mod.direct_reload_active(m)
+        m._direct_reload_begun = True
+        m._loaded_params = set()
+        lifecycle._weight_update_active = True
+        events.append("start")
+
+    def finish(m, config, device):
+        assert m._loaded_params == {"weight", "bias"}
+        assert all(torch.all(p == 4) for p in m.parameters())
+        del m._direct_reload_begun, m._loaded_params
+        lifecycle._weight_update_active = False
+        events.append("finish")
+
+    reload_mod.start_reload = start
+    reload_mod.finish_reload = finish
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.reload", reload_mod)
+    monkeypatch.setitem(
+        sys.modules, "vllm.model_executor.model_loader.reload.direct", direct_mod
+    )
+    monkeypatch.setattr(adapter, "all_gather_state", lambda state: (state,))
+    reinit = MagicMock(side_effect=AssertionError("reload must retain the live model"))
+    monkeypatch.setattr(adapter, "reinit_for_retry", reinit)
+    register = MagicMock(side_effect=lambda *args: events.append("register"))
+    publish = MagicMock(side_effect=lambda *args: events.append("publish"))
+    monkeypatch.setattr("modelexpress.load_strategy.base.register_tensors", register)
+    monkeypatch.setattr("modelexpress.load_strategy.publish_source_if_supported", publish)
+
+    class Stream(LoadStrategy):
+        def __init__(self, name, fail):
+            self.name = name
+            self.fail = fail
+
+        def load(self, result, ctx):
+            assert result.model is model
+            assert direct_mod.direct_reload_active(model)
+            assert model._loaded_params == set()
+            events.append(self.name)
+            with torch.no_grad():
+                model.weight.fill_(float("nan") if self.fail else 4)
+                model._loaded_params.add("weight")
+                if self.fail:
+                    raise StrategyFailed("interrupted stream", mutated=True)
+                model.bias.fill_(4)
+                model._loaded_params.add("bias")
+            return result
+
+    ctx = SimpleNamespace(
+        adapter=adapter,
+        is_reload=True,
+        global_rank=0,
+        identity=SimpleNamespace(model_name="m"),
+    )
+    strategies = [Stream("first", True), Stream("retry", fail_retry)]
+    if fail_retry:
+        with pytest.raises(RuntimeError, match="No loading strategy succeeded"):
+            execute_load_strategies(model, ctx, strategies)
+        assert events == ["start", "first", "start", "retry"]
+        register.assert_not_called()
+        publish.assert_not_called()
+    else:
+        assert execute_load_strategies(model, ctx, strategies) is model
+        assert events == ["start", "first", "start", "retry", "finish", "register", "publish"]
+        register.assert_called_once()
+        publish.assert_called_once()
+    reinit.assert_not_called()
+    assert [p.data_ptr() for p in model.parameters()] == pointers
+    assert "_direct_reload_begun" not in model.__dict__
+    assert "_loaded_params" not in model.__dict__
+    assert not lifecycle._weight_update_active

@@ -80,9 +80,21 @@ def cold_start_expected_workers(vllm_config) -> int:
     return expected
 
 def _local_runtime_tensors(model: torch.nn.Module) -> list[torch.Tensor]:
-    """Identify local state through the attention layer's declared backend."""
+    """Identify local attention and collective state by engine type."""
     tensors = []
     for module in model.modules():
+        local_fields = {
+            ("vllm.models.kimi_k3.nvidia.latent_moe_runner",
+             "LatentMoERunner"): "_zero_residual",
+            ("vllm.model_executor.models.kimi_k25_vit",
+             "Rope2DPosEmbRepeated"): "freqs_cis",
+        }
+        for cls in type(module).__mro__:
+            name = local_fields.get((cls.__module__, cls.__name__))
+            if name is not None:
+                tensor = getattr(module, name, None)
+                if isinstance(tensor, torch.Tensor):
+                    tensors.append(tensor)
         backend = getattr(module, "attn_backend", None)
         get_name = getattr(backend, "get_name", None)
         if not callable(get_name):
@@ -536,16 +548,20 @@ class VllmAdapter(EngineAdapter):
         torch.distributed._symmetric_memory, with an MRO walk so subclasses
         defined outside those modules match too.
         """
-        cls = type(obj)
-        if (
-            cls.__module__ == "vllm.models.kimi_k3.nvidia.ops.latent_moe_tail"
-            and cls.__name__ == "KimiK3LatentMoETailOp"
+        mro = type(obj).__mro__
+        if any(
+            (cls.__module__, cls.__name__) in {
+                ("vllm.models.kimi_k3.nvidia.ops.latent_moe_tail",
+                 "KimiK3LatentMoETailOp"),
+                ("vllm.v1.attention.ops.cp_common", "DirectCPWorkspace"),
+            }
+            for cls in mro
         ):
             return True
         return any(
             isinstance(module := getattr(base, "__module__", None), str)
             and (module + ".").startswith(_DISTRIBUTED_MODULE_PREFIXES)
-            for base in cls.__mro__
+            for base in mro
         )
 
     def discovers_host_parameters(self) -> bool:
@@ -586,21 +602,64 @@ class VllmAdapter(EngineAdapter):
         if result.model is None:
             raise RuntimeError("vLLM streaming reload requires result.model")
 
-        from vllm.model_executor.model_loader.reload import (
-            initialize_layerwise_reload,
-        )
+        from vllm.config import set_current_vllm_config
 
-        initialize_layerwise_reload(result.model)
+        try:
+            from vllm.model_executor.model_loader.reload import start_reload
+        except ImportError:
+            from vllm.model_executor.model_loader.reload import (
+                initialize_layerwise_reload,
+            )
+
+            with set_current_vllm_config(self.vllm_config):
+                initialize_layerwise_reload(result.model)
+            return
+
+        with set_current_vllm_config(self.vllm_config):
+            start_reload(result.model)
 
     def end_streaming_reload(self, result: LoadResult) -> None:
         if result.model is None:
             return
 
-        from vllm.model_executor.model_loader.reload import (
-            finalize_layerwise_reload,
-        )
+        from vllm.config import set_current_vllm_config
 
-        finalize_layerwise_reload(result.model, self.model_config)
+        try:
+            from vllm.model_executor.model_loader.reload import finish_reload
+        except ImportError:
+            from vllm.model_executor.model_loader.reload import (
+                finalize_layerwise_reload,
+            )
+
+            with set_current_vllm_config(self.vllm_config):
+                finalize_layerwise_reload(result.model, self.model_config)
+            return
+
+        with set_current_vllm_config(self.vllm_config):
+            finish_reload(result.model, self.model_config, self.target_device)
+
+    def abort_streaming_reload(self, result: LoadResult) -> None:
+        if result.model is None:
+            return
+
+        try:
+            from vllm.model_executor.model_loader.reload import lifecycle
+            from vllm.model_executor.model_loader.reload.direct import (
+                direct_reload_active,
+            )
+        except ImportError:
+            self.end_streaming_reload(result)
+            return
+
+        if callable(direct_reload_active) and direct_reload_active(result.model) is True:
+            # vLLM has no public direct-abort hook. Clear attempt state without
+            # post-processing partial weights; the next strategy reloads in full.
+            result.model.__dict__.pop("_direct_reload_begun", None)
+            result.model.__dict__.pop("_loaded_params", None)
+            lifecycle._weight_update_active = False
+            return
+
+        self.end_streaming_reload(result)
 
     def prepare_rdma_target(self, result: LoadResult) -> LoadResult:
         if result.model is None:

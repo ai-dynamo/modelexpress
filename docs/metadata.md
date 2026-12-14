@@ -43,6 +43,19 @@ Every source is identified by a `SourceIdentity` proto containing all fields tha
 
 The server computes `mx_source_id = SHA256(canonical_json(identity))[:16]` -- a 16-char hex key used to address all metadata for sources with identical configuration. This is content-addressed: two sources with the same identity hash to the same `mx_source_id`, enabling automatic peer discovery.
 
+Canonicalization preserves `model_name`, `revision`, and all `extra_parameters` keys and
+values exactly, including case. Compatibility labels such as `dtype` and
+`quantization` remain lowercase, and map insertion order does not affect the ID.
+For example, `s3://weights/ModelA` and `s3://weights/modela`, or `Release-A` and
+`release-a`, identify separate source pools.
+
+Upgrading changes the source ID if the model name, revision, or an extra
+parameter key or value contains uppercase letters. New workers miss sources
+stored or served under the old ID and load from storage until the affected
+source workers restart and republish under the new ID.
+Identities whose opaque fields are already lowercase retain their existing IDs.
+The existing `mx_version` field remains part of the hash.
+
 Runtime accelerator compatibility is deliberately not part of `SourceIdentity` or `mx_source_id`. The source worker's active accelerator backend is stored as runtime `WorkerMetadata.accelerator` so rolling upgrades and existing pinned source-ID hash tests remain stable.
 
 ### Multi-Instance Support
@@ -131,8 +144,11 @@ SourceInstanceRef {
   model_name: string      // Human-readable
   worker_rank: uint32     // Global rank for peer matching
   accelerator: string     // Runtime accelerator family for pre-fetch compatibility filtering
+  replica_key: string     // Replica the worker belongs to; empty when unknown
 }
 ```
+
+`WorkerMetadata.replica_key` is shared by every rank of one replica and unique per replica process. It is static per worker, so it is published once with the metadata and, like `topology`, carried forward on every heartbeat. The server passes it onto `SourceInstanceRef.replica_key`, so a client can find rank r of a given replica. Empty means unknown: the publisher did not set it, or the backend does not store it (the Kubernetes backend returns it empty for now).
 
 ### GetMetadata
 

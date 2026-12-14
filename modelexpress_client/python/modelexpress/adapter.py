@@ -186,6 +186,10 @@ class EngineAdapter:
         """Return whether this engine is running on a CUDA-like platform."""
         return False
 
+    def uses_main_checkpoint(self) -> bool:
+        """Return whether a draft can inherit the main ModelStreamer URI."""
+        return False
+
     def requires_exact_tensor_catalog(self) -> bool:
         """Return whether RDMA must cover every source and target tensor."""
         return False
@@ -208,13 +212,19 @@ class EngineAdapter:
         return None
 
     def end_streaming_reload(self, result: LoadResult) -> None:
-        """Leave the engine's layerwise reload.
+        """Leave the engine's streaming reload on successful load.
 
-        Always paired with begin_streaming_reload(): from the strategy's
-        finalize() on success and its abort() on failure, so a fallback never
-        starts against a model left half-materialized.
+        Always paired with begin_streaming_reload().
         """
         return None
+
+    def abort_streaming_reload(self, result: LoadResult) -> None:
+        """Leave or reset the engine's streaming reload after a failed load.
+
+        Defaults to end_streaming_reload() so engines using deferred meta
+        materialization do not leave a fallback against half-materialized layers.
+        """
+        self.end_streaming_reload(result)
 
     def prepare_rdma_target(self, result: LoadResult) -> LoadResult:
         """Prepare target-side model storage before receiving RDMA weights."""

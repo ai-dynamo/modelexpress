@@ -763,6 +763,34 @@ class TestSleepWakeReloadHooks:
             assert loader.reload_model(MagicMock(), MagicMock(), model) is model
         assert loader._last_sleep_level == last_sleep_level
 
+    def test_reload_model_accepts_vllm_is_checkpoint_format_kwarg(self):
+        loader = _make_loader()
+        loader._last_sleep_level = 2
+        model = MagicMock()
+        with patch.object(loader, "_load_or_reload_model", return_value=model):
+            assert (
+                loader.reload_model(
+                    MagicMock(), MagicMock(), model, is_checkpoint_format=True
+                )
+                is model
+            )
+
+    @pytest.mark.parametrize("last_sleep_level", [None, 1, 2])
+    def test_reload_model_rejects_runtime_format_before_changing_state(
+        self, last_sleep_level
+    ):
+        loader = _make_loader()
+        loader._last_sleep_level = last_sleep_level
+        with patch.object(loader, "_stop_serving") as stop, \
+             patch.object(loader, "_load_or_reload_model") as load:
+            with pytest.raises(ValueError, match="is_checkpoint_format=False"):
+                loader.reload_model(
+                    MagicMock(), MagicMock(), MagicMock(), is_checkpoint_format=False
+                )
+        stop.assert_not_called()
+        load.assert_not_called()
+        assert loader._last_sleep_level == last_sleep_level
+
     @pytest.mark.parametrize("last_sleep_level", [1, 2])
     def test_on_wake_up_clears_sleep_level_when_weights_woken(self, last_sleep_level):
         loader = _make_loader()
@@ -1046,6 +1074,25 @@ class TestRdmaReloadIdentityGate:
             identity=self._identity("new"),
             is_reload=True,
             loaded_identity=self._identity("old"),
+        )
+        assert self._is_available(ctx) is False
+
+    @pytest.mark.parametrize(
+        ("field", "first", "second"),
+        [
+            ("model_name", "s3://weights/ModelA", "s3://weights/modela"),
+            ("revision", "Release-A", "release-a"),
+        ],
+    )
+    def test_reload_of_case_distinct_weights_skips_rdma(self, field, first, second):
+        loaded = self._identity("v1")
+        requested = self._identity("v1")
+        setattr(loaded, field, first)
+        setattr(requested, field, second)
+        ctx = _make_load_context(
+            identity=requested,
+            is_reload=True,
+            loaded_identity=loaded,
         )
         assert self._is_available(ctx) is False
 
