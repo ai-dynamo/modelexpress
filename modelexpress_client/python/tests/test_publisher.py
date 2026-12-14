@@ -580,6 +580,128 @@ class TestPublishTimeout:
         assert publish.call_count == 0
 
 
+
+class TestTimeoutStartsWhenReady:
+    """The publish timeout can exclude a slow readiness wait."""
+
+    def _publisher(self, mx_client, nixl_manager, publish, ready, **overrides):
+        kwargs = {
+            "mx_client": mx_client,
+            "worker_id": "w1",
+            "worker_rank": 0,
+            "nixl_manager": nixl_manager,
+            "publish_fn": publish,
+            "ready_fn": ready,
+            "interval_secs": 1,
+            "publish_timeout_secs": 10,
+            "timeout_starts_when_ready": True,
+        }
+        kwargs.update(overrides)
+        return PublisherThread(**kwargs)
+
+    def test_slow_warmup_does_not_use_up_the_timeout(
+        self, mx_client, nixl_manager
+    ):
+        """Waiting on readiness past the timeout does not stop the publisher."""
+        publish = MagicMock(return_value="id1")
+        publisher = self._publisher(
+            mx_client, nixl_manager, publish, lambda: False
+        )
+        publisher._ready_wait_started_at = time.monotonic() - 10_000
+
+        publisher._tick()
+
+        assert not publisher._stop_event.is_set()
+        assert publisher._publish_started_at is None
+        publish.assert_not_called()
+
+    def test_publishes_once_ready_after_long_warmup(
+        self, mx_client, nixl_manager
+    ):
+        """A source that becomes ready after the timeout still publishes."""
+        ready = MagicMock(side_effect=[False, True])
+        publish = MagicMock(return_value="id1")
+        publisher = self._publisher(mx_client, nixl_manager, publish, ready)
+
+        publisher._tick()
+        # Pretend the warm-up took far longer than the publish timeout.
+        publisher._ready_wait_started_at = time.monotonic() - 10_000
+        if publisher._publish_started_at is not None:
+            publisher._publish_started_at = time.monotonic() - 10_000
+        publisher._tick()
+
+        assert publisher.mx_source_id == "id1"
+        assert not publisher._stop_event.is_set()
+
+    def test_timeout_starts_at_first_ready(self, mx_client, nixl_manager):
+        """Once ready, failed publishes still give up after the timeout."""
+        publish = MagicMock(side_effect=RuntimeError("server down"))
+        publisher = self._publisher(
+            mx_client, nixl_manager, publish, lambda: True
+        )
+
+        publisher._tick()
+        assert publisher._ready_seen
+        assert publisher._publish_started_at is not None
+        assert not publisher._stop_event.is_set()
+
+        publisher._publish_started_at = time.monotonic() - 10_000
+        publisher._tick()
+
+        assert publisher._stop_event.is_set()
+        assert publish.call_count == 1
+
+    def test_default_timeout_still_covers_readiness(
+        self, mx_client, nixl_manager
+    ):
+        """Without the flag (artifact publishers), readiness counts against the timeout."""
+        publish = MagicMock(return_value="id1")
+        publisher = self._publisher(
+            mx_client,
+            nixl_manager,
+            publish,
+            lambda: False,
+            timeout_starts_when_ready=False,
+        )
+        publisher._publish_started_at = time.monotonic() - 10_000
+
+        publisher._tick()
+
+        assert publisher._stop_event.is_set()
+        publish.assert_not_called()
+
+    def test_logs_progress_while_waiting(self, mx_client, nixl_manager, caplog):
+        """A long readiness wait is logged instead of being silent."""
+        publisher = self._publisher(
+            mx_client, nixl_manager, MagicMock(return_value="id1"), lambda: False
+        )
+        publisher._ready_wait_started_at = time.monotonic() - 600
+        publisher._next_ready_wait_log_at = time.monotonic() - 1
+
+        with caplog.at_level("INFO", logger="modelexpress.metadata.publisher"):
+            publisher._tick()
+
+        messages = [r.getMessage() for r in caplog.records]
+        assert any(
+            "Still waiting for the source to be ready" in m
+            and "starts once ready" in m
+            for m in messages
+        )
+
+    def test_progress_log_is_throttled(self, mx_client, nixl_manager, caplog):
+        """The first wait arms the log timer instead of logging immediately."""
+        publisher = self._publisher(
+            mx_client, nixl_manager, MagicMock(return_value="id1"), lambda: False
+        )
+
+        with caplog.at_level("INFO", logger="modelexpress.metadata.publisher"):
+            publisher._tick()
+            publisher._tick()
+
+        assert not any(
+            "Still waiting" in r.getMessage() for r in caplog.records
+        )
+
 class TestHeartbeatDaemon:
     def test_thread_is_daemon(self, heartbeat):
         heartbeat.start()

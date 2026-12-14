@@ -253,6 +253,9 @@ def publish_metadata_and_ready(
         ready_fn=ready_fn,
         cleanup_fn=cleanup_fn,
         source_load_provider=make_source_load_provider(device_id),
+        # A large model can take longer than the publish timeout to warm up;
+        # only time the publish itself.
+        timeout_starts_when_ready=True,
     )
     publisher.start()
     _heartbeat_threads[worker_key] = publisher
