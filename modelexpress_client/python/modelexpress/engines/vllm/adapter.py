@@ -1138,6 +1138,12 @@ def _get_vllm_node_rank(
     under Ray every node sees the default ``0``. Derive the node index from the
     worker's rank placement (flattened across DP replicas) so each node maps to
     its own rank slice in ``torch_compile_cache``.
+
+    Assumes uniform, fully allocated nodes (all visible GPUs on each node are
+    used by vLLM). Layouts where a node sees more GPUs than vLLM uses (for
+    example, partial-GPU placement or separate-host DP without restricting
+    ``CUDA_VISIBLE_DEVICES``) are out of scope and may not produce unique node
+    ranks.
     """
     configured = _int_attr(parallel_config, "node_rank", 0)
     if configured != 0 or not _uses_ray_executor(parallel_config):
@@ -1165,10 +1171,13 @@ def _get_vllm_node_rank(
     if node_base <= 0:
         return 0
 
+    # TODO: Derive node rank from Ray node/placement metadata instead of local
+    # GPU count if nodes where vLLM uses fewer GPUs than are visible need to
+    # be supported.
     ranks_per_node = _get_local_device_count()
-    # When node_base_within_dp == 0, multiple small DP replicas may share one
-    # node; when > 0, this worker is on a non-head node of its DP replica, so
-    # only divide if evenly aligned (avoids collapsing partial-GPU nodes to 0).
+    # Divide when on the first node of a DP replica (node_base_within_dp == 0,
+    # e.g. multiple DP replicas on one node) or when evenly divisible by
+    # ranks_per_node.
     if ranks_per_node > 0 and (
         node_base_within_dp == 0
         or (

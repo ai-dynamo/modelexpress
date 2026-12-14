@@ -504,22 +504,6 @@ def test_build_vllm_load_context_single_node_ray_keeps_loopback_head_addr(
     assert _vllm_health_url(ctx) == "http://127.0.0.1:8000/health"
 
 
-def test_build_vllm_load_context_ray_partial_gpu_multinode_avoids_node_zero_collision(
-    monkeypatch,
-):
-    """When fewer workers run per node than physical GPUs, non-head nodes still get a nonzero node_rank."""
-    ctx = _build_ray_load_context(
-        monkeypatch,
-        global_rank=3,
-        local_rank=1,
-        device_count=8,
-        world_size=4,
-    )
-
-    assert ctx.node_rank == 2
-    assert ctx.head_addr is None
-
-
 def test_build_vllm_load_context_ray_preserves_explicit_master_addr(monkeypatch):
     """An explicit non-loopback master_addr takes precedence over data_parallel_master_ip."""
 
