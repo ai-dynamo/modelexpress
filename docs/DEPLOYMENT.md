@@ -1862,10 +1862,20 @@ Target options in the same JSON control verification and receive batching:
 | Option | Default | Meaning |
 |---|---|---|
 | `verify_checksums` | `false` | Strict JSON boolean; verify each reconstructed source shard before native consumption. Enable for correctness qualification. |
+| `optimized_install` | `false` | Target-only JSON boolean. Try selective reads into dense BF16 Qwen3 parameters. |
 | `receive_mode` | `batched` | `batched` uses persistent tiny-input and reusable general GPU arenas; `tiny` only batches tiny inputs; `per_tensor` retains the original registration path for comparison. |
 | `max_staging_bytes` | `2147483648` | Aggregate target receive-arena capacity, including alignment, or the live input plus tiny arena in `tiny` mode. |
 | `max_batch_bytes` | `67108864` | Target size for general batches; a larger individual input is allowed if it fits the staging budget. |
 | `max_batch_descriptors` | `4096` | Maximum descriptor ranges per read set, from 1 to 65536. |
+
+With `optimized_install` omitted or false, the full HF stream goes through
+SGLang's native loader. With it enabled, all ranks must agree before writing.
+Unsupported models, quantized checkpoints, unsupported mappings and
+`verify_checksums: true` select the native path for the entire group.
+Direct installation registers the model parameters themselves and uses
+`max_batch_descriptors` for read submission. Receive arenas and
+`max_batch_bytes` apply to the native path. A failed direct read aborts loading.
+Check the logs for `CROSS_TOPOLOGY direct install` or `CROSS_TOPOLOGY native fallback`.
 
 Source digests remain in the manifest regardless of target verification mode.
 Disabling verification skips target hashing and its GPU-to-CPU copies; it does
@@ -1873,7 +1883,7 @@ not disable revision/config/group identity, domain coverage, transfer completion
 or installation agreement. Receive logs report the effective verification mode.
 All target ranks must use the same receive settings.
 
-Tiny inputs occupy disjoint slots in a persistent registered GPU arena. Other
+On the native path, tiny inputs occupy disjoint slots in a persistent registered GPU arena. Other
 inputs are read in bounded batches into a reusable registered arena, then copied
 into independently owned GPU tensors before native handoff. SGLang receives the
 original catalog order and may retain or mutate those inputs. Staging reuse waits

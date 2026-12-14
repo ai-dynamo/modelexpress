@@ -1555,6 +1555,11 @@ metadata identity/coverage and successful transfer/install checks remain mandato
 Source manifests still publish digests. The original per-tensor path is retained
 for A/B testing through `receive_mode`.
 
-This path does not perform a source all-gather or trace a target LazyTensor.
-The native SGLang loader owns final sharding and parameter placement. See the
+By default the native SGLang loader owns sharding and placement. The optional
+`optimized_install` target path traces the dense BF16 Qwen3 loader on meta
+parameters using the RL LazyWeight recorder. The domain planner intersects the
+recorded slices with the same published host shards. Before direct NIXL reads,
+each rank checks that the plan covers every parameter byte exactly once. All
+ranks agree on the route and retain the normal post-load and readiness steps.
+There is no source all-gather. See the
 experimental cross-topology section in `DEPLOYMENT.md` for scope and validation.

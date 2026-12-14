@@ -629,6 +629,67 @@ def checkpoint_quantization(model_config):
     )
 
 
+def _target_policy(adapter, options):
+    optimized = options.get("optimized_install", False)
+    try:
+        if type(optimized) is not bool:
+            raise TypeError("optimized_install must be a JSON boolean")
+        policy = dict(receive_settings(options), optimized_install=optimized)
+    except (TypeError, ValueError) as exc:
+        policy = {"error": str(exc)}
+    states = adapter.all_gather_state(policy)
+    for state in states:
+        if "error" in state:
+            raise ValueError(state["error"])
+    if any(state != policy for state in states):
+        raise ValueError("target receive settings differ across ranks")
+    return optimized
+
+
+def _try_selective_install(adapter, model, stream, quantization):
+    from modelexpress_rl.refit.reshard.types import UnsupportedReshard
+
+    from .selective_install import install, plan_install
+
+    plan = None
+    error = None
+    reason = None
+    if stream.verify_checksums:
+        reason = "whole-shard verification requested"
+    elif (
+        quantization is not None
+        or type(model).__module__ != "sglang.srt.models.qwen3"
+        or type(model).__name__ != "Qwen3ForCausalLM"
+        or any(dtype != torch.bfloat16 for dtype in stream.dtypes.values())
+    ):
+        reason = "unsupported loader or dtype"
+    else:
+        from sglang.srt.model_loader.weight_utils import default_weight_loader
+
+        try:
+            plan = plan_install(model, stream, default_weight_loader)
+        except UnsupportedReshard as exc:
+            reason = str(exc)
+        except Exception as exc:  # noqa: BLE001
+            # A peer must not enter the read phase after a local planning failure.
+            error = f"{type(exc).__name__}: {exc}"
+    states = adapter.all_gather_state((error, reason))
+    for failure, _ in states:
+        if failure is not None:
+            raise RuntimeError(f"selective installation planning failed: {failure}")
+    reasons = [reason for _, reason in states]
+    if any(r is not None for r in reasons):
+        logger.info("CROSS_TOPOLOGY native fallback reasons=%s", reasons)
+        return False
+    install(stream, *plan)
+    logger.info(
+        "CROSS_TOPOLOGY direct install bytes=%d descriptors=%d",
+        stream.transport.bytes_moved,
+        len(plan[1]),
+    )
+    return True
+
+
 def load_cross_topology(model, load_config, model_config, device_config, raw_options):
     options = json.loads(raw_options)
     config = model_config.hf_config
@@ -673,12 +734,12 @@ def load_cross_topology(model, load_config, model_config, device_config, raw_opt
         capture.validate_group(adapter)
         _publish(capture, adapter, options, identity)
     else:
-        settings = receive_settings(options)
-        states = adapter.all_gather_state(settings)
-        if any(state != settings for state in states):
-            raise ValueError("target receive settings differ across ranks")
+        optimized = _target_policy(adapter, options)
         stream = _receive(adapter, options, identity)
-        result = adapter.apply_weight_iter(result, iter(stream))
+        if not optimized or not _try_selective_install(
+            adapter, result.model, stream, quantization
+        ):
+            result = adapter.apply_weight_iter(result, iter(stream))
         if not stream.complete:
             raise RuntimeError("native loader did not consume the complete checkpoint")
         torch.cuda.synchronize()
