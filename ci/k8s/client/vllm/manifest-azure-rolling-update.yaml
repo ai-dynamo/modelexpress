@@ -84,7 +84,7 @@ spec:
             - "2048"
             - --kv-cache-memory-bytes
             - "1073741824"
-            # A100 MIG slices have 9.5 GiB and 7.6-8.05 GiB free at startup.
+            # A100 MIG slices (9.5 GiB) had as little as 7.58 GiB free at vLLM startup in CI.
             - --gpu-memory-utilization
             - "0.75"
             - --max-num-seqs

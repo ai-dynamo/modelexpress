@@ -306,6 +306,38 @@ def test_multi_node_tp_runs_on_full_gpus(framework):
     assert selector.get("nvidia.com/mig.config") == "all-disabled"
 
 
+def test_vllm_workers_that_can_land_on_mig_slices_leave_startup_headroom():
+    # vLLM exits when free memory is below utilization x total. A100 MIG slices
+    # (9.5 GiB) had as little as 7.58 GiB free at startup, so 0.85 (8.08 GiB) can fail.
+    workers = {}
+    for path in sorted((ROOT / "ci/k8s/client/vllm").rglob("manifest-azure*.yaml")):
+        for index, doc in enumerate(yaml.safe_load_all(path.read_text())):
+            if not doc:
+                continue
+            if doc["kind"] == "DynamoGraphDeployment":
+                for name, service in doc["spec"]["services"].items():
+                    pod = service.get("extraPodSpec") or {}
+                    container = pod.get("mainContainer") or {}
+                    if (container.get("command") or [""])[-1] == "vllm":
+                        workers[f"{path.name}:{name}"] = (pod, container["args"])
+            elif doc["kind"] in {"Job", "Deployment", "StatefulSet"}:
+                pod = doc["spec"]["template"]["spec"]
+                workers[f"{path.name}:{index}"] = (pod, pod["containers"][0]["args"])
+    on_mig_pool = {
+        name: args
+        for name, (pod, args) in workers.items()
+        if pod.get("nodeSelector", {}).get("agentpool") == "a100a"
+        and pod["nodeSelector"].get("nvidia.com/mig.config") != "all-disabled"
+    }
+    # Guards against a discovery bug: 7 such workers existed when this test was added.
+    assert len(on_mig_pool) >= 7, sorted(on_mig_pool)
+    flag = "--gpu-memory-utilization"
+    for name, args in on_mig_pool.items():
+        utilization = float(args[args.index(flag) + 1]) if flag in args else 0.9
+        assert utilization <= 0.75, name
+        assert "--kv-cache-memory-bytes" in args, name
+
+
 @pytest.mark.parametrize("component", ["VllmPrefillWorker", "VllmDecodeWorker"])
 def test_vllm_disaggregated_hybrid_state_layout(component):
     manifest = documents("ci/k8s/client/vllm/dynamo/manifest-azure-disaggregated.yaml")[0]
