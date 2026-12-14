@@ -660,11 +660,7 @@ class RdmaStrategy(LoadStrategy):
             return None
         # A worker ID requires endpoint validation. Without one, fetch only
         # when the metadata response did not already include the manifest.
-        # A draft also needs the manifest's model attributes, which only the
-        # source worker serves.
-        needs_manifest_prefetch = (
-            worker_id != "" or not has_tensor_descriptors or _is_shared_draft_pass(ctx)
-        )
+        needs_manifest_prefetch = worker_id != "" or not has_tensor_descriptors
         if worker.worker_grpc_endpoint and needs_manifest_prefetch:
             self._prefetch_tensor_manifest(ctx, worker, mx_source_id, worker_id)
         fetch_time = time.perf_counter() - fetch_start
