@@ -100,6 +100,8 @@ if TYPE_CHECKING:
     MX_INSTANT_TENSOR: bool
     MX_CHECKPOINT_SEED_URLS: list[str]
     MX_CHECKPOINT_SEED_STAGING_BYTES: int
+    MX_CROSS_TOPOLOGY_URLS: list[str]
+    MX_CROSS_TOPOLOGY_PEER_PORT: int
     # TRT-LLM live transfer
     MX_SOURCE_QUERY_TIMEOUT: int
     MX_TRANSFER_TIMEOUT: int
@@ -362,6 +364,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MX_CHECKPOINT_SEED_STAGING_BYTES": lambda: _env_int(
         "MX_CHECKPOINT_SEED_STAGING_BYTES", 4 << 30
     ),
+    # ── Cross-topology loading ─────────────────────────────────────────────
+    # Cross-topology sources (modelexpress.cross_topology), one URL per expert
+    # parallel rank of the source engine, comma-separated.
+    "MX_CROSS_TOPOLOGY_URLS": lambda: [
+        u.strip()
+        for u in os.environ.get("MX_CROSS_TOPOLOGY_URLS", "").split(",")
+        if u.strip()
+    ],
+    # First of one localhost port per GPU on a node: the node's ranks split the
+    # non-expert tensors and read each other's share over NVLink. 0 disables it.
+    "MX_CROSS_TOPOLOGY_PEER_PORT": lambda: _env_int("MX_CROSS_TOPOLOGY_PEER_PORT", 0),
     # ── InstantTensor loader ───────────────────────────────────────────────
     # Enabled by default; the strategy is still gated on the instanttensor
     # package and a CUDA device, so opting out is only needed to force a
