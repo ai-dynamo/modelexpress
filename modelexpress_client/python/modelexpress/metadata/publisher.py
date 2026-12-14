@@ -17,6 +17,7 @@ from .. import envs
 if TYPE_CHECKING:
     from ..client import MxClient
     from ..nixl_transfer import NixlTransferManager
+    from ..hixl_transfer import HixlTransferManager
 
 logger = logging.getLogger("modelexpress.metadata.publisher")
 
@@ -53,8 +54,7 @@ class PublisherThread:
         mx_source_id: Source identity hash returned by PublishMetadata.
         worker_id: Unique worker identifier.
         worker_rank: Model-shard rank used for metadata/status keying.
-        nixl_manager: Optional NIXL transfer manager for agent health checks.
-            Non-NIXL transports pass None and heartbeat unconditionally.
+        nixl_manager: Optional weight transfer manager for agent health checks.
         publish_fn: Optional callback that publishes the source and returns
             its mx_source_id.
         ready_fn: Optional callback that must return True before publish_fn
@@ -79,7 +79,7 @@ class PublisherThread:
         mx_source_id: str | None = None,
         worker_id: str | None = None,
         worker_rank: int | None = None,
-        nixl_manager: NixlTransferManager | None = None,
+        nixl_manager: NixlTransferManager | HixlTransferManager | None = None,
         publish_fn: Callable[[], str] | None = None,
         ready_fn: Callable[[], bool] | None = None,
         cleanup_fn: Callable[[], None] | None = None,
@@ -217,7 +217,7 @@ class PublisherThread:
                 self._update_status(p2p_pb2.SOURCE_STATUS_STALE)
                 self._unhealthy = True
                 logger.warning(
-                    f"[Worker {self._worker_rank}] NIXL agent unhealthy, marked "
+                    f"[Worker {self._worker_rank}] Transfer agent unhealthy, marked "
                     f"STALE so targets stop selecting it: {reason}"
                 )
             except Exception:
@@ -425,7 +425,7 @@ class PublisherThread:
                 # Recovered: allow a future failure to demote us again.
                 self._unhealthy = False
                 logger.info(
-                    f"[Worker {self._worker_rank}] NIXL agent healthy again, "
+                    f"[Worker {self._worker_rank}] Transfer agent healthy again, "
                     f"status -> READY"
                 )
             if not self._started:

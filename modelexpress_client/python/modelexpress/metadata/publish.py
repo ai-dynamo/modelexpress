@@ -7,12 +7,15 @@ from __future__ import annotations
 
 import logging
 import time
+from dataclasses import asdict
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import grpc
 import torch
 
+from ..tensor_descriptor import describe_tensor
+from ..hixl_transfer import HixlTransferManager
 from .. import envs
 from .publisher import PublisherThread
 from .payload import tensor_source_metadata
@@ -71,28 +74,15 @@ def build_tensor_protos(
 ) -> list["p2p_pb2.TensorDescriptor"]:
     """Build per-tensor descriptor protos from registered tensors."""
     del global_rank  # unused, kept for caller-symmetry with publish_metadata_and_ready
-    protos = []
-    for name, t in tensors.items():
-        mem_type = accelerator_backend.tensor_mem_type(t)
-        protos.append(
-            p2p_pb2.TensorDescriptor(
-                name=name,
-                addr=t.data_ptr(),
-                size=t.numel() * t.element_size(),
-                # NIXL registers host memory under device 0.
-                device_id=(
-                    0 if mem_type == p2p_pb2.TENSOR_MEMORY_TYPE_DRAM else device_id
-                ),
-                dtype=str(t.dtype),
-                mem_type=mem_type,
-            )
-        )
-    return protos
+    return [
+        p2p_pb2.TensorDescriptor(**asdict(describe_tensor(name, t, device_id, accelerator_backend)))
+        for name, t in tensors.items()
+    ]
 
 
 def publish_metadata_and_ready(
     mx_client: MxClient,
-    nixl_manager: "NixlTransferManager",
+    nixl_manager: "NixlTransferManager | HixlTransferManager",
     tensors: dict[str, torch.Tensor],
     worker_rank: int,
     device_id: int,
@@ -139,13 +129,16 @@ def publish_metadata_and_ready(
     if _is_p2p_metadata_enabled(mx_client):
         from .worker_server import WorkerGrpcServer
 
-        if nixl_manager._listen_port is None:
+        host = _get_worker_host()
+        if isinstance(nixl_manager, HixlTransferManager):
+            metadata_endpoint = nixl_manager.endpoint
+        elif nixl_manager._listen_port is None:
             raise RuntimeError(
                 "P2P metadata exchange requires a NIXL listen port, "
                 "but the NIXL manager was initialized without one."
             )
-
-        host = _get_worker_host()
+        else:
+            metadata_endpoint = f"{host}:{nixl_manager._listen_port}"
 
         base_port = envs.MX_WORKER_GRPC_PORT
         worker_grpc_port = base_port + port_offset + device_id
@@ -154,7 +147,7 @@ def publish_metadata_and_ready(
             tensor_protos=tensor_protos,
             mx_source_id=None,
             port=worker_grpc_port,
-            metadata_endpoint=f"{host}:{nixl_manager._listen_port}",
+            metadata_endpoint=metadata_endpoint,
             agent_name=nixl_manager.agent_name,
             worker_rank=worker_rank,
             accelerator=accelerator,
@@ -176,7 +169,7 @@ def publish_metadata_and_ready(
 
         worker = p2p_pb2.WorkerMetadata(
             worker_rank=worker_rank,
-            metadata_endpoint=f"{host}:{nixl_manager._listen_port}",
+            metadata_endpoint=metadata_endpoint,
             agent_name=nixl_manager.agent_name,
             worker_grpc_endpoint=f"{host}:{actual_port}",
             accelerator=accelerator,
@@ -219,12 +212,16 @@ def publish_metadata_and_ready(
             # WorkerRecord -> WorkerMetadata round-trip.
             worker = p2p_pb2.WorkerMetadata(
                 worker_rank=worker_rank,
-                nixl_metadata=nixl_manager.nixl_metadata,
                 tensors=protos,
                 tensor_source=tensor_source_metadata(protos),
                 accelerator=accelerator,
                 topology=node_topology,
             )
+            if isinstance(nixl_manager, HixlTransferManager):
+                worker.metadata_endpoint = nixl_manager.endpoint
+                worker.agent_name = nixl_manager.agent_name
+            else:
+                worker.nixl_metadata = nixl_manager.nixl_metadata
             mx_source_id = _publish_metadata_to_server(
                 mx_client=mx_client,
                 identity=identity,

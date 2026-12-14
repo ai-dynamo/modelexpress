@@ -182,6 +182,9 @@ def accelerators_compatible(
         return False
 
     if not target or not source:
+        # NPU manifests must identify their family before a physical-layout read.
+        if target == "npu" or source == "npu":
+            return defer_unknown
         return True
     if target == source:
         return True

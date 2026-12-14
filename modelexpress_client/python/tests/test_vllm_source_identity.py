@@ -200,6 +200,39 @@ def test_default_identity_remains_unchanged(monkeypatch):
     assert not identity.extra_parameters
 
 
+def test_npu_identity_scopes_ascend_runtime_and_soc(monkeypatch):
+    from modelexpress.engines.vllm import source_identity
+    from modelexpress.metadata.source_id import compute_mx_source_id
+
+    device = SimpleNamespace(type="npu", index=2)
+    versions = {"vllm-ascend": "0.28.0", "modelexpress": "0.1", "vllm": "0.28.0"}
+    names = {2: "Ascend910_9362"}
+    runtime = SimpleNamespace(get_device_name=names.__getitem__, get_cann_version=lambda: "9.0")
+    monkeypatch.setattr(torch, "npu", runtime, raising=False)
+    monkeypatch.setattr(source_identity, "pkg_version", versions.__getitem__)
+
+    def identity():
+        return build_source_identity(_vllm_config(_parallel_config()), _model_config(), target_device=device)
+
+    first = identity()
+    assert first.extra_parameters["vllm_ascend_version"] == "0.28.0"
+    assert first.extra_parameters["ascend_soc"] == names[2]
+    assert first.extra_parameters["cann_version"] == "9.0"
+    with monkeypatch.context() as env:
+        env.setenv("MX_NPU_TRANSFER_BACKEND", " HIXL ")
+        other = identity()
+        assert other.extra_parameters["npu_transfer_backend"] == "hixl"
+        assert compute_mx_source_id(other) != compute_mx_source_id(first)
+        env.setenv("MX_NPU_TRANSFER_BACKEND", "unknown")
+        with pytest.raises(ValueError, match="MX_NPU_TRANSFER_BACKEND"):
+            identity()
+    versions["vllm-ascend"] = "0.28.1"
+    assert compute_mx_source_id(identity()) != compute_mx_source_id(first)
+    versions["vllm-ascend"] = "0.28.0"
+    names[2] = "Ascend910B3"
+    assert compute_mx_source_id(identity()) != compute_mx_source_id(first)
+
+
 def test_identity_separates_vllm_versions(monkeypatch):
     from modelexpress.engines.vllm import source_identity
     from modelexpress.metadata.source_id import compute_mx_source_id

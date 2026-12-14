@@ -12,7 +12,7 @@ attributes created during post-processing (e.g. FP8 scales, MLA projections)
 are auto-promoted to non-persistent buffers via capture_tensor_attrs().
 
 Uses LoadStrategyChain to auto-detect the best loading strategy:
-    1. RDMA (P2P GPU transfer via NIXL) - if a source is already serving
+    1. RDMA (P2P transfer via NIXL or HIXL) - if a source is already serving
     2. ServerCache (stream weights from ModelExpress Server) - set MODEL_EXPRESS_NO_SHARED_STORAGE=1
     3. InstantTensor (fast local safetensors, direct I/O + GDS) - set MX_INSTANT_TENSOR=0 to disable
     4. ModelStreamer (S3/GCS/Azure/local via runai-model-streamer) - set MX_MODEL_URI
@@ -44,6 +44,8 @@ from ...load_strategy import (
     validate_load_strategy_chain,
     unpublish_metadata,
 )
+from ...hixl_transfer import HixlTransferManager
+from ...load_strategy.context import uses_hixl
 from ...load_strategy.draft_gate import DraftPublicationGate
 from ...metrics import enable_metrics, metrics
 from ...nixl_transfer import NixlTransferManager
@@ -75,9 +77,9 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 logger = logging.getLogger(__name__)
 
 
-# Global storage for tensor metadata, keyed by device_id (local CUDA ordinal).
+# Global storage for tensor metadata, keyed by process-visible device ordinal.
 _tensor_registry: dict[int, dict[str, torch.Tensor]] = {}
-_nixl_managers: dict[int, NixlTransferManager] = {}
+_nixl_managers: dict[int, NixlTransferManager | HixlTransferManager] = {}
 _loader_registry: dict[int, MxModelLoader] = {}
 # Main-pass publication gates awaiting this device's speculative draft pass.
 _draft_publication_gates: dict[int, DraftPublicationGate] = {}
@@ -206,6 +208,7 @@ def _expects_draft_pass(vllm_config, ctx: LoadContext) -> bool:
     if (
         not _is_speculative_draft(vllm_config, draft)
         or not ctx.p2p_enabled
+        or uses_hixl(ctx)
         or envs.MX_DISABLE_DRAFT_P2P
     ):
         return False
@@ -214,7 +217,7 @@ def _expects_draft_pass(vllm_config, ctx: LoadContext) -> bool:
     if getattr(draft_load, "load_format", None) not in (None, "mx", "modelexpress"):
         return False
 
-    draft_identity = build_source_identity(vllm_config, draft)
+    draft_identity = build_source_identity(vllm_config, draft, target_device=ctx.target_device)
     draft_identity.model_name = envs.MX_MODEL_NAME_OVERRIDE or draft.model
     if draft_identity == ctx.identity and _same_checkpoint(ctx.model_config, draft):
         return True
@@ -235,7 +238,7 @@ class MxModelLoader(BaseModelLoader):
 
     Uses LoadStrategyChain to find the best available loading strategy
     (RDMA P2P, GDS, or default disk loading), then registers tensors
-    with NIXL and publishes metadata so future nodes can discover this
+    with the transfer manager and publishes metadata so future nodes can discover this
     one as a source.
     """
 
@@ -378,6 +381,7 @@ class MxModelLoader(BaseModelLoader):
             namespace = _draft_namespace(ctx, vllm_config) if separate_draft else None
             if (
                 envs.MX_DISABLE_DRAFT_P2P
+                or uses_hixl(ctx)
                 or main_ctx is None
                 or not main_ctx.p2p_enabled
                 or not ctx.p2p_enabled
@@ -555,7 +559,7 @@ class MxModelLoader(BaseModelLoader):
 
     def on_sleep(self, level: int) -> None:
         """Stop P2P source-serving before vLLM's sleep() invalidates the GPU
-        memory this loader registered with NIXL.
+        memory this loader registered for transfer.
 
         Applies regardless of level: both level 1 (offload) and level 2
         (discard) unmap the physical GPU pages backing the registered
@@ -592,7 +596,7 @@ class MxModelLoader(BaseModelLoader):
         publish_metadata(self._ctx)
 
     def _stop_serving(self) -> None:
-        """Withdraw the publication and release the NIXL agent, if serving."""
+        """Withdraw the publication and release the transfer agent, if serving."""
         if self._ctx is None:
             return
 
@@ -605,8 +609,8 @@ class MxModelLoader(BaseModelLoader):
             self._ctx.nixl_manager = None
 
     @property
-    def nixl_manager(self) -> NixlTransferManager | None:
-        """Access the NIXL manager for external use."""
+    def nixl_manager(self) -> NixlTransferManager | HixlTransferManager | None:
+        """Access the active weight transfer manager."""
         if self._ctx is not None:
             return self._ctx.nixl_manager
         return None

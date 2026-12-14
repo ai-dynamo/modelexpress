@@ -99,6 +99,7 @@ impl KubernetesBackend {
                 device_id: t.device_id,
                 dtype: t.dtype.clone(),
                 mem_type: t.mem_type,
+                storage_layout: t.storage_layout.clone(),
             })
             .collect();
 
@@ -190,6 +191,7 @@ impl KubernetesBackend {
                     device_id: t.device_id,
                     dtype: t.dtype,
                     mem_type: t.mem_type,
+                    storage_layout: t.storage_layout,
                 })
             })
             .collect::<MetadataResult<Vec<_>>>()?;

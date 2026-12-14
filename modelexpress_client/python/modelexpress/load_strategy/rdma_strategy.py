@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""RDMA P2P loading strategy: receive weights from an existing source via NIXL."""
+"""RDMA P2P loading strategy for NIXL and Ascend HIXL weight transfers."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from ..metadata.payload import (
 from ..metadata.source_id import compute_mx_source_id
 from ..metrics import metrics as selection_metrics
 from ..nixl_transfer import is_nixl_available
+from ..hixl_transfer import HixlTransferManager
 from ..source_selection import (
     configured_policy_label,
     get_configured_selector,
@@ -42,7 +43,7 @@ from .base import (
     clear_exception_tracebacks,
     register_tensors,
 )
-from .context import DRAFT_TENSOR_PREFIX, LoadResult, is_draft_tensor_name
+from .context import DRAFT_TENSOR_PREFIX, LoadResult, is_draft_tensor_name, uses_hixl
 
 logger = logging.getLogger("modelexpress.strategy_rdma")
 
@@ -207,7 +208,7 @@ class RdmaStrategy(LoadStrategy):
             return False
         if not super().is_available(ctx):
             return False
-        if not is_nixl_available():
+        if not uses_hixl(ctx) and not is_nixl_available():
             return False
 
         if not ctx.accelerator_backend.supports_rdma_p2p():
@@ -800,6 +801,7 @@ class RdmaStrategy(LoadStrategy):
                         device_id=t.device_id,
                         dtype=t.dtype,
                         mem_type=t.mem_type,
+                        storage_layout=t.storage_layout,
                     )
                     for t in tensor_protos
                 ]
@@ -812,6 +814,7 @@ class RdmaStrategy(LoadStrategy):
                         device_id=t.device_id,
                         dtype=t.dtype,
                         mem_type=t.mem_type,
+                        storage_layout=t.storage_layout,
                     )
                     for t in worker_tensor_descriptors(source_worker)
                 ]
@@ -837,10 +840,29 @@ class RdmaStrategy(LoadStrategy):
             # several frames later.
             if ctx.nixl_manager is None:
                 raise StrategyFailed(
-                    "NIXL registration failed, cannot receive weights over RDMA "
+                    f"{'HIXL' if uses_hixl(ctx) else 'NIXL'} registration failed, "
+                    "cannot receive weights over RDMA "
                     "(see the preceding registration error for the cause)",
                     mutated=True,
                 )
+
+            if isinstance(ctx.nixl_manager, HixlTransferManager):
+                endpoint = ep if is_p2p else source_worker.metadata_endpoint
+                peer = agent_name if is_p2p else source_worker.agent_name
+                if not endpoint or not peer.startswith("hixl-"):
+                    raise SourceTransferError("Missing HIXL source endpoint or agent")
+                try:
+                    with selection_metrics.time_source_attempt_phase(policy, "receive"):
+                        nbytes, count, seconds = ctx.nixl_manager.receive_from_peer(
+                            endpoint, source_tensors, _transfer_timeout_seconds()
+                        )
+                except Exception as e:
+                    raise SourceTransferError(f"HIXL READ failed: {e}") from e
+                logger.info(
+                    f"[Worker {ctx.global_rank}] HIXL READ complete from {endpoint}: "
+                    f"{count} tensors, {nbytes} bytes, {seconds:.3f}s"
+                )
+                return
 
             if is_p2p:
                 host, port_str = ep.rsplit(":", 1)
@@ -898,7 +920,8 @@ class RdmaStrategy(LoadStrategy):
                 target_accelerator = ctx.accelerator_backend.name
                 source_accelerator = source_worker.accelerator
                 require_exact_match = (
-                    ctx.require_exact_tensor_catalog
+                    target_accelerator == "npu"
+                    or ctx.require_exact_tensor_catalog
                     or ctx.adapter.requires_exact_tensor_catalog()
                     or bool(
                         target_accelerator

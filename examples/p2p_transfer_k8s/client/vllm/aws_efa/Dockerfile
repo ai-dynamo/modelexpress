@@ -16,7 +16,7 @@ FROM ${DYNAMO_VLLM_EFA_RUNTIME_IMAGE}
 # Copy and install ModelExpress Python client
 COPY --chown=dynamo:dynamo modelexpress_client/python /opt/modelexpress/client
 WORKDIR /opt/modelexpress/client
-RUN uv pip install .
+RUN uv pip install ".[cuda]"
 
 # Back to default workdir
 WORKDIR /workspace

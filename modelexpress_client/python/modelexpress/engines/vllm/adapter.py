@@ -22,7 +22,7 @@ import torch
 
 from ... import envs
 from ...adapter import EngineAdapter
-from ...accelerators import accelerator_backend_for
+from ...accelerators import accelerator_backend_for, parse_accelerator_device
 from ...load_strategy.context import LoadContext, LoadResult
 from ...metadata.client_factory import create_metadata_client
 from ...rank_utils import get_global_rank
@@ -95,11 +95,16 @@ def _local_runtime_tensors(model: torch.nn.Module) -> list[torch.Tensor]:
                 tensor = getattr(module, name, None)
                 if isinstance(tensor, torch.Tensor):
                     tensors.append(tensor)
+        if type(module).__module__.startswith("vllm_ascend."):
+            topk = getattr(module, "topk_indices_buffer", None)
+            if isinstance(topk, torch.Tensor):
+                tensors.append(topk)
         backend = getattr(module, "attn_backend", None)
         get_name = getattr(backend, "get_name", None)
         if not callable(get_name):
             continue
         fields = {
+            "ASCEND_SFA": ("topk_indices_buffer",),
             "FLASHINFER_MLA": ("_multi_ctas_kv_counter_buffer",),
             "FLASHINFER_MLA_SPARSE": (
                 "topk_indices_buffer", "_workspace_buffer",
@@ -476,6 +481,8 @@ def cold_start_load_config(load_config):
 # torch.distributed.checkpoint.stateful.Stateful are still scanned.
 _DISTRIBUTED_MODULE_PREFIXES = (
     "vllm.distributed.",
+    "vllm_ascend.distributed.",
+    "vllm_ascend.ops.fused_moe.moe_comm_method.",
     "torch.distributed.distributed_c10d.",
     "torch._C._distributed_c10d.",
     "torch.distributed._symmetric_memory.",
@@ -498,7 +505,9 @@ class VllmAdapter(EngineAdapter):
         self.accelerator_backend = accelerator_backend_for(self.target_device)
 
     def build_identity(self):
-        return build_source_identity(self.vllm_config, self._identity_model_config)
+        return build_source_identity(
+            self.vllm_config, self._identity_model_config, target_device=self.target_device
+        )
 
     def get_worker_rank(self) -> int:
         return _get_vllm_worker_rank(self.vllm_config, self.target_device)
@@ -543,10 +552,8 @@ class VllmAdapter(EngineAdapter):
         Also keeps distributed process-group and communicator state local
         (GroupCoordinator, device communicators, custom all-reduce, symm_mem):
         their buffers hold peer-GPU memory, epochs, and rank-local pointers.
-        Matches classes defined under vllm.distributed,
-        torch.distributed.distributed_c10d, torch._C._distributed_c10d, or
-        torch.distributed._symmetric_memory, with an MRO walk so subclasses
-        defined outside those modules match too.
+        Ascend MLA metadata builders own a chunked-prefill scratch allocation.
+        Check base classes too, since deployments can subclass these helpers.
         """
         mro = type(obj).__mro__
         if any(
@@ -560,7 +567,13 @@ class VllmAdapter(EngineAdapter):
             return True
         return any(
             isinstance(module := getattr(base, "__module__", None), str)
-            and (module + ".").startswith(_DISTRIBUTED_MODULE_PREFIXES)
+            and (
+                (module + ".").startswith(_DISTRIBUTED_MODULE_PREFIXES)
+                or (module, base.__name__) in (
+                    ("vllm_ascend.attention.mla_v1", "AscendMLAMetadataBuilder"),
+                    ("vllm_ascend.torchair.torchair_mla", "AscendMLATorchairMetadataBuilder"),
+                )
+            )
             for base in mro
         )
 
@@ -586,6 +599,11 @@ class VllmAdapter(EngineAdapter):
             result.model,
             self.accelerator_backend,
             preserve_local=local_tensors,
+            # vLLM-Ascend regenerates these interleaved views on each worker.
+            local_buffer_names=(
+                ("_rope_derived_cos_cache", "_rope_derived_sin_cache")
+                if self.accelerator_backend.name == "npu" else ()
+            ),
             include_host_parameters=self.discovers_host_parameters(),
         )
         if _is_speculative_draft(self.vllm_config, self.model_config):
@@ -965,7 +983,7 @@ class VllmAdapter(EngineAdapter):
             if self.load_config.device is None
             else self.load_config.device
         )
-        return torch.device(load_device)
+        return parse_accelerator_device(load_device)
 
     def _unregister_model_layers(self, stale_model: torch.nn.Module | None) -> None:
         """Remove `stale_model`'s layers from vLLM's layer registries.
@@ -1074,11 +1092,14 @@ def _get_vllm_worker_rank(
 
 
 def _get_vllm_device_id(target_device: torch.device) -> int:
-    """Return the local CUDA ordinal vLLM assigned to this worker."""
+    """Return the process-visible accelerator ordinal vLLM assigned to this worker."""
     if target_device.index is not None:
         device_id = int(target_device.index)
         logger.debug("Got vLLM device id from target_device: %d", device_id)
         return device_id
+
+    if target_device.type == "npu":
+        return accelerator_backend_for(target_device).current_device()
 
     from vllm.platforms import current_platform
 

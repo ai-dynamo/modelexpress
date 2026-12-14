@@ -16,14 +16,17 @@ import torch.nn as nn
 
 from .. import envs
 from ..adapter import EngineAdapter, StrategyFailed
+from ..hixl_transfer import HixlTransferManager
 from ..nixl_transfer import is_nixl_available
 from ..tensor_utils import log_tensor_summary, undiscovered_parameters
 from ..metadata.publish import (
+    _get_worker_host,
+    _is_p2p_metadata_enabled,
     extend_published_tensors,
     publication_key,
     publish_metadata_and_ready,
 )
-from .context import LoadContext, LoadResult
+from .context import LoadContext, LoadResult, uses_hixl
 
 if TYPE_CHECKING:
     from ..accelerators import AcceleratorBackend
@@ -126,7 +129,7 @@ class LoadStrategy(ABC):
         post-processing for the mode entered by :meth:`prepare`, so it must
         not run again here.
 
-        Then registers the model's tensors with NIXL. Tensor discovery has to
+        Then registers the model's tensors for transfer. Tensor discovery has to
         see the model in its final layout, which is only true from here on.
         An override that does not call this registers on its own terms, as
         RDMA does mid-transfer. Registration is best-effort and never writes
@@ -218,7 +221,7 @@ def _init_nixl_manager(
     global_rank: int,
     device_id: int,
     role: str,
-    listen_port: int = 0,
+    listen_port: int | None = 0,
     accelerator_backend: AcceleratorBackend | None = None,
 ) -> NixlTransferManager:
     """Create and initialize a NIXL transfer manager."""
@@ -259,7 +262,7 @@ def register_tensors(
     *,
     reuse_discovered: bool = False,
 ) -> None:
-    """Collect model tensors and register them with NIXL.
+    """Collect model tensors and register them with the selected transport.
 
     Failures are logged but do not raise — the worker continues without
     P2P serving capability.
@@ -292,14 +295,14 @@ def register_tensors(
     if not _metadata_publication_configured(ctx):
         logger.info(
             f"[Worker {ctx.global_rank}] No MX metadata path configured, "
-            "skipping NIXL registration"
+            "skipping tensor registration"
         )
         return
-    if not is_nixl_available():
+    if not uses_hixl(ctx) and not is_nixl_available():
         logger.warning(f"[Worker {ctx.global_rank}] NIXL not available, skipping registration")
         return
     if ctx.adapter is None:
-        raise RuntimeError("NIXL registration requires an engine adapter")
+        raise RuntimeError("Tensor registration requires an engine adapter")
     if (
         ctx.shares_main_publication
         and ctx.nixl_manager is None
@@ -356,9 +359,18 @@ def register_tensors(
                 # produced "Address already in use [98]". Register into the
                 # agent the main load already bound.
                 ctx.nixl_manager = ctx.shared_nixl_manager
+            elif uses_hixl(ctx):
+                endpoint = f"{_get_worker_host()}:{envs.MX_METADATA_PORT + ctx.device_id}"
+                ctx.nixl_manager = HixlTransferManager(
+                    ctx.device_id, ctx.accelerator_backend, endpoint
+                )
+                ctx.nixl_manager.initialize()
+                logger.info(f"[Worker {ctx.global_rank}] HIXL initialized at {endpoint}")
             else:
                 base_port = envs.MX_METADATA_PORT
-                listen_port = base_port + ctx.port_offset + ctx.device_id
+                listen_port = None
+                if ctx.accelerator_backend.name != "npu" or _is_p2p_metadata_enabled(ctx.mx_client):
+                    listen_port = base_port + ctx.port_offset + ctx.device_id
                 try:
                     ctx.nixl_manager = _init_nixl_manager(
                         ctx.global_rank,
@@ -368,6 +380,8 @@ def register_tensors(
                         ctx.accelerator_backend,
                     )
                 except Exception as e:
+                    if listen_port is None:
+                        raise
                     offset_term = f" + port_offset ({ctx.port_offset})" if ctx.port_offset else ""
                     raise RuntimeError(
                         f"NIXL agent with listen port {listen_port} = "
@@ -398,9 +412,9 @@ def register_tensors(
                 )
                 ctx.nixl_manager.register_arena(ctx.vmm_arena, ctx.tensors)
             else:
-                logger.debug(f"[Worker {ctx.global_rank}] Registering tensors with NIXL...")
+                logger.debug(f"[Worker {ctx.global_rank}] Registering tensors...")
                 ctx.nixl_manager.register_tensors(ctx.tensors)
-            logger.debug(f"[Worker {ctx.global_rank}] Tensors registered with NIXL")
+            logger.debug(f"[Worker {ctx.global_rank}] Tensors registered")
     except Exception as e:
         if ctx.shares_main_publication:
             # Never publish draft descriptors that are not registered; the
@@ -424,7 +438,7 @@ def register_tensors(
                 ctx.nixl_manager.shutdown()
             except Exception:
                 logger.warning(
-                    f"[Worker {ctx.global_rank}] Failed to shut down NIXL manager "
+                    f"[Worker {ctx.global_rank}] Failed to shut down transfer manager "
                     "after registration failure; the metadata listener port may "
                     "stay bound",
                     exc_info=True,
@@ -432,7 +446,7 @@ def register_tensors(
             finally:
                 ctx.nixl_manager = None
         logger.warning(
-            f"[Worker {ctx.global_rank}] NIXL registration failed, "
+            f"[Worker {ctx.global_rank}] {'HIXL' if uses_hixl(ctx) else 'NIXL'} registration failed, "
             f"worker will continue without P2P serving: {e}"
         )
 
@@ -447,7 +461,7 @@ def publish_metadata(ctx: LoadContext) -> None:
         return
     if ctx.nixl_manager is None:
         logger.info(
-            f"[Worker {ctx.global_rank}] No NIXL manager, skipping metadata publish"
+            f"[Worker {ctx.global_rank}] No transfer manager, skipping metadata publish"
         )
         return
     # Decentralized backends (k8s-service) have no central server

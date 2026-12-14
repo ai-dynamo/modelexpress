@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from vllm.config.load import LoadConfig as VllmLoadConfig
 
     from ..adapter import EngineAdapter
+    from ..hixl_transfer import HixlTransferManager
     from ..nixl_transfer import NixlTransferManager
     from ..vmm import VmmArena
 
@@ -45,6 +46,16 @@ DRAFT_TENSOR_PREFIX = "mx_draft::"
 
 def is_draft_tensor_name(name: str) -> bool:
     return name.startswith(DRAFT_TENSOR_PREFIX)
+
+
+def uses_hixl(ctx: LoadContext) -> bool:
+    """Keep the transfer protocol pinned to the loader's discovery identity."""
+    identity = getattr(ctx, "identity", None)
+    params = getattr(identity, "extra_parameters", {})
+    return (
+        params.get("npu_transfer_backend") == "hixl"
+        and ctx.accelerator_backend.name == "npu"
+    )
 
 
 @dataclass
@@ -121,7 +132,7 @@ class LoadContext:
     source_ready_fn: Callable[[], bool] | None = None
     # Optional engine gate checked before artifact cache settling.
     artifact_ready_fn: Callable[[], bool] | None = None
-    nixl_manager: NixlTransferManager | None = None
+    nixl_manager: NixlTransferManager | HixlTransferManager | None = None
     tensors: dict[str, torch.Tensor] = field(default_factory=dict)
     # When MX_VMM_ARENA=1, maybe_enter_vmm_arena populates this with the
     # active VmmArena. Strategies that register tensors with NIXL can use

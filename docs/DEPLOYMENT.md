@@ -756,6 +756,106 @@ For RL cold start and active refit, see the [RL Dynamo deployment guide](../exam
 
 ModelExpress supports GPU-to-GPU model weight transfers between supported inference instances using NVIDIA NIXL over RDMA. vLLM 0.23.0 and newer recognize `--load-format modelexpress` natively, which runs the fixed priority chain P2P RDMA -> server cache -> InstantTensor -> ModelStreamer -> GDS -> native loader; the ModelExpress Python package must still be installed, and `mx` remains a backward-compatible alias. SGLang uses `remote_instance` with the `modelexpress` backend; see [SGLang Clients](#sglang-clients).
 
+### Ascend NPU workers
+
+The experimental Ascend path targets vLLM-Ascend inference weight loading on
+910C. Start with a working Linux vLLM-Ascend image and its matched CANN and
+TorchNPU runtime. Use the same image and checkpoint revision on both workers. Install
+the client from `modelexpress_client/python` with `pip install .`. CUDA
+workers that use pool registration or InstantTensor should install `.[cuda]`.
+
+#### Native HIXL
+
+Set `MX_NPU_TRANSFER_BACKEND=hixl` on both workers. The CANN environment must
+provide the Python `hixl` module with `Hixl`, `MemDesc` and `TransferOpDesc`.
+This path uses the normal vLLM loader and does not require NIXL. It supports
+NPU-resident main model weights. Host parameters and speculative draft
+transfer are unsupported. Formatted tensors require TorchAir storage introspection.
+
+For a same-host check, use two shells with separate visible NPUs. Both shells
+need these settings. The `k8s-service` backend accepts a fixed worker address,
+so this example runs without Kubernetes or a central metadata server.
+
+```bash
+export MODEL=/path/to/Qwen3-0.6B
+export MX_NPU_TRANSFER_BACKEND=hixl MX_WORKER_HOST=127.0.0.1
+export MX_METADATA_BACKEND=k8s-service MX_K8S_SERVICE_PATTERN=127.0.0.1:37173
+export MX_K8S_SOURCE_RETRIES=0 PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
+```
+
+Start the first replica and wait for `HIXL initialized` and `Status -> READY`.
+It loads the checkpoint locally when no source is available.
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0 MX_METADATA_PORT=37172 MX_WORKER_GRPC_PORT=37173 \
+  vllm serve "$MODEL" --load-format modelexpress --host 127.0.0.1 --port 37171 \
+  --enforce-eager --max-model-len 512 --max-num-seqs 2 --gpu-memory-utilization 0.15
+```
+
+In the second shell, select a different free NPU and require a peer transfer.
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=2 MX_METADATA_PORT=37175 MX_WORKER_GRPC_PORT=37176 \
+  MX_LOAD_STRATEGY_CHAIN=RDMA_ONLY \
+  vllm serve "$MODEL" --load-format modelexpress --host 127.0.0.1 --port 37174 \
+  --enforce-eager --max-model-len 512 --max-num-seqs 2 --gpu-memory-utilization 0.15
+```
+
+Look for `HIXL READ complete` with the source endpoint, tensor count and bytes
+on the target. Compare greedy completions with a native vLLM load. The target
+still needs the model configuration and tokenizer. If its directory omits the
+weight files, use the same checkpoint's configuration and set
+`MX_MODEL_NAME_OVERRIDE` to the source's model name on the target.
+
+Each worker uses `MX_METADATA_PORT + device_id` for HIXL and
+`MX_WORKER_GRPC_PORT + device_id` for the gRPC manifest. Device IDs are local
+to each process. Use distinct fixed ports for replicas on the same host.
+Restrict access to trusted peers because the registered allocator segments
+can contain more than the published weight ranges. Loopback addresses are
+for same-host tests only. Cross-node HIXL operation remains unverified.
+
+#### NIXL plugin
+
+The default `MX_NPU_TRANSFER_BACKEND=nixl` requires `nixl._api`. Set
+`MX_NIXL_BACKEND` to the installed plugin's name on both. The plugin must
+accept address, byte length, process-local device ordinal and metadata tuples
+for `VRAM`, and read peer memory. Use a plugin with `DRAM` support for models
+with host parameters. The default backend name `UCX` alone does not establish
+support for Ascend HBM. Formatted weights such as FRACTAL_NZ also require
+TorchAir physical storage introspection in the worker image.
+
+To list the plugins in that image, run the following in Python. A plugin
+advertising `VRAM` still needs a successful HBM transfer on the target hardware.
+
+```python
+from nixl._api import nixl_agent, nixl_agent_config
+
+probe = nixl_agent("ascend-probe", nixl_agent_config(backends=[]))
+for plugin in probe.get_plugin_list():
+    print(plugin, probe.get_plugin_mem_types(plugin))
+```
+
+For plugins that exchange agent metadata as a blob, use a central metadata
+backend and set `MX_P2P_METADATA=0` on both workers. Peer discovery with
+`MX_P2P_METADATA=1` additionally requires the NIXL metadata listener and a
+reachable worker gRPC endpoint.
+
+With two visible 910C devices, run this check from the repository root inside
+the image with the client and pytest installed:
+
+```bash
+python -m pytest -q -rs modelexpress_client/python/tests/npu/test_910c_nixl.py
+```
+
+A pass checks an actual same-host transfer of ND and padded NZ tensors. A skip
+prints which prerequisite is missing. For a cross-node check, start a source
+with `vllm serve <model> --load-format modelexpress` and the usual ModelExpress
+discovery configuration. Once it publishes READY, launch the matching target
+with `MX_LOAD_STRATEGY_CHAIN=RDMA_ONLY` and the same load format. Compare its
+greedy output with a native load of the same checkpoint and check the plugin's
+transport counters to establish that the intended network path carried the
+weights. NPU JIT artifact exchange and RL refit are outside this inference path.
+
 ### Cross-Vendor (CUDA/XPU) Compatibility
 
 ModelExpress supports cross-family weight transfer between `cuda` and `xpu` only for unquantized model weights.
@@ -881,7 +981,8 @@ Plugins execute inside the worker without sandboxing. Deploy trusted artifacts a
 | `MX_VMM_ARENA` | `0` | Route weight allocations into a CUDA VMM arena via PyTorch's `CUDAPluggableAllocator`, then register the used arena range as one NIXL MR with dmabuf at end-of-load. Reserves 16.0 TiB of VA by default, with no physical commit until allocations are mapped. Requires torch >= 2.8 (older torch can free arena memory with `cudaFree` on `empty_cache()`) and the `modelexpress.vmm._alloc_ext` C extension to have built at install time; if either is missing, this flag is a no-op with a warning and the loader falls back to the pool-reg path. See [VMM Arena](#vmm-arena-single-mr-registration). |
 | `MX_ARENA_SINGLE_MR` | `0` | Keep single-MR arena registration even when the arena spans several `cuMemCreate` handles. Only safe on transports that can register across handles (dmabuf/IB); cuda_ipc cannot, so the default falls back to per-tensor registration. See [VMM Arena](#vmm-arena-single-mr-registration). |
 | `UCX_CUDA_COPY_REG_WHOLE_ALLOC` | (UCX default) | Set to `off` with `MX_VMM_ARENA=1` on any UCX predating the `cuda_copy_md` length-truncation fix (openucx/ucx#11461). Scoped to the `cuda_copy` transport; it does not affect `cuda_ipc`. |
-| `MX_NIXL_BACKEND` | `UCX` | NIXL backend for GPU-to-GPU RDMA. `UCX` (default) for InfiniBand / RoCE. `LIBFABRIC` for AWS EFA — see [NIXL Backend Selection](#nixl-backend-selection). |
+| `MX_NIXL_BACKEND` | `UCX` | NIXL backend for weight transfers. CUDA and XPU accept `UCX` and `LIBFABRIC`. Ascend workers may select an installed NPU-capable plugin. See [NIXL Backend Selection](#nixl-backend-selection). |
+| `MX_NPU_TRANSFER_BACKEND` | `nixl` | vLLM-Ascend weight transport. Use `hixl` on both peers for [native HIXL](#native-hixl). |
 | `MX_NIXL_METADATA_TIMEOUT` | `120.0` | Timeout in seconds for fetching peer NIXL metadata during RDMA loading, separate from `MX_TRANSFER_TIMEOUT`. Accepts finite positive numbers, including fractions. Invalid values fall back to the default. |
 | `MX_RDMA_NIC_PIN` | (unset) | Per-rank IB NIC pinning. `auto` runs a topology probe; comma-separated NIC list is an explicit override. Addresses both openucx/ucx#11259 and rail convergence, the latter measured at 4.45x on an under-provisioned pod. |
 | `MX_RDMA_NIC_PIN_MIN_RATE_GBPS` | (auto, max-rate filter) | Override the auto-detect rate filter with an explicit lower bound (Gb/s). |
@@ -890,7 +991,7 @@ Plugins execute inside the worker without sandboxing. Deploy trusted artifacts a
 | `MX_P2P_METADATA` | `1` | Enable P2P metadata exchange (source workers only). Set to `0` to publish full metadata through a central-coordinator backend. This setting is ignored on backends that require P2P metadata, currently `k8s-service`. |
 | `MX_DISABLE_DRAFT_P2P` | `0` | Set to `1` to disable draft P2P receive/publication and load from storage. Applies to SGLang NIXL and TransferEngine drafts, and vLLM NIXL drafts. This overrides `MX_ENABLE_SEPARATE_DRAFT_P2P`. Main-model P2P and cold-load shard selection are unchanged. |
 | `MX_ENABLE_SEPARATE_DRAFT_P2P` | `0` | Set to `1` to enable vLLM separate-checkpoint draft P2P. This flag is vLLM-only and has no effect on SGLang. Compatible same-checkpoint MTP drafts remain enabled by default. Identity and compatibility checks still apply, with storage fallback if no compatible READY source is available. |
-| `MX_METADATA_PORT` | `5555` | Base NIXL listen port. The main model listens on `MX_METADATA_PORT + device_id`. |
+| `MX_METADATA_PORT` | `5555` | Base NIXL listener or HIXL engine port. The main model listens on `MX_METADATA_PORT + device_id`. |
 | `MX_WORKER_GRPC_PORT` | `6555` | Base worker gRPC port for P2P tensor and artifact manifest serving. The main model listens on `MX_WORKER_GRPC_PORT + device_id`. |
 | `MX_DRAFT_PORT_OFFSET` | `10000` | SGLang NIXL draft port offset. Draft `i` adds `(i + 1) * offset` to the usual metadata and worker gRPC ports. Expose non-overlapping port ranges within 1–65535 and use the same offset on peers. Ignored by TransferEngine. |
 | `MX_WORKER_HOST` | (auto-detect) | Override worker IP/hostname for P2P endpoints |

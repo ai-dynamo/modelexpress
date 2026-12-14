@@ -81,6 +81,7 @@ if TYPE_CHECKING:
     MX_K8S_SOURCE_BACKOFF_SECONDS: str
     # NIXL / transport
     MX_NIXL_BACKEND: str
+    MX_NPU_TRANSFER_BACKEND: str
     MX_NIXL_METADATA_TIMEOUT: float
     MX_POOL_REG: bool
     NIXL_UCX_TLS: Optional[str]
@@ -321,6 +322,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # ── NIXL / transport ───────────────────────────────────────────────────
     "MX_NIXL_BACKEND": lambda: os.environ.get("MX_NIXL_BACKEND", "UCX").strip().upper(),
+    "MX_NPU_TRANSFER_BACKEND": lambda: os.environ.get("MX_NPU_TRANSFER_BACKEND", "nixl")
+    .strip()
+    .lower(),
     "MX_NIXL_METADATA_TIMEOUT": lambda: _env_positive_float(
         "MX_NIXL_METADATA_TIMEOUT", 120.0
     ),
