@@ -16,7 +16,7 @@ run-mx-fleet-test has already:
 Asserts:
   1. Exactly fleet_size weight-source CRs are Ready and every weight CR that
      was Ready before the rollout is now Stale.
-  2. Every current replacement pod logged "RDMA transfer complete" and none
+  2. Every current replacement pod logged "P2P transfer complete" and none
      logged "Weights loaded from disk". A replacement therefore found a live
      source even while terminated generations remained in metadata.
 

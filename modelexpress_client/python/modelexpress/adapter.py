@@ -76,6 +76,9 @@ class EngineAdapter:
     safe extension points around an already-selected strategy.
     """
 
+    # Opt in after validating cross-channel recovery and rank agreement.
+    supports_adaptive_p2p: bool = False
+
     @gated_capability
     def build_identity(self) -> p2p_pb2.SourceIdentity:
         """Return the stable identity used to match compatible source workers."""

@@ -10,16 +10,35 @@ def _phase(rank, role, *, p2p=True):
     return [
         f"[Worker {rank}] MxModelLoader starting "
         f"(model=test, p2p_enabled={p2p}, p2p_role={role})",
-        f"[Worker {rank}] [TIMING] RDMA transfer complete: 21 tensors",
+        f"[Worker {rank}] [TIMING] P2P transfer complete (channel=auto): 21 tensors",
         f"[Worker {rank}] MxModelLoader.load_model() COMPLETE in 1.0s",
     ]
 
 
-def _check(monkeypatch, lines, tp_size=1):
+def _check(monkeypatch, lines, tp_size=1, p2p_marker="P2P transfer complete"):
     monkeypatch.setattr(
         test_p2p_k8s, "_all_pod_logs", lambda *args: "\n".join(lines)
     )
-    test_p2p_k8s.test_mtp_load_phases("test", True, tp_size)
+    test_p2p_k8s.test_mtp_load_phases("test", True, tp_size, p2p_marker)
+
+
+@pytest.mark.parametrize("channel", ["auto", "tcp"])
+def test_p2p_marker_accepts_current_transfer_logs(monkeypatch, p2p_marker, channel):
+    log = f"[Worker 0] [TIMING] P2P transfer complete (channel={channel}): 21 tensors"
+    monkeypatch.setattr(test_p2p_k8s, "_all_pod_logs", lambda *args: log)
+    test_p2p_k8s.test_rdma_transfer_logged("test", p2p_marker)
+
+
+@pytest.mark.parametrize("marker", [
+    "RDMA transfer complete", "SGLang MxModelLoader transfer_engine COMPLETE",
+])
+def test_p2p_checks_accept_custom_transfer_marker(monkeypatch, marker):
+    lines = [
+        f"[Worker 0] {marker}" if "P2P transfer complete" in line else line
+        for line in _phase(0, "main") + _phase(0, "draft")
+    ]
+    _check(monkeypatch, lines, p2p_marker=marker)
+    test_p2p_k8s.test_rdma_transfer_logged("test", marker)
 
 
 def _format_log(message, *, style="vllm", second=48, pid=626):
@@ -91,7 +110,7 @@ def test_mtp_rejects_missing_role_transfer(monkeypatch, role, dual_handlers):
     main = _phase(0, "main")
     draft = _phase(0, "draft")
     (main if role == "main" else draft).pop(1)
-    with pytest.raises(AssertionError, match=f"no {role} RDMA transfer"):
+    with pytest.raises(AssertionError, match=f"no {role} P2P transfer"):
         lines = main + draft
         _check(monkeypatch, _dual_handler_logs(lines) if dual_handlers else lines)
 
@@ -114,7 +133,7 @@ def test_mtp_does_not_borrow_transfer_from_another_rank(monkeypatch):
     rank0 = _phase(0, "main") + _phase(0, "draft")
     rank1 = _phase(1, "main") + _phase(1, "draft")
     rank1.pop(4)
-    with pytest.raises(AssertionError, match="Rank 1: no draft RDMA transfer"):
+    with pytest.raises(AssertionError, match="Rank 1: no draft P2P transfer"):
         _check(monkeypatch, rank0 + rank1, tp_size=2)
 
 
@@ -125,7 +144,7 @@ def test_mtp_rejects_incomplete_main(monkeypatch):
 
 def test_mtp_skips_when_not_requested():
     with pytest.raises(pytest.skip.Exception):
-        test_p2p_k8s.test_mtp_load_phases("test", False, 1)
+        test_p2p_k8s.test_mtp_load_phases("test", False, 1, "P2P transfer complete")
 
 
 def test_mtp_accepts_sglang_main_and_draft_logs(monkeypatch):

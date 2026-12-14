@@ -69,7 +69,7 @@ def build_report(root):
         wire = [
             line
             for line in text.splitlines()
-            if config.get("peer_transfer_marker", "RDMA transfer complete:") in line
+            if config.get("peer_transfer_marker", "P2P transfer complete") in line
         ]
         worker = {
             "model_load_seconds": times,
