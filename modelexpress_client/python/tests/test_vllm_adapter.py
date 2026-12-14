@@ -3,8 +3,10 @@
 
 """Tests for the vLLM engine adapter."""
 
+import contextlib
 import json
 import os
+import re
 import sys
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -2181,3 +2183,60 @@ def test_direct_reload_partial_failure_retries_without_publishing(monkeypatch, f
     assert "_direct_reload_begun" not in model.__dict__
     assert "_loaded_params" not in model.__dict__
     assert not lifecycle._weight_update_active
+
+
+class TestSelectCheckpointTensors:
+    NAMES = [
+        "lm.layers.0.experts.0.w1.weight_packed",
+        "lm.layers.0.experts.0.w1.weight_scale",
+        "lm.layers.0.experts.1.w1.weight_packed",
+        "lm.layers.0.experts.1.w1.weight_scale",
+        "lm.layers.0.attn.weight",
+        "vision.patch.weight",
+    ]
+
+    @staticmethod
+    def _install(monkeypatch, local_expert_ids):
+        class Loader:
+            def __init__(self, load_config):
+                self.local_expert_ids = None
+
+            def _init_ep_weight_filter(self, model, model_config):
+                self.local_expert_ids = local_expert_ids
+
+        def should_skip_weight(name, ids):
+            m = re.search(r"\.experts\.(\d+)\.", name)
+            return bool(m) and name.endswith(".weight_packed") and int(m.group(1)) not in ids
+
+        default_loader = ModuleType("vllm.model_executor.model_loader.default_loader")
+        default_loader.DefaultModelLoader = Loader
+        ep_filter = ModuleType("vllm.model_executor.model_loader.ep_weight_filter")
+        ep_filter.should_skip_weight = should_skip_weight
+        config = ModuleType("vllm.config")
+        config.set_current_vllm_config = lambda vllm_config: contextlib.nullcontext()
+        for module in (default_loader, ep_filter, config):
+            monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    @staticmethod
+    def _adapter():
+        adapter = VllmAdapter.__new__(VllmAdapter)
+        adapter.load_config = SimpleNamespace(model_loader_extra_config={}, load_format="modelexpress")
+        adapter.model_config = SimpleNamespace()
+        adapter.vllm_config = SimpleNamespace()
+        return adapter
+
+    def test_skips_unowned_experts_and_unused_weights(self, monkeypatch):
+        self._install(monkeypatch, {1})
+        model = SimpleNamespace(is_unused_checkpoint_weight=lambda name: name.startswith("vision."))
+        keep = self._adapter().select_checkpoint_tensors(LoadResult(value=model, model=model), self.NAMES)
+        assert keep == {
+            "lm.layers.0.experts.0.w1.weight_scale",
+            "lm.layers.0.experts.1.w1.weight_packed",
+            "lm.layers.0.experts.1.w1.weight_scale",
+            "lm.layers.0.attn.weight",
+        }
+
+    def test_loads_everything_without_ep_filter_or_model_rule(self, monkeypatch):
+        self._install(monkeypatch, None)
+        model = SimpleNamespace()
+        assert self._adapter().select_checkpoint_tensors(LoadResult(value=model, model=model), self.NAMES) is None

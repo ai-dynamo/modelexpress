@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import functools
 import os
-from typing import TYPE_CHECKING, Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator, Sequence
 
 import torch
 
@@ -171,6 +171,14 @@ class EngineAdapter:
         engine-owned caller retains the original root reference.
         """
         ...
+
+    def select_checkpoint_tensors(self, result: LoadResult, names: Sequence[str]) -> set[str] | None:
+        """Return the checkpoint tensor names this worker loads, or None for all.
+
+        Strategies that stream individual tensors skip the rest before moving
+        any bytes. Engines return the subset their own disk loader would read.
+        """
+        return None
 
     def get_unique_id(self) -> str:
         """Return a best-effort unique id for engines without custom identity."""

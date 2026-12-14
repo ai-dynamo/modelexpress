@@ -16,7 +16,7 @@ import re
 import tempfile
 import uuid
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Callable, Iterator
+from typing import TYPE_CHECKING, Callable, Iterator, Sequence
 
 import torch
 
@@ -717,6 +717,44 @@ class VllmAdapter(EngineAdapter):
         result.model.load_weights(_own_buffered_indexer_tensors(weights_iter, recorded))
         _rewrite_indexer_wk_pairs(result.model, recorded)
         return result
+
+    def select_checkpoint_tensors(self, result: LoadResult, names: Sequence[str]) -> set[str] | None:
+        """Drop tensors the model marks unused and, with vLLM's EP weight filter
+        on, the experts this rank does not own."""
+        is_unused = getattr(result.model, "is_unused_checkpoint_weight", None)
+        if not callable(is_unused):
+            is_unused = None
+        local_expert_ids = self._local_expert_ids(result.model)
+        if is_unused is None and local_expert_ids is None:
+            return None
+        if local_expert_ids is not None:
+            from vllm.model_executor.model_loader.ep_weight_filter import should_skip_weight
+
+        def wanted(name: str) -> bool:
+            if is_unused is not None and is_unused(name):
+                return False
+            return local_expert_ids is None or not should_skip_weight(name, local_expert_ids)
+
+        return {n for n in names if wanted(n)} or None
+
+    def _local_expert_ids(self, model) -> set[int] | None:
+        """The experts vLLM's own loader would read on this rank, or None for all."""
+        if model is None:
+            return None
+        try:
+            from vllm.config import set_current_vllm_config
+            from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+
+            loader = DefaultModelLoader(cold_start_load_config(self.load_config))
+            init = getattr(loader, "_init_ep_weight_filter", None)
+            if not callable(init):
+                return None
+            with set_current_vllm_config(self.vllm_config):
+                init(model, self.model_config)
+            return getattr(loader, "local_expert_ids", None)
+        except Exception as e:
+            logger.warning("EP weight filter unavailable, reading every expert: %s", e)
+            return None
 
     def build_model_streamer_weight_iter(
         self,
