@@ -80,9 +80,9 @@ spec:
             - "2048"
             - --kv-cache-memory-bytes
             - "1073741824"
-            # Leave startup headroom on 9.5 GiB A100 MIG slices.
+            # A100 MIG slices have 9.5 GiB and 7.6-8.05 GiB free at startup.
             - --gpu-memory-utilization
-            - "0.85"
+            - "0.75"
             - --max-num-seqs
             - "16"
             - --compilation-config
