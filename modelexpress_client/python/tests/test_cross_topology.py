@@ -7,6 +7,8 @@ import json
 import logging
 import socket
 import threading
+import time
+import urllib.request
 from types import SimpleNamespace
 
 import pytest
@@ -278,11 +280,9 @@ def test_routed_expert_names():
     assert not xt.is_routed_expert("model.layers.3.block_sparse_moe.gate.weight")
 
 
-@pytest.mark.parametrize("model, routed", [(_model(2, 0, 1), False), (torch.nn.Linear(2, 2), True)])
-def test_source_serves_routed_experts_as_checkpoint_bytes_only_without_expert_layers(tmp_path, monkeypatch, model, routed):
+def _start_source(model, path, monkeypatch):
+    """The manifest a source rank 0 of 1 would serve, with NIXL and pinned memory stubbed out."""
     from modelexpress import nixl_transfer
-
-    _checkpoint(tmp_path)
 
     class Manager:
         agent_name = "src0"
@@ -307,10 +307,34 @@ def test_source_serves_routed_experts_as_checkpoint_bytes_only_without_expert_la
     monkeypatch.setattr(nixl_transfer, "NixlTransferManager", Manager)
     monkeypatch.setattr(xt, "serve_manifest", lambda body, port, host: served.append(json.loads(body)))
     monkeypatch.setattr(torch, "empty", lambda *a, pin_memory=False, **kw: empty(*a, **kw))
-    xt.CrossTopologySource(model, tmp_path, 0, 1, 0).start(0)
-    names = [t[0] for t in served[0]["files"][0]["tensors"]]
+    xt.CrossTopologySource(model, path, 0, 1, 0).start(0)
+    return served[0]
+
+
+@pytest.mark.parametrize("model, routed", [(_model(2, 0, 1), False), (torch.nn.Linear(2, 2), True)])
+def test_source_serves_routed_experts_as_checkpoint_bytes_only_without_expert_layers(tmp_path, monkeypatch, model, routed):
+    _checkpoint(tmp_path)
+    manifest = _start_source(model, tmp_path, monkeypatch)
+    names = [t[0] for t in manifest["files"][0]["tensors"]]
     assert any(xt.is_routed_expert(n) for n in names) == routed
-    assert len(served[0]["cross_topology"]["experts"]) == (0 if routed else 2)
+    assert len(manifest["cross_topology"]["experts"]) == (0 if routed else 2)
+
+
+def test_source_serves_fused_expert_names_as_checkpoint_bytes(tmp_path, monkeypatch):
+    fused = {"model.layers.0.mlp.experts.w13_weight": torch.zeros(2, 8, 4, dtype=torch.uint8),
+             "model.norm.weight": torch.ones(16)}
+    save_file(fused, str(tmp_path / "model.safetensors"))
+    manifest = _start_source(_model(2, 0, 1), tmp_path, monkeypatch)
+    assert manifest["cross_topology"]["experts"] == []
+    assert {t[0] for t in manifest["files"][0]["tensors"]} == set(fused)
+
+
+def test_expert_layers_refuse_a_layer_under_eplb():
+    model = _model(8, 0, 2)
+    assert len(xt.expert_layers(model)) == 2
+    model["layers"][1].experts.eplb_state = SimpleNamespace(logical_to_physical_map=torch.zeros(8, 1))
+    with pytest.raises(ValueError, match="EPLB is not supported"):
+        xt.expert_layers(model)
 
 
 def _checkpoint(tmp_path):
@@ -466,6 +490,57 @@ def test_node_ranks_reject_peers_with_another_plan(tmp_path):
     manifests, _buffers, _ = _dense_sources(tmp_path, 3)
     _, _, errors = _run_node(manifests, 2, _free_ports(2), regions=lambda i: (4096, 4096 + 256 * i))
     assert all(isinstance(e, ValueError) and "different dense plan" in str(e) for e in errors)
+
+
+def _peer_state(port):
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}{cs.MANIFEST_PATH}", timeout=5) as response:
+        return json.loads(response.read())
+
+
+def test_state_server_serves_its_state_from_the_first_request():
+    port = _free_ports(1)
+    server = xt._StateServer(port, "127.0.0.1", {"schema": xt.PEER_SCHEMA, "index": 0})
+    try:
+        assert _peer_state(port) == {"schema": xt.PEER_SCHEMA, "index": 0}
+    finally:
+        server.close()
+
+
+def test_a_failed_node_peer_stops_the_others_without_a_timeout(tmp_path, monkeypatch):
+    manifests, _buffers, _ = _dense_sources(tmp_path, 2)
+    port = _free_ports(2)
+    monkeypatch.setattr(xt, "node_place", lambda: (1, 2))
+    failed = xt.announce_failure(port)
+    assert _peer_state(port + 1) == {"schema": xt.PEER_SCHEMA, "index": 1, "failed": True, "done": True}
+    stream = xt.DenseStream(
+        manifests, FakeManager("node0"), {m["agent"]: m["agent"] for m in manifests}, torch.device("cpu"), 0, 0,
+        node=(0, 2), peer_port=port, regions=_regions([4096, 4096]), timeout=60,
+    )
+    t0 = time.monotonic()
+    try:
+        with pytest.raises(RuntimeError, match="node peer 1 failed"):
+            dict(stream)
+        assert time.monotonic() - t0 < 10
+        stream.fail()
+        assert _peer_state(port)["failed"] is True
+        stream.abort()
+        assert stream.server is None
+    finally:
+        failed.close()
+
+
+def test_a_rank_that_fails_before_sharing_still_tells_its_peers(tmp_path):
+    manifests, _buffers, _ = _dense_sources(tmp_path, 1)
+    port = _free_ports(2)
+    stream = xt.DenseStream(
+        manifests, FakeManager("node1"), {}, torch.device("cpu"), 0, 0,
+        node=(1, 2), peer_port=port, regions=_regions([4096]),
+    )
+    stream.fail()
+    try:
+        assert _peer_state(port + 1)["failed"] is True
+    finally:
+        stream.abort()
 
 
 def test_node_share_regions_must_be_aligned_bytes(tmp_path):
@@ -680,3 +755,63 @@ def test_strategy_shares_one_agent_and_pulls_experts_after_post_processing(monke
     with pytest.raises(StrategyFailed, match="kernel packages") as failed:
         module.CrossTopologyStrategy().load(LoadResult(value=bad, model=bad), ctx)
     assert not failed.value.mutated
+
+
+def test_a_failed_dense_load_tells_peers_and_cleans_up_in_rollback(monkeypatch):
+    from modelexpress import checkpoint_seed, cross_topology
+    from modelexpress.adapter import EngineAdapter, StrategyFailed
+    from modelexpress.load_strategy import cross_topology_strategy as module
+    from modelexpress.load_strategy.context import LoadResult
+
+    class Adapter(EngineAdapter):
+        def is_cuda_alike(self):
+            return True
+
+        def select_checkpoint_tensors(self, result, names):
+            return None
+
+        def apply_weight_iter(self, result, weights_iter):
+            next(weights_iter)
+            raise RuntimeError("weight loader failed")
+
+    calls = []
+
+    class Dense:
+        def __init__(self, *a, **kw):
+            self.plan = SimpleNamespace(chunks=(), owners=())
+
+        def __iter__(self):
+            yield "model.norm.weight", torch.ones(2)
+
+        def release(self):
+            calls.append("release")
+
+        def fail(self):
+            calls.append("fail")
+
+        def abort(self):
+            calls.append("abort")
+
+    sources = [_model(8, r, 2) for r in range(2)]
+    manifests = [_manifest(s, r, 2) for r, s in enumerate(sources)]
+    for m in manifests:
+        m["metadata"] = base64.b64encode(m["agent"].encode()).decode()
+    managers = []
+    monkeypatch.setenv("MX_CROSS_TOPOLOGY_URLS", "http://a:20000,http://b:20001")
+    monkeypatch.setattr(checkpoint_seed, "fetch_manifests", lambda urls: manifests)
+    monkeypatch.setattr(module, "_new_manager", lambda device_id: managers.append(FakeManager()) or managers[-1])
+    monkeypatch.setattr(cross_topology, "DenseStream", Dense)
+    ctx = SimpleNamespace(
+        adapter=Adapter.__new__(Adapter), global_rank=0, model_config=SimpleNamespace(),
+        target_device=torch.device("cpu"), device_id=0,
+    )
+    strategy = module.CrossTopologyStrategy()
+    target = _model(8, 0, 4)
+    with pytest.raises(StrategyFailed) as failed:
+        strategy.load(LoadResult(value=target, model=target), ctx)
+    assert failed.value.mutated
+    assert calls == ["fail"] and not managers[0].closed
+    strategy.rollback(ctx)
+    assert calls == ["fail", "abort"] and managers[0].closed
+    strategy.rollback(ctx)
+    assert calls == ["fail", "abort"]

@@ -163,6 +163,9 @@ def expert_layers(model: torch.nn.Module) -> list[ExpertLayer]:
         num_experts, count = int(module.num_experts), int(module.num_local_experts)
         if int(getattr(module, "num_logical_experts", num_experts)) != num_experts:
             raise ValueError(f"{prefix}: redundant (EPLB) experts are not supported")
+        # EPLB may move logical experts between physical slots, so a row's position no longer names its expert.
+        if getattr(getattr(module, "eplb_state", None), "logical_to_physical_map", None) is not None:
+            raise ValueError(f"{prefix}: EPLB is not supported")
         for (name, _), view in zip(params, views):
             if view.dim() != 2 or view.shape[0] != count or not view.is_contiguous():
                 raise ValueError(f"{prefix}.{name}: expert view {tuple(view.shape)} is not one row per expert")
@@ -456,8 +459,8 @@ def plan_dense(
 class _StateServer:
     """Serve a JSON state that the owner updates in place."""
 
-    def __init__(self, port: int, host: str = "127.0.0.1"):
-        self.state: dict = {}
+    def __init__(self, port: int, host: str, state: dict):
+        self.state = state
         server = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -481,6 +484,16 @@ class _StateServer:
     def close(self) -> None:
         self.httpd.shutdown()
         self.httpd.server_close()
+
+
+def announce_failure(peer_port: int, host: str = "127.0.0.1") -> _StateServer | None:
+    """Serve a failed node-share state so node peers stop waiting for a rank that never shares."""
+    try:
+        index, _ = node_place()
+        return _StateServer(peer_port + index, host, {"schema": PEER_SCHEMA, "index": index, "failed": True, "done": True})
+    except Exception as e:
+        logger.warning("cannot tell node peers that this rank failed: %s", e)
+        return None
 
 
 def _peer_states(
@@ -583,8 +596,7 @@ class DenseStream:
         ]
         moved, _, _ = self.manager.await_read_batches(posted, timeout_seconds=self.timeout)
         t1 = time.perf_counter()
-        self.server = _StateServer(self.peer_port + self.index, self.peer_host)
-        self.server.state = {
+        state = {
             "schema": PEER_SCHEMA,
             "plan": self.plan.digest,
             "index": self.index,
@@ -594,8 +606,11 @@ class DenseStream:
             "regions": addrs,
             "done": False,
         }
+        self.server = _StateServer(self.peer_port + self.index, self.peer_host, state)
         states = _peer_states(self.peer_urls, lambda s: s is not None, self.timeout)
         for i, s in enumerate(states):
+            if s.get("failed"):
+                raise RuntimeError(f"node peer {i} failed to load")
             if s.get("schema") != PEER_SCHEMA or s.get("plan") != self.plan.digest or s.get("index") != i:
                 raise ValueError(f"node peer {i} serves a different dense plan")
         self.peers = [
@@ -677,6 +692,26 @@ class DenseStream:
             self.server.close()
             self.server = None
 
+    def fail(self) -> None:
+        """Tell node peers this rank stopped loading, without waiting for them."""
+        if not self.peer_urls:
+            return
+        state = {"schema": PEER_SCHEMA, "index": self.index, "failed": True, "done": True}
+        if self.server is not None:
+            self.server.state = state
+            return
+        try:
+            self.server = _StateServer(self.peer_port + self.index, self.peer_host, state)
+        except OSError as e:
+            logger.warning("cannot tell node peers that this rank failed: %s", e)
+
+    def abort(self) -> None:
+        """Stop serving peers without waiting; only safe once no peer reads this rank's regions."""
+        if self.server is not None:
+            self.server.close()
+            self.server = None
+        self.staging = []
+
     def close(self) -> None:
         self.staging = []
 
@@ -702,7 +737,14 @@ class CrossTopologySource:
         t0 = time.perf_counter()
         files = checkpoint_files(self.model_path)
         layers = expert_layers(self.model)
-        placed, used = pack(partition(dense_tensors(files, skip_routed=bool(layers)), self.world)[self.rank])
+        tensors = dense_tensors(files, skip_routed=False)
+        if layers and not any(is_routed_expert(t.entry.name) for t in tensors):
+            # Fused expert names would be served as dense tensors and loaded over the expert parameters.
+            logger.warning("No checkpoint tensor is named per routed expert; serving the experts as checkpoint bytes")
+            layers = []
+        if layers:
+            tensors = [t for t in tensors if not is_routed_expert(t.entry.name)]
+        placed, used = pack(partition(tensors, self.world)[self.rank])
         self.buffer = torch.empty(max(used, 1), dtype=torch.uint8, pin_memory=True)
         read_dense(placed, self.buffer, read_threads)
         t1 = time.perf_counter()

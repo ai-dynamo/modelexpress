@@ -47,6 +47,7 @@ class CrossTopologyStrategy(WeightsIteratorLoadStrategy):
         self._manager = None
         self._agents: dict[str, str] = {}
         self._dense = None
+        self._announced = None
         self._timings: dict[str, float] = {}
 
     def is_available(self, ctx: LoadContext) -> bool:
@@ -70,10 +71,21 @@ class CrossTopologyStrategy(WeightsIteratorLoadStrategy):
                 self._dense.close()
             self._manager, self._dense = None, None
 
+    def rollback(self, ctx: LoadContext) -> None:
+        # Every rank has reported its load by now, so no node peer still reads this rank's regions.
+        if self._dense is not None:
+            self._dense.abort()
+        if self._announced is not None:
+            self._announced.close()
+        if self._manager is not None:
+            self._manager.shutdown()
+        self._manager, self._dense, self._announced = None, None, None
+
     def load(self, result: LoadResult, ctx: LoadContext) -> LoadResult:
         from ..checkpoint_seed import fetch_manifests
         from ..cross_topology import (
             DenseStream,
+            announce_failure,
             check_expert_format,
             check_sources,
             expert_format,
@@ -117,7 +129,8 @@ class CrossTopologyStrategy(WeightsIteratorLoadStrategy):
             )
         except Exception as e:
             logger.warning(f"[Worker {ctx.global_rank}] Cross-topology sources unusable: {e}")
-            self._shutdown()
+            if envs.MX_CROSS_TOPOLOGY_PEER_PORT:
+                self._announced = announce_failure(envs.MX_CROSS_TOPOLOGY_PEER_PORT)
             raise StrategyFailed(str(e), mutated=False) from e
         logger.info(
             f"[Worker {ctx.global_rank}] Cross-topology node rank {node[0]} of {node[1]}, "
@@ -130,7 +143,7 @@ class CrossTopologyStrategy(WeightsIteratorLoadStrategy):
         except Exception as e:
             logger.warning(f"[Worker {ctx.global_rank}] Cross-topology dense load failed: {e}")
             weights_iter.close()
-            self._shutdown()
+            self._dense.fail()
             raise StrategyFailed(str(e), mutated=True) from e
         weights_iter.close()
         self._manifests = manifests
