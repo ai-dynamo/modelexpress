@@ -1539,13 +1539,22 @@ endpoints. `engines/sglang/cross_topology.py` captures original HF inputs during
 native disk loading and distributes retained pinned CPU copies across source TP ranks.
 Its catalog comes from the iterator, without model-specific parameter names
 or reverse-fusion rules. It reuses `modelexpress_rl.refit.reshard` domain
-planning and NIXL reads, and reconstructs real contiguous loader inputs at the
-target one tensor at a time in GPU memory, using NIXL DRAM-to-VRAM reads.
-SGLang consumes GPU inputs inline instead of queuing CPU MoE inputs for later
-GPU copies. Each input owns its storage, allowing
-native loaders to retain views without receive-buffer reuse corrupting them.
-Only the current input is registered for RDMA; failed reads retain it. The staging
-limit covers a single transferred input, not native-loader-retained memory.
-It does not perform a source all-gather or trace a target LazyTensor.
+planning and NIXL DRAM-to-VRAM reads to reconstruct contiguous loader inputs.
+
+Targets batch domain reads into long-lived registered GPU arenas. Tiny inputs
+retain unique slots; general inputs are copied out of reusable staging into
+independent storage before native loading, preserving aliases retained by the
+runtime. The existing reshard transport groups each bounded descriptor set by
+source peer and waits for the set together. Failed reads retain all potentially
+live arenas. The staging cap covers aggregate receive arenas, not native model
+storage or independently owned handoff tensors. SGLang consumes GPU inputs inline
+instead of queuing CPU MoE inputs for later GPU copies.
+
+Payload SHA-256 validation is optional (`verify_checksums`, default false);
+metadata identity/coverage and successful transfer/install checks remain mandatory.
+Source manifests still publish digests. The original per-tensor path is retained
+for A/B testing through `receive_mode`.
+
+This path does not perform a source all-gather or trace a target LazyTensor.
 The native SGLang loader owns final sharding and parameter placement. See the
 experimental cross-topology section in `DEPLOYMENT.md` for scope and validation.
