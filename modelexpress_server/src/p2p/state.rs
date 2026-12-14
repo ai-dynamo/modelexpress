@@ -332,6 +332,7 @@ mod tests {
             device_id: 0,
             dtype: "bfloat16".to_string(),
             mem_type: TensorMemoryType::Dram as i32,
+            storage_layout: "layout".to_string(),
         };
 
         let record = TensorRecord::from(desc.clone());
@@ -343,6 +344,7 @@ mod tests {
         assert_eq!(back.name, desc.name);
         assert_eq!(back.addr, desc.addr);
         assert_eq!(back.mem_type, desc.mem_type);
+        assert_eq!(back.storage_layout, desc.storage_layout);
     }
 
     #[test]
@@ -361,6 +363,7 @@ mod tests {
                 device_id: 3,
                 dtype: "float16".to_string(),
                 mem_type: TensorMemoryType::Vram as i32,
+                storage_layout: String::new(),
             }],
             status: SourceStatus::Initializing as i32,
             updated_at: 1234567890000,
@@ -372,6 +375,7 @@ mod tests {
                     device_id: 3,
                     dtype: "float16".to_string(),
                     mem_type: TensorMemoryType::Vram as i32,
+                    storage_layout: String::new(),
                 }],
             })),
             ..Default::default()
@@ -414,6 +418,7 @@ mod tests {
                 device_id: 3,
                 dtype: "float16".to_string(),
                 mem_type: TensorMemoryType::Vram as i32,
+                storage_layout: String::new(),
             }],
             ..Default::default()
         };
@@ -475,6 +480,7 @@ mod tests {
                 device_id: 0,
                 dtype: "float16".to_string(),
                 mem_type: TensorMemoryType::Vram as i32,
+                storage_layout: String::new(),
             }],
             status: 0,
             updated_at: 0,
@@ -545,6 +551,7 @@ mod tests {
                         device_id: 0,
                         dtype: "bfloat16".to_string(),
                         mem_type: TensorMemoryType::Vram as i32,
+                        storage_layout: String::new(),
                     }],
                     status: SourceStatus::Ready as i32,
                     updated_at: 1234567890000,
@@ -567,6 +574,7 @@ mod tests {
                         device_id: 1,
                         dtype: "bfloat16".to_string(),
                         mem_type: TensorMemoryType::Vram as i32,
+                        storage_layout: String::new(),
                     }],
                     status: SourceStatus::Ready as i32,
                     updated_at: 1234567890000,

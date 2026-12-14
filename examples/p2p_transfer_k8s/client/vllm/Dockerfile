@@ -10,7 +10,7 @@ COPY modelexpress_client/python /opt/modelexpress/client
 WORKDIR /opt/modelexpress/client
 RUN pip uninstall -y modelexpress 2>/dev/null || true && \
     rm -rf "$(python3 -c 'import site; print(site.getsitepackages()[0])')"/modelexpress* && \
-    pip install .
+    pip install ".[cuda]"
 
 # Back to default workdir
 WORKDIR /workspace

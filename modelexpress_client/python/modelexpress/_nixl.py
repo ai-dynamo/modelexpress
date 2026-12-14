@@ -15,12 +15,15 @@ def load_nixl_api() -> ModuleType | None:
     Both CUDA wheels can be installed; importing another major can load
     incompatible UCX libraries before NIXL initializes.
     """
-    from torch.version import cuda
+    import torch
 
-    packages = (
-        (f"nixl_cu{cuda.split('.', 1)[0]}", "nixl")
-        if cuda else ("nixl", "nixl_cu13", "nixl_cu12")
-    )
+    cuda = torch.version.cuda
+    if cuda:
+        packages = (f"nixl_cu{cuda.split('.', 1)[0]}", "nixl")
+    elif getattr(torch, "npu", None) is not None:
+        packages = ("nixl",)
+    else:
+        packages = ("nixl", "nixl_cu13", "nixl_cu12")
     for package in packages:
         module_name = f"{package}._api"
         try:

@@ -197,6 +197,16 @@ def test_vllm_device_id_uses_current_platform_device(monkeypatch):
     assert _get_vllm_device_id(torch.device("cuda")) == 2
 
 
+def test_npu_device_id_uses_visible_ordinal(monkeypatch):
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "6,7")
+    backend = SimpleNamespace(current_device=lambda: 1)
+    monkeypatch.setattr(
+        "modelexpress.engines.vllm.adapter.accelerator_backend_for", lambda device: backend
+    )
+    assert _get_vllm_device_id(SimpleNamespace(type="npu", index=None)) == 1
+    assert _get_vllm_device_id(SimpleNamespace(type="npu", index=0)) == 0
+
+
 def test_vllm_is_cuda_alike_uses_current_platform(
     monkeypatch,
     mock_accelerator_backend_cls,
@@ -1806,7 +1816,9 @@ class TestModelOwnedShardSelection:
         adapter.load_config = SimpleNamespace(model_loader_extra_config={})
         adapter.model_config = SimpleNamespace(revision="pinned")
         adapter.vllm_config = SimpleNamespace()
-        rule = lambda _name: False
+
+        def rule(_name):
+            return False
 
         adapter.build_model_streamer_weight_iter(
             str(tmp_path), model=SimpleNamespace(is_unused_checkpoint_weight=rule)
@@ -2212,10 +2224,29 @@ class TestTargetSharedDraftPrefixes:
             speculative_config=object(), parallel_config=config.parallel_config
         )
         adapter.model_config = SimpleNamespace(runner_type="draft")
-        adapter.accelerator_backend = object()
+        adapter.accelerator_backend = SimpleNamespace(name="cuda")
         assert "layers.0.shared_head.head.weight" in adapter.discover_tensors(
             LoadResult(value=model, model=model)
         )
+
+
+def test_npu_keeps_derived_rope_views_local(monkeypatch, mock_accelerator_backend_cls):
+    adapter = VllmAdapter(_context_config(load_device="cpu"), _model_config())
+    adapter.accelerator_backend = mock_accelerator_backend_cls(
+        name="npu", torch_device_type="cpu"
+    )
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(get_npu_format=lambda t: 2))
+    model = nn.Module()
+    model.rotary_emb = nn.Module()
+    cache = torch.ones(8, 16)
+    model.rotary_emb.register_buffer("_rope_derived_cos_cache", cache[:, :8], persistent=False)
+    model.rotary_emb.register_buffer("_rope_derived_sin_cache", cache[:, 8:], persistent=False)
+    model.rotary_emb.register_buffer("cos_sin_cache", cache.clone())
+    model.weight = nn.Parameter(torch.ones(2, 4))
+
+    tensors = adapter.discover_tensors(LoadResult(value=model, model=model))
+
+    assert set(tensors) == {"weight", "rotary_emb.cos_sin_cache"}
 
 
 def test_discovery_includes_host_parameters(mock_accelerator_backend_cls):
@@ -2275,6 +2306,9 @@ def test_discovery_keeps_exact_k3_collective_state_local(
     "class_module,subclass,excluded",
     [
         ("vllm.distributed.parallel_state", False, True),
+        ("vllm_ascend.distributed.device_communicators.npu_communicator", True, True),
+        ("vllm_ascend.ops.fused_moe.moe_comm_method", False, True),
+        ("vllm_ascend.ops.fused_moe.moe_comm_method_custom", False, False),
         ("vllm.distributed.device_communicators.cuda_communicator", False, True),
         ("vllm.distributed.device_communicators.custom_all_reduce", False, True),
         ("torch.distributed.distributed_c10d", False, True),

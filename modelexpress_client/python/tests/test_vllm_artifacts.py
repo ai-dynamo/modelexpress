@@ -28,6 +28,19 @@ def test_install_vllm_cache_artifacts_is_default_off(monkeypatch):
     is_nixl_available.assert_not_called()
 
 
+def test_ascend_skips_artifact_install_and_publish(monkeypatch, caplog):
+    monkeypatch.setenv("MX_ARTIFACT_TRANSFER", "1")
+    ctx = SimpleNamespace(accelerator_backend=SimpleNamespace(name="npu"))
+    with patch.object(artifact_lifecycle, "install_artifacts") as install, patch.object(
+        artifact_lifecycle, "schedule_artifact_publish"
+    ) as publish:
+        artifacts.install_vllm_cache_artifacts(ctx)
+        artifacts.schedule_vllm_cache_artifact_publish(ctx)
+    install.assert_not_called()
+    publish.assert_not_called()
+    assert "Ascend NPU" in caplog.text
+
+
 def test_install_vllm_cache_artifacts_warns_when_p2p_metadata_disabled(
     monkeypatch,
     caplog,

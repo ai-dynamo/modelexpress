@@ -15,6 +15,7 @@ class TensorDescriptor:
     device_id: int
     dtype: str
     mem_type: int = 0
+    storage_layout: str = ""
 
 
 @dataclass
