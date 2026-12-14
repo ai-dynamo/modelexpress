@@ -369,8 +369,7 @@ def test_admission_does_not_treat_api_failure_as_free_capacity(tmp_path):
 @pytest.mark.parametrize("pool,lane", [
     ("rdma", "large-workload"),
     ("fleet", "large-workload"),
-    ("multi-node", "slot-0"),
-    ("multi-node", "slot-1"),
+    ("multi-node", "large-workload"),
 ])
 def test_gpu_admission_reclaims_stale_namespace_in_its_pool_and_lane(tmp_path, pool, lane):
     owner = "123-2"
@@ -422,7 +421,7 @@ echo '{{"items":[]}}'
     assert "delete namespace mx-ci-other" not in calls
 
 
-@pytest.mark.parametrize("pool,lane", [("rdma", "large-workload"), ("multi-node", "slot-1")])
+@pytest.mark.parametrize("pool,lane", [("rdma", "large-workload"), ("multi-node", "large-workload")])
 def test_gpu_admission_refuses_invalid_owner(tmp_path, pool, lane):
     namespaces = json.dumps({"items": [{"metadata": {
         "name": "mx-ci-fleet-old",

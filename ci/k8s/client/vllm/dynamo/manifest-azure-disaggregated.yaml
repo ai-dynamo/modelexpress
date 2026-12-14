@@ -160,6 +160,13 @@ spec:
         # Anti-affinity selects ANY worker pod in this DGD (prefill or
         # decode), so prefill lands on a different host from both decode-0
         # and decode-1. This forces cross-host KV transfer.
+        tolerations:
+          - key: nvidia.com/gpu
+            operator: Exists
+            effect: NoSchedule
+          - key: no-datadog
+            operator: Exists
+            effect: NoExecute
         affinity:
           nodeAffinity:
             requiredDuringSchedulingIgnoredDuringExecution:
@@ -270,6 +277,13 @@ spec:
       extraPodSpec:
         imagePullSecrets:
           - name: worker-registry
+        tolerations:
+          - key: nvidia.com/gpu
+            operator: Exists
+            effect: NoSchedule
+          - key: no-datadog
+            operator: Exists
+            effect: NoExecute
         affinity:
           nodeAffinity:
             requiredDuringSchedulingIgnoredDuringExecution:

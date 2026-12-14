@@ -565,8 +565,9 @@ is absent.
 
 Before deploying workers, the workflow reads the nodes synced from AKS into
 the vCluster. It selects ready, schedulable A100 nodes from the existing
-`nvidia.com/gpu.product` label and allocatable `nvidia.com/gpu` resources,
-then exports the eligible AKS `agentpool` values as
+`nvidia.com/gpu.product` label and allocatable `nvidia.com/gpu` resources.
+Nodes with untolerated `NoSchedule` or `NoExecute` taints do not count toward
+pool capacity. The workflow exports the eligible AKS `agentpool` values as
 `MX_CI_ELIGIBLE_GPU_POOLS` for required node affinity. Kubernetes chooses the
 individual nodes within those pools.
 

@@ -112,6 +112,13 @@ spec:
       extraPodSpec:
         imagePullSecrets:
         - name: worker-registry
+        tolerations:
+          - key: nvidia.com/gpu
+            operator: Exists
+            effect: NoSchedule
+          - key: no-datadog
+            operator: Exists
+            effect: NoExecute
         affinity:
           nodeAffinity:
             requiredDuringSchedulingIgnoredDuringExecution:
@@ -219,6 +226,13 @@ spec:
       extraPodSpec:
         imagePullSecrets:
         - name: worker-registry
+        tolerations:
+          - key: nvidia.com/gpu
+            operator: Exists
+            effect: NoSchedule
+          - key: no-datadog
+            operator: Exists
+            effect: NoExecute
         affinity:
           nodeAffinity:
             requiredDuringSchedulingIgnoredDuringExecution:

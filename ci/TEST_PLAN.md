@@ -271,7 +271,7 @@ smaller Kubernetes GPU cases, required builds, and vCluster setup succeed,
 | --- | --- | --- |
 | RDMA | Both Dynamo disaggregated cases | One job in `modelexpress-gpu-rdma-large-workload` |
 | Fleet | 15-worker vLLM fleet and both five-worker rolling updates | One job in `modelexpress-gpu-fleet-large-workload` |
-| Multi-node | vLLM and SGLang cross-node TP2, MLA TP2, DP2, and EP2 | Two slots shared across eligible IB domains |
+| Multi-node | vLLM and SGLang cross-node TP2, MLA TP2, DP2, and EP2 | One job in `modelexpress-gpu-multi-node-large-workload` |
 
 One workload occupies each slot through execution and normal cleanup. GitHub's
 `queue: max` retains pending jobs. Small RDMA tests from other runs may run
@@ -280,8 +280,9 @@ gate this phase. See the [AKS node discovery](../docs/DEPLOYMENT.md#inference-ci
 for how Kubernetes chooses hosts.
 
 `MX_CI_GPU_CONCURRENCY` configures ordinary RDMA slots from 1 to 16. A value
-of 1 serializes only those jobs. The large-workload lanes and the two
-multi-node slots have fixed limits. Slot indices rotate by PR number or by run
+of 1 serializes only those jobs. Each large-workload lane admits one job.
+Serializing multi-node jobs prevents two MX sources from occupying the hosts
+needed by each other's targets. Ordinary RDMA slot indices rotate by PR number or by run
 ID for nightly runs. Slot counts bound admission without reserving GPUs. Drain
 current runs before changing the limit because queued and running jobs retain
 their original slot assignments. The cleanup guard streams cluster JSON to jq
@@ -343,7 +344,7 @@ about eight minutes to finalize after deletion, exceeding the previous 180-secon
 budget. Ownership checks and finalizers remain intact. The guard only reads
 namespaces in the same labeled slot; inference also checks vCluster host pods
 using their mirrored placement and slot labels, including after virtual namespace deletion.
-The RDMA and fleet large-workload lanes and the two multi-node slots can reclaim
+The RDMA, fleet, and multi-node large-workload lanes can reclaim
 stale namespaces with a valid run owner in the same placement and lane.
 Reads use server-side label selectors and the host namespace instead of listing
 all cluster pods. RL namespace finalization already covers its directly hosted

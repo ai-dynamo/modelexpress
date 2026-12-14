@@ -9,6 +9,10 @@ import sys
 from collections import Counter
 
 
+# Match the Exists tolerations on the inference CI GPU workers.
+WORKER_TOLERATIONS = {("nvidia.com/gpu", "NoSchedule"), ("no-datadog", "NoExecute")}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("placement", choices=["fleet", "rdma", "multi-node"])
@@ -24,7 +28,14 @@ def main():
         pool = labels.get("agentpool")
         if not pool or "A100" not in labels.get("nvidia.com/gpu.product", ""):
             continue
-        if node.get("spec", {}).get("unschedulable"):
+        spec = node.get("spec", {})
+        if spec.get("unschedulable"):
+            continue
+        if any(
+            taint["effect"] in {"NoSchedule", "NoExecute"}
+            and (taint["key"], taint["effect"]) not in WORKER_TOLERATIONS
+            for taint in spec.get("taints", [])
+        ):
             continue
         status = node.get("status", {})
         if not any(

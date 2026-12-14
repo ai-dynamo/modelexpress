@@ -106,7 +106,7 @@ wait_for_worker_liveness() {
 }
 
 # GitHub releases a cancelled job's queue slot before independent cleanup finishes.
-# Wait for previous CI resources. Large-workload and multi-node lanes can
+# Wait for previous CI resources. Large-workload lanes can
 # reclaim stale namespaces because GitHub serializes each placement and lane.
 wait_for_gpu_pool_cleanup() {
   local pool="$1" deadline=$((SECONDS + 900)) namespaces pods remaining cleanup_targets namespace owner
@@ -136,8 +136,7 @@ wait_for_gpu_pool_cleanup() {
       echo "GPU pool $pool lane $lane has no previous CI workload awaiting cleanup"
       return 0
     fi
-    if [[ ( "$pool" != rl && "$lane" == large-workload ) ||
-          ( "$pool" == multi-node && "$lane" == slot-[01] ) ]]; then
+    if [[ "$pool" != rl && "$lane" == large-workload ]]; then
       cleanup_targets=$(printf '%s\n' "$namespaces" | jq -r \
         --arg pool "$pool" --arg lane "$lane" '
         .items[] |

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -98,10 +99,7 @@ class NightlyWorkflowTests(unittest.TestCase):
                 }
                 result, values = execute(inference, environment)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(json.loads(values["slots"]), {
-                    "rdma": [(seed + i) % 8 for i in range(20)],
-                    "multi-node": [seed % 2, (seed + 1) % 2] * 4,
-                })
+                self.assertEqual(json.loads(values["slots"]), [(seed + i) % 8 for i in range(20)])
                 result, values = execute(validate, environment)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(values["gpu_slot"], str(seed % 4))
@@ -169,9 +167,42 @@ class NightlyWorkflowTests(unittest.TestCase):
         self.assertIn("gpu-tests-large", jobs["status-check"]["needs"])
         gpu = workflow("modelexpress-inference-gpu-ci.yml")["jobs"]["test"]
         lane = gpu["env"]["MX_CI_GPU_LANE"]
-        self.assertIn("matrix.large && matrix.placement != 'multi-node' && 'large-workload'", lane)
+        self.assertIn("matrix.large && 'large-workload'", lane)
         self.assertIn(lane.removeprefix("${{ ").removesuffix(" }}"), gpu["concurrency"]["group"])
         self.assertEqual(gpu["concurrency"]["cancel-in-progress"], "false")
+
+    def test_gpu_discovery_does_not_count_hosts_with_untolerated_taints(self):
+        node = {
+            "metadata": {"labels": {
+                "agentpool": "gpu-pool",
+                "nvidia.com/gpu.product": "NVIDIA-A100",
+                "nvidia.com/mig.config": "all-disabled",
+            }},
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "allocatable": {"nvidia.com/gpu": "2", "rdma/ib": "2"},
+            },
+        }
+        for key, effect, eligible in [
+            ("dedicated", "NoSchedule", False),
+            ("dedicated", "NoExecute", False),
+            ("dedicated", "PreferNoSchedule", True),
+            ("nvidia.com/gpu", "NoSchedule", True),
+            ("no-datadog", "NoExecute", True),
+            ("nvidia.com/gpu", "NoExecute", False),
+        ]:
+            with self.subTest(key=key, effect=effect):
+                tainted = {**node, "spec": {"taints": [{"key": key, "value": "other", "effect": effect}]}}
+                result = subprocess.run(
+                    [sys.executable, str(ROOT / ".github/scripts/inference-gpu-nodes.py"), "multi-node", "2"],
+                    input=json.dumps({"items": [node, tainted]}), text=True, capture_output=True,
+                )
+                if eligible:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout), ["gpu-pool"])
+                else:
+                    self.assertIn("No eligible GPU pools", result.stderr)
+                    self.assertNotEqual(result.returncode, 0)
 
     def test_inference_matrix_has_only_real_cases(self):
         jobs = workflow("modelexpress-inference-gpu-ci.yml")["jobs"]
@@ -225,10 +256,7 @@ class NightlyWorkflowTests(unittest.TestCase):
                 "P2P Rolling-update test (sglang, 5 workers)": "fleet",
             },
         )
-        self.assertEqual(
-            sorted(case["gpu_slot"] for case in large if case["placement"] == "multi-node"),
-            list(range(8)),
-        )
+        self.assertTrue(all("gpu_slot" not in case for case in large))
         fleet_step = next(step for step in test["steps"] if step.get("name") == "Run fleet test")
         fleet_manifest = re.search(r"\|\| '([^']+)'", fleet_step["with"]["manifest"])[1]
         for cases in partitions.values():
@@ -246,6 +274,10 @@ class NightlyWorkflowTests(unittest.TestCase):
                         pods.append(doc["spec"]["template"]["spec"])
                 self.assertTrue(pods, path)
                 for pod in pods:
+                    self.assertEqual(pod["tolerations"], [
+                        {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"},
+                        {"key": "no-datadog", "operator": "Exists", "effect": "NoExecute"},
+                    ], path)
                     selector = pod.get("nodeSelector", {})
                     self.assertNotIn("agentpool", selector, path)
                     affinity = pod["affinity"]

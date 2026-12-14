@@ -189,6 +189,13 @@ spec:
         # the replicas on different hosts within the same pool (same pkey,
         # different IB endpoints). nvidia.com/dynamo-* labels are auto-
         # applied by the operator.
+        tolerations:
+          - key: nvidia.com/gpu
+            operator: Exists
+            effect: NoSchedule
+          - key: no-datadog
+            operator: Exists
+            effect: NoExecute
         affinity:
           nodeAffinity:
             requiredDuringSchedulingIgnoredDuringExecution:
