@@ -7,25 +7,25 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Callable
+from functools import cached_property
 from pathlib import Path
 
 import torch
 
 from modelexpress_rl.refit.reshard.types import IncompleteRefit
+from modelexpress_rl.refit.timing import refit_span
+from modelexpress_rl.utils import index_checkpoint_tensors
+
+from .install_plan import _tensor_geometry
 
 
 def _layout(model):
     return tuple(
-        (
-            name,
-            id(tensor),
-            tensor.data_ptr(),
-            tuple(tensor.shape),
-            tuple(tensor.stride()),
-            tensor.dtype,
-            tensor.device,
+        (name, id(tensor), _tensor_geometry(tensor))
+        for name, tensor in (
+            *model.named_parameters(remove_duplicate=False),
+            *model.named_buffers(remove_duplicate=False),
         )
-        for name, tensor in (*model.named_parameters(), *model.named_buffers())
     )
 
 
@@ -54,6 +54,46 @@ class CheckpointLoadPlanInstaller:
                 "direct checkpoint install failed; recreate the engine before retrying"
             )
 
+    @cached_property
+    def _seed_shapes(self) -> dict[str, tuple[int, ...]]:
+        # vLLM 0.34 can plan a subset. Check the cold checkpoint headers once
+        # so even the first update cannot leave part of a fused weight stale.
+        seed = self._model_config.model
+        try:
+            _, _, metadata = index_checkpoint_tensors(seed)
+        except (OSError, ValueError) as error:
+            raise IncompleteRefit(
+                f"checkpoint load plans require local safetensors at {seed!r}"
+            ) from error
+        unused = getattr(self._model, "is_unused_checkpoint_weight", None)
+        return {
+            name: tuple(info["shape"])
+            for name, info in metadata.items()
+            if unused is None or not unused(name)
+        }
+
+    def _validate_sources(self, sources):
+        schema = tuple(
+            (name, tensor.dtype, tuple(tensor.shape)) for name, tensor in sources
+        )
+        shapes = {name: shape for name, _, shape in schema}
+        if not schema or len(shapes) != len(schema):
+            raise IncompleteRefit(
+                "checkpoint weights must be nonempty and uniquely named"
+            )
+        for name, dtype, _ in schema:
+            if dtype not in (torch.bfloat16, torch.float16, torch.float32):
+                raise IncompleteRefit(
+                    f"unsupported checkpoint dtype {dtype} for {name!r}"
+                )
+        for name, expected in self._seed_shapes.items():
+            if shapes.get(name) != expected:
+                raise IncompleteRefit(
+                    f"checkpoint tensor {name!r} expected shape {expected}, "
+                    f"got {shapes.get(name, 'missing')}"
+                )
+        return schema
+
     @torch.no_grad()
     def install(self, path: str | Path, *, use_plan: bool = True) -> None:
         self.check_healthy()
@@ -79,8 +119,9 @@ class CheckpointLoadPlanInstaller:
             raise IncompleteRefit(
                 "checkpoint load plans do not support secondary weight sources"
             )
+        if not Path(path).is_dir():
+            raise IncompleteRefit(f"expected a local checkpoint directory at {path!r}")
         with set_current_vllm_config(self._vllm_config):
-            # Checks the mode recorded at cold start, not just the current env var.
             check_plannable(self._model)
             load_config = copy.copy(self._vllm_config.load_config)
             object.__setattr__(load_config, "load_format", "safetensors")
@@ -88,28 +129,16 @@ class CheckpointLoadPlanInstaller:
             object.__setattr__(model_config, "model", str(path))
             object.__setattr__(model_config, "revision", None)
             loader = DefaultModelLoader(load_config)
-            # Use the same names/filtering as the cold-start loader. Keep each
-            # source storage alive, including mmap views, until synchronization.
+            # Keep source storage, including mmap views, until synchronization.
             sources = list(loader.get_all_weights(model_config, self._model))
-            names = [name for name, _ in sources]
-            if not sources or len(set(names)) != len(names):
-                raise IncompleteRefit(
-                    "checkpoint weights must be nonempty and uniquely named"
-                )
-            if any(
-                t.dtype not in (torch.bfloat16, torch.float16, torch.float32)
-                for _, t in sources
-            ):
-                raise IncompleteRefit(
-                    "checkpoint load plans currently require floating-point weights"
-                )
-            schema = tuple(
-                (name, tensor.dtype, tuple(tensor.shape)) for name, tensor in sources
-            )
-            key = (schema, _layout(self._model))
+            schema = self._validate_sources(sources)
+            runtime_layout = _layout(self._model)
             held = []
             try:
                 start_reload(self._model)
+                # The plan holds views into checkpoint storage. Post-processing
+                # can restore the same runtime layout over different views.
+                key = (schema, _layout(self._model))
                 if self._plan is None or self._key != key:
                     self._plan = plan_loads(
                         self._model,
@@ -132,8 +161,13 @@ class CheckpointLoadPlanInstaller:
                 else:
                     self._model.load_weights(held)
                 finish_reload(self._model, self._model_config, self._device)
-                self._synchronize()
-                self._key = (schema, _layout(self._model))
+                with refit_span("post_install"):
+                    self._synchronize()
+                if _layout(self._model) != runtime_layout:
+                    raise IncompleteRefit(
+                        "direct reload changed graph-bound runtime tensors"
+                    )
+                self._key = key
             except BaseException:
                 self._plan = self._key = None
                 self._failed_sources = (sources, held)

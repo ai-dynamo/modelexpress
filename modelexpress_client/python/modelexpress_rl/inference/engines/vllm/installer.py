@@ -63,6 +63,7 @@ from modelexpress_rl.inference.engines.vllm.install_plan import (
     _InputOwner,
     _InputSlot,
     _is_deferred_attention_layer,
+    _tensor_geometry,
 )
 from modelexpress_rl.inference.plan import (
     EngineCapabilities,
@@ -106,16 +107,6 @@ _MODULE_GETATTR = torch.nn.Module.__getattr__
 _MODULE_GET_SUBMODULE = torch.nn.Module.get_submodule
 _MODULE_SETATTR = torch.nn.Module.__setattr__
 _MODULE_REGISTER_PARAMETER = torch.nn.Module.register_parameter
-
-
-def _tensor_geometry(tensor):
-    return (
-        tuple(tensor.shape),
-        tuple(tensor.stride()),
-        tensor.dtype,
-        tensor.device,
-        tensor.data_ptr(),
-    )
 
 
 def _runtime_tensor_layout(module):

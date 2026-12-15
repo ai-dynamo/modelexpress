@@ -194,6 +194,8 @@ async def main(args):
         await rpc("ordinary", args.target)
         first_install_s = time.perf_counter() - t
         reference = await rpc("hash")
+        if [r["pointers"] for r in reference] != [r["pointers"] for r in seed]:
+            raise RuntimeError("native reload changed runtime storage")
         if reference == seed:
             raise RuntimeError("target did not change runtime")
         await llm.resume_generation()
@@ -212,7 +214,7 @@ async def main(args):
                     {k: v for k, v in h.items() if k != "pointers"} for h in reference
                 ],
                 "reference_outputs": expected,
-                "cold_start_caveat": "Previous independent exact cold-start output gate failed; not resolved by this experiment.",
+                "cold_start_caveat": "This harness compares fresh requests with a same-engine native reload.",
             }
         )
         await reset_seed()

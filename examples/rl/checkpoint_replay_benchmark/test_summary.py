@@ -71,6 +71,29 @@ class SummaryTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse((Path(d) / "pause-summary.json").exists())
 
+    def test_rejects_missing_control_or_stream(self):
+        for missing in ("control", "stream"):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                self.fixture(root)
+                path = root / "pause-run2.jsonl"
+                rows = [json.loads(line) for line in path.read_text().splitlines()]
+                if missing == "control":
+                    rows = [row for row in rows if row.get("arm") != "control"]
+                else:
+                    next(row for row in rows if row.get("arm") == "mapped")[
+                        "requests"
+                    ].pop()
+                path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                result = subprocess.run(
+                    ["python3", str(SCRIPT), d],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("run 2: expected", result.stderr)
+
     def test_rejects_missing_run_or_required_rows(self):
         for missing in ("file", "complete", "qualification"):
             with self.subTest(missing=missing), tempfile.TemporaryDirectory() as d:
@@ -81,11 +104,18 @@ class SummaryTests(unittest.TestCase):
                     path.unlink()
                 else:
                     rows = [json.loads(line) for line in path.read_text().splitlines()]
-                    path.write_text("".join(
-                        json.dumps(row) + "\n" for row in rows if row["kind"] != missing
-                    ))
+                    path.write_text(
+                        "".join(
+                            json.dumps(row) + "\n"
+                            for row in rows
+                            if row["kind"] != missing
+                        )
+                    )
                 result = subprocess.run(
-                    ["python3", str(SCRIPT), d], capture_output=True, text=True, check=False
+                    ["python3", str(SCRIPT), d],
+                    capture_output=True,
+                    text=True,
+                    check=False,
                 )
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("ValueError: run 2: missing", result.stderr)

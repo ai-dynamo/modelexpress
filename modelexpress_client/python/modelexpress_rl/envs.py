@@ -280,6 +280,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("MX_REFIT_CHECKPOINT_LOAD_PLAN", "false"),
         "MX_REFIT_CHECKPOINT_LOAD_PLAN",
     ),
+    # Install a delta by reloading only the modules it changes.
     "MX_REFIT_DELTA_SURGICAL": lambda: parse_bool(
         os.environ.get("MX_REFIT_DELTA_SURGICAL", "false"),
         "MX_REFIT_DELTA_SURGICAL",

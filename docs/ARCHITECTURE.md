@@ -1540,39 +1540,35 @@ client staging path rather than launching another worker. See the
 
 The RL refit CI harness and its scenario lifecycle are described in the [RL refit architecture](rl/ARCHITECTURE.md#rl-refit-ci-harness).
 
-### Materialized checkpoints through vLLM load plans
+## Materialized checkpoints through vLLM load plans
 
-The experimental `CheckpointLoadPlanInstaller` uses vLLM's public direct-reload
-and load-plan APIs. It takes names and CPU tensors from `DefaultModelLoader`,
-then calls `start_reload`, `plan_loads` (on first use or cache invalidation),
-`load_planned`, and `finish_reload`. It does not use MX's captured source replay
-for this checkpoint path. The existing tensor-transfer installers remain separate.
-See `MX_REFIT_CHECKPOINT_LOAD_PLAN` in [deployment](DEPLOYMENT.md).
+The stage process reconstructs the requested version on disk. The engine receives
+a prepared checkpoint through the existing `stage_weight` / `apply_weight` handoff.
+The installation context checks the version and holds the store locks while the
+engine reads the files. Each worker keeps its own plan. GPU pointers never cross
+the stage-process boundary.
 
-The engine must cold-start in direct reload mode. Plan construction and application
-run in the engine process while inference is paused: tracing is data-free but can
-change loader state. The cached plan is invalidated by source name/dtype/shape
-changes or changes to registered parameter/buffer identity, storage, shape, stride,
-dtype or device. vLLM owns load mapping, fallback dispatch, completeness tracking,
-and post-load processing. This adapter currently accepts only unquantized floating
-point HF checkpoints without converters or secondary weight sources.
+When [checkpoint load plans](DEPLOYMENT.md#experimental-vllm-checkpoint-load-plans)
+are enabled, the full-checkpoint branch uses `CheckpointLoadPlanInstaller`.
+In-place deltas retain priority. Streaming, surgical and tensor-transfer routes
+keep their existing installers.
 
-The adapter holds source tensors through a device fence and clones inputs assigned
-to native fallback loaders, which may mutate their inputs. Any error after entering
-the reload lifecycle retains those sources and refuses further installation through
-this installer until the engine is recreated. This is a local failure guard, not
-a distributed recovery protocol or a scheduler-level permission to resume inference.
+1. Read the prepared safetensors through vLLM's `DefaultModelLoader`. Check names,
+   shapes and supported dtypes before entering reload. MX indexes the local
+   cold-start checkpoint headers once to catch missing weights, including parts
+   of a fused parameter, on vLLM versions that accept partial plans.
+2. While paused, call `start_reload` to expose the checkpoint layout. Trace
+   vLLM's loader with `plan_loads` on the first update. Reuse the plan only
+   when the ordered source schema and the registered tensors in that layout
+   still match. The plan references live destination views, so comparing only
+   the serving layout would miss a change to those views.
+3. Call `load_planned` for all source tensors. Native fallback loaders receive
+   private copies because they may mutate inputs. Run `finish_reload` for
+   post-processing, synchronize the device and verify that registered runtime
+   tensors retain their identities, addresses and geometry.
 
-### Checkpoint load plans with a stage process
-
-The child stage process from PR #1063 owns object-storage download, XOR
-reconstruction and version leases. The parent adopts its result through
-`stage_weight`, then consumes `PreparedCheckpointArtifact` through `apply_weight`.
-The installation context protects the checkpoint until installation synchronizes;
-no plan or GPU pointer crosses the stage-process IPC boundary.
-
-This integration does not itself overlap staging with inference. The current
-vLLM adapter stages inside the paused update. Adopting the upstream asynchronous
-`stage_weights` hook and qualifying handle lifetime, cancellation and shutdown are
-separate work. Likewise, worker eviction/rejoin, version-aware retries and typed
-commit outcomes from the fault-tolerance RFC are not implemented by this adapter.
+If reload fails, the installer retains the sources and blocks further installs.
+The caller must keep the replica paused and recreate the engine across ranks.
+This local check cannot coordinate recovery after a peer failure. The vLLM
+adapter still calls stage and apply inside the update. A separate stage process
+alone does not guarantee overlap with inference.

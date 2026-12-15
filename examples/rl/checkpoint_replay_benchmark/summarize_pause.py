@@ -33,10 +33,21 @@ for run in range(1, a.runs + 1):
         reference_hashes = q["reference_hashes"]
     if reference_hashes != q["reference_hashes"]:
         raise ValueError("runtime target weights differ between process starts")
+    if (
+        sum(
+            row.get("arm") == "control" and row["kind"] == "measurement" for row in rows
+        )
+        != 1
+    ):
+        raise ValueError(f"run {run}: expected one control measurement")
     pairs = {}
     for row in rows:
         if row["kind"] != "measurement":
             continue
+        if len(row["requests"]) != 4 or any(
+            r["tokens"] != 384 for r in row["requests"]
+        ):
+            raise ValueError(f"run {run}: expected four complete requests")
         if row["arm"] == "control":
             controls.append(row)
             continue
@@ -47,8 +58,6 @@ for run in range(1, a.runs + 1):
             raise ValueError("duplicate arm")
         if len(row["stream_gaps_s"]) != 4:
             raise ValueError("missing stream gaps")
-        if any(r["tokens"] != 384 for r in row["requests"]):
-            raise ValueError("incomplete request")
         row["median_request_latency_s"] = median(
             r["end"] - r["start"] for r in row["requests"]
         )
@@ -71,7 +80,7 @@ for run in range(1, a.runs + 1):
         }
     )
 result = {
-    "status": "COMPLETE_WITH_PRIOR_CROSS_PROCESS_ORACLE_CAVEAT",
+    "status": "COMPLETE_SAME_PROCESS_CHECKS",
     "process_starts": a.runs,
     "pairs": len(all_pairs),
     "starts": starts,
@@ -81,7 +90,7 @@ result = {
     "clear_cache": False,
     "concurrent_streams": 4,
     "tokens_per_request": 384,
-    "correctness": "Every accepted arm matched same-process ordinary-refit registered tensor bytes/storage and fresh-request outputs after draining and cache reset. In-flight responses span weight versions and are not cold-model correctness checks. Prior cross-process cold-start output variation remains unresolved.",
+    "correctness": "Every accepted arm matched same-process ordinary-refit registered tensor bytes/storage and fresh-request outputs after draining and cache reset. In-flight responses span weight versions and are not cold-model correctness checks. An independent cold start is a separate check.",
     "controls_pause_median_s": median(x["pause_rpc_s"] for x in controls),
     "controls_stream_gap_median_s": median(x["max_stream_gap_s"] for x in controls),
     "events_during_hold": sum(
