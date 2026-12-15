@@ -138,7 +138,7 @@ def test_native_route_for_default_and_fallback(monkeypatch, options):
     stream = Mock(
         complete=True, verify_checksums=options.get("verify_checksums", False)
     )
-    stream.__iter__ = Mock(return_value=iter([]))
+    stream.__iter__ = Mock(return_value=(item for item in ()))
     monkeypatch.setattr(cross, "_receive", lambda *args: stream)
     if not options.get("optimized_install"):
         monkeypatch.setattr(

@@ -1574,8 +1574,18 @@ fused expert layout with the native weight loader on scratch storage. For
 identity-mapped EP1 layouts, NIXL can write the selected gate and up rows and
 block scales into registered parameters before SGLang shuffles them. The
 planner caches relative offsets for repeated shapes within one installation.
-It binds live addresses for every read. Down projections and scalar scales
+The receiver checks domain coverage once per repeated shape and partition
+during optimized setup. Every read still checks the live registration and
+binds the current session and addresses. Down projections and scalar scales
 use indexed native callbacks in checkpoint order. A CUDA fence protects
 staging storage at each batch boundary. The receiver deregisters the fused
-buffers before SGLang finalizes the weights. There is no source all-gather. See the
+buffers before SGLang finalizes the weights.
+
+With target `prefetch` enabled, GLM placement can post one batch while
+SGLang installs the preceding batch. Two aligned windows share the receive
+arena. A large input uses the arena alone. The read deadline includes time
+spent installing the previous batch. Early exit drains the pending read and
+keeps the session and registrations alive if installation is incomplete.
+
+There is no source all-gather. See the
 experimental cross-topology section in `DEPLOYMENT.md` for scope and validation.

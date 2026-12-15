@@ -171,3 +171,140 @@ def test_missing_block_scale_prevents_live_writes(monkeypatch):
         prepare()
     assert not torch.count_nonzero(layer.w13_weight)
     assert not stream.started and inputs
+
+
+class DeferredTransport(InMemoryReferenceTransport):
+    """Hold writes until the consumer waits, or finish them at post in serial mode."""
+
+    def __init__(self, serial=False, fail=False):
+        super().__init__()
+        self.serial = serial
+        self.fail = fail
+        self.pending = None
+        self.waits = 0
+        self.posts = 0
+
+    def post_reads(self, descriptors):
+        assert self.pending is None
+        self.posts += 1
+        if self.serial:
+            self.read(descriptors)
+            return []
+        self.pending = descriptors
+        return descriptors
+
+    def await_reads(self, handles, *, from_post):
+        assert from_post
+        self.waits += 1
+        if self.serial:
+            assert not handles
+            return
+        assert handles is self.pending
+        self.pending = None
+        if self.fail:
+            raise TimeoutError("read expired")
+        self.read(handles)
+
+
+@pytest.mark.parametrize("serial", [False, True])
+def test_prefetch_exact_experts_with_oversized_inputs(monkeypatch, serial):
+    inputs, layer, oracle, stream, prepare = fixture(monkeypatch)
+    prepare()
+    stream.prefetch = True
+    stream.max_batch_descriptors = 1
+    stream.transport = DeferredTransport(serial=serial)
+    # Adjacent 48 and 24 byte direct slices fit separately. The 96 byte
+    # down projection must finish alone before either window can be reused.
+    remaining = dict(stream)
+    assert torch.equal(remaining["other"], inputs["other"])
+    assert stream.transport.waits == stream.transport.posts > 0
+    assert stream.prefetched_batches == (0 if serial else stream.transport.posts)
+    assert stream.read_batches == stream.transport.reads_issued
+    assert sum(a.numel() for a in stream.arenas.values()) <= stream.max_staging_bytes
+    for key, param in vars(oracle).items():
+        if isinstance(param, torch.Tensor):
+            assert torch.equal(
+                getattr(layer, key).view(torch.uint8), param.view(torch.uint8)
+            )
+
+
+def _staging_stream(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    inputs = {
+        str(i): torch.full((n,), i, dtype=torch.int32)
+        for i, n in enumerate((1, 7, 8, 6, 16, 7, 8))
+    }
+    stream = cross.ReceivedWeights(
+        Mock(),
+        {k: tuple(t.shape) for k, t in inputs.items()},
+        {k: t.dtype for k, t in inputs.items()},
+        {
+            k: [Shard((0,), tuple(t.shape), "s", t.data_ptr(), 4)]
+            for k, t in inputs.items()
+        },
+        receive_mode="batched",
+        max_batch_bytes=65,
+        max_staging_bytes=69,
+        prefetch=True,
+    )
+    stream.placement = glm.ExpertPlacement()
+    stream.transport = DeferredTransport()
+    return inputs, stream
+
+
+def test_prefetch_uses_disjoint_aligned_windows(monkeypatch):
+    inputs, stream = _staging_stream(monkeypatch)
+    it = iter(stream)
+    assert next(it)[0] == "0"
+    for i, expected_offset in enumerate((32, 0, None, None, 32, None), start=1):
+        name, value = next(it)
+        assert torch.equal(inputs[name], value)
+        pending = stream.transport.pending
+        if expected_offset is None:
+            assert pending is None
+        else:
+            assert (
+                pending[0].dst_addr
+                == stream.arenas["receive"].data_ptr() + expected_offset
+            )
+    assert not list(it)
+    assert stream.complete and stream.prefetched_batches == 3
+
+
+@pytest.mark.parametrize("close", [False, True])
+def test_prefetch_drains_once_and_retains_storage_on_failure(monkeypatch, close):
+    inputs, stream = _staging_stream(monkeypatch)
+    it = iter(stream)
+    next(it)
+    assert torch.equal(next(it)[1], inputs["1"])
+    assert stream.transport.pending
+    if close:
+        it.close()
+    else:
+        stream.transport.fail = True
+        with pytest.raises(TimeoutError, match="read expired"):
+            next(it)
+        it.close()
+    assert stream.transport.waits == 1 and stream.transport.pending is None
+    assert stream.arenas and not stream.complete
+    stream.manager.deregister_tensors.assert_not_called()
+
+
+def test_prefetch_inert_without_placement(monkeypatch):
+    inputs, stream = _staging_stream(monkeypatch)
+    stream.placement = None
+    assert all(torch.equal(inputs[k], v) for k, v in stream)
+    assert stream.complete and not stream.transport.posts
+    with pytest.raises(TypeError, match="prefetch"):
+        cross.receive_settings({"prefetch": 1})
+
+
+def test_layout_hit_still_checks_live_registration():
+    checked = set()
+    cross.validate_domains((4,), [Shard((0,), (4,), "s", 1, 2)], checked=checked)
+    assert len(checked) == 1
+    for addr, size in ((0, 2), (1, 4)):
+        with pytest.raises(ValueError, match="invalid source"):
+            cross.validate_domains(
+                (4,), [Shard((0,), (4,), "s", addr, size)], checked=checked
+            )

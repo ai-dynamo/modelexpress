@@ -17,7 +17,7 @@ import math
 import threading
 import time
 import uuid
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import urlopen
 
@@ -126,22 +126,38 @@ class CheckpointCapture:
             raise ValueError("source ranks must consume the same complete HF stream")
 
 
-def validate_domains(shape, shards, element_size=2):
+def _live_layout(shards, element_size):
+    # Registration identity and addresses are live even for repeated layouts.
+    if any(s.elsize != element_size or s.addr <= 0 for s in shards):
+        raise ValueError("invalid source registration")
+    return tuple((s.shard_offset, s.shape) for s in shards)
+
+
+def validate_domains(shape, shards, element_size=2, *, checked=None):
+    layout = _live_layout(shards, element_size)
+    key = (shape, layout)
+    if checked is None or key not in checked:
+        _validate_layout(shape, layout)
+        if checked is not None and len(checked) < 256:
+            checked.add(key)
+
+
+def _validate_layout(shape, layout):
     """Disjoint, in-bounds boxes with exact total volume cover the full tensor."""
     volume = 0
     boxes = []
-    for shard in shards:
-        if len(shard.shape) != len(shape) or len(shard.shard_offset) != len(shape):
+    for offset, local_shape in layout:
+        if len(local_shape) != len(shape) or len(offset) != len(shape):
             raise ValueError("source domain rank mismatch")
         box = tuple(
             zip(
-                shard.shard_offset,
-                (o + n for o, n in zip(shard.shard_offset, shard.shape)),
+                offset,
+                (o + n for o, n in zip(offset, local_shape)),
             )
         )
         if any(
             n <= 0 or lo < 0 or hi > full
-            for n, (lo, hi), full in zip(shard.shape, box, shape)
+            for n, (lo, hi), full in zip(local_shape, box, shape)
         ):
             raise ValueError("source domain out of bounds")
         if any(
@@ -149,10 +165,8 @@ def validate_domains(shape, shards, element_size=2):
             for old in boxes
         ):
             raise ValueError("overlapping source domains")
-        if shard.elsize != element_size or shard.addr <= 0:
-            raise ValueError("invalid source registration")
         boxes.append(box)
-        volume += math.prod(shard.shape)
+        volume += math.prod(local_shape)
     if volume != math.prod(shape):
         raise ValueError("incomplete source domains")
 
@@ -160,7 +174,7 @@ def validate_domains(shape, shards, element_size=2):
 def plan_tensor(name, tensor, shards, window=None, geometry=None):
     shape = tuple(tensor.shape) if window is None else window.shape
     ops = () if window is None else (("narrow", (0, window.start, window.count), ()),)
-    validate_domains(shape, shards, tensor.element_size())
+    layout = _live_layout(shards, tensor.element_size())
     runs = None
     if geometry is not None:
         # Equal layouts share relative offsets only. Bind current sessions and
@@ -171,10 +185,11 @@ def plan_tensor(name, tensor, shards, window=None, geometry=None):
             tuple(tensor.shape),
             tensor.stride(),
             tensor.dtype,
-            tuple((s.shard_offset, s.shape) for s in shards),
+            layout,
         )
         runs = geometry.get(key)
     if runs is None:
+        _validate_layout(shape, layout)
         copy = RecordedCopy(
             name,
             ops,
@@ -278,7 +293,10 @@ def receive_settings(options):
     mode = options.get("receive_mode", "batched")
     if mode not in ("per_tensor", "tiny", "batched"):
         raise ValueError("receive_mode must be per_tensor, tiny or batched")
-    settings = {"verify_checksums": verify, "receive_mode": mode}
+    prefetch = options.get("prefetch", False)
+    if type(prefetch) is not bool:
+        raise TypeError("prefetch must be a JSON boolean")
+    settings = {"verify_checksums": verify, "receive_mode": mode, "prefetch": prefetch}
     for name, default in (
         ("max_staging_bytes", 2 * 1024**3),
         ("max_batch_bytes", 64 * 1024**2),
@@ -316,30 +334,36 @@ def _receive(adapter, options, identity):
     ):
         raise ValueError("source group must contain each TP rank exactly once")
     # Threaded checkpoint readers may yield files in different orders per rank.
-    catalog = manifests[0]["catalog"]
-    specs = dict(catalog)
-    if not specs or any(dict(m["catalog"]) != specs for m in manifests):
-        raise ValueError("source tensor catalogs differ")
-    if any(len(dict(m["catalog"])) != len(m["catalog"]) for m in manifests):
-        raise ValueError("duplicate checkpoint tensor in catalog")
+    specs = None
+    for manifest in manifests:
+        catalog = manifest["catalog"]
+        entries = dict(catalog)
+        if len(entries) != len(catalog):
+            raise ValueError("duplicate checkpoint tensor in catalog")
+        if not entries or (specs is not None and entries != specs):
+            raise ValueError("source tensor catalogs differ")
+        if specs is None:
+            specs = entries
     if set().union(*(m["tensors"] for m in manifests)) != set(specs):
         raise ValueError("source tensor catalog mismatch")
     shapes = {name: tuple(spec["shape"]) for name, spec in specs.items()}
     if any(any(not isinstance(n, int) or n <= 0 for n in s) for s in shapes.values()):
         raise ValueError("invalid checkpoint shape")
     dtypes = {name: checkpoint_dtype(spec["dtype"]) for name, spec in specs.items()}
-    sizes = {
-        name: torch.empty((), dtype=dtype).element_size()
-        for name, dtype in dtypes.items()
-    }
     budget = int(options.get("max_staging_bytes", 2 * 1024**3))
     if budget <= 0 or any(
-        math.prod(shape) * sizes[name] > budget for name, shape in shapes.items()
+        math.prod(shape) * dtypes[name].itemsize > budget
+        for name, shape in shapes.items()
     ):
         raise ValueError("an HF loader input exceeds staging budget")
     if any(m.get("memory_type") != "DRAM" or m["device"] != 0 for m in manifests):
         raise ValueError("source must publish host checkpoint shards")
     domains = {}
+    checked = (
+        set()
+        if options.get("optimized_install") and not settings["verify_checksums"]
+        else None
+    )
     for name, shape in shapes.items():
         entries = [(m, m["tensors"][name]) for m in manifests if name in m["tensors"]]
         if any(tuple(t["shape"]) != shape for _, t in entries):
@@ -350,12 +374,12 @@ def _receive(adapter, options, identity):
                 tuple(t["local_shape"]),
                 m["agent"],
                 int(t["addr"]),
-                sizes[name],
+                dtypes[name].itemsize,
                 t["digest"],
             )
             for m, t in entries
         ]
-        validate_domains(shape, domains[name], sizes[name])
+        validate_domains(shape, domains[name], dtypes[name].itemsize, checked=checked)
     manager = NixlTransferManager(
         f"cross-target-{uuid.uuid4().hex}", adapter.get_device_id()
     )
@@ -402,6 +426,7 @@ class ReceivedWeights:
         device="cpu",
         *,
         verify_checksums=False,
+        prefetch=False,
         receive_mode="per_tensor",
         max_staging_bytes=2 * 1024**3,
         max_batch_bytes=64 * 1024**2,
@@ -412,6 +437,8 @@ class ReceivedWeights:
         self.shapes, self.dtypes, self.domains = shapes, dtypes, domains
         self.verify_checksums = verify_checksums
         self.receive_mode = receive_mode
+        self.prefetch = prefetch
+        self.prefetched_batches = 0
         self.max_staging_bytes = max_staging_bytes
         self.max_batch_bytes = max_batch_bytes
         self.max_batch_descriptors = max_batch_descriptors
@@ -506,7 +533,7 @@ class ReceivedWeights:
             )
         self._read_views(self.tiny_views.items())
 
-    def _read_views(self, items):
+    def _descriptor_batches(self, items):
         descriptors = []
         for name, tensor in items:
             for descriptor in plan_tensor(
@@ -518,41 +545,92 @@ class ReceivedWeights:
             ):
                 descriptors.append(descriptor)
                 if len(descriptors) == self.max_batch_descriptors:
-                    self.transport.read(descriptors)
-                    self.read_batches += 1
+                    yield descriptors
                     descriptors = []
         if descriptors:
+            yield descriptors
+
+    def _read_views(self, items):
+        for descriptors in self._descriptor_batches(items):
             self.transport.read(descriptors)
             self.read_batches += 1
 
-    def _batches(self):
-        arena = self.arenas.get("receive")
-        if arena is None:
-            return
+    def _layouts(self, capacity):
+        entries = []
         used = 0
-        views = {}
         for name in self.shapes:
             if name in self.tiny_views:
                 continue
             alignment = self.dtypes[name].itemsize
             offset = (used + alignment - 1) // alignment * alignment
             size = self._size(name)
-            if views and offset + size > min(arena.numel(), self.max_batch_bytes):
-                self._read_views(views.items())
-                yield views
-                # Staged expert callbacks enqueue copies from this arena.
-                # Finish them before NIXL overwrites it.
-                if self.placement:
-                    torch.cuda.synchronize()
-                views, used, offset = {}, 0, 0
+            if entries and offset + size > capacity:
+                yield entries, used
+                entries, offset = [], 0
+            entries.append((name, offset))
+            used = offset + size
+        if entries:
+            yield entries, used
+
+    def _batch_views(self, entries, base):
+        views = {}
+        for name, offset in entries:
             if self.placement and name in self.placement.direct:
                 views[name] = self.placement.direct[name]
             else:
-                views[name] = self._view(arena, name, offset)
-            used = offset + size
-        if views:
-            self._read_views(views.items())
-            yield views
+                views[name] = self._view(self.arenas["receive"], name, base + offset)
+        return views
+
+    def _post_next(self, entries, base):
+        views = self._batch_views(entries, base)
+        # Only the last descriptor set can be outstanding at handoff.
+        # Finish earlier sets before planning more or reusing the window.
+        chunks = self._descriptor_batches(views.items())
+        descriptors = next(chunks)
+        for following in chunks:
+            self.transport.read(descriptors)
+            self.read_batches += 1
+            descriptors = following
+        handles = self.transport.post_reads(descriptors)
+        self.read_batches += 1
+        self.prefetched_batches += bool(handles)
+        return views, handles
+
+    def _batches(self):
+        arena = self.arenas.get("receive")
+        if arena is None:
+            return
+        capacity = min(arena.numel(), self.max_batch_bytes)
+        # Leave tiny slots untouched. Both byte offsets must support every dtype.
+        stride = min(arena.numel() // 2, capacity) // 16 * 16
+        overlap = self.prefetch and self.placement is not None and stride > 0
+        layouts = self._layouts(stride if overlap else capacity)
+        current = next(layouts, None)
+        base = 0
+        pending = None
+        try:
+            while current:
+                entries, size = current
+                if pending is None:
+                    views = self._batch_views(entries, 0)
+                    self._read_views(views.items())
+                    base = 0
+                else:
+                    views, handles = pending
+                    # Waiting consumes the handles even if completion fails.
+                    pending = None
+                    self.transport.await_reads(handles, from_post=True)
+                current = next(layouts, None)
+                if overlap and current and max(size, current[1]) <= stride:
+                    base = stride - base
+                    pending = self._post_next(current[0], base)
+                yield views
+                if self.placement:
+                    # Staged expert callbacks enqueue copies from this window.
+                    torch.cuda.synchronize()
+        finally:
+            if pending is not None:
+                self.transport.await_reads(pending[1], from_post=True)
 
     def _copy_owned(self, view):
         started = time.perf_counter()
@@ -569,7 +647,10 @@ class ReceivedWeights:
         if self.receive_mode != "per_tensor":
             self._prepare_arenas()
         self.receive_seconds += time.perf_counter() - started
-        batches = self._batches()
+        with closing(self._batches()) as batches:
+            yield from self._consume(batches)
+
+    def _consume(self, batches):
         batch = {}
         for name, shape in self.shapes.items():
             started = time.perf_counter()
@@ -629,7 +710,8 @@ class ReceivedWeights:
         logger.info(
             "CROSS_TOPOLOGY_RECEIVED tensors=%d bytes=%d seconds=%.6f "
             "peak_registered_bytes=%d verified=%s verified_inputs=%d "
-            "receive_mode=%s registration_calls=%d read_batches=%d copy_seconds=%.6f",
+            "receive_mode=%s registration_calls=%d read_batches=%d copy_seconds=%.6f "
+            "prefetched_batches=%d",
             len(self.shapes),
             self.transport.bytes_moved,
             self.receive_seconds,
@@ -640,6 +722,7 @@ class ReceivedWeights:
             self.registration_calls,
             self.read_batches,
             self.copy_seconds,
+            self.prefetched_batches,
         )
 
 
@@ -858,7 +941,8 @@ def load_cross_topology(model, load_config, model_config, device_config, raw_opt
         if not optimized or not _try_selective_install(
             adapter, result.model, stream, quantization
         ):
-            result = adapter.apply_weight_iter(result, iter(stream))
+            with closing(iter(stream)) as inputs:
+                result = adapter.apply_weight_iter(result, inputs)
         if not stream.complete:
             raise RuntimeError("native loader did not consume the complete checkpoint")
         torch.cuda.synchronize()
