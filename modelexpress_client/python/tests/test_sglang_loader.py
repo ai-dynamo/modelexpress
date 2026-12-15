@@ -59,16 +59,6 @@ def _stub_accelerator_backend_selection(monkeypatch, mock_accelerator_backend_cl
     )
 
 
-@pytest.fixture(autouse=True)
-def _single_worker_runtime(monkeypatch):
-    runtime = ModuleType("sglang.srt.runtime_context")
-    runtime.get_parallel = lambda: SimpleNamespace(
-        attn_tp_size=1, attn_cp_size=1, attn_dp_size=1
-    )
-    runtime.get_server_args = lambda: SimpleNamespace(moe_dense_tp_size=None)
-    monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", runtime)
-
-
 def test_sglang_adapter_builds_identity_from_sglang_configs(sglang_parallel):
     adapter = SglangAdapter(_load_config(), _model_config(), _device_config())
     identity = adapter.build_identity()
@@ -89,6 +79,22 @@ def test_sglang_adapter_builds_identity_from_sglang_configs(sglang_parallel):
     }
 
 
+def test_sglang_draft_keeps_layout_and_role(sglang_parallel, monkeypatch):
+    monkeypatch.setenv("MX_DRAFT_MODEL_REVISION", "draft-sha")
+    sglang_parallel.attn_tp_size = 4
+    sglang_parallel.attn_cp_size = 2
+    adapter = SglangAdapter(
+        _load_config(draft_model_idx=1),
+        _model_config(is_draft_model=True),
+        _device_config(),
+    )
+    params = adapter.build_identity().extra_parameters
+
+    assert params["attention_cp_size"] == "2"
+    assert params["model_role"] == "draft"
+    assert params["draft_model_idx"] == "1"
+
+
 @pytest.mark.parametrize("dense_tp, expected", [(None, "4"), (4, "4"), (1, "1")])
 def test_sglang_effective_layout(sglang_parallel, dense_tp, expected):
     sglang_parallel.tp_size = 4
@@ -107,37 +113,66 @@ def test_sglang_effective_layout(sglang_parallel, dense_tp, expected):
     }
 
 
-def test_sglang_source_id_separates_weight_layouts(sglang_parallel):
+@pytest.mark.parametrize(
+    "left, right, same_id",
+    [
+        # Each layout is (attention TP, attention CP, attention DP, dense MLP TP).
+        ((8, 1, 1, None), (8, 1, 1, 8), True),
+        ((8, 1, 1, None), (8, 1, 1, 1), False),
+        ((8, 1, 1, None), (4, 2, 1, None), False),
+        ((8, 1, 1, None), (4, 1, 2, None), False),
+        ((8, 1, 1, 1), (4, 2, 1, None), False),
+        ((8, 1, 1, 1), (4, 1, 2, None), False),
+        ((4, 2, 1, None), (4, 1, 2, None), False),
+    ],
+    ids=[
+        "default-vs-explicit-tp", "tp-vs-replicated", "tp-vs-cp", "tp-vs-dp",
+        "replicated-vs-cp", "replicated-vs-dp", "cp-vs-dp",
+    ],
+)
+def test_sglang_source_id_matches_weight_layout(sglang_parallel, left, right, same_id):
     adapter = SglangAdapter(_load_config(), _model_config(), _device_config())
 
-    def source_id():
+    def source_id(attn_tp, attn_cp, attn_dp, dense_tp):
+        sglang_parallel.attn_tp_size = attn_tp
+        sglang_parallel.attn_cp_size = attn_cp
+        sglang_parallel.attn_dp_size = attn_dp
+        sglang_parallel.moe_dense_tp_size = dense_tp
         return compute_mx_source_id(adapter.build_identity())
 
-    ordinary = source_id()
-    sglang_parallel.moe_dense_tp_size = sglang_parallel.tp_size
-    assert source_id() == ordinary
-    sglang_parallel.moe_dense_tp_size = 1
-    replicated = source_id()
-    sglang_parallel.moe_dense_tp_size = None
-    sglang_parallel.attn_tp_size = 4
-    sglang_parallel.attn_cp_size = 2
-    context_parallel = source_id()
-    sglang_parallel.attn_cp_size = 1
-    sglang_parallel.attn_dp_size = 2
-    data_parallel = source_id()
-    assert len({ordinary, replicated, context_parallel, data_parallel}) == 4
+    assert (source_id(*left) == source_id(*right)) == same_id
 
 
-@pytest.mark.parametrize("field", ["attn_dp_size", "moe_dense_tp_size"])
-def test_sglang_rejects_unavailable_layout(sglang_parallel, field):
-    delattr(sglang_parallel, field)
+@pytest.mark.parametrize(
+    "sglang_parallel, field",
+    [
+        ("legacy", "attn_dp_size"),
+        ("runtime_context", "attn_dp_size"),
+        ("legacy", "moe_dense_tp_size"),
+        ("runtime_context", "moe_dense_tp_size"),
+        ("legacy", "uninitialized_dp"),
+    ],
+    indirect=["sglang_parallel"],
+)
+def test_sglang_rejects_unavailable_layout(sglang_parallel, field, monkeypatch):
+    if field == "uninitialized_dp":
+        error, message = AssertionError, "dp attention not initialized!"
+        monkeypatch.setattr(
+            sys.modules["sglang.srt.layers.dp_attention"],
+            "get_attention_dp_size",
+            MagicMock(side_effect=AssertionError(message)),
+        )
+    else:
+        delattr(sglang_parallel, field)
+        error, message = AttributeError, field
+
     adapter = SglangAdapter(_load_config(), _model_config(), _device_config())
-
-    with pytest.raises(RuntimeError, match="resolved parallel layout"):
+    with pytest.raises(error, match=message):
         adapter.build_identity()
 
 
-def test_sglang_context_uses_tp_rank_for_matching_and_url_override():
+def test_sglang_context_uses_tp_rank_for_matching_and_url_override(monkeypatch):
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
     ctx = build_sglang_load_context(
         _load_config(tp_rank=5, modelexpress_url="mx.example:9000"),
         _model_config(),
@@ -150,6 +185,7 @@ def test_sglang_context_uses_tp_rank_for_matching_and_url_override():
     assert ctx.identity.tensor_parallel_size == 1
     assert ctx.identity.pipeline_parallel_size == 1
     assert ctx.identity.expert_parallel_size == 1
+    assert not ctx.identity.extra_parameters
     assert ctx.mx_client.server_url == "mx.example:9000"
 
 

@@ -16,7 +16,7 @@ Use an image with the upstream ModelExpress delegation hook. The checked-in exam
 
 The adapter reads ranks and parallel sizes from SGLang's scoped `runtime_context.get_parallel()` API when available, or from `distributed.parallel_state` on older versions. It does not require the deprecated package-level getters. Once distributed execution is initialized, unavailable parallel state raises an error rather than publishing a default rank or shard size that could match the wrong peer.
 
-P2P source IDs include the resolved attention TP, CP, and DP sizes and dense MLP TP size. Workers with the same overall TP can shard weights differently. Older SGLang versions use `layers.dp_attention` and `server_args.get_global_server_args()` for these settings. An unset dense MLP TP uses the overall TP. If the layout cannot be resolved, loading stops before peer discovery.
+P2P source IDs include the effective attention TP, CP, and DP sizes and dense MLP TP size so workers with the same overall TP but different weight layouts do not match.
 
 For ModelStreamer, keep `--model-path` on the model identity or local configuration path and set `MX_MODEL_URI` to the storage URI. Passing `s3://`, `gs://`, or `az://` as `--model-path` bypasses ModelExpress. See the [SGLang storage examples](../../../examples/model_streamer_k8s/client/sglang/README.md).
 

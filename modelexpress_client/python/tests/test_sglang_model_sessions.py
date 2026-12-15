@@ -54,15 +54,6 @@ def isolated_sessions(monkeypatch, mock_accelerator_backend_cls):
     backend.is_accel_tensor = lambda tensor: tensor.device.type == "cpu"
     monkeypatch.setattr(adapter_mod, "accelerator_backend_for", lambda device: backend)
     monkeypatch.setattr(adapter_mod.torch.cuda, "device_count", lambda: 0)
-    monkeypatch.setattr(
-        adapter_mod, "_get_layout_parameters",
-        lambda tp: {
-            "attention_tp_size": str(tp),
-            "attention_cp_size": "1",
-            "attention_dp_size": "1",
-            "dense_mlp_tp_size": str(tp),
-        },
-    )
     for module, name in (
         (loader_mod, "_tensor_registry"),
         (loader_mod, "_nixl_managers"),
@@ -155,11 +146,9 @@ def test_draft_has_independent_identity_and_registration(
     main_id = compute_mx_source_id(main.identity)
     draft_id = compute_mx_source_id(draft.identity)
     assert main_id != draft_id
-    assert "model_role" not in main.identity.extra_parameters
+    assert not main.identity.extra_parameters
     assert dict(draft.identity.extra_parameters) == {
-        **main.identity.extra_parameters,
-        "model_role": "draft",
-        "draft_model_idx": "0",
+        "model_role": "draft", "draft_model_idx": "0",
     }
     managers = []
 
