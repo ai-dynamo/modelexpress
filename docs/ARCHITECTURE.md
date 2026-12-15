@@ -1567,5 +1567,15 @@ native loader. MX plans a dimension-zero narrow against the original source
 domains and stages the rank's rows for each supported gate or up projection.
 A tensor wrapper exposes the checkpoint shape and accepts only the expected
 TP narrow. A skipped or different slice aborts the load. Other inputs retain
-their normal representation. There is no source all-gather. See the
+their normal representation.
+
+For GLM on SGLang 0.5.22, `glm_placement.py` checks FlashInfer TRT-LLM's
+fused expert layout with the native weight loader on scratch storage. For
+identity-mapped EP1 layouts, NIXL can write the selected gate and up rows and
+block scales into registered parameters before SGLang shuffles them. The
+planner caches relative offsets for repeated shapes within one installation.
+It binds live addresses for every read. Down projections and scalar scales
+use indexed native callbacks in checkpoint order. A CUDA fence protects
+staging storage at each batch boundary. The receiver deregisters the fused
+buffers before SGLang finalizes the weights. There is no source all-gather. See the
 experimental cross-topology section in `DEPLOYMENT.md` for scope and validation.

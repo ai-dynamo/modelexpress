@@ -157,23 +157,45 @@ def validate_domains(shape, shards, element_size=2):
         raise ValueError("incomplete source domains")
 
 
-def plan_tensor(name, tensor, shards, window=None):
+def plan_tensor(name, tensor, shards, window=None, geometry=None):
     shape = tuple(tensor.shape) if window is None else window.shape
     ops = () if window is None else (("narrow", (0, window.start, window.count), ()),)
     validate_domains(shape, shards, tensor.element_size())
-    copy = RecordedCopy(
-        name, ops, name, 0, tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype
-    )
-    # Meta replay needs view tracking even when the server uses inference mode.
-    with torch.inference_mode(False) if window is not None else nullcontext():
-        runs = plan_pull(
-            copy,
+    runs = None
+    if geometry is not None:
+        # Equal layouts share relative offsets only. Bind current sessions and
+        # addresses below, even on a hit. This cache lives for one installation.
+        key = (
             shape,
+            ops,
+            tuple(tensor.shape),
+            tensor.stride(),
             tensor.dtype,
-            tensor.element_size(),
-            shards,
-            buffer_indices=tuple(range(len(shards))),
+            tuple((s.shard_offset, s.shape) for s in shards),
         )
+        runs = geometry.get(key)
+    if runs is None:
+        copy = RecordedCopy(
+            name,
+            ops,
+            name,
+            0,
+            tuple(tensor.shape),
+            tuple(tensor.stride()),
+            tensor.dtype,
+        )
+        # Meta replay needs view tracking even when the server uses inference mode.
+        with torch.inference_mode(False) if window is not None else nullcontext():
+            runs = plan_pull(
+                copy,
+                shape,
+                tensor.dtype,
+                tensor.element_size(),
+                shards,
+                buffer_indices=tuple(range(len(shards))),
+            )
+        if geometry is not None and len(geometry) < 256:
+            geometry[key] = runs
     return [
         ReadDescriptor(
             shards[r.source_buffer].session,
@@ -398,6 +420,7 @@ class ReceivedWeights:
         self.arenas = {}
         self.tiny_views = {}
         self.windows = {}
+        self.placement = None
         self.arena_names = {}
         self.started = self.complete = False
         self.peak_registered_bytes = 0
@@ -473,13 +496,25 @@ class ReceivedWeights:
             )
             self.registration_calls += 1
             self.peak_registered_bytes = sum(t.numel() for t in self.arenas.values())
+        if self.placement:
+            torch.cuda.synchronize()
+            parents = self.placement.parents
+            self.manager.register_additional_tensors(parents)
+            self.registration_calls += 1
+            self.peak_registered_bytes += sum(
+                t.numel() * t.element_size() for t in parents.values()
+            )
         self._read_views(self.tiny_views.items())
 
     def _read_views(self, items):
         descriptors = []
         for name, tensor in items:
             for descriptor in plan_tensor(
-                name, tensor, self.domains[name], self.windows.get(name)
+                name,
+                tensor,
+                self.domains[name],
+                self.windows.get(name),
+                self.placement.geometry if self.placement else None,
             ):
                 descriptors.append(descriptor)
                 if len(descriptors) == self.max_batch_descriptors:
@@ -505,8 +540,15 @@ class ReceivedWeights:
             if views and offset + size > min(arena.numel(), self.max_batch_bytes):
                 self._read_views(views.items())
                 yield views
+                # Staged expert callbacks enqueue copies from this arena.
+                # Finish them before NIXL overwrites it.
+                if self.placement:
+                    torch.cuda.synchronize()
                 views, used, offset = {}, 0, 0
-            views[name] = self._view(arena, name, offset)
+            if self.placement and name in self.placement.direct:
+                views[name] = self.placement.direct[name]
+            else:
+                views[name] = self._view(arena, name, offset)
             used = offset + size
         if views:
             self._read_views(views.items())
@@ -539,7 +581,13 @@ class ReceivedWeights:
                     batch = next(batches)
                 view = batch.pop(name)
                 self._verify(name, view)
-                tensor = self._copy_owned(view)
+                if self.placement and name in self.placement.direct:
+                    self.receive_seconds += time.perf_counter() - started
+                    continue
+                if self.placement and name in self.placement.staged:
+                    tensor = view
+                else:
+                    tensor = self._copy_owned(view)
             else:
                 tensor = self.pending = _receive_buffer(
                     shape, self.dtypes[name], self.device
@@ -555,6 +603,9 @@ class ReceivedWeights:
                 self._verify(name, tensor)
                 self.manager.deregister_tensors([name])
             self.receive_seconds += time.perf_counter() - started
+            if self.placement and name in self.placement.staged:
+                self.placement.load_staged(name, tensor)
+                continue
             if name in self.windows:
                 from .expert_rows import ExpertRows
 
@@ -567,6 +618,11 @@ class ReceivedWeights:
             torch.cuda.synchronize()
             self.pending = None
             del tensor
+        if self.placement:
+            torch.cuda.synchronize()
+            self.manager.deregister_tensors(list(self.placement.parents))
+            # Release views before SGLang replaces the pre-shuffle parameters.
+            self.placement = None
         if self.arenas:
             self.manager.deregister_tensors(list(self.arena_names.values()))
         self.complete = True
@@ -674,19 +730,30 @@ def _try_selective_install(adapter, model, stream, quantization):
     from .expert_rows import plan_expert_rows
     from .selective_install import install, plan_install
 
-    plan = windows = None
+    plan = windows = placement = None
     error = reason = None
     try:
         if stream.verify_checksums:
             raise UnsupportedReshard("whole-shard verification requested")
         if quantization is not None:
-            windows = plan_expert_rows(
-                model,
-                stream,
-                quantization,
-                adapter.get_global_rank(),
-                torch.distributed.get_world_size(),
-            )
+            rank, tp = adapter.get_global_rank(), torch.distributed.get_world_size()
+            windows = plan_expert_rows(model, stream, quantization, rank, tp)
+            if (
+                quantization == "modelopt_fp4"
+                and torch.device(stream.device).type == "cuda"
+            ):
+                from .glm_placement import plan_glm_placement
+
+                try:
+                    placement = plan_glm_placement(
+                        model,
+                        stream,
+                        windows,
+                        rank,
+                        tp,
+                    )
+                except (ImportError, UnsupportedReshard) as exc:
+                    logger.info("CROSS_TOPOLOGY keeping native expert copies: %s", exc)
         elif (
             type(model).__module__ == "sglang.srt.models.qwen3"
             and type(model).__name__ == "Qwen3ForCausalLM"
@@ -706,7 +773,7 @@ def _try_selective_install(adapter, model, stream, quantization):
     if windows:
         # Compare keys, not offsets. Each TP rank requests different rows.
         route = (
-            "expert_rows",
+            "glm_placement" if placement else "expert_rows",
             hashlib.sha256(json.dumps(list(windows)).encode()).hexdigest(),
         )
     states = adapter.all_gather_state((error, reason, route))
@@ -722,6 +789,14 @@ def _try_selective_install(adapter, model, stream, quantization):
     if windows:
         # Keep the native iterator and quantization hooks. Only the receive
         # buffers shrink. The planner still uses the original source domains.
+        if placement:
+            stream.placement = placement
+            windows = placement.windows
+            logger.info(
+                "CROSS_TOPOLOGY GLM direct=%d staged=%d",
+                len(placement.direct),
+                len(placement.staged),
+            )
         stream.windows = windows
         logger.info("CROSS_TOPOLOGY selective expert matrices=%d", len(windows))
         return False

@@ -103,6 +103,7 @@ class LoadingProfile:
         import torch
         from modelexpress import nixl_transfer
         from modelexpress.engines.sglang import cross_topology as ct
+        from modelexpress.engines.sglang import glm_placement
         from modelexpress.engines.sglang.adapter import SglangAdapter
 
         manager = nixl_transfer.NixlTransferManager
@@ -172,6 +173,8 @@ class LoadingProfile:
         hooks = [
             (ct, "_receive", "manifest_setup"),
             (ct, "plan_tensor", "planning"),
+            (glm_placement, "plan_glm_placement", "expert_planning"),
+            (glm_placement.ExpertPlacement, "load_staged", "expert_install"),
             (ct, "tensor_digest", "checksum"),
             (ct.ReceivedWeights, "_copy_owned", "handoff_copy"),
             (manager, "initialize", "agent_init"),

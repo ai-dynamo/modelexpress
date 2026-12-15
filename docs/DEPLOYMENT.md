@@ -1870,21 +1870,27 @@ Target options in the same JSON control verification and receive batching:
 
 With `optimized_install` omitted or false, the full HF stream goes through
 SGLang's native loader. With it enabled, all ranks must agree before writing.
-The target chooses one of two optimizations based on the runtime model.
+The target chooses an installation path based on the runtime model.
 
 - **Dense BF16 Qwen3** traces the loader and reads directly into registered GPU
   parameters. This path uses `max_batch_descriptors` for submission.
 - **GLM-5.3 ModelOpt NVFP4 and Kimi-K3.1-Pro compressed-tensors MXFP4** use
   `receive_mode: "batched"`, TP greater than one and EP1. Each target reads
   only its contiguous rows of routed expert gate and up matrices (Kimi
-  `w1` and `w3` when present). Down projections, scales and other inputs
-  still arrive in full. SGLang handles fusion, packing and placement.
-  This path uses the same receive arenas and batch limits as native loading.
+  `w1` and `w3` when present). SGLang normally places those rows and receives
+  scales and down projections in full.
+- **GLM on SGLang 0.5.22 with FlashInfer TRT-LLM** can also place gate/up
+  weights and block scales directly into fused buffers. MX checks the native
+  ordering on scratch tensors first. If the layout is ineligible, the group
+  can still use selective rows with native copies. Down projections and
+  scalar scales use the runtime's expert callbacks. SGLang still runs its
+  normal postprocessing. The registration metric includes the existing model
+  buffers, which are outside the receive staging budget.
 
 Unsupported models or layouts detected during planning and
 `verify_checksums: true` select full native loading for the entire group.
 A failed read or unexpected expert slice after planning aborts loading.
-Look for `CROSS_TOPOLOGY direct install`, `CROSS_TOPOLOGY selective expert matrices`
+Look for `CROSS_TOPOLOGY GLM direct=`, `CROSS_TOPOLOGY direct install`, `CROSS_TOPOLOGY selective expert matrices`
 or `CROSS_TOPOLOGY native fallback` in each rank's log.
 
 GB200 validation on December 14, 2026 used EP1, batched reads and a separate
@@ -1894,7 +1900,8 @@ for three greedy prompts. Bytes below use decimal GB per target rank.
 
 | Checkpoint | TP source → target | Full inputs | Selective reads | Matching hashes across ranks |
 | --- | --- | ---: | ---: | ---: |
-| GLM-5.3 NVFP4 | 4 → 8 | 464.80 GB | 253.40 GB | 20,288 |
+| GLM-5.3 NVFP4, selective rows | 4 → 8 | 464.80 GB | 253.40 GB | 20,288 |
+| GLM-5.3 NVFP4, direct expert placement | 4 → 8 | 464.80 GB | 226.98 GB | 20,288 |
 | Kimi-K3.1-Pro MXFP4, four layers and 32 experts | 1 → 2 | 12.98 GB | 12.45 GB | 598 |
 
 The Kimi fixture checks the loader contract only. Full Kimi and expert-parallel
