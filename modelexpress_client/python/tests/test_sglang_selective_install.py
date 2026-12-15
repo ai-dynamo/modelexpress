@@ -15,23 +15,25 @@ from modelexpress_rl.refit.reshard.types import UnsupportedReshard
 
 
 @pytest.mark.parametrize("value", [1, None, "true", "false"])
-def test_invalid_policy_reaches_group(value):
+@pytest.mark.parametrize("flag", ["optimized_install", "prefetch", "batch_scales"])
+def test_invalid_policy_reaches_group(value, flag):
     adapter = Mock()
     adapter.all_gather_state.side_effect = lambda state: (state, state)
     with pytest.raises(ValueError, match="boolean"):
-        cross._target_policy(adapter, {"optimized_install": value})
+        cross._target_policy(adapter, {flag: value})
     adapter.all_gather_state.assert_called_once()
 
 
-def test_policy_must_agree_before_transfer():
+@pytest.mark.parametrize("flag", ["optimized_install", "prefetch", "batch_scales"])
+def test_policy_must_agree_before_transfer(flag):
     adapter = Mock()
     adapter.all_gather_state.side_effect = lambda state: (
         state,
-        dict(state, optimized_install=False),
+        {**state, flag: False},
     )
     assert not cross._target_policy(adapter, {})
     with pytest.raises(ValueError, match="differ"):
-        cross._target_policy(adapter, {"optimized_install": True})
+        cross._target_policy(adapter, {flag: True})
 
 
 class Rank(torch.nn.Module):

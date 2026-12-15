@@ -1581,6 +1581,12 @@ use indexed native callbacks in checkpoint order. A CUDA fence protects
 staging storage at each batch boundary. The receiver deregisters the fused
 buffers before SGLang finalizes the weights.
 
+The optional `batch_scales` path checks the native scalar layout on scratch
+parameters. It gathers float32 scales from the stable tiny arena once per
+destination parameter. Gate and up weight scales use distinct slots. Both
+input scales write the same pair of slots, so the last checkpoint entry wins.
+If any scalar lacks a stable slot, all scalar callbacks stay native.
+
 With target `prefetch` enabled, GLM placement can post one batch while
 SGLang installs the preceding batch. Two aligned windows share the receive
 arena. A large input uses the arena alone. The read deadline includes time

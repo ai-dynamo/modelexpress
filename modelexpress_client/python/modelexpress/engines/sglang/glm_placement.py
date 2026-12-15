@@ -17,6 +17,25 @@ class ExpertPlacement:
     staged: dict = field(default_factory=dict)
     windows: dict = field(default_factory=dict)
     geometry: dict = field(default_factory=dict)
+    scales: set = field(default_factory=set)
+    scale_batches: dict = field(default_factory=dict)
+
+    def install_scales(self, arena, tiny_views):
+        """Gather scalar slots only if the entire group has stable tiny views."""
+        if not self.scales:
+            return 0
+        if arena is None or not self.scales.issubset(tiny_views):
+            self.scales.clear()
+            return 0
+
+        # The byte arena may end with an unrelated one-byte input.
+        values = arena[: arena.numel() // 4 * 4].view(torch.float32)
+        base = arena.data_ptr()
+        for param, names in self.scale_batches.values():
+            offsets = [(tiny_views[name].data_ptr() - base) // 4 for name in names]
+            indices = torch.tensor(offsets, device=values.device, dtype=torch.long)
+            torch.index_select(values, 0, indices, out=param.detach().view(-1))
+        return len(self.scales)
 
     def load_staged(self, name, tensor):
         param, key, expert, shard = self.staged[name]
@@ -44,7 +63,63 @@ def _check_layout(param, key, rank, tp):
             raise UnsupportedReshard("native expert layout differs from TRTLLM W31")
 
 
-def plan_glm_placement(model, stream, windows, rank, tp):
+def _scale_slots(key, expert, shard):
+    if shard == "w2":
+        return (expert,)
+    if key.endswith("input_scale"):
+        # Both projections broadcast to the same pair. Last checkpoint entry wins.
+        return (2 * expert, 2 * expert + 1)
+    return (2 * expert + int(shard == "w1"),)
+
+
+def _check_scale_layout(param, key, shard, shape):
+    scratch = torch.zeros_like(param)
+    scratch._sglang_require_global_experts = getattr(
+        param, "_sglang_require_global_experts", False
+    )
+    expert = len(param) - 1
+    value = torch.full(shape, 3.0, dtype=param.dtype, device=param.device)
+    param.weight_loader(scratch, value, key, expert_id=expert, shard_id=shard)
+    expected = torch.zeros_like(param)
+    for slot in _scale_slots(key, expert, shard):
+        expected.view(-1)[slot] = 3.0
+    if not torch.equal(scratch, expected):
+        raise UnsupportedReshard("native expert scalar layout differs")
+
+
+def _plan_scales(plan, stream, count):
+    checked = set()
+    for name, shape in stream.shapes.items():
+        if name not in plan.staged or not name.endswith(
+            (".weight_scale_2", ".input_scale")
+        ):
+            continue
+        param, key, expert, shard = plan.staged[name]
+        expected = (count,) if shard == "w2" else (count, 2)
+        if (
+            shape not in ((), (1,))
+            or stream.dtypes[name] != torch.float32
+            or param.dtype != torch.float32
+            or param.shape != expected
+            or not param.is_contiguous()
+            or not 0 <= expert < count
+        ):
+            raise UnsupportedReshard(f"unsupported scalar layout for {name}")
+        layout = (key.rsplit(".", 1)[-1], shard, shape)
+        if layout not in checked:
+            _check_scale_layout(param, key, shard, shape)
+            checked.add(layout)
+        if key not in plan.scale_batches:
+            plan.scale_batches[key] = (param, [None] * param.numel())
+        _, names = plan.scale_batches[key]
+        for slot in _scale_slots(key, expert, shard):
+            names[slot] = name
+        plan.scales.add(name)
+    if any(None in names for _, names in plan.scale_batches.values()):
+        raise UnsupportedReshard("incomplete scalar mapping")
+
+
+def plan_glm_placement(model, stream, windows, rank, tp, *, batch_scales=False):
     from sglang.version import __version__
 
     if __version__.split("+")[0] != "0.5.22":
@@ -76,6 +151,18 @@ def plan_glm_placement(model, stream, windows, rank, tp):
             for i in range(count)
         ):
             raise UnsupportedReshard("remapped experts")
+        if batch_scales and (
+            layer.scheme is not None
+            or layer.quant_config.get_name() != "modelopt_fp4"
+            or (
+                locations is not None
+                and any(
+                    locations.logical_to_all_physical(layer.layer_id, i, True) != [i]
+                    for i in range(count)
+                )
+            )
+        ):
+            raise UnsupportedReshard("unsupported global expert scales")
         method = layer.quant_method
         if (
             type(method) is not ModelOptNvFp4FusedMoEMethod
@@ -90,9 +177,12 @@ def plan_glm_placement(model, stream, windows, rank, tp):
         ):
             raise UnsupportedReshard("unsupported GLM expert backend")
     plan = _plan(modules, layers, mapping, stream, windows, rank, tp, count)
-    destinations = {p.untyped_storage().data_ptr() for p in plan.parents.values()}
-    if len(destinations) != len(plan.parents) or any(
-        name not in plan.parents and p.untyped_storage().data_ptr() in destinations
+    if batch_scales:
+        _plan_scales(plan, stream, count)
+    targets = {**plan.parents, **{k: p for k, (p, _) in plan.scale_batches.items()}}
+    destinations = {p.untyped_storage().data_ptr() for p in targets.values()}
+    if len(destinations) != len(targets) or any(
+        name not in targets and p.untyped_storage().data_ptr() in destinations
         for name, p in model.named_parameters(remove_duplicate=False)
     ):
         raise UnsupportedReshard("aliased expert destination")

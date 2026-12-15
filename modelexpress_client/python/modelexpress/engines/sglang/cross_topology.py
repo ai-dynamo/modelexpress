@@ -293,10 +293,12 @@ def receive_settings(options):
     mode = options.get("receive_mode", "batched")
     if mode not in ("per_tensor", "tiny", "batched"):
         raise ValueError("receive_mode must be per_tensor, tiny or batched")
-    prefetch = options.get("prefetch", False)
-    if type(prefetch) is not bool:
-        raise TypeError("prefetch must be a JSON boolean")
-    settings = {"verify_checksums": verify, "receive_mode": mode, "prefetch": prefetch}
+    settings = {"verify_checksums": verify, "receive_mode": mode}
+    for name in ("prefetch", "batch_scales"):
+        value = options.get(name, False)
+        if type(value) is not bool:
+            raise TypeError(f"{name} must be a JSON boolean")
+        settings[name] = value
     for name, default in (
         ("max_staging_bytes", 2 * 1024**3),
         ("max_batch_bytes", 64 * 1024**2),
@@ -427,6 +429,7 @@ class ReceivedWeights:
         *,
         verify_checksums=False,
         prefetch=False,
+        batch_scales=False,
         receive_mode="per_tensor",
         max_staging_bytes=2 * 1024**3,
         max_batch_bytes=64 * 1024**2,
@@ -437,6 +440,7 @@ class ReceivedWeights:
         self.shapes, self.dtypes, self.domains = shapes, dtypes, domains
         self.verify_checksums = verify_checksums
         self.receive_mode = receive_mode
+        self.batch_scales = batch_scales
         self.prefetch = prefetch
         self.prefetched_batches = 0
         self.max_staging_bytes = max_staging_bytes
@@ -532,6 +536,11 @@ class ReceivedWeights:
                 t.numel() * t.element_size() for t in parents.values()
             )
         self._read_views(self.tiny_views.items())
+        if self.placement and self.placement.scales:
+            installed = self.placement.install_scales(
+                self.arenas.get("tiny"), self.tiny_views
+            )
+            logger.info("CROSS_TOPOLOGY GLM batched_scales=%d", installed)
 
     def _descriptor_batches(self, items):
         descriptors = []
@@ -657,6 +666,9 @@ class ReceivedWeights:
             if name in self.tiny_views:
                 tensor = self.tiny_views[name]
                 self._verify(name, tensor)
+                if self.placement and name in self.placement.scales:
+                    self.receive_seconds += time.perf_counter() - started
+                    continue
             elif self.receive_mode == "batched":
                 if name not in batch:
                     batch = next(batches)
@@ -834,6 +846,7 @@ def _try_selective_install(adapter, model, stream, quantization):
                         windows,
                         rank,
                         tp,
+                        batch_scales=stream.batch_scales,
                     )
                 except (ImportError, UnsupportedReshard) as exc:
                     logger.info("CROSS_TOPOLOGY keeping native expert copies: %s", exc)
@@ -857,6 +870,7 @@ def _try_selective_install(adapter, model, stream, quantization):
         # Compare keys, not offsets. Each TP rank requests different rows.
         route = (
             "glm_placement" if placement else "expert_rows",
+            bool(placement and placement.scales),
             hashlib.sha256(json.dumps(list(windows)).encode()).hexdigest(),
         )
     states = adapter.all_gather_state((error, reason, route))

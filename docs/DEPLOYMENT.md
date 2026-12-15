@@ -1863,6 +1863,7 @@ Target options in the same JSON control verification and receive batching:
 |---|---|---|
 | `verify_checksums` | `false` | Strict JSON boolean; verify each reconstructed source shard before native consumption. Enable for correctness qualification. |
 | `optimized_install` | `false` | Target-only JSON boolean. Try direct Qwen3 placement or selective packed expert reads. |
+| `batch_scales` | `false` | Target-only JSON boolean. Gather GLM scalar scales from the tiny arena on the optimized fused path. |
 | `prefetch` | `false` | Target-only JSON boolean. Overlap one read with install on the optimized GLM fused path. |
 | `receive_mode` | `batched` | `batched` uses persistent tiny-input and reusable general GPU arenas; `tiny` only batches tiny inputs; `per_tensor` retains the original registration path for comparison. |
 | `max_staging_bytes` | `2147483648` | Aggregate target receive-arena capacity, including alignment, or the live input plus tiny arena in `tiny` mode. |
@@ -1887,6 +1888,9 @@ The target chooses an installation path based on the runtime model.
   scalar scales use the runtime's expert callbacks. SGLang still runs its
   normal postprocessing. The registration metric includes the existing model
   buffers, which are outside the receive staging budget.
+  On this path, `batch_scales` groups scalar writes by parameter after a
+  scratch check of the native layout. The log reports the number of replaced
+  callbacks under `batched_scales`. Missing tiny slots keep the native callbacks.
   To overlap transfers with installation, set both `optimized_install` and
   `prefetch` to true. This splits the existing receive arena into two windows.
   Oversized inputs transfer synchronously. `prefetched_batches` reports batches
