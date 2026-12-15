@@ -1916,6 +1916,25 @@ for three greedy prompts. Bytes below use decimal GB per target rank.
 The Kimi fixture checks the loader contract only. Full Kimi and expert-parallel
 targets remain unqualified for selective reads.
 
+For the GLM TP4 → TP8 test on December 15, all target ranks used these
+additional settings with SGLang 0.5.22, EP1, and CUDA graphs disabled.
+
+```json
+{
+  "optimized_install": true,
+  "batch_scales": true,
+  "prefetch": true,
+  "max_batch_bytes": 268435456
+}
+```
+
+Across three warm launches per configuration, median time to healthy fell
+from 91.20 s with direct placement and 64 MiB batches to 78.62 s with these
+settings. Median MX load time fell from 40.33 s to 28.63 s. Both read
+226.98 GB per rank from the same published CPU snapshot. These measurements
+exclude source startup and final hashing. A separate audit matched all
+20,288 hashes and the three greedy responses against native TP8 disk loading.
+
 Source digests remain in the manifest regardless of target verification mode.
 Disabling verification skips target hashing and its GPU-to-CPU copies; it does
 not disable revision/config/group identity, domain coverage, transfer completion,
