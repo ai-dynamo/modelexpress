@@ -34,6 +34,28 @@ def execute(script, environment):
         return result, values
 
 
+def gpu_node(pool="gpu-pool", *, gpus=2, rdma=2, mig="all-disabled", ready=True, cordoned=False):
+    return {
+        "metadata": {"labels": {
+            "agentpool": pool,
+            "nvidia.com/gpu.product": "NVIDIA-A100",
+            "nvidia.com/mig.config": mig,
+        }},
+        "spec": {"unschedulable": cordoned},
+        "status": {
+            "conditions": [{"type": "Ready", "status": "True" if ready else "False"}],
+            "allocatable": {"nvidia.com/gpu": str(gpus), "rdma/ib": str(rdma)},
+        },
+    }
+
+
+def discover_pools(nodes, placement, size):
+    return subprocess.run(
+        [sys.executable, str(ROOT / ".github/scripts/inference-gpu-nodes.py"), placement, str(size)],
+        input=json.dumps({"items": nodes}), text=True, capture_output=True,
+    )
+
+
 class NightlyWorkflowTests(unittest.TestCase):
     def test_only_coverage_receives_oidc_permission(self):
         core = workflow("modelexpress-core-ci.yml")
@@ -171,18 +193,40 @@ class NightlyWorkflowTests(unittest.TestCase):
         self.assertIn(lane.removeprefix("${{ ").removesuffix(" }}"), gpu["concurrency"]["group"])
         self.assertEqual(gpu["concurrency"]["cancel-in-progress"], "false")
 
+    def test_gpu_discovery_requires_two_usable_hosts_in_one_pool(self):
+        for case, nodes in [
+            ("empty inventory", []),
+            ("different pools", [gpu_node("a"), gpu_node("b")]),
+            ("MIG", [gpu_node(), gpu_node(mig="all-1g.10gb")]),
+            ("NotReady", [gpu_node(), gpu_node(ready=False)]),
+            ("cordoned", [gpu_node(), gpu_node(cordoned=True)]),
+            ("insufficient GPUs", [gpu_node(), gpu_node(gpus=1)]),
+            ("insufficient RDMA", [gpu_node(), gpu_node(rdma=1)]),
+        ]:
+            with self.subTest(case=case):
+                result = discover_pools(nodes, "multi-node", 2)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("No eligible GPU pools", result.stderr)
+
+    def test_gpu_discovery_counts_rdma_hosts_per_pool(self):
+        nodes = [
+            gpu_node("a", mig="all-1g.10gb", rdma=1), gpu_node("a"), gpu_node("a"),
+            gpu_node("b"), gpu_node("b"),
+        ]
+        result = discover_pools(nodes, "rdma", 3)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), ["a"])
+
+    def test_gpu_discovery_counts_fleet_gpus_across_pools(self):
+        other = gpu_node("c")
+        other["metadata"]["labels"]["nvidia.com/gpu.product"] = "NVIDIA-H100"
+        nodes = [gpu_node("a", gpus=8, rdma=0), gpu_node("b", gpus=8, rdma=0), other]
+        result = discover_pools(nodes, "fleet", 15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), ["a", "b"])
+
     def test_gpu_discovery_does_not_count_hosts_with_untolerated_taints(self):
-        node = {
-            "metadata": {"labels": {
-                "agentpool": "gpu-pool",
-                "nvidia.com/gpu.product": "NVIDIA-A100",
-                "nvidia.com/mig.config": "all-disabled",
-            }},
-            "status": {
-                "conditions": [{"type": "Ready", "status": "True"}],
-                "allocatable": {"nvidia.com/gpu": "2", "rdma/ib": "2"},
-            },
-        }
         for key, effect, eligible in [
             ("dedicated", "NoSchedule", False),
             ("dedicated", "NoExecute", False),
@@ -192,11 +236,9 @@ class NightlyWorkflowTests(unittest.TestCase):
             ("nvidia.com/gpu", "NoExecute", False),
         ]:
             with self.subTest(key=key, effect=effect):
-                tainted = {**node, "spec": {"taints": [{"key": key, "value": "other", "effect": effect}]}}
-                result = subprocess.run(
-                    [sys.executable, str(ROOT / ".github/scripts/inference-gpu-nodes.py"), "multi-node", "2"],
-                    input=json.dumps({"items": [node, tainted]}), text=True, capture_output=True,
-                )
+                tainted = gpu_node()
+                tainted["spec"]["taints"] = [{"key": key, "value": "other", "effect": effect}]
+                result = discover_pools([gpu_node(), tainted], "multi-node", 2)
                 if eligible:
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(json.loads(result.stdout), ["gpu-pool"])
