@@ -259,6 +259,7 @@ def test_dynamo_rejects_source_only_routing(monkeypatch, tmp_path):
     monkeypatch.setattr(test_dynamo_p2p, "artifact_dir", lambda _: tmp_path)
     monkeypatch.setattr(test_dynamo_p2p, "port_forward", lambda *a, **k: nullcontext(18000))
     monkeypatch.setattr(test_dynamo_p2p, "_discovered_worker_ids", lambda *a: {42})
+    monkeypatch.setattr(test_dynamo_p2p, "_frontend_pods", lambda *a: {"frontend": {"ready": True, "deleting": False}})
     monkeypatch.setattr(test_dynamo_p2p.time, "sleep", lambda _: None)
     (tmp_path / "initial-workers.json").write_text("[42]")
     monkeypatch.setattr(test_dynamo_p2p, "read_responses", lambda *a, **k: {"case": {"messages": [], "task": "fixture", "expected": "A", "actual": "A", "unparsed": False, "passed": True}})

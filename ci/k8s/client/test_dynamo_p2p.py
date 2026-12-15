@@ -191,7 +191,7 @@ def _discovered_worker_ids(port: int) -> set[int]:
     }
 
 
-# A new frontend pod can start on a node that must pull its image first. One nightly took 98 s for that.
+# A new frontend pod can start on a node that must pull its image first. Nightlies took 98 s and 112 s for that.
 FRONTEND_REPLACEMENT_TIMEOUT_SECONDS = 600
 
 
@@ -214,6 +214,18 @@ def _frontend_pods(namespace: str, dgd_name: str) -> dict[str, dict[str, bool]]:
     }
 
 
+def _wait_for_ready_frontend(namespace: str, dgd_name: str) -> None:
+    """Wait until a frontend pod is Ready and not being deleted."""
+    deadline = time.monotonic() + FRONTEND_REPLACEMENT_TIMEOUT_SECONDS
+    while not any(
+        state["ready"] and not state["deleting"] for state in _frontend_pods(namespace, dgd_name).values()
+    ):
+        assert time.monotonic() < deadline, (
+            f"No frontend pod became Ready within {FRONTEND_REPLACEMENT_TIMEOUT_SECONDS} s"
+        )
+        time.sleep(5)
+
+
 def _profile_through_frontend(
     url: str, model: str, directory: Path, *, port: int, namespace: str, dgd_name: str, worker_id: int,
 ) -> dict:
@@ -233,15 +245,8 @@ def _profile_through_frontend(
             raise
     warnings.warn(f"The frontend pod was replaced during AIPerf. Running {directory.name} once more.")
     directory.rename(directory.with_name(f"{directory.name}-frontend-replaced"))
-    deadline = time.monotonic() + FRONTEND_REPLACEMENT_TIMEOUT_SECONDS
     # The new pod can exist already when AIPerf starts, so accept any Ready pod that is not being deleted.
-    while not any(
-        state["ready"] and not state["deleting"] for state in _frontend_pods(namespace, dgd_name).values()
-    ):
-        assert time.monotonic() < deadline, (
-            f"No new frontend pod became Ready within {FRONTEND_REPLACEMENT_TIMEOUT_SECONDS} s"
-        )
-        time.sleep(5)
+    _wait_for_ready_frontend(namespace, dgd_name)
     # The port-forward restarts every 2 s until it reaches the new pod. The new
     # frontend answers 404 or 503 until it finds the model, and 400 until it finds the worker.
     for attempt in range(12):
@@ -262,6 +267,9 @@ def test_frontend_inference(
     """Capture the source before scale-up, then explicitly route to each target."""
     directory = artifact_dir(namespace)
     frontend_svc = f"{dgd_name}-frontend"
+    # The cluster can replace the frontend pod between tests. The port-forward gives up after 60 s,
+    # and a new pod can need longer to pull its image.
+    _wait_for_ready_frontend(namespace, dgd_name)
     with port_forward(namespace, f"svc/{frontend_svc}", local_port=18000, remote_port=FRONTEND_PORT) as port:
         url = f"http://localhost:{port}"
         if capture_source_baseline:
