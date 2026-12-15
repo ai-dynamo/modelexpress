@@ -1391,6 +1391,14 @@ for ownership boundaries, [bounded staging and replay](rl/ARCHITECTURE.md#staged
 and failure handling.
 
 
+The optional vLLM in-place checkpoint path uses `inference/staging.py` to store
+verified nonzero XOR offsets/bytes and `engines/vllm/inplace.py` with
+`sparse_experts.py` to install them while preserving live storage. It reuses the
+shared stage worker and protects cache artifacts through installation. Host
+collection and snapshot budgets select checkpoint reload when staging is too
+large; TP ranks agree before entering in-place collectives. Partial live writes
+require all-rank recovery from a verified checkpoint before serving resumes.
+
 ## Inference CI correctness
 
 `ci/k8s/client/inference_parity.py` runs pinned AIPerf's built-in MMLU
@@ -1470,21 +1478,27 @@ and SGLang. Aggregated and disaggregated serving each exercise worker scaling
 and parity. Standalone SGLang also has cross-node TP2, native DP2, GLM-4.7-Flash EP2,
 and Qwen3.5 EAGLE/MTP lanes. The MTP lane pins the same immutable checkpoint
 revision for the main and draft models and requires both transfers to use RDMA.
+
+Inference GPU CI discovers eligible pools from [AKS node labels and resources](DEPLOYMENT.md#inference-ci-vcluster)
+on PR and nightly runs. RDMA workers use required pod affinity to share one
+InfiniBand domain and hostname anti-affinity to exercise cross-host traffic.
+Cross-node TP2, MLA TP2, DP2, and EP2 also require MIG disabled. Each of those
+jobs needs two full GPUs and two RDMA devices on each of two hosts. The fleet-scale and
+rolling-update workloads share an admission lane and can use hosts across IB
+domains. They transfer weights over TCP.
+
 The SGLang MTP lane disables radix caching because the pinned runtime does not
 support its default Mamba cache strategy with speculative decoding. Dynamo
 image overlays install as root into the engine environment, then restore the
 `dynamo` runtime user. Standalone vLLM Qwen lanes cap concurrent sequences and
 CUDA-graph capture sizes at 16 to keep warmup batches within the small fixed
-cache budget while retaining compilation and cache-reuse checks. Every vLLM
-worker that can run on an A100 MIG slice sets GPU memory utilization to 0.75.
-vLLM refuses to start when free memory is below that fraction of the device,
-and in CI the 9.5 GiB slices had as little as 7.58 GiB free at startup. Each
-such worker also sets a fixed KV cache size, so the lower value changes only
-this startup check. These
-configured lanes require GPU CI qualification. Readiness polling accepts a
-successful health probe without requiring an immediate duplicate probe. Dynamo
-scenario names are bounded so the combined namespace/deployment Grove label
-fits Kubernetes' 63-character limit.
+cache budget while retaining compilation and cache-reuse checks. The vLLM
+RDMA, fleet, and rolling-update jobs that can use MIG slices have a 70% startup reservation
+and a fixed 1 GiB KV cache to leave headroom on the 10 GB slices. These configured lanes require
+GPU CI qualification. Readiness polling accepts a successful health probe
+without requiring an immediate duplicate probe. Dynamo scenario names are
+bounded so the combined namespace/deployment Grove label fits Kubernetes'
+63-character limit.
 
 After Dynamo scales, worker containers have a separate bounded 900-second
 startup wait before the transfer/startup deadline begins. Scheduling and image

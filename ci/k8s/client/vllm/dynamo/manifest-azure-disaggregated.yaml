@@ -157,12 +157,24 @@ spec:
       extraPodSpec:
         imagePullSecrets:
           - name: worker-registry
-        nodeSelector:
-          agentpool: a100a
         # Anti-affinity selects ANY worker pod in this DGD (prefill or
         # decode), so prefill lands on a different host from both decode-0
         # and decode-1. This forces cross-host KV transfer.
+        tolerations:
+          - key: nvidia.com/gpu
+            operator: Exists
+            effect: NoSchedule
+          - key: no-datadog
+            operator: Exists
+            effect: NoExecute
         affinity:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+                - matchExpressions:
+                    - key: agentpool
+                      operator: In
+                      values: ${MX_CI_ELIGIBLE_GPU_POOLS}
           podAntiAffinity:
             requiredDuringSchedulingIgnoredDuringExecution:
               - topologyKey: kubernetes.io/hostname
@@ -200,7 +212,7 @@ spec:
             - --max-num-seqs
             - "16"
             - --gpu-memory-utilization
-            - "0.75"
+            - "0.70"
             - --kv-cache-memory-bytes
             - "1073741824"
             - --trust-remote-code
@@ -265,9 +277,21 @@ spec:
       extraPodSpec:
         imagePullSecrets:
           - name: worker-registry
-        nodeSelector:
-          agentpool: a100a
+        tolerations:
+          - key: nvidia.com/gpu
+            operator: Exists
+            effect: NoSchedule
+          - key: no-datadog
+            operator: Exists
+            effect: NoExecute
         affinity:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+                - matchExpressions:
+                    - key: agentpool
+                      operator: In
+                      values: ${MX_CI_ELIGIBLE_GPU_POOLS}
           podAntiAffinity:
             requiredDuringSchedulingIgnoredDuringExecution:
               - topologyKey: kubernetes.io/hostname
@@ -305,7 +329,7 @@ spec:
             - --max-num-seqs
             - "16"
             - --gpu-memory-utilization
-            - "0.75"
+            - "0.70"
             - --kv-cache-memory-bytes
             - "1073741824"
             - --trust-remote-code

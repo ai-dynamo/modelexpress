@@ -33,6 +33,11 @@ from modelexpress_rl.inference.checkpoint_store import (
     LocalCheckpointStore,
     checkpoint_files_state,
 )
+from modelexpress_rl.inference.staging import (
+    StagedDelta,
+    StagingCollector,
+    write_staging,
+)
 from modelexpress_rl.object_storage import ObjectStorageType
 from modelexpress_rl.object_storage_reader import ObjectStorageReader
 from modelexpress_rl.train import WeightPayloadFormat
@@ -40,6 +45,7 @@ from modelexpress_rl.utils import (
     Adler32Checksum,
     checksum_factory,
     index_checkpoint_tensors,
+    host_memory_budget,
     read_safetensors_header,
     threadpool_map,
 )
@@ -122,6 +128,9 @@ class PreparedCheckpoint:
     # Deltas from the target's full root, oldest first; empty when unknown.
     delta_changes: tuple[DeltaChange, ...] = ()
     streaming: StreamedCheckpoint | None = None
+    staging: Path | None = None
+    staging_base: str | None = None
+    overlay: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -501,8 +510,10 @@ class _LocalCheckpoint:
         model_name: str,
         config: ObjectStorageGeneratorConfig,
         reader: ObjectStorageReader,
+        stage_deltas: bool = False,
     ) -> None:
         self.initial_version = config.initial_base_version_id
+        self.stage_deltas = stage_deltas
         self.reader = reader
         self.store = LocalCheckpointStore(
             root=config.refit_checkpoint_dir,
@@ -1051,6 +1062,7 @@ class _LocalCheckpoint:
             self._artifact_path(target),
             _source_identity(target),
         )
+        staging, staging_base = self._staged_from(target.version_id)
         return PreparedCheckpoint(
             target_version=target.version_id,
             path=self.local_checkpoint,
@@ -1061,6 +1073,8 @@ class _LocalCheckpoint:
                 "perf/mx_receive_delta_apply": 0.0,
             },
             delta_changes=delta_changes,
+            staging=staging,
+            staging_base=staging_base,
         )
 
     def _delta_changes(self, version_id: str) -> tuple[DeltaChange, ...]:
@@ -1213,6 +1227,7 @@ class _LocalCheckpoint:
             checkpoint_paths=self.checkpoint_paths,
             source=_source_identity(target),
         )
+        staging, staging_base = self._staged_from(target.version_id)
         return PreparedCheckpoint(
             target_version=target.version_id,
             path=self.local_checkpoint,
@@ -1223,6 +1238,8 @@ class _LocalCheckpoint:
                 "perf/mx_receive_delta_apply": apply_time,
             },
             delta_changes=self._delta_changes(target.version_id),
+            staging=staging,
+            staging_base=staging_base,
         )
 
     def _artifact_path(self, version: _ObjectStorageVersion) -> Path:
@@ -1420,6 +1437,7 @@ class _LocalCheckpoint:
             "full_version": base_chain["full_version"],
             "deltas": [*base_chain["deltas"], version.version_id],
         }
+        sink = StagingCollector(host_memory_budget()) if self.stage_deltas else None
         target = self.store.materialized_path(version.version_id)
         apply_started = time.perf_counter()
         self.store.verify_artifact(self.store.full_path(chain["full_version"]))
@@ -1449,7 +1467,7 @@ class _LocalCheckpoint:
             base_checkpoint.replace(target)
             self._set_local_checkpoint(target)
             self._apply_delta_artifact(
-                artifact, metadata, weight_map, shards=downloaded
+                artifact, metadata, weight_map, shards=downloaded, sink=sink
             )
         else:
             # A full checkpoint without a working copy is copied once so
@@ -1460,12 +1478,59 @@ class _LocalCheckpoint:
             ) as temporary:
                 self._set_local_checkpoint(temporary)
                 self._apply_delta_artifact(
-                    artifact, metadata, weight_map, shards=downloaded
+                    artifact, metadata, weight_map, shards=downloaded, sink=sink
                 )
 
         self._set_local_checkpoint(target)
         self.store.write_chain(version.version_id, chain)
+        if sink is not None and sink.disabled:
+            shutil.rmtree(
+                self.store.staging_path(version.version_id), ignore_errors=True
+            )
+            logger.warning(
+                "Host staging budget exceeded; installing by checkpoint reload"
+            )
+        elif sink is not None:
+            try:
+                sink.finish()
+                self._write_staging(version, sink)
+            except CheckpointCacheCapacityError:
+                logger.warning(
+                    "No room for optional delta staging; installing by reload"
+                )
         return download_time, time.perf_counter() - apply_started
+
+    def _write_staging(
+        self,
+        version: _ObjectStorageVersion,
+        tensors: dict[str, tuple[int, np.ndarray, np.ndarray]],
+    ) -> None:
+        assert version.base_version_id is not None
+        self.store.ensure_capacity(
+            sum(
+                positions.nbytes + values.nbytes
+                for _n, positions, values in tensors.values()
+            ),
+            protected_versions=_protected_versions(
+                self.store,
+                version.base_version_id,
+                version.version_id,
+            ),
+        )
+        with self.store.replace_directory(
+            self.store.staging_path(version.version_id)
+        ) as temporary:
+            write_staging(
+                temporary, base_version=version.base_version_id, tensors=tensors
+            )
+
+    def _staged_from(self, version_id: str) -> tuple[Path | None, str | None]:
+        """Return the staged delta into a version and its base, if staged."""
+        if not self.stage_deltas:
+            return None, None
+        staging = self.store.staging_path(version_id)
+        base = StagedDelta.base_of(staging)
+        return (staging, base) if base is not None else (None, None)
 
     def _apply_delta_artifact(
         self,
@@ -1474,6 +1539,7 @@ class _LocalCheckpoint:
         weight_map: dict[str, str],
         *,
         shards: dict[str, tuple[bytes, list[str]]] | None = None,
+        sink: StagingCollector | None = None,
     ) -> None:
         """Apply downloaded shard bytes or read the cached artifact when necessary."""
         self.store.verify_artifact(artifact)
@@ -1485,7 +1551,10 @@ class _LocalCheckpoint:
                 )
                 for filename, names in _group_tensors_by_shard(weight_map).items()
             }
-        self._apply_shards(shards, index_metadata=index_metadata)
+        if sink is None:
+            self._apply_shards(shards, index_metadata=index_metadata)
+        else:
+            self._apply_shards(shards, index_metadata=index_metadata, sink=sink)
 
     def _download_deltas(
         self,
@@ -1544,6 +1613,7 @@ class _LocalCheckpoint:
         shards: dict[str, tuple[bytes, list[str]]],
         *,
         index_metadata: dict[str, Any],
+        sink: StagingCollector | None = None,
     ) -> None:
         """Apply bounded XOR chunks and verify target checksums in tensor byte order."""
         if not shards:
@@ -1609,7 +1679,7 @@ class _LocalCheckpoint:
             return chunk_workers > 1 and size > _SPREAD_TENSOR_BYTES
 
         def apply_chunk(
-            fd: int, offset: int, block: bytes, position: int
+            fd: int, offset: int, block: bytes, position: int, name: str, size: int
         ) -> tuple[Adler32Checksum, int]:
             """XOR one decompressed chunk into the file; checksum the target bytes."""
             delta = np.frombuffer(block, dtype=np.uint8)
@@ -1622,10 +1692,12 @@ class _LocalCheckpoint:
             checksum = checksum_factory(checksum_format)
             checksum.update(target)
             _write_all(fd, view, offset + position)
+            if sink is not None:
+                sink.add(name, size, delta, position)
             return checksum, delta.size
 
         def apply_mapped(
-            target: np.ndarray, reader: Any, checksum: Adler32Checksum
+            name: str, target: np.ndarray, reader: Any, checksum: Adler32Checksum
         ) -> int:
             """Keep small tensors on the native mmap path without copying their base bytes."""
             try:
@@ -1635,6 +1707,8 @@ class _LocalCheckpoint:
                     if not block:
                         break
                     delta = np.frombuffer(block, dtype=np.uint8)
+                    if sink is not None:
+                        sink.add(name, target.size, delta, position)
                     end = position + delta.size
                     region = target[position:end]
                     try:
@@ -1660,7 +1734,8 @@ class _LocalCheckpoint:
                     maps[path] = stack.enter_context(mmap.mmap(files[path], 0))
             chunks = stack.enter_context(
                 ThreadPoolExecutor(
-                    max_workers=chunk_workers, thread_name_prefix="modelexpress-delta-chunk"
+                    max_workers=chunk_workers,
+                    thread_name_prefix="modelexpress-delta-chunk",
                 )
             )
 
@@ -1668,7 +1743,12 @@ class _LocalCheckpoint:
                 slots.release()
 
             def apply_spread(
-                fd: int, file_offset: int, size: int, reader: Any, checksum: Adler32Checksum
+                name: str,
+                fd: int,
+                file_offset: int,
+                size: int,
+                reader: Any,
+                checksum: Adler32Checksum,
             ) -> int:
                 """Share a single chunk budget and combine results in tensor byte order."""
                 pending: deque[Future] = deque()
@@ -1684,12 +1764,22 @@ class _LocalCheckpoint:
                             collect()
                         slots.acquire()
                         try:
-                            block = reader.read(min(_APPLY_CHUNK_BYTES, size - position))
+                            block = reader.read(
+                                min(_APPLY_CHUNK_BYTES, size - position)
+                            )
                             if not block:
                                 slots.release()
                                 break
                             length = len(block)
-                            future = chunks.submit(apply_chunk, fd, file_offset, block, position)
+                            future = chunks.submit(
+                                apply_chunk,
+                                fd,
+                                file_offset,
+                                block,
+                                position,
+                                name,
+                                size,
+                            )
                         except BaseException:
                             slots.release()
                             raise
@@ -1713,13 +1803,15 @@ class _LocalCheckpoint:
                 reader = decompress(compressed)
                 try:
                     if spread_tensor(size):
-                        position = apply_spread(files[path], file_offset, size, reader, checksum)
+                        position = apply_spread(
+                            name, files[path], file_offset, size, reader, checksum
+                        )
                     else:
                         target = np.frombuffer(
                             maps[path], dtype=np.uint8, count=size, offset=file_offset
                         )
                         try:
-                            position = apply_mapped(target, reader, checksum)
+                            position = apply_mapped(name, target, reader, checksum)
                         finally:
                             del target
                     extra = reader.read(1) if position == size else b""
