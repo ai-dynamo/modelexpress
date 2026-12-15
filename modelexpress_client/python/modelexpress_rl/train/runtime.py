@@ -24,7 +24,7 @@ from .adapter import (
     TrainerStagingMode,
     WeightPayloadFormat,
 )
-from .context import TrainerEngineContext
+from .context import BufferedTrainerContext, TrainerEngineContext
 from .engines import _create_trainer_adapter
 from .methods import (
     CanonicalDeltaPublicationMethod,
@@ -104,7 +104,18 @@ class TrainerRuntime:
         process_group: Any,
         service: Callable[[], refit_pb2_grpc.RefitServiceStub],
         rpc_timeout_seconds: float,
+        buffered_slots: bool = False,
     ) -> TrainerRuntime:
+        if buffered_slots and (
+            engine_context is not None
+            or object_storage is not None
+            or staging_mode is not TrainerStagingMode.IN_PLACE
+            or payload_format is not WeightPayloadFormat.FULL_TENSOR
+        ):
+            raise ValueError(
+                "buffered_slots requires IN_PLACE and FULL_TENSOR "
+                "without an engine_context or object_storage"
+            )
         if object_storage is not None:
             read_seed_tensor, _ = make_tensor_reader(
                 object_storage.seed_checkpoint_path
@@ -134,6 +145,8 @@ class TrainerRuntime:
                 raise
             return cls(method=method, resources=None)
 
+        if buffered_slots:
+            engine_context = BufferedTrainerContext()
         if engine_context is None:
             raise ValueError("engine_context is required for full-tensor publication")
         resolved_device_id = device_id
@@ -171,6 +184,14 @@ class TrainerRuntime:
                     rpc_timeout_seconds=rpc_timeout_seconds,
                 )
 
+            if isinstance(engine_context, BufferedTrainerContext):
+                from .engines.buffered.trainer import _BufferedTrainer
+
+                return _BufferedTrainer(
+                    resources=resources,
+                    full_tensor_factory=create_full_tensor,
+                    timeout=rpc_timeout_seconds,
+                )
             return cls(
                 method=None,
                 resources=resources,
@@ -212,6 +233,9 @@ class TrainerRuntime:
             raise ValueError("tensors must not be None")
         if self._bound_tensors is not None:
             raise RuntimeError("trainer tensors are already bound")
+        return self._bind(tensors)
+
+    def _bind(self, tensors: Any) -> TrainerTensorsMetadata:
         slot = self._full_tensor().bind_tensors(tensors)
         self._bound_tensors = tensors
         return slot
@@ -243,6 +267,14 @@ class TrainerRuntime:
         self.method.publish(version=version, staged=staged)
 
     def publish_bound(self, *, version: WeightVersionRef) -> None:
+        self._stage_and_publish(version=version)
+
+    def _stage_and_publish(
+        self,
+        *,
+        version: WeightVersionRef,
+        before_advertise: Callable[[], None] | None = None,
+    ) -> None:
         if self._bound_tensors is None:
             raise RuntimeError("bind_tensors() must be called before publish_version()")
         method = self._full_tensor()
@@ -257,7 +289,9 @@ class TrainerRuntime:
                     version=version,
                     tensors=self._bound_tensors,
                 )
-                method.publish(version=version, staged=staged)
+                method.publish(
+                    version=version, staged=staged, before_advertise=before_advertise
+                )
         finally:
             payload = timing.emit(recorder, logger)
             if payload is not None:
@@ -274,9 +308,13 @@ class TrainerRuntime:
         self._last_full_tensor_metrics = {}
         return metrics
 
+    def validate_close(self) -> None:
+        """Check for outstanding readers before tearing down the client."""
+
     def close(self) -> None:
         if self._closed:
             return
+        self.validate_close()
         if self.method is not None:
             try:
                 self.method.close()

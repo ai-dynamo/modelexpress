@@ -18,7 +18,11 @@ from modelexpress_rl.inference.engines.sglang import (
     get_modelexpress_generator,
 )
 from modelexpress_rl.inference.engines.sglang.installer import _SglangInstaller
-from modelexpress_rl.inference.plan import PreparedCheckpointArtifact
+from modelexpress_rl.inference.engines.sglang import runtime as sglang_runtime
+from modelexpress_rl.inference.plan import (
+    PreparedCheckpointArtifact,
+    WeightSource,
+)
 from modelexpress_rl.inference.receiver import (
     PreparedCheckpoint,
     ReceiverInstallError,
@@ -299,6 +303,30 @@ def test_generator_factory_can_retry_initialization(tmp_path, monkeypatch):
     assert initialize.call_count == 2
 
 
+def test_trainer_nixl_factory_reuses_client_without_staging(tmp_path, monkeypatch):
+    runner = _runner(tmp_path)
+    runner.server_args.modelexpress_config = {
+        "model_name": "model",
+        "weight_source": "TRAINER",
+    }
+    initialize = Mock()
+    monkeypatch.setattr(ModelExpressGeneratorClient, "initialize", initialize)
+
+    assert get_modelexpress_generator(runner) is get_modelexpress_generator(runner)
+
+    initialize.assert_called_once()
+    config = initialize.call_args.args[0]
+    assert config.engine_context.weight_source is WeightSource.TRAINER
+    assert config.staging_buffer_bytes is None
+    create_runtime = Mock()
+    monkeypatch.setattr(sglang_runtime, "create_trainer_engine_runtime", create_runtime)
+    assert (
+        _create_sglang_engine_runtime(config.engine_context)
+        is create_runtime.return_value
+    )
+    create_runtime.assert_called_once_with(runner)
+
+
 def test_sglang_install_uses_the_prepared_checkpoint(tmp_path, monkeypatch):
     runner = _runner(tmp_path)
     installer = _SglangInstaller(runner)
@@ -317,7 +345,7 @@ def test_sglang_install_uses_the_prepared_checkpoint(tmp_path, monkeypatch):
 def test_sglang_install_rejects_unsupported_prepared_artifact(tmp_path):
     installer = _SglangInstaller(_runner(tmp_path))
 
-    with pytest.raises(TypeError, match="requires a prepared checkpoint"):
+    with pytest.raises(TypeError, match="PreparedCheckpointArtifact"):
         installer.install(object())
 
 
@@ -350,3 +378,47 @@ def test_sglang_install_wraps_errors(
 
     with pytest.raises(ReceiverInstallError, match=message):
         installer.install(_prepared(tmp_path))
+
+
+@pytest.mark.parametrize(
+    "dp_size, pp_size, quantization",
+    [(1, 1, None), (1, 1, "fp8"), (2, 1, None), (1, 2, None)],
+)
+def test_packed_refit_uses_engine_and_rank_for_routing(
+    monkeypatch, tmp_path, dp_size, pp_size, quantization
+):
+    parallel = SimpleNamespace(dp_size=dp_size, pp_size=pp_size, tp_rank=0)
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.runtime_context",
+        SimpleNamespace(get_parallel=lambda: parallel),
+    )
+    runner = _runner(tmp_path)
+    runner.gpu_id = 0
+    runner.model_config.quantization = quantization
+    runner.model_config.dtype = torch.float16
+    runner.server_args.moe_runner_backend = "deep_gemm"
+    runner.server_args.dist_init_addr = "engine:1234"
+    if dp_size != 1 or pp_size != 1:
+        with pytest.raises(ValueError, match="one rollout replica"):
+            sglang_runtime.create_trainer_engine_runtime(runner)
+        return
+    runtime = sglang_runtime.create_trainer_engine_runtime(runner)
+    assert runtime.buffered_trainer.worker_rank == parallel.tp_rank
+    assert runtime.buffered_trainer.reader_id == "engine:1234/0"
+
+
+def test_packed_nixl_install_propagates_sglang_finalization_error():
+    from modelexpress_rl.inference.plan import PreparedRuntimeTensors
+
+    finalize = Mock(side_effect=[None, "incomplete weight update"])
+    runner = SimpleNamespace(weight_updater=SimpleNamespace(end_weight_update=finalize))
+    installer = _SglangInstaller(
+        runner, artifact_types=frozenset({PreparedRuntimeTensors})
+    )
+    prepared = PreparedRuntimeTensors(staged=SimpleNamespace(tensors={}))
+
+    assert installer.install(prepared) == {}
+    finalize.assert_called_once_with(run_post_load=True)
+    with pytest.raises(ReceiverInstallError, match="incomplete weight update"):
+        installer.install(prepared)

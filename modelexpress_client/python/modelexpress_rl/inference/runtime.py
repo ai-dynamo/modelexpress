@@ -23,9 +23,11 @@ from .methods import (
     LoadTimeTensorNixlUpdateMethod,
     RuntimeTensorNixlUpdateMethod,
 )
+from .methods.buffered_trainer import BufferedTrainerNixlUpdateMethod
 from .nixl_staged_transfer import _NixlStagedTransfer
 from .plan import (
     EngineInstaller,
+    PreparedRuntimeTensors,
     SourceResolver,
     StreamingSettings,
     UpdateMethod,
@@ -64,12 +66,23 @@ class FullTensorEngineCapability:
 
 
 @dataclass(frozen=True)
+class BufferedTrainerCapability:
+    """Live parameters addressed by the trainer using the rollout rank."""
+
+    device_id: int
+    worker_rank: int
+    parameters: Callable[[], dict[str, Any]]
+    reader_id: str | None = None
+
+
+@dataclass(frozen=True)
 class EngineRuntime:
     """Engine-specific installation and target geometry."""
 
     model_name: str
     installer: EngineInstaller
     full_tensor: FullTensorEngineCapability | None = None
+    buffered_trainer: BufferedTrainerCapability | None = None
 
 
 class GeneratorRuntime:
@@ -157,8 +170,9 @@ def _validate_source_order(
     supported_sources = set()
     if object_storage is not None:
         supported_sources.add(WeightSource.OBJECT_STORAGE)
-    if engine.full_tensor is not None:
+    if engine.buffered_trainer is not None or engine.full_tensor is not None:
         supported_sources.add(WeightSource.TRAINER)
+    if engine.full_tensor is not None:
         if (
             engine.full_tensor.runtime_tensors
             and engine.full_tensor.nixl_manager is not None
@@ -298,15 +312,18 @@ def initialize_generator_runtime(
         object_storage=object_storage,
         source_order=resolved_source_order,
     )
-    if (
-        WeightSource.TRAINER in resolved_source_order
-        and LoadTimeTensorNixlUpdateMethod.capabilities_for(
-            streaming is not None
-        ).artifact_type
-        not in engine.installer.capabilities.artifact_types
-    ):
-        mode = "bounded streaming" if streaming is not None else "full-copy"
-        raise ValueError(f"engine does not support {mode} installation")
+    if WeightSource.TRAINER in resolved_source_order:
+        if engine.buffered_trainer is not None:
+            artifact_type = PreparedRuntimeTensors
+            mode = "trainer-packed"
+        else:
+            bounded = streaming is not None
+            artifact_type = LoadTimeTensorNixlUpdateMethod.capabilities_for(
+                bounded
+            ).artifact_type
+            mode = "bounded streaming" if bounded else "full-copy"
+        if artifact_type not in engine.installer.capabilities.artifact_types:
+            raise ValueError(f"engine does not support {mode} installation")
     methods: list[UpdateMethod] = []
     p2p_client = None
     canonical_method = None
@@ -336,18 +353,30 @@ def initialize_generator_runtime(
             source in {WeightSource.GENERATOR, WeightSource.TRAINER}
             for source in resolved_source_order
         ):
-            if engine.full_tensor is None:
+            if engine.full_tensor is None and engine.buffered_trainer is None:
                 raise ValueError("full-tensor source requires engine support")
             p2p_method_start = len(methods)
             try:
                 if WeightSource.TRAINER in resolved_source_order:
-                    methods.append(
-                        _create_load_time_tensor_method(
-                            capability=engine.full_tensor,
-                            worker_id=worker_id,
-                            streaming=streaming,
+                    if engine.buffered_trainer is None:
+                        methods.append(
+                            _create_load_time_tensor_method(
+                                capability=engine.full_tensor,
+                                worker_id=worker_id,
+                                streaming=streaming,
+                            )
                         )
-                    )
+                    else:
+                        methods.append(
+                            BufferedTrainerNixlUpdateMethod(
+                                reader_id=engine.buffered_trainer.reader_id
+                                or str(engine.buffered_trainer.worker_rank),
+                                device_id=engine.buffered_trainer.device_id,
+                                worker_id=worker_id,
+                                tensors=engine.buffered_trainer.parameters,
+                                timeout=rpc_timeout_seconds,
+                            )
+                        )
                 if WeightSource.GENERATOR in resolved_source_order:
                     p2p_client = MxClient(server_url=server_url)
                     methods.append(
@@ -417,6 +446,7 @@ def initialize_generator_runtime(
 
 
 __all__ = [
+    "BufferedTrainerCapability",
     "EngineRuntime",
     "FullTensorEngineCapability",
     "GeneratorRuntime",

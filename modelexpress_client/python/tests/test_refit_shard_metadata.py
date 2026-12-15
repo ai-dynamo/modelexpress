@@ -471,6 +471,23 @@ def test_resolution_checks_replica_coverage_only_in_debug_mode(
     assert len(protocol.worker.stable_requests) == (2 if debug else 1)
 
 
+@pytest.mark.parametrize("capacity", [128, 256])
+def test_debug_slot_coverage_ignores_addresses(protocol, monkeypatch, replicas, capacity):
+    from modelexpress_rl.refit.buffered_pull import PublishedSlot, SlotManifest
+
+    monkeypatch.setenv("MX_REFIT_DEBUG_VALIDATE_REPLICAS", "1")
+    for index, replica in enumerate(replicas):
+        slot = PublishedSlot("0", 0, 4096 + index, capacity if index else 128, 8192 + index)
+        blob = SlotManifest(b"agent", replica.worker_id, "trainer:19000", [slot]).encode()
+        replica.stable_metadata_digest = hashlib.sha256(blob).hexdigest()
+        protocol.worker.blobs[replica.stable_metadata_digest] = blob
+    if capacity == 128:
+        next(protocol.resolver.candidates(protocol.version))
+    else:
+        with pytest.raises(RuntimeError, match="replicas disagree"):
+            next(protocol.resolver.candidates(protocol.version))
+
+
 @pytest.mark.parametrize("failure", [
     "unavailable", "debug_unavailable", "deadline_exceeded", "debug_deadline_exceeded", "digest", "permission_denied",
 ])

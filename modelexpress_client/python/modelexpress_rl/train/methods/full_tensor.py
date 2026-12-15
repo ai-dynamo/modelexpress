@@ -94,6 +94,7 @@ class FullTensorNixlPublicationMethod:
         *,
         version: WeightVersionRef,
         staged: object,
+        before_advertise: Callable[[], None] | None = None,
     ) -> None:
         if not isinstance(staged, StagedWeightVersionShardData):
             raise TypeError("full-tensor publication received an invalid shard")
@@ -128,8 +129,8 @@ class FullTensorNixlPublicationMethod:
             version_response.version.trainer_mesh_id,
             version_response.version.trainer_mesh_generation,
         )
-        if self._metadata_identity == identity:
-            assert self._metadata_digest == stable_digest
+        if self._metadata_identity == identity and self._metadata_digest != stable_digest:
+            raise RuntimeError("changed registrations require a new mesh or generation")
         if self._metadata_identity != identity and self.published:
             raise RuntimeError("release published versions before changing trainer metadata")
         record = (
@@ -169,6 +170,13 @@ class FullTensorNixlPublicationMethod:
             version_metadata_digest=content_digest,
             metadata_endpoint=endpoint,
         )
+        if before_advertise is not None:
+            try:
+                before_advertise()
+            except BaseException:
+                if record is not None:
+                    self.discard_local_version(version)
+                raise
         self.published.setdefault(version.version_id, []).append(staged)
         with refit_span(
             "setup_registration",
@@ -206,11 +214,15 @@ class FullTensorNixlPublicationMethod:
                 ):
                     raise
                 sleep(min(0.05, max(deadline - monotonic(), 0)))
+        self.discard_local_version(version)
+
+    def discard_local_version(self, version: WeightVersionRef) -> None:
+        """Drop local state only when the shard is known to be unavailable."""
         self._manifest_publisher.release_version_metadata(
             version_id=version.version_id,
-            logical_shard_id=logical_shard_id,
+            logical_shard_id=self.logical_shard_id,
         )
-        del self.published[version.version_id]
+        self.published.pop(version.version_id, None)
 
     def close(self) -> None:
         self.published.clear()

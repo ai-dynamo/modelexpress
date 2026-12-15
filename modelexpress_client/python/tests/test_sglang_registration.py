@@ -4,20 +4,22 @@
 """SGLang installs the RL loader through its replacement hook."""
 
 import sys
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch.nn as nn
 
+from modelexpress_rl.inference.engines.sglang.loader import RLMxModelLoader
 from tests.test_sglang_loader import (
     _device_config,
     _load_config,
     _model_config,
 )
-from modelexpress_rl.inference.engines.sglang.loader import RLMxModelLoader
 
 
-def test_register_replaces_base_loader_only_for_rl(monkeypatch):
+@pytest.mark.parametrize("chain", ["INFERENCE", "RL"])
+def test_register_replaces_base_loader_only_for_rl(monkeypatch, chain):
     from modelexpress_rl.inference.engines.sglang import registration
 
     calls = []
@@ -26,7 +28,7 @@ def test_register_replaces_base_loader_only_for_rl(monkeypatch):
         module.__path__ = []
         monkeypatch.setitem(sys.modules, name, module)
     hooks = ModuleType("sglang.srt.plugins.hook_registry")
-    hooks.HookType = type("HookType", (), {"REPLACE": "replace"})
+    hooks.HookType = type("HookType", (), {"REPLACE": "replace", "AFTER": "after"})
     hooks.HookRegistry = type(
         "HookRegistry",
         (),
@@ -36,17 +38,50 @@ def test_register_replaces_base_loader_only_for_rl(monkeypatch):
     monkeypatch.setattr(registration, "_registered", False)
     monkeypatch.setattr(registration, "configure_engine_logging", lambda engine: None)
 
-    monkeypatch.setenv("MX_LOAD_STRATEGY_CHAIN", "INFERENCE")
+    monkeypatch.setenv("MX_LOAD_STRATEGY_CHAIN", chain)
     registration.register()
-    assert calls == []
+    registration.register()
+    assert calls.pop(0) == (
+        (
+            "sglang.srt.model_executor.model_runner.ModelRunner.init_weight_updater",
+            registration._initialize_trainer_receiver,
+        ),
+        {"hook_type": hooks.HookType.AFTER},
+    )
+    if chain == "RL":
+        assert calls.pop() == (
+            ("modelexpress.engines.sglang.loader.MxModelLoader", RLMxModelLoader),
+            {"hook_type": hooks.HookType.REPLACE},
+        )
+    assert not calls
 
-    monkeypatch.setenv("MX_LOAD_STRATEGY_CHAIN", "RL")
-    registration.register()
-    registration.register()
-    assert calls == [
-        (("modelexpress.engines.sglang.loader.MxModelLoader", RLMxModelLoader),
-         {"hook_type": hooks.HookType.REPLACE})
-    ]
+
+@pytest.mark.parametrize("config", [None, {}, {"weight_source": "OBJECT_STORAGE"}])
+def test_startup_skips_non_trainer_sources(monkeypatch, config):
+    from modelexpress_rl.inference.engines.sglang import registration
+
+    factory = Mock()
+    monkeypatch.setattr(registration, "get_modelexpress_generator", factory)
+    runner = SimpleNamespace(server_args=SimpleNamespace(modelexpress_config=config))
+    registration._initialize_trainer_receiver(None, runner)
+    factory.assert_not_called()
+
+
+def test_startup_caches_trainer_client_for_update_and_shutdown(monkeypatch):
+    from modelexpress_rl.inference.client import ModelExpressGeneratorClient
+    from modelexpress_rl.inference.engines.sglang import registration
+
+    initialize = Mock()
+    monkeypatch.setattr(ModelExpressGeneratorClient, "initialize", initialize)
+    state = SimpleNamespace(generator=None)
+    runner = SimpleNamespace(
+        server_args=SimpleNamespace(modelexpress_config='{"weight_source":"TRAINER"}'),
+        weight_updater=SimpleNamespace(_modelexpress=state),
+    )
+    registration._initialize_trainer_receiver(None, runner)
+    assert state.generator is initialize.return_value
+    assert registration.get_modelexpress_generator(runner) is state.generator
+    initialize.assert_called_once()
 
 
 def test_sglang_rl_chain_rejects_draft(monkeypatch):

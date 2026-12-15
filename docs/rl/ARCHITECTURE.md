@@ -156,7 +156,7 @@ flowchart LR
 
     subgraph Trainer["Trainer rank"]
         TR["TrainerRuntime"]
-        TA["Explicit engine context<br/>Megatron or FSDP"]
+        TA["Trainer adapter<br/>Megatron, FSDP or buffered slots"]
         PM["Publication method<br/>full tensor NIXL or canonical checkpoint"]
         B["Registered source buffers"]
         M["RefitWorkerService<br/>metadata endpoint"]
@@ -315,11 +315,19 @@ enforced by initialization, reconstruction, and activation.
 | Load engine weights | None | Shared | Shared |
 | Commit activation when the installation context exits | None | Shared | Exclusive |
 
-The corresponding trainer composition is owned by `TrainerRuntime`. Public
-`FSDPTrainerContext` and `MegatronTrainerContext` select only engine capture;
-full-tensor NIXL and canonical-checkpoint object-storage publication remain separate
-method implementations. This keeps transport, payload preparation, engine
-geometry, and framework orchestration independently replaceable.
+`ModelExpressTrainerClient` selects the runtime at initialization. Megatron,
+FSDP and buffered sources share the same `bind_tensors()`, `publish_version()`
+and `release_version()` calls and full-tensor NIXL publication method.
+
+For streaming, start with
+[`_BufferedTrainer`](../../modelexpress_client/python/modelexpress_rl/train/engines/buffered/trainer.py).
+It implements the trainer runtime for any framework that supplies a
+[`BufferedTensorSource`](CONFIGURATION.md#implement-a-buffered-trainer-source).
+The framework chooses the destination readers and packs the tensors.
+`BufferedSlotAdapter` registers the source buffers and headers across versions.
+Each `BufferedPublication` tracks acknowledgements for one version. The
+runtime waits for readers to drain before releasing that version.
+
 For canonical publication, the runtime selects `S3Client` or `AzureBlobClient`.
 Both implement the internal `ObjectStorageWriter` interface for immutable writes
 and resource cleanup.
@@ -772,16 +780,82 @@ modelexpress_client/python/modelexpress_rl/
 
 ### SGLang refit integration
 
-SGLang obtains its rank-local object-storage refit client through
+SGLang obtains its rank-local refit client through
 `modelexpress_rl.inference.engines.sglang.get_modelexpress_generator(model_runner)`.
 The factory reads `model_runner.server_args.modelexpress_config` as JSON or a
-dictionary, resolves the local seed checkpoint when no seed path is supplied,
-and reuses the client cached on `model_runner.modelexpress_generator`.
+dictionary and caches the client on `model_runner.modelexpress_generator`.
+
+SGLang closes the cached client during scheduler shutdown. The `weight_source`
+setting selects how each rank receives an update.
+
+#### Trainer pull over NIXL (`TRAINER`)
+
+Miles packs weights into the layout each SGLang rank expects. While Miles
+fills one pinned host buffer, SGLang can pull the previous group from the
+other. This lets each sender stream a model larger than its two buffers.
+
+**Setup.** For `TRAINER`, the ModelExpress SGLang plugin initializes the
+rank's NIXL agent and registers the loaded GPU weights at engine startup.
+The first refit connects to the trainer. If the weights move, the receiver
+registers their new storage before pulling.
+
+Each sender calls `trainer.bind_tensors(source)` with a
+`BufferedTensorSource`. The MX trainer client registers the buffers and
+returns the sender's shard metadata. Miles collects the bindings across
+trainer ranks and uses the MX control client to create a trainer mesh.
+
+Miles reuses the mesh across training steps. If buffers or reader assignments
+change, senders rebind after releasing the previous version. MX reuses
+unchanged registrations. Miles updates mesh membership when workers change
+but cover the same logical shards. It creates a new mesh when coverage changes
+or when new buffer addresses would otherwise leave the mesh metadata unchanged.
+The mesh creation key tracks the binding generation independently of the step.
+
+**Each weight update follows four steps.**
+
+1. Miles rank zero calls `ModelExpressControlClient.create_full_tensor_version()`
+   with the mesh ID. Each sender calls `trainer.publish_version(version=version.ref)`.
+   MX activates the publication before subscribing so the source can send
+   its first bucket immediately. If subscription fails, MX clears the local
+   version and its checksums without advertising the slots.
+2. Rank zero pauses generation and starts the SGLang pulls in the background.
+   For each parameter group, Miles calls `on_bucket(readers, pack)`. MX waits
+   for a free slot, calls `pack(slot)` on the producer thread, and tells the
+   selected readers which tensors are ready.
+3. Each rank's MX generator client checks the bucket header against the live
+   parameters, reads directly into GPU memory in bounded NIXL batches, and verifies any
+   supplied checksum before acknowledging the bucket. MX lets the sender
+   overwrite the slot only after all selected readers acknowledge it.
+4. Miles calls `on_finish()` once packing ends, including on a packing error.
+   This ends the stream. On success, SGLang runs post-load processing after
+   all parameters arrive. Miles waits for installation, records the training
+   version on the engines, and calls `trainer.release_version(version=version.ref)`
+   on each sender. Rank zero deletes the MX version and resumes generation
+   after every sender releases it.
+
+If the server rejects a shard before registration, the trainer can retry.
+An ambiguous RPC outcome keeps the buffers reserved because a reader may
+already have access. Waiting for an acknowledgement is timed separately
+from waiting for the first reader or for the trainer to pack another bucket.
+
+For quantized models, Miles packs weights and scales in the destination
+dtypes. If post-load processing changes parameter addresses or layouts, the
+generator registers the current parameters before the next pull. A failed
+read can leave partially updated weights. Restart the receiver from a
+consistent checkpoint before serving again.
+
+See [SGLang trainer refit](CONFIGURATION.md#sglang-trainer-refit) for the
+Miles launch flags and the source callback contract.
+
+#### Object storage (`OBJECT_STORAGE`, default)
+
+When `weight_source` is omitted, the factory uses object storage. It resolves
+the local seed checkpoint from the model path and revision if
+`seed_checkpoint_path` is omitted.
 `object_storage_type` selects `S3` (the default) or `AZURE`. S3 connection settings
 use `object_storage_endpoint_url` and `object_storage_region_name`, matching the
 vLLM integration. Azure rejects these S3-only settings and uses the Azure SDK
-authentication configuration. SGLang owns update coordination and closes the
-cached client during scheduler shutdown.
+authentication configuration.
 
 ### vLLM Refit Installation
 

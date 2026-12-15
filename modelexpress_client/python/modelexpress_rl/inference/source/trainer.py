@@ -13,7 +13,8 @@ from time import perf_counter
 
 import grpc
 from modelexpress_rl import envs
-from modelexpress_rl.refit.reshard.rendezvous import unwrap_rendezvous_blob
+from modelexpress_rl.refit.buffered_pull import SLOT_SCHEMA, SlotManifest
+from modelexpress_rl.refit.reshard.rendezvous import decode_stable_manifest
 from modelexpress_rl.refit.timing import add_refit_duration, refit_span
 
 from ... import refit_pb2, refit_pb2_grpc
@@ -258,7 +259,14 @@ class TrainerSourceResolver(SourceResolver):
                             continue
                         group.sources[publication.worker_id] = source
                     if debug_validate:
-                        coverage.add(bound_tensor_manifest(json.loads(source.metadata)["tensors"]))
+                        payload = json.loads(source.metadata)
+                        if payload.get("schema") == SLOT_SCHEMA:
+                            slots = SlotManifest.from_payload(payload).slots
+                            coverage.add(frozenset(
+                                (s.reader_id, s.slot_id, s.capacity_bytes) for s in slots
+                            ))
+                        else:
+                            coverage.add(bound_tensor_manifest(payload["tensors"]))
                 if len(coverage) > 1:
                     raise RuntimeError(
                         f"trainer replicas disagree on tensor coverage for slot {group.source_slot_id!r}"
@@ -435,7 +443,11 @@ class TrainerSourceResolver(SourceResolver):
         ):
             raise RuntimeError(f"stable metadata digest mismatch for source slot {shard.logical_shard_id!r}")
         try:
-            tensors = unwrap_rendezvous_blob(blob, stable=True).tensors
+            manifest = decode_stable_manifest(blob)
+            if isinstance(manifest, SlotManifest):
+                # Slot contents change within a version and have no stable checksum.
+                return blob, {}
+            tensors = manifest.tensors
             keys = {
                 (tensor.name, index): (
                     tensor.name, item.agent_name, item.addr,
