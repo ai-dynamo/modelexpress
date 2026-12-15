@@ -490,6 +490,114 @@ class TestCollectModuleTensors:
         tensors = collect_module_tensors(model, backend)
         assert "nc_view.__storage" in tensors
 
+    # Issue #1093: dedupe by data_ptr alone kept whichever same-address view
+    # was visited first, so a shorter view first dropped the longer one and
+    # its tail was never transferred.
+    @staticmethod
+    def _same_address_views(storage, order):
+        # a.weight is the first half of b.weight: same data_ptr, different length.
+        views = {"a": storage[:2], "b": storage}
+        model = nn.Module()
+        for name in order:
+            model.add_module(name, nn.Linear(1, 1, bias=False))
+            getattr(model, name).weight = nn.Parameter(views[name], requires_grad=False)
+        return model
+
+    @pytest.mark.parametrize("order", [("a", "b"), ("b", "a")])
+    def test_same_address_views_keep_longest_range(
+        self, mock_accelerator_backend_cls, order
+    ):
+        backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+        storage = torch.tensor([1.0, 2.0, 3.0, 4.0])
+
+        tensors = collect_module_tensors(
+            self._same_address_views(storage, order), backend
+        )
+
+        assert {k: (v.data_ptr(), v.nbytes) for k, v in tensors.items()} == {
+            "b.weight": (storage.data_ptr(), storage.nbytes)
+        }
+
+    @pytest.mark.parametrize("order", [("a", "b"), ("b", "a")])
+    def test_same_address_views_fully_received(self, order):
+        """CPU reproduction from #1093: receive_from_source copies every byte."""
+        import ctypes
+
+        from modelexpress.nixl_transfer import NixlTransferManager
+
+        class HostOnly(CudaAcceleratorBackend):
+            def is_accel_tensor(self, tensor):
+                return tensor.device.type == "cpu"
+
+            def set_device(self, device_id):
+                pass
+
+            def synchronize(self, device_id=None):
+                pass
+
+        class MemcpyAgent:  # stands in for NIXL: copies exactly the requested ranges
+            def prep_xfer_dlist(self, xfer_list, **kw):
+                return xfer_list
+
+            def make_prepped_xfer(
+                self, operation, local_xfer_side, remote_xfer_side, *a, **kw
+            ):
+                return list(zip(local_xfer_side, remote_xfer_side))
+
+            def transfer(self, pairs):
+                for (dst, n, _), (src, _, _) in pairs:
+                    ctypes.memmove(dst, src, n)
+
+            def check_xfer_state(self, pairs):
+                return "DONE"
+
+            def release_xfer_handle(self, pairs):
+                pass
+
+        src = torch.tensor([1.0, 2.0, 3.0, 4.0])
+        dst = torch.zeros(4)
+        managers = []
+        for storage in (src, dst):
+            tensors = collect_module_tensors(
+                self._same_address_views(storage, order), HostOnly()
+            )
+            manager = NixlTransferManager("t1093", 0, accelerator_backend=HostOnly())
+            manager._build_tensor_descriptors(tensors)
+            managers.append(manager)
+        receiver = managers[1]
+        receiver._agent = MemcpyAgent()
+
+        nbytes, _, _ = receiver.receive_from_source(
+            b"",
+            managers[0]._tensor_descriptors,
+            remote_agent_name="src",
+            require_exact_match=True,
+        )
+
+        assert nbytes == src.nbytes
+        assert dst.tolist() == [1.0, 2.0, 3.0, 4.0]
+
+    @pytest.mark.parametrize("prefix_first", [True, False])
+    def test_contiguous_prefix_does_not_hide_storage_view(
+        self, mock_accelerator_backend_cls, prefix_first
+    ):
+        """A contiguous prefix at the storage base must not suppress the
+        full-storage view of a non-contiguous tensor sharing that base."""
+        backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+        base = torch.randn(4, 4)
+        entries = [("prefix", base[0]), ("nc_view", base.T)]
+        if not prefix_first:
+            entries.reverse()
+        model = nn.Module()
+        for name, t in entries:
+            model.register_buffer(name, t, persistent=False)
+
+        tensors = collect_module_tensors(model, backend)
+
+        assert {k: (v.data_ptr(), v.nbytes) for k, v in tensors.items()} == {
+            "nc_view.__storage": (base.data_ptr(), base.nbytes)
+        }
+
 
 # ---------------------------------------------------------------------------
 # Traversal robustness. Both shapes below were hit on SGLang + Kimi-K3, where
