@@ -10,7 +10,11 @@ from .client import (
     ObjectStorageConfig,
     StagedWeightVersionShard,
 )
-from .context import FSDPTrainerContext, MegatronTrainerContext, TrainerEngineContext
+from .context import (
+    FSDPTrainerContext,
+    MegatronTrainerContext,
+    TrainerEngineContext,
+)
 
 __all__ = [
     "FSDPTrainerContext",

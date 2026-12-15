@@ -104,7 +104,18 @@ class TrainerRuntime:
         process_group: Any,
         service: Callable[[], refit_pb2_grpc.RefitServiceStub],
         rpc_timeout_seconds: float,
+        preexported_host_tensors: bool = False,
     ) -> TrainerRuntime:
+        if preexported_host_tensors and (
+            engine_context is not None
+            or object_storage is not None
+            or staging_mode is not TrainerStagingMode.IN_PLACE
+            or payload_format is not WeightPayloadFormat.FULL_TENSOR
+        ):
+            raise ValueError(
+                "preexported_host_tensors requires IN_PLACE and FULL_TENSOR "
+                "without an engine_context or object_storage"
+            )
         if object_storage is not None:
             read_seed_tensor, _ = make_tensor_reader(
                 object_storage.seed_checkpoint_path
@@ -134,7 +145,7 @@ class TrainerRuntime:
                 raise
             return cls(method=method, resources=None)
 
-        if engine_context is None:
+        if engine_context is None and not preexported_host_tensors:
             raise ValueError("engine_context is required for full-tensor publication")
         resolved_device_id = device_id
         if resolved_device_id is None:
@@ -156,11 +167,19 @@ class TrainerRuntime:
                 raise ValueError("MX_WORKER_HOST is required")
 
             def create_full_tensor() -> FullTensorNixlPublicationMethod:
-                adapter = _create_trainer_adapter(
-                    engine_context,
-                    manager=manager,
-                    nixl_metadata_endpoint=f"{host}:{manager.listen_port}",
-                )
+                endpoint = f"{host}:{manager.listen_port}"
+                if engine_context is None:
+                    from .engines.hf import HostHfTensorAdapter
+
+                    adapter = HostHfTensorAdapter(
+                        manager=manager, nixl_metadata_endpoint=endpoint
+                    )
+                else:
+                    adapter = _create_trainer_adapter(
+                        engine_context,
+                        manager=manager,
+                        nixl_metadata_endpoint=endpoint,
+                    )
                 return FullTensorNixlPublicationMethod(
                     adapter=adapter,
                     staging_mode=staging_mode,

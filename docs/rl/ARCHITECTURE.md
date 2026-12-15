@@ -200,12 +200,16 @@ version-specific checksums separately. Generators cache stable metadata by mesh
 generation, shard and worker, but check each version's publication and checksums.
 With checksum verification disabled, the version metadata RPC is skipped.
 Redis pins each worker/shard digest per generation; physical registration changes require advancing it.
+When publishing caller-owned pinned host tensors, adjacent views of the same
+allocation share a NIXL registration. The manifest still advertises each
+logical tensor's own address and geometry.
 
 Trainers publish stable metadata before version checksums and advertisements,
 retaining staged buffer owners before registration and retaining checksums on registration errors.
 Replacing physical metadata requires all owned versions to retire; version
 checksum records are deleted only after the lease fence. Stable metadata remains
 available for reuse. Mesh creation validates bindings; updates validate changed members.
+
 For S3, `WeightVersion.object_storage` identifies the storage type and global
 `model.safetensors.index.json` URI directly; the server validates only this
 typed location and does not contact S3.
@@ -223,6 +227,12 @@ cleanup fails. The cleanup error is reported; retrying apply retries lease clean
 without reinstalling weights or publishing the version again.
 With bounded staging configured, the same handle holds deferred batch reads;
 `apply_weight()` performs pipelined transfer and installation.
+The SGLang trainer-source integration accepts `staging_buffer_bytes`
+and `staging_buffers_count` in its ModelExpress configuration. Two 512 MiB
+arenas let it prefetch the next batch while installing the current batch
+into live parameters. The receiver caches the plan and registered arenas
+across versions with the same layout and source bindings. The trainer
+continues publishing an immutable, complete snapshot before reads begin.
 
 Trainer metadata uses plaintext gRPC without worker authentication. Metadata
 digests detect corruption but do not establish source identity. Deploy RL refit only on a trusted, network-isolated cluster and
@@ -323,6 +333,11 @@ geometry, and framework orchestration independently replaceable.
 For canonical publication, the runtime selects `S3Client` or `AzureBlobClient`.
 Both implement the internal `ObjectStorageWriter` interface for immutable writes
 and resource cleanup.
+
+Full-tensor NIXL publication uses the `TrainerEngineAdapter` contract.
+Megatron and FSDP adapters capture native tensors. The
+`HostHfTensorAdapter` in `train/engines/hf/adapter.py` binds pre-exported HF
+tensors in pinned CPU buffers for in-place staging.
 
 Miles owns `UpdateWeightFromModelExpressDelta` in
 `miles.backends.training_utils.weight_update.protocols.modelexpress`. Its
@@ -772,11 +787,12 @@ modelexpress_client/python/modelexpress_rl/
 
 ### SGLang refit integration
 
-SGLang obtains its rank-local object-storage refit client through
+SGLang obtains its rank-local refit client through
 `modelexpress_rl.inference.engines.sglang.get_modelexpress_generator(model_runner)`.
 The factory reads `model_runner.server_args.modelexpress_config` as JSON or a
-dictionary, resolves the local seed checkpoint when no seed path is supplied,
-and reuses the client cached on `model_runner.modelexpress_generator`.
+dictionary and reuses the client cached on `model_runner.modelexpress_generator`.
+For object storage, it resolves the local seed checkpoint when no seed path is
+supplied. For trainer sources, it configures [NIXL tensor refit](CONFIGURATION.md#staging-streaming-and-verification).
 `object_storage_type` selects `S3` (the default) or `AZURE`. S3 connection settings
 use `object_storage_endpoint_url` and `object_storage_region_name`, matching the
 vLLM integration. Azure rejects these S3-only settings and uses the Azure SDK
@@ -907,6 +923,10 @@ transfer the complete post-load runtime tensor set directly into existing live
 storage without re-running PWAL. The adapter rebuilds a trainer plan when
 validated source manifests change; an incompatible destination staging layout
 requires an engine restart.
+
+SGLang and vLLM share staged NIXL stream ownership through
+`PreparedStreamingTensors`. The installer drains GPU work before abandoning
+the stream. Failed reads or cleanup retain ownership of the staging buffers.
 
 ### Experimental streamed full refit
 
@@ -1401,6 +1421,21 @@ policy described below.
 | Trainer storage | Set `ModelExpressTrainerConfig.staging_mode` explicitly. Prefer `IN_PLACE` when its lifetime and dtype requirements hold; otherwise start with `COPY_TO_HOST`. |
 | Generator installation | Use `stage_weight()` followed by `apply_weight()`, then release the handle. Bounded staging defers batch reads until apply. |
 | Receiver memory | Set `ModelExpressGeneratorConfig.staging_buffer_bytes` per buffer and `staging_buffers_count` for bounded installation. `staging_device` selects host or device receive memory. |
+
+For NIXL pull, Miles exports complete Hugging Face tensors through the selected
+trainer's exporter before publication. Set `preexported_host_tensors=True` on
+`ModelExpressTrainerConfig` with `FULL_TENSOR` and `IN_PLACE` for this
+input. Each publishing worker binds its assigned tensor names to stable,
+contiguous, pinned CPU buffers. Each tensor retains its own dtype. The
+framework completes each host copy before calling
+`publish_version()` and waits for `release_version()` before overwriting the
+buffers. ModelExpress registers the buffers for NIXL and reports each tensor's
+full shape and zero shard offset so the receiver can read just its own region.
+
+For unquantized SGLang models using the Triton MoE backend, the refit endpoint can
+select `weight_source: TRAINER`. SGLang exposes its loader dispatch for capture.
+ModelExpress captures SGLang's loader writes and replays them into existing
+parameter storage. Source views can be staged in full or in bounded batches.
 
 For unquantized vLLM models whose weights leave insufficient memory for a second
 complete weight copy, initialize the generator with

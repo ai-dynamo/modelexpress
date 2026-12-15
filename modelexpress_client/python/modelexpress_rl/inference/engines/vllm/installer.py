@@ -34,6 +34,7 @@ from modelexpress_rl.refit.reshard.geometry import (
     capture_weights,
     convert_source_weights,
     overlapping_destination_groups,
+    tensor_layout_fingerprint,
 )
 from modelexpress_rl.refit.reshard.types import IncompleteRefit
 from modelexpress_rl.refit.timing import refit_span
@@ -379,10 +380,7 @@ class _VllmInstaller(EngineInstaller):
             (
                 name,
                 id(parameter),
-                parameter.data_ptr(),
-                tuple(parameter.shape),
-                tuple(parameter.stride()),
-                parameter.dtype,
+                *tensor_layout_fingerprint(parameter),
                 parameter.device,
                 function_identity(original_loader(parameter)),
             )
@@ -396,10 +394,7 @@ class _VllmInstaller(EngineInstaller):
             (
                 name,
                 id(buffer),
-                buffer.data_ptr(),
-                tuple(buffer.shape),
-                tuple(buffer.stride()),
-                buffer.dtype,
+                *tensor_layout_fingerprint(buffer),
                 buffer.device,
                 function_identity(original_loader(buffer)),
                 None

@@ -72,7 +72,14 @@ __all__ = [
     "capture_geometry",
     "capture_weights",
     "convert_source_weights",
+    "tensor_layout_fingerprint",
 ]
+
+
+def tensor_layout_fingerprint(tensor: torch.Tensor) -> tuple:
+    """Identify the address and view geometry captured in a transfer plan."""
+    return tensor.data_ptr(), tuple(tensor.shape), tensor.stride(), tensor.dtype
+
 
 # Allowlist: pure view/slice/shape ops a weight loader may call. Maps
 # ``torch.Tensor.fn`` -> the method name used on replay. Anything else reaches
@@ -1347,6 +1354,7 @@ def capture_weights(
     default_weight_loader: Callable | None = None,
     *,
     source_replay: bool = False,
+    load_weights: Callable | None = None,
 ) -> CaptureResult:
     """Capture per-param slice geometry by dry-running ``load_weights`` with the
     pre-built ``weights`` against ``model`` (ideally a disposable meta twin).
@@ -1378,7 +1386,20 @@ def capture_weights(
     )
     if not source_replay:
         recorder.overlapping_owners = _overlapping_owners(recorder.destinations)
-    saved = _install_stamps(model, recorder, default_weight_loader)
+    def traced_loader(name, loader, *args, **kwargs):
+        previous = recorder.current
+        recorder.current = name
+        try:
+            return loader(*args, **kwargs)
+        finally:
+            recorder.current = previous
+
+    if load_weights is None:
+        run_loader = model.load_weights
+        saved = _install_stamps(model, recorder, default_weight_loader)
+    else:
+        run_loader = functools.partial(load_weights, weight_loader_override=traced_loader)
+        saved = []
     unsupported: list[str] = []
     unsupported_reasons: dict[str, str] = {}
     try:
@@ -1389,7 +1410,7 @@ def capture_weights(
         ) as guard:
             try:
                 with recorder.attempt():
-                    model.load_weights(sorted(weights.items()))
+                    run_loader(sorted(weights.items()))
             except UnsupportedReshard as bulk_error:
                 guard.reset()
                 # The per-source retry can succeed for every source even when bulk
@@ -1403,7 +1424,7 @@ def capture_weights(
                 for name, tensor in sorted(weights.items()):
                     source = getattr(tensor, "_name", name)
                     try:
-                        model.load_weights([(name, tensor)])
+                        run_loader([(name, tensor)])
                     except UnsupportedReshard as exc:
                         unsupported.append(source)
                         unsupported_reasons[source] = str(exc)

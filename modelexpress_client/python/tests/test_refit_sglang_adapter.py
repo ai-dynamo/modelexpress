@@ -18,7 +18,13 @@ from modelexpress_rl.inference.engines.sglang import (
     get_modelexpress_generator,
 )
 from modelexpress_rl.inference.engines.sglang.installer import _SglangInstaller
-from modelexpress_rl.inference.plan import PreparedCheckpointArtifact
+from modelexpress_rl.inference.engines.sglang import runtime as sglang_runtime
+from modelexpress_rl.inference.plan import (
+    PreparedCheckpointArtifact,
+    PreparedEngineTensors,
+    PreparedStreamingTensors,
+    WeightSource,
+)
 from modelexpress_rl.inference.receiver import (
     PreparedCheckpoint,
     ReceiverInstallError,
@@ -48,6 +54,26 @@ def _runner(tmp_path):
             _prepare_weights=Mock(return_value=(str(checkpoint), None, None)),
         ),
     )
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_hf_refit_accepts_unquantized_model_dtypes(monkeypatch, tmp_path, dtype):
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.runtime_context",
+        SimpleNamespace(get_parallel=lambda: SimpleNamespace(tp_rank=0)),
+    )
+    runner = _runner(tmp_path)
+    runner.gpu_id = 0
+    runner.model = SimpleNamespace(load_weights=lambda weights, weight_loader_override: None)
+    runner.model_config.dtype = dtype
+    runner.model_config.quantization = None
+    runner.server_args.moe_runner_backend = "triton"
+    context = SglangGeneratorContext(runner, WeightSource.TRAINER)
+    assert _create_sglang_engine_runtime(context).full_tensor.worker_rank == 0
+
+    runner.model_config.quantization = "fp8"
+    with pytest.raises(ValueError, match="unquantized"):
+        _create_sglang_engine_runtime(context)
 
 
 def _install_sglang_modules(monkeypatch, loader=None, setup_error=None):
@@ -299,6 +325,28 @@ def test_generator_factory_can_retry_initialization(tmp_path, monkeypatch):
     assert initialize.call_count == 2
 
 
+def test_trainer_nixl_factory_reuses_client_with_two_bounded_arenas(tmp_path, monkeypatch):
+    runner = _runner(tmp_path)
+    runner.server_args.modelexpress_config.update(
+        weight_source="TRAINER",
+        staging_buffer_bytes=512 * 1024**2,
+        staging_buffers_count=2,
+    )
+    initialize = Mock()
+    monkeypatch.setattr(ModelExpressGeneratorClient, "initialize", initialize)
+
+    assert get_modelexpress_generator(runner) is get_modelexpress_generator(runner)
+
+    initialize.assert_called_once()
+    config = initialize.call_args.args[0]
+    assert config.engine_context.weight_source is WeightSource.TRAINER
+    assert config.staging_buffer_bytes * config.staging_buffers_count == 1024**3
+    create_runtime = Mock()
+    monkeypatch.setattr(sglang_runtime, "create_trainer_engine_runtime", create_runtime)
+    assert _create_sglang_engine_runtime(config.engine_context) is create_runtime.return_value
+    create_runtime.assert_called_once_with(runner)
+
+
 def test_sglang_install_uses_the_prepared_checkpoint(tmp_path, monkeypatch):
     runner = _runner(tmp_path)
     installer = _SglangInstaller(runner)
@@ -317,7 +365,7 @@ def test_sglang_install_uses_the_prepared_checkpoint(tmp_path, monkeypatch):
 def test_sglang_install_rejects_unsupported_prepared_artifact(tmp_path):
     installer = _SglangInstaller(_runner(tmp_path))
 
-    with pytest.raises(TypeError, match="requires a prepared checkpoint"):
+    with pytest.raises(TypeError, match="PreparedCheckpointArtifact"):
         installer.install(object())
 
 
@@ -350,3 +398,162 @@ def test_sglang_install_wraps_errors(
 
     with pytest.raises(ReceiverInstallError, match=message):
         installer.install(_prepared(tmp_path))
+
+
+def test_nixl_tensor_refit_uses_native_loader_dispatch_and_preserves_storage():
+    from modelexpress_rl.inference.plan import PreparedEngineTensors
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(
+                torch.zeros((2, 4), dtype=torch.bfloat16)
+            )
+
+        def load_weights(self, weights, *, weight_loader_override=None):
+            for _, tensor in weights:
+                weight_loader_override("weight", self.load_local, self.weight, tensor)
+
+        @staticmethod
+        def load_local(destination, source):
+            destination.copy_(source.narrow(0, 2, 2))
+
+    model = Model()
+    installer = _SglangInstaller(
+        SimpleNamespace(model=model, device="cpu", gpu_id=None),
+        artifact_types=frozenset({PreparedEngineTensors, PreparedStreamingTensors}),
+    )
+    original = installer.fingerprint()
+    capture, layout = installer.capture([("hf.weight", torch.bfloat16, (4, 4))])
+    assert layout == {"weight": ((2, 4), torch.bfloat16)}
+    assert not capture.unsupported and not capture.unattributed
+    (recorded,) = capture.copies
+    assert recorded.src_name == "hf.weight"
+    assert recorded.op_chain[0][:2] == ("narrow", (0, 2, 2))
+    assert model.weight.count_nonzero() == 0
+    assert not hasattr(model.weight, "weight_loader")
+
+    from modelexpress_rl.inference.plan import SourceReplayBatch
+    from modelexpress_rl.refit.reshard.types import IncompleteRefit
+
+    incomplete = PreparedEngineTensors(
+        staged=SimpleNamespace(tensors=SourceReplayBatch((), capture.replay_id))
+    )
+    with pytest.raises(IncompleteRefit, match="all writes"):
+        installer.install(incomplete)
+    assert model.weight.count_nonzero() == 0
+
+    prepared = PreparedEngineTensors(
+        staged=SimpleNamespace(
+            tensors=SourceReplayBatch(
+                ((0, recorded, torch.ones((4, 4), dtype=torch.bfloat16)),),
+                capture.replay_id,
+            )
+        ),
+    )
+    installer.install(prepared)
+    assert torch.equal(model.weight, torch.ones_like(model.weight))
+    assert installer.fingerprint() == original
+
+
+def _capture_linear(installer, model):
+    def load_weights(weights, *, weight_loader_override):
+        for name, source in weights:
+            weight_loader_override(name, torch.Tensor.copy_, getattr(model, name), source)
+
+    model.load_weights = load_weights
+    capture, _ = installer.capture(
+        [(name, param.dtype, tuple(param.shape)) for name, param in model.named_parameters()]
+    )
+    return capture
+
+
+def test_nixl_streaming_installs_batches_without_replacing_storage():
+    from modelexpress_rl.inference.plan import PreparedStreamingTensors, SourceReplayBatch
+
+    model = torch.nn.Linear(4, 2, dtype=torch.bfloat16)
+    installer = _SglangInstaller(
+        SimpleNamespace(model=model, device="cpu", gpu_id=None),
+        artifact_types=frozenset({PreparedEngineTensors, PreparedStreamingTensors}),
+    )
+    fingerprint = installer.fingerprint()
+    capture = _capture_linear(installer, model)
+
+    def batches():
+        for index, write in enumerate(capture.copies):
+            parameter = getattr(model, write.param_name)
+            value = torch.ones_like(parameter) if write.param_name == "weight" else torch.zeros_like(parameter)
+            yield SourceReplayBatch(((index, write, value),), capture.replay_id)
+            assert torch.equal(parameter, value)
+
+    prepared = PreparedStreamingTensors(
+        _batch_factory=batches,
+        replay_id=capture.replay_id,
+        transfer_metrics={},
+    )
+    installer.install(prepared)
+    assert torch.equal(model.bias, torch.zeros_like(model.bias))
+    assert installer.fingerprint() == fingerprint
+    assert not prepared.release_blocked
+
+
+def test_nixl_streaming_retains_ownership_after_a_failed_read():
+    from modelexpress_rl.inference.plan import PreparedStreamingTensors, SourceReplayBatch
+
+    model = torch.nn.Linear(4, 2, dtype=torch.bfloat16)
+    installer = _SglangInstaller(
+        SimpleNamespace(model=model, device="cpu", gpu_id=None),
+        artifact_types=frozenset({PreparedEngineTensors, PreparedStreamingTensors}),
+    )
+
+    capture = _capture_linear(installer, model)
+
+    def batches():
+        write = capture.copies[0]
+        value = torch.ones_like(getattr(model, write.param_name))
+        yield SourceReplayBatch(((0, write, value),), capture.replay_id)
+        raise RuntimeError("read did not finish")
+
+    prepared = PreparedStreamingTensors(
+        _batch_factory=batches,
+        replay_id=capture.replay_id,
+        transfer_metrics={},
+    )
+    with pytest.raises(RuntimeError, match="read did not finish"):
+        installer.install(prepared)
+    assert prepared.release_blocked
+
+
+@pytest.mark.parametrize("drain_fails", [False, True])
+def test_streaming_copy_failure_drains_before_releasing_buffers(monkeypatch, drain_fails):
+    from modelexpress_rl.inference.plan import PreparedStreamingTensors, SourceReplayBatch
+
+    model = torch.nn.Linear(2, 2, bias=False)
+    installer = _SglangInstaller(
+        SimpleNamespace(model=model, device="cpu", gpu_id=None),
+        artifact_types=frozenset({PreparedEngineTensors, PreparedStreamingTensors}),
+    )
+    events = []
+    capture = _capture_linear(installer, model)
+
+    def batches():
+        try:
+            yield SourceReplayBatch(((0, capture.copies[0], torch.zeros(1)),), capture.replay_id)
+        finally:
+            events.append("close")
+
+    def synchronize():
+        events.append("drain")
+        if drain_fails:
+            raise RuntimeError("GPU drain failed")
+
+    monkeypatch.setattr(installer, "_synchronize", synchronize)
+    from modelexpress_rl.refit.reshard.types import IncompleteRefit
+
+    prepared = PreparedStreamingTensors(batches, capture.replay_id, {})
+    with pytest.raises(IncompleteRefit, match="replay shape or dtype") as error:
+        installer.install(prepared)
+    assert events == (["drain"] if drain_fails else ["drain", "close"])
+    assert prepared.release_blocked is drain_fails
+    if drain_fails:
+        assert str(error.value.__cause__) == "GPU drain failed"

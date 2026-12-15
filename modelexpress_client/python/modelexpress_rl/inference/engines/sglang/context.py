@@ -9,13 +9,15 @@ from dataclasses import dataclass
 from typing import Any
 
 from ...adapter import GeneratorEngineContext
+from ...plan import WeightSource
 
 
 @dataclass(frozen=True)
 class SglangGeneratorContext(GeneratorEngineContext):
-    """Live SGLang model runner used to install prepared checkpoints."""
+    """Live SGLang model runner used to install prepared weights."""
 
     model_runner: Any
+    weight_source: WeightSource = WeightSource.OBJECT_STORAGE
 
 
 __all__ = ["SglangGeneratorContext"]

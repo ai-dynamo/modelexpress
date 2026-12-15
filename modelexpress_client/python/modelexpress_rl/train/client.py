@@ -98,6 +98,8 @@ class ModelExpressTrainerConfig:
     process_group: Any | None = None
     object_storage: ObjectStorageConfig | None = None
     engine_context: TrainerEngineContext | None = None
+    preexported_host_tensors: bool = False
+    """Bind caller-owned tensors in stable pinned CPU buffers."""
 
     def __post_init__(self) -> None:
         if self.payload_format is WeightPayloadFormat.UNSPECIFIED:
@@ -196,6 +198,7 @@ class ModelExpressTrainerClient:
         try:
             client._runtime = TrainerRuntime.initialize(
                 engine_context=config.engine_context,
+                preexported_host_tensors=config.preexported_host_tensors,
                 device_id=config.device_id,
                 agent_name=config.agent_name,
                 model_name=model_name,

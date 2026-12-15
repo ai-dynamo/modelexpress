@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Trainer-engine boundary for ModelExpress RL refit publication."""
+"""Tensor source and metadata contracts for ModelExpress RL refit publication."""
 
 from __future__ import annotations
 
@@ -65,7 +65,7 @@ class TrainerStagingMode(str, Enum):
 
 
 class WeightPayloadFormat(str, Enum):
-    """Weight representation used by one published version."""
+    """Weight representation used by a version."""
 
     UNSPECIFIED = "UNSPECIFIED"
     FULL_TENSOR = "FULL_TENSOR"
@@ -124,11 +124,11 @@ class StagedWeightVersionShardData:
 
 
 class TrainerEngineAdapter(ABC):
-    """Engine-specific capture and staging boundary for trainer publication.
+    """Capture or bind trainer tensors for publication.
 
     ModelExpress owns worker registration, manifest serving, and control-plane
-    publication. An implementation captures engine tensors into immutable
-    source buffers and describes those buffers in a transfer manifest.
+    publication. An adapter stages native trainer tensors or binds pre-exported
+    buffers, then describes them in a transfer manifest.
     """
 
     @property

@@ -229,6 +229,14 @@ Without these services, only the real-service test is skipped.
 
 Trainer staging choices govern how framework tensors remain valid while a version is published; see [FSDP precision and trainer staging](#fsdp-precision-and-trainer-staging) below. Generator streaming limits bound registered receive arenas; scratch and engine-owned materialization need additional memory. Read [staged transfer architecture](ARCHITECTURE.md#staged-transfer-caching-and-failure-handling) before tuning arena sizes, descriptor reuse, checksum verification, or throughput thresholds.
 
+For the SGLang trainer-source NIXL path, set `staging_buffer_bytes: 536870912`
+and `staging_buffers_count: 2` in the ModelExpress configuration to allow
+two 512 MiB receive arenas per rollout rank. A parameter and its source scratch
+must fit one arena. This budget applies to receiver staging. Trainer-source
+refits require one tokenizer worker, paused generation, and a cache flush. If
+an HF-layout install can have changed live weights, SGLang keeps generation
+paused until the same ModelExpress version installs successfully.
+
 
 ## Generator refit checkpoint cache
 
