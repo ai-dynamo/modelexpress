@@ -1864,6 +1864,7 @@ Target options in the same JSON control verification and receive batching:
 | `verify_checksums` | `false` | Strict JSON boolean; verify each reconstructed source shard before native consumption. Enable for correctness qualification. |
 | `optimized_install` | `false` | Target-only JSON boolean. Try direct Qwen3 placement or selective packed expert reads. |
 | `batch_scales` | `false` | Target-only JSON boolean. Gather GLM scalar scales from the tiny arena on the optimized fused path. |
+| `finalized_experts` | `false` | Experimental frozen GLM GPU donor and TP8 receiver. Requires `optimized_install` on each participating side. See restrictions below. |
 | `prefetch` | `false` | Target-only JSON boolean. Overlap one read with install on the optimized GLM fused path. |
 | `receive_mode` | `batched` | `batched` uses persistent tiny-input and reusable general GPU arenas; `tiny` only batches tiny inputs; `per_tensor` retains the original registration path for comparison. |
 | `max_staging_bytes` | `2147483648` | Aggregate target receive-arena capacity, including alignment, or the live input plus tiny arena in `tiny` mode. |
@@ -1901,6 +1902,50 @@ Unsupported models or layouts detected during planning and
 A failed read or unexpected expert slice after planning aborts loading.
 Look for `CROSS_TOPOLOGY GLM direct=`, `CROSS_TOPOLOGY direct install`, `CROSS_TOPOLOGY selective expert matrices`
 or `CROSS_TOPOLOGY native fallback` in each rank's log.
+
+**Frozen GLM expert donor (experimental).** Use a dedicated TP4 source on
+one GB200 node and a TP8 target on two more, with EP1 and SGLang 0.5.22
+FlashInfer TRT-LLM. The only qualified layout is RadixArk/GLM-5.3-NVFP4 at
+`6e389189d564d9d3e4ea7fa284fe91f136d8ae2a`. Use a fresh group ID on a
+trusted isolated network. Add these fields to the existing source and target
+JSON on every rank.
+
+```json
+{"optimized_install":true,"finalized_experts":true}
+```
+
+The source stays inside the loader after publishing both the original
+CPU shards and the finalized GPU parameters. **It cannot serve inference.**
+Wait for all four `frozen GPU donor ready` lines. Never refit, restart,
+offload or release this source until every reader has completed or exited.
+After a transfer failure, stop the affected target workers before retiring
+the source. Stop the dedicated source process to release the registrations.
+There is no automatic lease service. The revision is operator supplied.
+
+Use batched receive mode. The target can also enable `batch_scales` and
+`prefetch`. Check for `finalized GPU experts tensors=300` on each rank.
+Add the GPU payload to the remaining CPU payload in `CROSS_TOPOLOGY_RECEIVED`.
+With no GPU publication the previous optimized paths remain available.
+Whole-shard verification forces full native reconstruction. Omit
+`finalized_experts` on both sides for normal serving.
+
+GB200 validation on December 15, 2026 used one frozen TP4 source and one
+TP8 target across three four-GPU nodes, EP1, NIXL/UCX and CUDA graphs off.
+The optimized rows are medians of three alternating warm runs with 256 MiB
+batches, scale batching and prefetch. The native control ran once at 64 MiB.
+Timing excludes the 952 s source preparation and separate hash audit.
+
+| GLM-5.3 NVFP4 target path | Requested GB/rank | MX load | Launch to healthy |
+| --- | ---: | ---: | ---: |
+| Native P2P | 464.80 | 73.42 s | 124.48 s |
+| Direct placement before shuffle | 226.98 | 28.80 s | 79.57 s |
+| Finalized GPU experts | 125.06 | 19.48 s | 69.51 s |
+
+Each target rank requested 67.95 GB from VRAM and 57.11 GB from DRAM.
+These are logical bytes. The GPU route matched the native disk reference
+on all 20,288 parameter and buffer hashes and three greedy prompts, including
+token IDs and log probabilities. The test used a dedicated source and does
+not measure concurrent inference on the donor.
 
 GB200 validation on December 14, 2026 used EP1, batched reads and a separate
 post-install audit against native target disk loading. Each test matched all

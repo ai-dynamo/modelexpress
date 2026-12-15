@@ -1,0 +1,197 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""CPU tests for the frozen TP4 -> TP8 expert path."""
+
+import ctypes
+import math
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import torch
+from modelexpress.engines.sglang import cross_topology as ct
+from modelexpress.engines.sglang import glm_finalized as gpu
+from modelexpress.engines.sglang.glm_placement import ExpertPlacement
+
+
+@pytest.mark.parametrize("optimized", [False, True])
+@pytest.mark.parametrize("finalized", [False, True])
+def test_opt_in(optimized, finalized):
+    opts = {"optimized_install": optimized, "finalized_experts": finalized}
+    assert ct._finalized_enabled(opts) is (optimized and finalized)
+    assert not ct._finalized_enabled({})
+    with pytest.raises(TypeError):
+        ct._finalized_enabled({"finalized_experts": "true"})
+
+
+def test_rank_disagreement():
+    adapter = Mock()
+    adapter.all_gather_state.side_effect = lambda p: [
+        p,
+        dict(p, finalized_experts=False),
+    ]
+    with pytest.raises(ValueError, match="receive settings"):
+        ct._target_policy(
+            adapter, {"optimized_install": True, "finalized_experts": True}
+        )
+
+
+def publications():
+    regions = {}
+    addr = 4096
+    for prefix in gpu._PREFIXES:
+        for key, shape in gpu._SHAPES.items():
+            regions[f"{prefix}.{key}"] = [addr, math.prod(shape)]
+            addr += math.prod(shape)
+    return {
+        i: {
+            "layout": gpu._LAYOUT,
+            "device": i,
+            "agents": list("abcd"),
+            "regions": dict(regions),
+        }
+        for i in range(4)
+    }
+
+
+@pytest.mark.parametrize(
+    "case", ["agent", "layout", "extent", "missing", "overlap", "rank"]
+)
+def test_mixed_or_incomplete_group(case):
+    parts = publications()
+    assert gpu._validate_group(parts) == tuple("abcd")
+    part = parts[3]
+    key = next(iter(part["regions"]))
+    if case == "agent":
+        part["agents"][2] = "other"
+    elif case == "layout":
+        part["layout"] = "bad"
+    elif case == "extent":
+        part["regions"][key] = [10, 1]
+    elif case == "missing":
+        del part["regions"][key]
+    elif case == "rank":
+        del parts[3]
+    else:
+        part["regions"][key] = [4097, part["regions"][key][1]]
+    with pytest.raises(ValueError):
+        gpu._validate_group(parts)
+
+
+@pytest.mark.parametrize("half", [0, 1])
+def test_tiled_scales(half):
+    source = (
+        torch.arange(8, dtype=torch.uint8)
+        .view(1, 1, 8, 1)
+        .expand(256, 48, 8, 512)
+        .contiguous()
+    )
+    dest = torch.empty((256, 6144, 16), dtype=torch.uint8)
+    gpu._split_down(source, dest, half, scale=True)
+    assert torch.equal(
+        dest.view(256, 48, 4, 512), source[:, :, half * 4 : half * 4 + 4, :]
+    )
+
+
+@pytest.fixture
+def fixture(monkeypatch):
+    monkeypatch.setattr(gpu, "_PREFIXES", ("layer",))
+    monkeypatch.setattr(
+        gpu, "_SHAPES", {"w13_weight": (2, 4, 4), "w2_weight": (2, 4, 4)}
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    plan = object.__new__(gpu.FinalizedExperts)
+    plan.params = {
+        "layer.w13_weight": torch.empty((2, 2, 4), dtype=torch.uint8),
+        "layer.w2_weight": torch.empty((2, 4, 2), dtype=torch.uint8),
+    }
+    raw = torch.arange(32, dtype=torch.uint8).view(2, 4, 4)
+    plan.part = {
+        "metadata": "YQ==",
+        "regions": {k: [raw.data_ptr(), 32] for k in plan.params},
+    }
+    plan.device = 1
+    plan.agents = ["a", "b"]
+    plan.replaced = {"weight"}
+    manager = Mock()
+    manager.add_remote_agent.return_value = b"b"
+
+    def read(agent, ranges, **kwargs):
+        for src, dst, size, device in ranges:
+            assert device == 1
+            ctypes.memmove(dst, src, size)
+        return object()
+
+    manager.post_read_batch.side_effect = read
+    manager.await_read_batches.return_value = (48, 3, 0.01)
+    stream = SimpleNamespace(
+        manager=manager, device="cpu", shapes={"weight": (4,), "scale": ()}
+    )
+    return plan, raw, stream
+
+
+@pytest.mark.parametrize("half", [0, 1])
+def test_install_preserves_scalars(fixture, half):
+    plan, raw, stream = fixture
+    plan.half = half
+    plan.install(stream, ExpertPlacement())
+    assert torch.equal(plan.params["layer.w13_weight"], raw.chunk(2, 1)[half])
+    assert torch.equal(plan.params["layer.w2_weight"], raw.chunk(2, 2)[half])
+    assert stream.shapes == {"scale": ()}
+    stream.manager.await_read_batches.assert_called_once()
+    stream.manager.deregister_tensors.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", ["short", "timeout", "stale"])
+def test_failed_read_preserves_storage(fixture, failure):
+    plan, _raw, stream = fixture
+    plan.half = 0
+    manager = stream.manager
+    if failure == "timeout":
+        manager.await_read_batches.side_effect = TimeoutError
+    elif failure == "short":
+        manager.await_read_batches.return_value = (47, 3, 0)
+    else:
+        manager.add_remote_agent.return_value = "stale"
+    with pytest.raises((RuntimeError, TimeoutError, ValueError)):
+        plan.install(stream, ExpertPlacement())
+    manager.deregister_tensors.assert_not_called()
+    assert "weight" in stream.shapes
+    if failure == "stale":
+        manager.post_read_batch.assert_not_called()
+    else:
+        assert plan.scratch
+        manager.await_read_batches.assert_called_once()
+
+
+@pytest.mark.parametrize("case", ["valid", "duplicate", "missing", "rebind"])
+def test_native_postprocess_restored(monkeypatch, case):
+    monkeypatch.setattr(gpu, "_PREFIXES", ("layer",))
+    plan = object.__new__(gpu.FinalizedExperts)
+    plan.params = {f"layer.{k}": torch.ones(2) for k in gpu._SHAPES}
+    native = Mock()
+    utils = SimpleNamespace(prepare_static_weights_for_trtllm_fp4_moe=native)
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.layers.quantization", SimpleNamespace(utils=utils)
+    )
+    w13, s13, w2, s2 = plan.params.values()
+
+    def post(result):
+        prepare = utils.prepare_static_weights_for_trtllm_fp4_moe
+        prepare(w13.clone(), w2, s13, s2)
+        if case != "missing":
+            actual = prepare(w13, w2.clone() if case == "rebind" else w2, s13, s2)
+            assert actual == (w13, s13, w2, s2)
+        if case == "duplicate":
+            prepare(w13, w2, s13, s2)
+        return result
+
+    adapter = SimpleNamespace(after_weight_iter_load=post)
+    if case == "valid":
+        assert plan.postprocess(adapter, 42) == 42
+    else:
+        with pytest.raises(RuntimeError):
+            plan.postprocess(adapter, 42)
+    native.assert_called_once()
+    assert utils.prepare_static_weights_for_trtllm_fp4_moe is native

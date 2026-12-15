@@ -1593,5 +1593,22 @@ arena. A large input uses the arena alone. The read deadline includes time
 spent installing the previous batch. Early exit drains the pending read and
 keeps the session and registrations alive if installation is incomplete.
 
-There is no source all-gather. See the
+For the experimental GLM TP4 to TP8 GPU route, `glm_finalized.py` checks
+the pinned layout and a common vector of GPU agent identities. The dedicated
+source holds the native model immutable for its entire remaining lifetime.
+A TP8 rank reads from source rank `rank // 2`. It reads each expert's fused
+gate/up half directly, then stages one layer of down weights and scales.
+Scale tiles split on the 512-byte tile axis. The target removes the matching
+checkpoint inputs only after every GPU batch completes. Scalar inputs and
+other weights retain their existing paths.
+
+During target finalization a scoped wrapper around the SGLang 0.5.22
+FlashInfer preparation helper returns the four installed tensors for each
+matched layer. SGLang still computes scalar metadata and sets aliases.
+A missing or repeated transform fails the load. This version-specific
+wrapper needs an engine hook before use with concurrent model loads in one
+process. Failed GPU transfers retain their destination and scratch buffers
+until worker teardown.
+
+There is no source weight all-gather. See the
 experimental cross-topology section in `DEPLOYMENT.md` for scope and validation.

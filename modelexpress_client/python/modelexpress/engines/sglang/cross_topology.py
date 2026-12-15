@@ -388,6 +388,15 @@ def _receive(adapter, options, identity):
     stream = ReceivedWeights(
         manager, shapes, dtypes, domains, adapter.target_device, **settings
     )
+    if (
+        _finalized_enabled(options)
+        and not settings["verify_checksums"]
+        and identity.get("checkpoint_revision")
+    ):
+        stream.gpu_parts = {
+            m["rank"]: m["finalized"] for m in manifests if "finalized" in m
+        }
+        stream.revision = identity["checkpoint_revision"]
     _sessions.append(stream)
     manager.initialize()
     agents = {
@@ -452,6 +461,8 @@ class ReceivedWeights:
         self.tiny_views = {}
         self.windows = {}
         self.placement = None
+        self.gpu_parts = {}
+        self.finalized = None
         self.arena_names = {}
         self.started = self.complete = False
         self.peak_registered_bytes = 0
@@ -527,7 +538,7 @@ class ReceivedWeights:
             )
             self.registration_calls += 1
             self.peak_registered_bytes = sum(t.numel() for t in self.arenas.values())
-        if self.placement:
+        if self.placement and self.placement.parents:
             torch.cuda.synchronize()
             parents = self.placement.parents
             self.manager.register_additional_tensors(parents)
@@ -713,7 +724,8 @@ class ReceivedWeights:
             del tensor
         if self.placement:
             torch.cuda.synchronize()
-            self.manager.deregister_tensors(list(self.placement.parents))
+            if self.placement.parents:
+                self.manager.deregister_tensors(list(self.placement.parents))
             # Release views before SGLang replaces the pre-shuffle parameters.
             self.placement = None
         if self.arenas:
@@ -802,12 +814,23 @@ def checkpoint_quantization(model_config):
     )
 
 
+def _finalized_enabled(options):
+    enabled = options.get("finalized_experts", False)
+    if type(enabled) is not bool:
+        raise TypeError("finalized_experts must be a JSON boolean")
+    return enabled and options.get("optimized_install") is True
+
+
 def _target_policy(adapter, options):
     optimized = options.get("optimized_install", False)
     try:
         if type(optimized) is not bool:
             raise TypeError("optimized_install must be a JSON boolean")
-        policy = dict(receive_settings(options), optimized_install=optimized)
+        policy = dict(
+            receive_settings(options),
+            optimized_install=optimized,
+            finalized_experts=_finalized_enabled(options),
+        )
     except (TypeError, ValueError) as exc:
         policy = {"error": str(exc)}
     states = adapter.all_gather_state(policy)
@@ -825,7 +848,7 @@ def _try_selective_install(adapter, model, stream, quantization):
     from .expert_rows import plan_expert_rows
     from .selective_install import install, plan_install
 
-    plan = windows = placement = None
+    plan = windows = placement = finalized = None
     error = reason = None
     try:
         if stream.verify_checksums:
@@ -848,6 +871,12 @@ def _try_selective_install(adapter, model, stream, quantization):
                         tp,
                         batch_scales=stream.batch_scales,
                     )
+                    if stream.gpu_parts and tp == 8:
+                        from .glm_finalized import FinalizedExperts
+
+                        finalized = FinalizedExperts(
+                            model, placement, stream.gpu_parts, rank, stream.revision
+                        )
                 except (ImportError, UnsupportedReshard) as exc:
                     logger.info("CROSS_TOPOLOGY keeping native expert copies: %s", exc)
         elif (
@@ -871,6 +900,7 @@ def _try_selective_install(adapter, model, stream, quantization):
         route = (
             "glm_placement" if placement else "expert_rows",
             bool(placement and placement.scales),
+            finalized.agents if finalized else None,
             hashlib.sha256(json.dumps(list(windows)).encode()).hexdigest(),
         )
     states = adapter.all_gather_state((error, reason, route))
@@ -894,6 +924,9 @@ def _try_selective_install(adapter, model, stream, quantization):
                 len(placement.direct),
                 len(placement.staged),
             )
+            if finalized:
+                stream.finalized = finalized
+                finalized.install(stream, placement)
         stream.windows = windows
         logger.info("CROSS_TOPOLOGY selective expert matrices=%d", len(windows))
         return False
@@ -939,6 +972,9 @@ def load_cross_topology(model, load_config, model_config, device_config, raw_opt
     }
     result = LoadResult(value=model, model=model)
     if options["role"] == "source":
+        frozen = _finalized_enabled(options)
+        if any(value != frozen for value in adapter.all_gather_state(frozen)):
+            raise ValueError("source expert policies differ across ranks")
         capture = CheckpointCapture(
             adapter.get_worker_rank(),
             native_identity.tensor_parallel_size,
@@ -948,7 +984,17 @@ def load_cross_topology(model, load_config, model_config, device_config, raw_opt
         )
         result = adapter.load_via_native(result, weight_iter_transform=capture)
         capture.validate_group(adapter)
+        if frozen:
+            from .glm_finalized import publish
+
+            publication = publish(result.model, adapter, identity, _sessions)
+            identity = dict(identity, finalized=publication)
         _publish(capture, adapter, options, identity)
+        if frozen:
+            # The experimental donor owns the live storage until process exit.
+            # Never hand it back to an engine capable of refit or offload.
+            logger.info("CROSS_TOPOLOGY frozen GPU donor ready")
+            threading.Event().wait()
     else:
         optimized = _target_policy(adapter, options)
         stream = _receive(adapter, options, identity)
@@ -962,7 +1008,10 @@ def load_cross_topology(model, load_config, model_config, device_config, raw_opt
         torch.cuda.synchronize()
         stream.manager.shutdown()
         _sessions.remove(stream)
-        result = adapter.after_weight_iter_load(result)
+        if _finalized_enabled(options) and stream.finalized:
+            result = stream.finalized.postprocess(adapter, result)
+        else:
+            result = adapter.after_weight_iter_load(result)
         torch.cuda.synchronize()
         states = adapter.all_gather_state("installed")
         if any(state != "installed" for state in states):
