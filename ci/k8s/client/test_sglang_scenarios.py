@@ -344,12 +344,25 @@ def test_vllm_workers_that_can_land_on_mig_slices_leave_startup_headroom():
             elif doc["kind"] in {"Job", "Deployment", "StatefulSet"}:
                 pod = doc["spec"]["template"]["spec"]
                 workers[f"{path.name}:{index}"] = (pod, pod["containers"][0]["args"])
-    on_mig_pool = {
-        name: args
-        for name, (pod, args) in workers.items()
-        if pod.get("nodeSelector", {}).get("agentpool") == "a100a"
-        and pod["nodeSelector"].get("nvidia.com/mig.config") != "all-disabled"
-    }
+    def requires_full_gpus(pod):
+        if pod.get("nodeSelector", {}).get("nvidia.com/mig.config") == "all-disabled":
+            return True
+        terms = (
+            pod.get("affinity", {}).get("nodeAffinity", {})
+            .get("requiredDuringSchedulingIgnoredDuringExecution", {}).get("nodeSelectorTerms", [])
+        )
+        return bool(terms) and all(
+            any(
+                expression.get("key") == "nvidia.com/mig.config"
+                and expression.get("operator") == "In"
+                and expression.get("values") == ["all-disabled"]
+                for expression in term.get("matchExpressions", [])
+            )
+            for term in terms
+        )
+
+    # Every eligible GPU pool can be a MIG pool, so only an explicit full-GPU requirement exempts a worker.
+    on_mig_pool = {name: args for name, (pod, args) in workers.items() if not requires_full_gpus(pod)}
     # Guards against a discovery bug: 7 such workers existed when this test was added.
     assert len(on_mig_pool) >= 7, sorted(on_mig_pool)
     flag = "--gpu-memory-utilization"
