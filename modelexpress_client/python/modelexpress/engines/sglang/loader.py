@@ -760,6 +760,7 @@ class MxModelLoader:
                     if envs.MX_ARTIFACT_READY_URL.strip()
                     else None
                 ),
+                timeout_starts_when_ready=True,
             )
             heartbeat.start()
             key = publication_key(ctx.worker_rank, ctx.publication_namespace)

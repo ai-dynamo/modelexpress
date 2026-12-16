@@ -20,6 +20,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("modelexpress.metadata.publisher")
 
+# How often to log while a source waits on its readiness check.
+_READY_WAIT_LOG_INTERVAL_SECS = 300
+
 READY_POLL_SECS = 5
 
 # How many heartbeats in a row the server must reject (success=false) before
@@ -63,6 +66,10 @@ class PublisherThread:
             stale marking.
         publish_timeout_secs: Seconds to keep waiting/publishing before giving
             up and stopping the thread. Zero retries indefinitely.
+        timeout_starts_when_ready: If True, the publish timeout only starts
+            once ``ready_fn`` first returns True, so a slow readiness wait
+            (an engine still warming up) does not use it up. If False (the
+            default), the timeout also covers the readiness wait.
         interval_secs: Optional tick interval override. Defaults to
             ``MX_HEARTBEAT_INTERVAL_SECS``.
         heartbeat_after_publish: If False, the thread exits after publish_fn
@@ -88,6 +95,7 @@ class PublisherThread:
         heartbeat_after_publish: bool = True,
         retry_publish_on_failure: bool = True,
         source_load_provider: Callable[[], float | None] | None = None,
+        timeout_starts_when_ready: bool = False,
     ):
         if mx_source_id is None and publish_fn is None:
             raise ValueError("PublisherThread requires mx_source_id or publish_fn")
@@ -113,6 +121,10 @@ class PublisherThread:
         )
         self._publish_started_at: float | None = None
         self._publish_given_up = False
+        self._timeout_starts_when_ready = timeout_starts_when_ready
+        self._ready_seen = False
+        self._ready_wait_started_at: float | None = None
+        self._next_ready_wait_log_at: float | None = None
         self._cleaned_up = False
         # True once we have demoted this worker for an unhealthy data plane, so the
         # demotion and its log line happen once rather than every interval.
@@ -322,6 +334,41 @@ class PublisherThread:
             self._publish_started_at = time.monotonic()
         return time.monotonic() - self._publish_started_at
 
+    def _publish_clock_running(self) -> bool:
+        return not (
+            self._timeout_starts_when_ready
+            and self._ready_fn is not None
+            and not self._ready_seen
+        )
+
+    def _ready_wait_elapsed(self) -> float:
+        if self._ready_wait_started_at is None:
+            self._ready_wait_started_at = time.monotonic()
+        return time.monotonic() - self._ready_wait_started_at
+
+    def _log_ready_wait(self) -> None:
+        """Log that we are still waiting for readiness, at most every few minutes."""
+        now = time.monotonic()
+        if self._next_ready_wait_log_at is None:
+            self._next_ready_wait_log_at = now + _READY_WAIT_LOG_INTERVAL_SECS
+            return
+        if now < self._next_ready_wait_log_at:
+            return
+        self._next_ready_wait_log_at = now + _READY_WAIT_LOG_INTERVAL_SECS
+        if self._publish_timeout == 0:
+            budget = "no publish timeout"
+        elif self._publish_clock_running():
+            budget = f"publish timeout={self._publish_timeout}s"
+        else:
+            budget = (
+                f"publish timeout={self._publish_timeout}s starts once ready"
+            )
+        logger.info(
+            f"[Worker {self._worker_rank}] Still waiting for the source to be "
+            f"ready before publishing ({self._ready_wait_elapsed():.0f}s "
+            f"elapsed, {budget})"
+        )
+
     def _publish_timed_out(self, elapsed: float) -> bool:
         if self._publish_timeout == 0:
             return False
@@ -345,14 +392,16 @@ class PublisherThread:
         if self._publish_fn is None:
             return self._mx_source_id is not None
 
-        elapsed = self._publish_elapsed()
-        if self._publish_timed_out(elapsed):
-            return False
+        if self._publish_clock_running():
+            elapsed = self._publish_elapsed()
+            if self._publish_timed_out(elapsed):
+                return False
+        else:
+            elapsed = self._ready_wait_elapsed()
 
         if self._ready_fn is not None:
             try:
-                if not self._ready_fn():
-                    return False
+                ready = self._ready_fn()
             except Exception as exc:
                 logger.warning(
                     f"[Worker {self._worker_rank}] Source readiness check "
@@ -360,6 +409,16 @@ class PublisherThread:
                     f"timeout={self._publish_timeout}s), will retry: {exc}"
                 )
                 return False
+            if not ready:
+                self._ready_wait_elapsed()
+                self._log_ready_wait()
+                return False
+            if not self._ready_seen:
+                self._ready_seen = True
+                if self._timeout_starts_when_ready:
+                    # The publish timeout covers publishing, not warm-up.
+                    self._publish_started_at = time.monotonic()
+                    elapsed = 0.0
 
         if self._stop_event.is_set():
             return False
