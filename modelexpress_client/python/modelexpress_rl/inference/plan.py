@@ -11,6 +11,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
 import time
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID
@@ -451,6 +452,9 @@ class EngineInstaller(ABC):
     @abstractmethod
     def capabilities(self) -> EngineCapabilities:
         """Return prepared artifact kinds accepted by this installer."""
+
+    def configure_checkpoint(self, seed_checkpoint_path: str | Path | None) -> None:
+        """Configure optional checkpoint installation before starting the receiver."""
 
     @abstractmethod
     def install(self, prepared: PreparedArtifact) -> Any:

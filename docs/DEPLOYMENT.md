@@ -1833,19 +1833,27 @@ required recovery after a failed live install.
 Set `VLLM_RELOAD_MODE=direct` before cold start and
 `MX_REFIT_CHECKPOINT_LOAD_PLAN=true` on every receiver. The MX option defaults
 to `false`. This requires vLLM's public direct-reload and load-plan APIs.
-The receiver benchmark used vLLM 0.34.0.
+MX calls vLLM's `check_plannable` at receiver initialization to reject an
+incompatible reload mode or EPLB before staging begins.
 
-Use a local, immutable HF safetensors model directory for the cold start.
-Keep it available at `model_config.model` for header validation on the first
-update. The prepared checkpoint must include the required cold-start weights
-with matching shapes. This path supports unquantized BF16, FP16 and FP32
-weights. It excludes secondary sources, native-to-HF converters and EPLB.
+Set `seed_checkpoint_path` to an immutable local HF safetensors directory
+matching the initial model, especially when starting from a Hub ID or a peer.
+If omitted, MX reads the headers from `model_config.model`, which must then be
+a local directory. Keep the files available through the first full update.
+
+The prepared checkpoint must contain the required seed weights with matching
+shapes. Each source tensor must match the resolved serving dtype (unquantized
+BF16, FP16 or FP32). For example, an FP32 checkpoint served in FP16 under
+`dtype=auto` is rejected before reload because casting can force a full
+checkpoint copy per rank. Secondary weight sources and native-to-HF converters
+are unsupported.
 
 To isolate full-checkpoint installation with child-process staging, use object
 storage as the only refit source and configure the receiver as follows.
 
 ```bash
 export VLLM_RELOAD_MODE=direct
+export MX_GENERATOR_SOURCE_ORDER=OBJECT_STORAGE
 export MX_REFIT_STAGE_PROCESS=true
 export MX_REFIT_CHECKPOINT_LOAD_PLAN=true
 export MX_REFIT_INPLACE=false
@@ -1859,52 +1867,10 @@ write propagates. Streaming and surgical routes use separate installers.
 Full checkpoint installs report `installation_checkpoint_load_plan` as 1 for
 planned installation or 0 for the ordinary loader.
 
-Keep inference paused from plan construction through the final device fence.
-Every full update reloads all weights and runs vLLM post-processing. The first
-update also builds a plan. If reload fails, keep the replica paused and recreate
-the engine across ranks before serving again.
-
-#### Reproduce receiver installation pause
-
-`examples/rl/checkpoint_replay_benchmark` compares native `model.load_weights`
-with upstream `load_planned` inside the same direct-reload lifecycle. Both arms
-use the default loader and the same fallback-copy policy. The harness invokes
-each arm explicitly and bypasses MX routing. Both arms build a plan to identify
-fallback inputs, so this comparison isolates the effect of reusing destinations.
-
-Supply a local BF16 Qwen3-30B-A3B checkpoint, four GPUs (TP4), and an empty,
-separate scratch destination. The synthetic fixture flips low mantissa bits. Four concurrent AsyncLLM streams each request 384 tokens.
-
-```bash
-BENCH=examples/rl/checkpoint_replay_benchmark
-python "$BENCH/prepare_target.py" --model /local/seed --target /local/target
-mkdir -p /local/results
-python "$BENCH/pause_ab.py" --model /local/seed --target /local/target \
-  --pairs 1 --output /local/results/pause-pilot.jsonl
-for run in 1 2 3; do
-  python "$BENCH/pause_ab.py" --model /local/seed --target /local/target \
-    --pairs 5 --output "/local/results/pause-run${run}.jsonl" || break
-done
-python "$BENCH/summarize_pause.py" /local/results
-```
-
-Proceed to measured runs only after the pilot succeeds. Pin the same MX/vLLM
-source and checkpoint revision for both arms; record GPU, driver, architecture,
-package versions and checkpoint filesystem. Report `first_install_s` (including
-plan construction) separately from warm paired measurements. The summary excludes
-pilot/control/warmup records and requires complete pairs.
-
-The harness checks bytes/storage and fresh-request output outside timed intervals.
-Keep mode permits in-flight requests to span versions, so those outputs are not
-a cold-target correctness oracle. Verify independent cold-start parity separately.
-Failures stop the engine.
-
-The standalone harness isolates installation. Qualify the combined child-staging
-path separately through MX `stage_weight`/`apply_weight`, comparing stage process
-off/on and planned installation off/on on the same node and checkpoint sequence.
-Include full checkpoints, consecutive deltas, skipped versions, cancellation and
-failed updates. Report staging, install RPC, actual pause/resume and token gaps.
-
-CPU tests use real safetensors and child-process reconstruction with stubbed
-vLLM APIs. Run GPU tests separately to verify tracing, CUDA graphs and post-load
-processing on the target model and runtime.
+Keep inference paused until installation succeeds on all ranks. Every full
+update reloads all weights and runs vLLM post-processing. The first update also
+builds the plan. All tensor-parallel ranks must take the same installation
+path for the same update. They agree on validation before reload and on the
+result after synchronization. A validation failure permits a corrected retry.
+After any reload failure, keep the replica paused and recreate the engine
+across ranks before serving again.

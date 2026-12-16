@@ -34,7 +34,7 @@ def _build_rig(harness, monkeypatch, stage_process):
         model=model,
         device=torch.device("cpu"),
         vllm_config=SimpleNamespace(quant_config=None, load_config=SimpleNamespace()),
-        model_config=SimpleNamespace(model=str(harness.seed)),
+        model_config=SimpleNamespace(model="org/hub-model", dtype=torch.float32),
     )
     monkeypatch.setattr(target, "_synchronize", api.fence)
     monkeypatch.setattr(adapter, "_Installer", lambda: target)
@@ -45,6 +45,8 @@ def _build_rig(harness, monkeypatch, stage_process):
 @pytest.mark.parametrize("stage_process", [False, True])
 def test_staged_checkpoint_replays_only_at_apply(harness, monkeypatch, stage_process):
     rig, model, api = _build_rig(harness, monkeypatch, stage_process)
+    # The engine has a Hub ID. The receiver supplies the local seed at init.
+    assert api.events == ["check"]
     pointers = {name: value.data_ptr() for name, value in model.named_parameters()}
     previous = "v0"
     for version in ("v1", "v2", "v3", "v4"):

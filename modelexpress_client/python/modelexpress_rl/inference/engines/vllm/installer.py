@@ -530,7 +530,7 @@ class _VllmInstaller(EngineInstaller):
                     if changed is None:
                         self.install_checkpoint(checkpoint.path)
                         metrics["installation_checkpoint_load_plan"] = float(
-                            rl_envs.MX_REFIT_CHECKPOINT_LOAD_PLAN
+                            self._checkpoint_load_plan is not None
                         )
                     else:
                         metrics.update(
@@ -1011,8 +1011,9 @@ class _VllmInstaller(EngineInstaller):
             )
             return metrics
 
-    def install_checkpoint_direct(self, path: str | Path, *, use_plan: bool = True) -> None:
-        """Install at the paused safe point using vLLM's direct-reload APIs."""
+    def configure_checkpoint(self, seed_checkpoint_path: str | Path | None) -> None:
+        if not rl_envs.MX_REFIT_CHECKPOINT_LOAD_PLAN:
+            return
         from .checkpoint_load_plan import CheckpointLoadPlanInstaller
 
         if self._is_quantized or self._convert_native_to_hf is not None:
@@ -1020,22 +1021,19 @@ class _VllmInstaller(EngineInstaller):
                 "checkpoint load plans require an unquantized HF checkpoint "
                 "without a native-to-HF converter"
             )
-        if self._checkpoint_load_plan is None:
-            self._checkpoint_load_plan = CheckpointLoadPlanInstaller(
-                self._model,
-                self._vllm_config,
-                self._model_config,
-                self._device,
-                self._synchronize,
-            )
-        self._checkpoint_load_plan.install(path, use_plan=use_plan)
+        self._checkpoint_load_plan = CheckpointLoadPlanInstaller(
+            self._model,
+            self._vllm_config,
+            self._model_config,
+            self._device,
+            self._synchronize,
+            seed_checkpoint_path=seed_checkpoint_path,
+        )
 
     def install_checkpoint(self, path: str | Path) -> None:
         """Reload a prepared safetensors checkpoint into the live model."""
         if self._checkpoint_load_plan is not None:
-            self._checkpoint_load_plan.check_healthy()
-        if rl_envs.MX_REFIT_CHECKPOINT_LOAD_PLAN:
-            self.install_checkpoint_direct(path)
+            self._checkpoint_load_plan.install(path, peers=_tensor_parallel_peers())
             return
         try:
             from vllm.model_executor.model_loader.default_loader import (
