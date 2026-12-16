@@ -1493,7 +1493,7 @@ image overlays install as root into the engine environment, then restore the
 `dynamo` runtime user. Standalone vLLM Qwen lanes cap concurrent sequences and
 CUDA-graph capture sizes at 16 to keep warmup batches within the small fixed
 cache budget while retaining compilation and cache-reuse checks. The vLLM
-RDMA and fleet jobs that can use MIG slices have a 70% startup reservation
+RDMA, fleet, and rolling-update jobs that can use MIG slices have a 70% startup reservation
 and a fixed 1 GiB KV cache to leave headroom on the 10 GB slices. These configured lanes require
 GPU CI qualification. Readiness polling accepts a successful health probe
 without requiring an immediate duplicate probe. Dynamo scenario names are
