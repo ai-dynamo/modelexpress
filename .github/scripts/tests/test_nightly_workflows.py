@@ -412,26 +412,39 @@ class NightlyWorkflowTests(unittest.TestCase):
     def test_python_toolchain_setup_is_bounded_and_failure_is_not_hidden(self):
         job = workflow("modelexpress-core-ci.yml")["jobs"]["python-test"]
         setup = next(step for step in job["steps"] if step.get("name") == "Install C toolchain")
-        self.assertEqual(setup["timeout-minutes"], "5")
-        self.assertLess(int(setup["timeout-minutes"]), int(job["timeout-minutes"]))
+        self.assertEqual(setup["timeout-minutes"], "15")
+        # The rest of the job took about 6.5 minutes in the Dec 11-15 nightlies.
+        self.assertGreaterEqual(int(job["timeout-minutes"]) - int(setup["timeout-minutes"]), 8)
         stubs = """
 command() { return "$COMPILER_MISSING"; }
-sudo() { printf '%s\n' "$*"; return "$APT_STATUS"; }
 g++() { echo compiler-ready; }
 """
-        for missing, apt_status in [("0", "0"), ("1", "0"), ("1", "23")]:
-            with self.subTest(missing=missing, apt_status=apt_status):
-                result, _ = execute(stubs + setup["run"], {
-                    "COMPILER_MISSING": missing, "APT_STATUS": apt_status,
-                })
-                self.assertEqual(result.returncode, int(apt_status))
-                if missing == "0":
-                    self.assertNotIn("apt-get", result.stdout)
-                elif apt_status == "0":
-                    self.assertIn("--no-install-recommends g++", result.stdout)
-                    self.assertIn("Acquire::http::Timeout=30", result.stdout)
-                else:
-                    self.assertNotIn("compiler-ready", result.stdout)
+        with tempfile.TemporaryDirectory() as directory:
+            # apt-install.sh runs in its own process, so fake apt-get, sudo and sleep on PATH instead of
+            # shell functions. Run as root, the script calls apt-get without sudo.
+            bin_dir = Path(directory)
+            (bin_dir / "apt-get").write_text('#!/usr/bin/env bash\nprintf \'apt-get %s\\n\' "$*"\nexit "$APT_STATUS"\n')
+            (bin_dir / "sudo").write_text('#!/usr/bin/env bash\nexec "$@"\n')
+            (bin_dir / "sleep").write_text("#!/usr/bin/env bash\n")
+            for tool in bin_dir.iterdir():
+                tool.chmod(0o755)
+            for missing, apt_status in [("0", "0"), ("1", "0"), ("1", "23")]:
+                with self.subTest(missing=missing, apt_status=apt_status):
+                    result, _ = execute(stubs + setup["run"], {
+                        "COMPILER_MISSING": missing, "APT_STATUS": apt_status,
+                        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                    })
+                    if missing == "0":
+                        self.assertEqual(result.returncode, 0)
+                        self.assertNotIn("apt-get", result.stdout)
+                    elif apt_status == "0":
+                        self.assertEqual(result.returncode, 0)
+                        self.assertIn("--no-install-recommends g++", result.stdout)
+                        self.assertIn("Acquire::http::Timeout=30", result.stdout)
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertEqual(result.stdout.count("update"), 3)
+                        self.assertNotIn("compiler-ready", result.stdout)
 
     def test_release_qualification_blocks_failed_missing_and_skipped_prerequisites(self):
         jobs = workflow("nightly-ci.yml")["jobs"]
@@ -638,3 +651,18 @@ class StageReleaseRcWorkflowTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AptInstallWorkflowTests(unittest.TestCase):
+    def test_workflows_install_ubuntu_packages_through_the_retry_script(self):
+        # A raw `apt-get install` fails the job when an Ubuntu server answers 404 for a file its index lists.
+        runs = []
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            for name, job in (workflow(path.name).get("jobs") or {}).items():
+                for step in job.get("steps") or []:
+                    if "apt-get" in step.get("run", "") or "apt-install.sh" in step.get("run", ""):
+                        runs.append((f"{path.name}:{name}", step["run"]))
+        self.assertGreaterEqual(len(runs), 11)
+        for where, run in runs:
+            self.assertNotIn("apt-get", run, where)
+            self.assertIn("bash .github/scripts/apt-install.sh", run, where)

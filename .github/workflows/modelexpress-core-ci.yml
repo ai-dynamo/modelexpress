@@ -125,8 +125,7 @@ jobs:
 
     - name: Install system dependencies
       run: |
-        sudo apt-get update
-        sudo apt-get install -y protobuf-compiler pkg-config libssl-dev build-essential
+        bash .github/scripts/apt-install.sh protobuf-compiler pkg-config libssl-dev build-essential
 
     - name: Check CRDs are up to date with Rust types
       if: matrix.rust == 'stable'
@@ -199,8 +198,7 @@ jobs:
 
     - name: Install system dependencies
       run: |
-        sudo apt-get update
-        sudo apt-get install -y protobuf-compiler pkg-config libssl-dev build-essential
+        bash .github/scripts/apt-install.sh protobuf-compiler pkg-config libssl-dev build-essential
 
     - name: Lint with clippy
       run: cargo clippy --workspace --all-targets ${{ matrix.features }} -- -D warnings
@@ -225,8 +223,7 @@ jobs:
 
     - name: Install system dependencies
       run: |
-        sudo apt-get update
-        sudo apt-get install -y protobuf-compiler build-essential
+        bash .github/scripts/apt-install.sh protobuf-compiler build-essential
 
     - name: Building with no TLS backend must fail
       run: |
@@ -239,7 +236,7 @@ jobs:
   python-test:
     name: Python Tests (protobuf ${{ matrix.protobuf_major }})
     runs-on: ${{ inputs.runs_on || 'ubuntu-24.04' }}
-    timeout-minutes: 20
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -264,14 +261,14 @@ jobs:
       run: pip install uv
 
     - name: Install C toolchain
-      timeout-minutes: 5
+      # apt-install.sh can make 3 attempts with 60 s between them, and one slow
+      # Ubuntu download alone ran past 5 minutes.
+      timeout-minutes: 15
       # setup.py builds _alloc_ext with $CXX (default g++), not cc.
       run: |
         set -euo pipefail
         if ! command -v g++ >/dev/null; then
-          APT_OPTIONS=(-o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
-          sudo apt-get "${APT_OPTIONS[@]}" update
-          sudo apt-get "${APT_OPTIONS[@]}" install -y --no-install-recommends g++
+          bash .github/scripts/apt-install.sh --no-install-recommends g++
         fi
         g++ --version
 
@@ -351,8 +348,7 @@ jobs:
 
     - name: Install system dependencies
       run: |
-        sudo apt-get update
-        sudo apt-get install -y protobuf-compiler
+        bash .github/scripts/apt-install.sh protobuf-compiler
 
     - name: Install protoc plugins
       run: |
@@ -406,8 +402,7 @@ jobs:
 
     - name: Install system dependencies
       run: |
-        sudo apt-get update
-        sudo apt-get install -y protobuf-compiler build-essential
+        bash .github/scripts/apt-install.sh protobuf-compiler build-essential
 
     - name: Run artifact transfer contract tests
       run: |
@@ -459,8 +454,7 @@ jobs:
 
     - name: Install system dependencies
       run: |
-        sudo apt-get update
-        sudo apt-get install -y protobuf-compiler build-essential
+        bash .github/scripts/apt-install.sh protobuf-compiler build-essential
 
     - name: Build release
       run: cargo build --release
@@ -542,7 +536,7 @@ jobs:
       run: rustc --version
 
     - name: Install C toolchain
-      run: command -v cc >/dev/null || { sudo apt-get update && sudo apt-get install -y build-essential; }
+      run: command -v cc >/dev/null || bash .github/scripts/apt-install.sh build-essential
 
     - name: Install cargo-audit
       run: cargo install cargo-audit --locked
@@ -595,8 +589,7 @@ jobs:
 
     - name: Install system dependencies
       run: |
-        sudo apt-get update
-        sudo apt-get install -y protobuf-compiler pkg-config libssl-dev build-essential
+        bash .github/scripts/apt-install.sh protobuf-compiler pkg-config libssl-dev build-essential
 
     - name: Install cargo-llvm-cov
       run: cargo install cargo-llvm-cov
