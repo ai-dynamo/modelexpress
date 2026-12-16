@@ -98,6 +98,8 @@ if TYPE_CHECKING:
     MX_MS_DISTRIBUTED: bool
     # InstantTensor loader
     MX_INSTANT_TENSOR: bool
+    MX_CHECKPOINT_SEED_URLS: list[str]
+    MX_CHECKPOINT_SEED_STAGING_BYTES: int
     # TRT-LLM live transfer
     MX_SOURCE_QUERY_TIMEOUT: int
     MX_TRANSFER_TIMEOUT: int
@@ -348,6 +350,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ── Model streamer ─────────────────────────────────────────────────────
     "MX_MS_DISTRIBUTED": lambda: (
         os.environ.get("MX_MS_DISTRIBUTED", "1").lower() in ("1", "true")
+    ),
+    # ── Checkpoint seeds ───────────────────────────────────────────────────
+    # Seeds (python -m modelexpress.checkpoint_seed) to stream the raw
+    # checkpoint from, comma-separated; any TP/EP/PP layout can read them.
+    "MX_CHECKPOINT_SEED_URLS": lambda: [
+        u.strip()
+        for u in os.environ.get("MX_CHECKPOINT_SEED_URLS", "").split(",")
+        if u.strip()
+    ],
+    "MX_CHECKPOINT_SEED_STAGING_BYTES": lambda: _env_int(
+        "MX_CHECKPOINT_SEED_STAGING_BYTES", 4 << 30
     ),
     # ── InstantTensor loader ───────────────────────────────────────────────
     # Enabled by default; the strategy is still gated on the instanttensor

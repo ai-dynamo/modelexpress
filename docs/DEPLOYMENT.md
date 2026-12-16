@@ -782,7 +782,7 @@ For RL cold start and active refit, see the [RL Dynamo deployment guide](../exam
 
 ## P2P GPU Weight Transfers
 
-ModelExpress supports GPU-to-GPU model weight transfers between supported inference instances using NVIDIA NIXL over RDMA. vLLM 0.23.0 and newer recognize `--load-format modelexpress` natively, which runs the fixed priority chain P2P RDMA -> server cache -> InstantTensor -> ModelStreamer -> GDS -> native loader; the ModelExpress Python package must still be installed, and `mx` remains a backward-compatible alias. SGLang uses `remote_instance` with the `modelexpress` backend; see [SGLang Clients](#sglang-clients).
+ModelExpress supports GPU-to-GPU model weight transfers between supported inference instances using NVIDIA NIXL over RDMA. vLLM 0.23.0 and newer recognize `--load-format modelexpress` natively, which runs the fixed priority chain P2P RDMA -> server cache -> checkpoint seed -> InstantTensor -> ModelStreamer -> GDS -> native loader; the ModelExpress Python package must still be installed, and `mx` remains a backward-compatible alias. SGLang uses `remote_instance` with the `modelexpress` backend; see [SGLang Clients](#sglang-clients).
 
 ### Cross-Vendor (CUDA/XPU) Compatibility
 
@@ -872,7 +872,7 @@ export MX_PLUGIN_DIR=/opt/modelexpress/plugins
 export MX_LOAD_PLUGIN=example
 ```
 
-Set `MX_LOAD_PLUGIN_BEFORE` to insert the plugin immediately before a built-in strategy: `rdma`, `server-cache`, `instant_tensor`, `model_streamer`, `gds`, or `default`. The default is `server-cache`. For example, `export MX_LOAD_PLUGIN_BEFORE=rdma` tries the plugin first. Built-in strategies retain their relative order. Unknown or empty target names fail before discovery or weight loading; the setting is ignored when no plugin is selected.
+Set `MX_LOAD_PLUGIN_BEFORE` to insert the plugin immediately before a built-in strategy: `rdma`, `server-cache`, `checkpoint_seed`, `instant_tensor`, `model_streamer`, `gds`, or `default`. The default is `server-cache`. For example, `export MX_LOAD_PLUGIN_BEFORE=rdma` tries the plugin first. Built-in strategies retain their relative order. Unknown or empty target names fail before discovery or weight loading; the setting is ignored when no plugin is selected.
 
 The directory must contain `mx_plugin_example.py`, whose no-argument `register_plugin()` returns a strategy class named `example`. No inference-engine code or `PYTHONPATH` changes are required. Multiple entries may be mounted; all are imported and validated, but only the selected class is instantiated. Entry imports, registration, and construction must not download or load weights.
 
@@ -1481,9 +1481,30 @@ Requirements and limits:
 - The server dedups the upstream download but not the per-worker stream. Concurrent workers on a cold model all wait on one Hugging Face fetch, then each streams its own copy, so N replicas starting together cost N x model size in server egress. Size the server's network accordingly, or stagger large rollouts.
 - An unreachable server costs about 20 seconds per worker before loading falls through to the next strategy. That is the TCP connect timeout; a shorter deadline would abort legitimate cold-cache downloads, which can take minutes.
 
+### Checkpoint Seeds (Any Parallel Layout)
+
+P2P RDMA needs a READY source with the same model, engine and parallel layout, because a source publishes its own post-processed shards. A checkpoint seed removes that condition: it holds the checkpoint's raw safetensors bytes in host memory and serves them over NIXL, and each worker streams every tensor into GPU staging and hands it to the engine's own loader, which shards, fuses and post-processes exactly as it does for files read from disk. One seed therefore serves workers of any tensor, expert or pipeline layout, and any model architecture or quantization format the engine can load from disk. It needs no GPU memory and no running engine.
+
+Start a seed on a node with an RDMA NIC that the workers can reach:
+
+```bash
+python -m modelexpress.checkpoint_seed --model-path /models/Qwen3-30B-A3B --port 19500
+```
+
+It reads the files listed in `model.safetensors.index.json` (every `*.safetensors` file when there is no index) into host memory, registers them with NIXL as DRAM, and logs `CHECKPOINT_SEED_READY url=...` when the manifest is served at `/manifest`. A checkpoint larger than one node's memory is split across seeds with `--shard i/n` on each of `n` nodes; workers list all of them. `--ready-file PATH` writes the URL to a file once serving, for orchestrators.
+
+Point workers at the seeds:
+
+| Variable | Default | Description |
+|---|---|---|
+| `MX_CHECKPOINT_SEED_URLS` | unset | Comma-separated seed URLs (`http://host:port`). Enables the checkpoint-seed strategy, which runs after P2P RDMA and server cache and before InstantTensor. |
+| `MX_CHECKPOINT_SEED_STAGING_BYTES` | `4294967296` | GPU staging per worker, split into two buffers so the next read overlaps the loader. Raised automatically to hold the largest single tensor; released when loading finishes. |
+
+Each worker transfers only the tensors its engine would read from disk. On vLLM that excludes weights the model marks unused (for example the vision tower under `--language-model-only`) and, when `--enable-ep-weight-filter` is set with expert parallelism, the routed experts other ranks own; other engines read the whole checkpoint and keep what their layout needs. Seeds serve the main model only; draft models fall through to the next strategy. When the engine's model path is a local directory holding the checkpoint's files, the worker compares their names and safetensors headers with the seed's fingerprint and refuses a seed that serves a different checkpoint; with a Hub model ID or no local weight files there is nothing to compare, and the worker trusts the seed. The worker also refuses an incomplete set of seeds: every seed lists the checkpoint's files, and each file must be served by one of the seeds in `MX_CHECKPOINT_SEED_URLS`. The manifest endpoint has no authentication and exposes memory registration metadata: run seeds only on trusted networks.
+
 ### InstantTensor (Fast Local Safetensors)
 
-InstantTensor loads the model's own safetensors directly onto CUDA using distributed loading, pipelined prefetching, and direct I/O, with GPUDirect Storage when the hardware supports it. It follows server-backed loading in the fixed chain: when no peer source is already serving, ModelExpress tries server cache first when no-shared-storage mode is enabled, then uses InstantTensor when eligible before falling back to ModelStreamer, GDS, or the native loader. Unlike ModelStreamer it needs no `MX_MODEL_URI`; it reuses vLLM's built-in `--load-format instanttensor` path, so the engine resolves the model's weight files (downloading from the Hugging Face Hub into the local cache first if they are not already local). When `MX_MODEL_URI` is set, to an object-store URI or a local path, ModelExpress skips InstantTensor and tries ModelStreamer for that source. If ModelStreamer is unavailable or fails, the chain continues to GDS or the native loader; InstantTensor is not a fallback in that case.
+InstantTensor loads the model's own safetensors directly onto CUDA using distributed loading, pipelined prefetching, and direct I/O, with GPUDirect Storage when the hardware supports it. It follows server-backed loading and checkpoint seeds in the fixed chain: when no peer source is already serving, ModelExpress tries server cache first when no-shared-storage mode is enabled, then checkpoint seeds when `MX_CHECKPOINT_SEED_URLS` is set, then uses InstantTensor when eligible before falling back to ModelStreamer, GDS, or the native loader. Unlike ModelStreamer it needs no `MX_MODEL_URI`; it reuses vLLM's built-in `--load-format instanttensor` path, so the engine resolves the model's weight files (downloading from the Hugging Face Hub into the local cache first if they are not already local). When `MX_MODEL_URI` is set, to an object-store URI or a local path, ModelExpress skips InstantTensor and tries ModelStreamer for that source. If ModelStreamer is unavailable or fails, the chain continues to GDS or the native loader; InstantTensor is not a fallback in that case.
 
 The strategy is enabled by default. The `instanttensor` package is a core dependency on Linux (installed automatically alongside `runai-model-streamer`), so no extra install step is needed. The strategy activates on a CUDA device **when the engine adapter implements the InstantTensor capability**. Currently only the vLLM adapter implements it; on engines that do not (for example SGLang today), the strategy falls through even when `instanttensor` and a CUDA device are available. If the package is unavailable (for example on a non-Linux platform) the chain simply skips to the next strategy.
 
