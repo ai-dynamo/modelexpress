@@ -100,10 +100,18 @@ def _enable_thread_local_cudagraph_capture() -> None:
     if not isinstance(graph_cls, type) or not callable(orig_begin):
         return
 
-    def _capture_begin(self, pool=None, capture_error_mode: str = "global"):
+    def _capture_begin(
+        self, pool=None, capture_error_mode: str = "global", *args, **kwargs
+    ):
         if capture_error_mode == "global" and _nixl_managers:
             capture_error_mode = "thread_local"
-        return orig_begin(self, pool=pool, capture_error_mode=capture_error_mode)
+        return orig_begin(
+            self,
+            pool=pool,
+            capture_error_mode=capture_error_mode,
+            *args,
+            **kwargs,
+        )
 
     try:
         graph_cls.capture_begin = _capture_begin  # type: ignore[method-assign]
