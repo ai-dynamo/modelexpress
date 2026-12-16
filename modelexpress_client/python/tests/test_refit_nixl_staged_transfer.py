@@ -664,6 +664,38 @@ def test_registered_workspace_is_reused_only_for_the_same_layout(monkeypatch):
         )
 
 
+def test_small_xpu_receive_buffers_use_the_large_pool():
+    transfer = object.__new__(_NixlStagedTransfer)
+    transfer._device = torch.device("xpu", 0)
+    assert transfer._needs_arena((2560,), torch.bfloat16)
+    assert not transfer._needs_arena((1 << 19,), torch.bfloat16)
+    transfer._device = torch.device("cuda", 0)
+    assert not transfer._needs_arena((2560,), torch.bfloat16)
+
+
+def test_arena_views_are_aligned_and_disjoint():
+    transfer = object.__new__(_NixlStagedTransfer)
+    transfer._device = torch.device("cpu")
+    layouts = {
+        "a": ((3,), torch.float32),
+        "b": ((2, 5), torch.bfloat16),
+        "c": ((7,), torch.float16),
+    }
+    views = transfer._arena_views(layouts)
+
+    base = views["a"].untyped_storage().data_ptr()
+    assert views["a"].untyped_storage().nbytes() >= 8 << 20
+    spans = []
+    for name, (shape, dtype) in layouts.items():
+        view = views[name]
+        assert view.shape == shape and view.dtype == dtype
+        assert view.untyped_storage().data_ptr() == base
+        assert (view.data_ptr() - base) % 512 == 0
+        spans.append((view.data_ptr(), view.data_ptr() + view.nbytes))
+    spans.sort()
+    assert all(end <= start for (_, end), (start, _) in zip(spans, spans[1:]))
+
+
 def test_double_buffered_iteration_alternates_arenas_and_prefetches(monkeypatch):
     """Batch i+1 is posted before batch i is handed to the caller."""
     monkeypatch.setenv("MX_RESHARD_PUBLISH_DIGEST", "0")

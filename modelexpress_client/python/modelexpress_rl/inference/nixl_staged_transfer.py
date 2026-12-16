@@ -58,6 +58,19 @@ from .trainer_plan import TrainerTransferPlan, TransferBatch
 # in the vLLM engine process, which only configures the modelexpress logger.
 logger = logging.getLogger("modelexpress.reshard.staged_transfer")
 
+# torch's XPU caching allocator serves requests below 1 MiB from a small-block
+# pool; an 8 MiB arena is always served by the large pool.
+_XPU_SMALL_POOL_BYTES = 1 << 20
+_XPU_ARENA_MIN_BYTES = 8 << 20
+_ARENA_ALIGN = 512
+
+
+def _nbytes(shape: tuple[int, ...], dtype: torch.dtype) -> int:
+    numel = 1
+    for dim in shape:
+        numel *= int(dim)
+    return numel * torch.empty((), dtype=dtype).element_size()
+
 
 @dataclass(frozen=True)
 class _ResolvedSources:
@@ -810,13 +823,49 @@ class _NixlStagedTransfer:
                     f"{label} layout changed; restart the generator engine"
                 )
             return
+        small = {
+            name: layout
+            for name, layout in expected.items()
+            if self._needs_arena(*layout)
+        }
         with self._registered_alloc_scope():
             current.update(
                 {
                     name: torch.empty(shape, dtype=dtype, device=self._device)
                     for name, (shape, dtype) in expected.items()
+                    if name not in small
                 }
             )
+            if small:
+                current.update(self._arena_views(small))
+
+    def _needs_arena(self, shape: tuple[int, ...], dtype: torch.dtype) -> bool:
+        # XPU: RDMA writes into tensors sub-allocated from torch's small-block
+        # pool (< 1 MiB, packed into shared 2 MiB segments) never land; the
+        # buffer keeps its previous contents while the READ reports success.
+        return (
+            torch.device(self._device).type == "xpu"
+            and _nbytes(shape, dtype) < _XPU_SMALL_POOL_BYTES
+        )
+
+    def _arena_views(
+        self, layouts: dict[str, tuple[tuple[int, ...], torch.dtype]]
+    ) -> dict[str, torch.Tensor]:
+        """Carve small buffers out of one allocation served by the large pool."""
+        offsets: dict[str, int] = {}
+        total = 0
+        for name, (shape, dtype) in layouts.items():
+            offsets[name] = total
+            total += -(-_nbytes(shape, dtype) // _ARENA_ALIGN) * _ARENA_ALIGN
+        arena = torch.empty(
+            max(total, _XPU_ARENA_MIN_BYTES), dtype=torch.uint8, device=self._device
+        )
+        return {
+            name: arena[offsets[name] : offsets[name] + _nbytes(shape, dtype)]
+            .view(dtype)
+            .view(shape)
+            for name, (shape, dtype) in layouts.items()
+        }
 
     def _ensure_workspace(self, plan: LogicalTransferPlan) -> None:
         expected = {

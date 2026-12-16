@@ -1354,6 +1354,10 @@ A guard in `register_tensors()` keeps a target from serving initial values for p
 
 The worker then serves inference but never publishes itself as a P2P source, and a target falls back to the next strategy instead of receiving. This applies to TensorRT-LLM models with host parameters, such as DeepSeek V4, whose Engram tables are, at the time of writing, always in host memory.
 
+### XPU Small Receive Buffers
+
+On Intel XPU (B70), NIXL RDMA READs into tensors that torch's XPU caching allocator serves from its small-block pool (requests under 1 MiB, packed into shared 2 MiB segments) never land: the READ completes, but the buffer keeps its previous contents. In RL refit this leaves replicated 1-D tensors such as RMSNorm weights at zero. The full-copy receive path in `nixl_staged_transfer.py` therefore carves every XPU receive buffer under 1 MiB out of one allocation of at least 8 MiB, which the large pool serves. Streaming receive (`staging_buffer_bytes`) avoids the problem when each arena holds the largest tensor in a batch. CUDA is unaffected.
+
 ### Long Source Warmup
 
 DeepSeek-V3 takes ~40 minutes to warm up (loading + DeepGemm + CUDA graphs). Target must wait via ready coordination.
