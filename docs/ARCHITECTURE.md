@@ -1066,8 +1066,9 @@ NIXL 0.10.1 latches `ERR`, so it cannot subsequently report `DONE`; an aggregate
 error can coexist with unfinished UCX writes. Status queries can also raise a
 backend exception instead of returning `ERR`, which blocks cleanup as well.
 An errored READ deliberately keeps its resources until process exit and aborts
-loading. It does not rely on an
-`atexit` retry or on `release_xfer_handle()` to establish that writes have stopped.
+loading. Explicit shutdown propagates cleanup failures to block fallback.
+The `atexit` callback logs a warning if a READ still prevents cleanup.
+Neither process-exit cleanup nor `release_xfer_handle()` proves writes have stopped.
 Completed requests follow the normal recovery path; failure to release their
 source lease is logged and does not block local cleanup. Only the lease owned by
 the pending READ is retained. This adds no cancellation or wait period and does

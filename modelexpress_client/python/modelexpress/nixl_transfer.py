@@ -398,8 +398,17 @@ class NixlTransferManager:
         """Register manager-owned process teardown once."""
         if self._atexit_registered:
             return
-        atexit.register(self.shutdown)
+        atexit.register(self._shutdown_at_exit)
         self._atexit_registered = True
+
+    def _shutdown_at_exit(self) -> None:
+        self._atexit_registered = False
+        try:
+            self.shutdown()
+        except Exception as exc:
+            if not self.receive_cleanup_pending:
+                raise
+            logger.warning("Model READ cleanup incomplete at process exit: %s", exc)
 
     def _build_tensor_descriptors(
         self, tensors: dict[str, torch.Tensor]
@@ -1849,7 +1858,7 @@ class NixlTransferManager:
         """Disconnect remote agents before releasing local NIXL resources."""
         self._cleanup_weight_read()
         if self._atexit_registered:
-            atexit.unregister(self.shutdown)
+            atexit.unregister(self._shutdown_at_exit)
             self._atexit_registered = False
         disconnected = self.disconnect_remote_agents()
         if self._agent is not None:

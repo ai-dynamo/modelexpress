@@ -66,7 +66,7 @@ def _manager(agent=None, metadata=b"md", accelerator=None):
 @pytest.mark.parametrize("state", ["PROC", "ERR", RuntimeError("status query failed")])
 @pytest.mark.parametrize("submit_fails", [False, True])
 def test_incomplete_model_read_blocks_fallback_until_safe(
-    mock_accelerator_backend_cls, state, submit_fails,
+    mock_accelerator_backend_cls, state, submit_fails, caplog,
 ):
     import gc
     import weakref
@@ -141,11 +141,15 @@ def test_incomplete_model_read_blocks_fallback_until_safe(
         message = "status query failed" if isinstance(state, Exception) else "retained until process exit"
         with pytest.raises(RuntimeError, match=message):
             manager.shutdown()
+        import atexit
+        atexit.unregister(manager._shutdown_at_exit)
+        manager._shutdown_at_exit()
+        assert "Model READ cleanup incomplete at process exit" in caplog.text
         agent.release_xfer_handle.assert_not_called()
+        agent.remove_remote_agent.assert_not_called()
+        agent.deregister_memory.assert_not_called()
         assert tensor_ref() is not None
         assert manager.retains_source_read(release_source)
-        import atexit
-        atexit.unregister(manager.shutdown)
         return
 
     agent.check_xfer_state.return_value = "DONE"
@@ -267,10 +271,10 @@ class TestDisconnect:
         ):
             mgr._register_atexit()
             mgr._register_atexit()
-            register.assert_called_once_with(mgr.shutdown)
+            register.assert_called_once_with(mgr._shutdown_at_exit)
 
             mgr.shutdown()
-            unregister.assert_called_once_with(mgr.shutdown)
+            unregister.assert_called_once_with(mgr._shutdown_at_exit)
 
     def test_shutdown_disconnects_the_source_it_pulled_from(self):
         """The bug: this is what a departing target never did."""
