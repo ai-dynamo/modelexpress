@@ -294,8 +294,9 @@ class NightlyWorkflowTests(unittest.TestCase):
     def test_python_toolchain_setup_is_bounded_and_failure_is_not_hidden(self):
         job = workflow("modelexpress-core-ci.yml")["jobs"]["python-test"]
         setup = next(step for step in job["steps"] if step.get("name") == "Install C toolchain")
-        self.assertEqual(setup["timeout-minutes"], "5")
-        self.assertLess(int(setup["timeout-minutes"]), int(job["timeout-minutes"]))
+        self.assertEqual(setup["timeout-minutes"], "15")
+        # The rest of the job took about 6.5 minutes in the Dec 11-15 nightlies.
+        self.assertGreaterEqual(int(job["timeout-minutes"]) - int(setup["timeout-minutes"]), 8)
         stubs = """
 command() { return "$COMPILER_MISSING"; }
 g++() { echo compiler-ready; }

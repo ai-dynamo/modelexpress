@@ -236,7 +236,7 @@ jobs:
   python-test:
     name: Python Tests (protobuf ${{ matrix.protobuf_major }})
     runs-on: ${{ inputs.runs_on || 'ubuntu-24.04' }}
-    timeout-minutes: 20
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -261,7 +261,9 @@ jobs:
       run: pip install uv
 
     - name: Install C toolchain
-      timeout-minutes: 5
+      # apt-install.sh can make 3 attempts with 60 s between them, and one slow
+      # Ubuntu download alone ran past 5 minutes.
+      timeout-minutes: 15
       # setup.py builds _alloc_ext with $CXX (default g++), not cc.
       run: |
         set -euo pipefail
