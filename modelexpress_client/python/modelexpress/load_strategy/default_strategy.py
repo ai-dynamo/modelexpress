@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 
-from ..adapter import StrategyFailed
+from ..adapter import StrategyFailed, StrategyRecoveryError
 from .base import LoadContext, NativeLoadStrategy, _as_load_result
 from .context import LoadResult
 from .streaming_donor_strategy import StreamingDonorStrategy
@@ -44,7 +44,16 @@ class DefaultStrategy(NativeLoadStrategy):
                     exc,
                 )
                 if exc.mutated and ctx.adapter is not None:
-                    result = _as_load_result(ctx.adapter.reinit_model(result))
+                    try:
+                        reinitialized = _as_load_result(
+                            ctx.adapter.reinit_for_retry(result)
+                        )
+                        if reinitialized is not result:
+                            vars(result).update(vars(reinitialized))
+                    except Exception as reinit_err:
+                        raise StrategyRecoveryError(
+                            f"Failed to reinitialize model after streaming donor fallback: {reinit_err}"
+                        ) from reinit_err
 
         logger.info(f"[Worker {ctx.global_rank}] Loading weights from disk...")
         try:

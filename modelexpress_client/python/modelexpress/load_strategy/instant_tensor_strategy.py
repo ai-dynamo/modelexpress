@@ -70,6 +70,16 @@ class InstantTensorStrategy(WeightsIteratorLoadStrategy):
                 f"[Worker {ctx.global_rank}] InstantTensor requires a CUDA device, skipping"
             )
             return False
+        if (
+            getattr(ctx, "cold_start_streaming", False) is True
+            and getattr(ctx, "skip_rdma", False) is True
+            and ctx.adapter.can_stream_cold_start_donor(ctx)
+        ):
+            logger.info(
+                f"[Worker {ctx.global_rank}] Progressive cold-start donor streaming active, "
+                "skipping whole-model InstantTensor"
+            )
+            return False
         return True
 
     def load(self, result: LoadResult, ctx: LoadContext) -> LoadResult:

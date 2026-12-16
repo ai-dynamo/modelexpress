@@ -213,13 +213,14 @@ class MxClient(MxClientBase):
         self,
         mx_source_id: str,
         worker_id: str,
+        timeout: float = 30,
     ) -> "p2p_pb2.GetMetadataResponse":
         """Fetch full tensor metadata for one specific worker."""
         request = p2p_pb2.GetMetadataRequest(
             mx_source_id=mx_source_id,
             worker_id=worker_id,
         )
-        return self.stub.GetMetadata(request, timeout=30)
+        return self.stub.GetMetadata(request, timeout=timeout)
 
     def update_status(
         self,

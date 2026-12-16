@@ -616,8 +616,8 @@ class MxModelLoader(BaseModelLoader):
             raise RuntimeError(
                 "MX cold start cannot sleep while initial cold start is in progress"
             )
-        self._last_sleep_level = level
         self._stop_serving()
+        self._last_sleep_level = level
 
     def on_wake_up(self, tags: list[str] | None) -> None:
         """Resume P2P source-serving once vLLM's wake_up() has restored
@@ -648,17 +648,10 @@ class MxModelLoader(BaseModelLoader):
         if self._ctx is None:
             return
 
-        try:
-            drain_tensor_readers(
-                self._ctx,
-                timeout=min(30.0, float(max(1, envs.MX_TRANSFER_TIMEOUT))),
-            )
-        except Exception as exc:
-            logger.debug(
-                "[Worker %s] Best-effort drain before stop_serving skipped/failed: %s",
-                self._ctx.global_rank,
-                exc,
-            )
+        drain_tensor_readers(
+            self._ctx,
+            timeout=min(30.0, float(max(1, envs.MX_TRANSFER_TIMEOUT))),
+        )
         unpublish_metadata(self._ctx)
         if self._ctx.donor_lease is not None:
             self._ctx.donor_lease.stop()

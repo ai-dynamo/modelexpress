@@ -26,8 +26,9 @@ import logging
 import struct
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
+import inspect
 from threading import Condition
 from typing import TYPE_CHECKING, Any
 
@@ -48,7 +49,30 @@ logger = logging.getLogger("modelexpress.streaming_fanout")
 STREAM_SERVICE_NAME = "model_express.p2p.TensorStreamService"
 _STREAM_SLOT_TTL_S = 300.0
 _REMOTE_GATEWAY_RELAX_S = 3.0
+_MAX_SERVER_WAIT_CHUNK_S = 10.0
 _HEADER_LEN = struct.Struct(">I")
+
+
+def _remaining_budget(deadline: float, stage: str) -> float:
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise TimeoutError(f"Streaming cold-start deadline expired during {stage}")
+    return rem
+
+
+def _call_with_optional_timeout(fn: Callable[..., Any], *args: Any, timeout: float, **kwargs: Any) -> Any:
+    side_eff = getattr(fn, "side_effect", None)
+    sig_fn = side_eff if callable(side_eff) else fn
+    try:
+        params = inspect.signature(sig_fn).parameters
+        accepts_timeout = "timeout" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_timeout = True
+    if accepts_timeout:
+        return fn(*args, timeout=timeout, **kwargs)
+    return fn(*args, **kwargs)
 
 
 @dataclass(slots=True)
@@ -209,6 +233,7 @@ class TensorStreamHub:
         metadata_endpoint: str,
         max_children: int | None = None,
         slot_ttl_s: float = _STREAM_SLOT_TTL_S,
+        is_root: bool = True,
     ) -> None:
         self.worker_id = worker_id
         self.local_host = local_host
@@ -220,6 +245,7 @@ class TensorStreamHub:
             else envs.MX_P2P_STREAM_TREE_FANOUT
         )
         self.slot_ttl_s = slot_ttl_s
+        self._is_root = is_root
         self._cond = Condition()
         self._mx_source_id: str | None = None
         self._upstream_chain: tuple[str, ...] = ()
@@ -228,6 +254,26 @@ class TensorStreamHub:
         self._complete = False
         self._aborted_error: str | None = None
         self._slots: dict[str, _StreamSlotLease] = {}
+
+    def wake_waiters(self) -> None:
+        with self._cond:
+            self._cond.notify_all()
+
+    def ping_status(
+        self, *, mx_source_id: str = "", worker_id: str | None = None
+    ) -> dict[str, Any]:
+        with self._cond:
+            mismatch = self._validate_identity_locked(mx_source_id, worker_id)
+            if mismatch is not None:
+                return {"ok": False, "reason": mismatch}
+            return {
+                "ok": True,
+                "accepting": self._accepting and self._aborted_error is None,
+                "aborted": self._aborted_error is not None,
+                "complete": self._complete,
+                "chunks_published": len(self._chunks),
+                "root_attached": self._is_root or bool(self._upstream_chain),
+            }
 
     def set_mx_source_id(self, mx_source_id: str) -> None:
         with self._cond:
@@ -323,6 +369,12 @@ class TensorStreamHub:
                     "reason": self._aborted_error or "source is draining",
                     "stream_aborted": self._aborted_error is not None,
                 }
+            if not self._is_root and not self._upstream_chain:
+                return {
+                    "accepted": False,
+                    "reason": "relay_not_attached_to_upstream",
+                    "stream_aborted": False,
+                }
             if follower_worker_id and (
                 follower_worker_id == self.worker_id
                 or follower_worker_id in self._upstream_chain
@@ -417,8 +469,10 @@ class TensorStreamHub:
         chunk_index: int,
         wait_timeout_s: float,
         slot_lease_id: str = "",
+        cancel_check: Callable[[], bool] | None = None,
     ) -> tuple[dict[str, Any], bytes]:
-        deadline = time.monotonic() + max(0.0, wait_timeout_s)
+        capped_wait = min(_MAX_SERVER_WAIT_CHUNK_S, max(0.0, wait_timeout_s))
+        deadline = time.monotonic() + capped_wait
         with self._cond:
             mismatch = self._validate_identity_locked(mx_source_id, worker_id)
             if mismatch is not None:
@@ -431,10 +485,32 @@ class TensorStreamHub:
                     },
                     b"",
                 )
-            if slot_lease_id and (slot := self._slots.get(slot_lease_id)) is not None:
-                slot.expires_at = time.monotonic() + self.slot_ttl_s
+            self._drop_expired_locked()
+            slot = self._slots.get(slot_lease_id) if slot_lease_id else None
+            if slot is None:
+                return (
+                    {
+                        "ready": False,
+                        "aborted": True,
+                        "error_message": "stream slot lease is missing or expired",
+                        "chunk_index": chunk_index,
+                    },
+                    b"",
+                )
+            slot.expires_at = time.monotonic() + self.slot_ttl_s
 
             while True:
+                if cancel_check is not None and cancel_check():
+                    return (
+                        {
+                            "ready": False,
+                            "aborted": False,
+                            "cancelled": True,
+                            "is_final": False,
+                            "chunk_index": chunk_index,
+                        },
+                        b"",
+                    )
                 if self._aborted_error is not None:
                     return (
                         {
@@ -506,16 +582,48 @@ def build_tensor_stream_generic_handler(hub: TensorStreamHub) -> grpc.GenericRpc
         released = hub.release_slot(str(req.get("slot_lease_id", "")))
         return _pack_frame({"released": released})
 
-    def _wait_chunk(raw_req: bytes, _context) -> bytes:
+    def _wait_chunk(raw_req: bytes, rpc_context) -> bytes:
         req, _ = _unpack_frame(raw_req)
+        req_wait_s = min(
+            _MAX_SERVER_WAIT_CHUNK_S,
+            max(0.0, float(req.get("wait_timeout_ms", 5000)) / 1000.0),
+        )
+        time_rem_fn = getattr(rpc_context, "time_remaining", None)
+        if callable(time_rem_fn):
+            try:
+                rpc_rem = time_rem_fn()
+                if rpc_rem is not None:
+                    req_wait_s = min(req_wait_s, max(0.0, float(rpc_rem)))
+            except Exception:
+                pass
+        add_cb = getattr(rpc_context, "add_callback", None)
+        if callable(add_cb):
+            try:
+                add_cb(hub.wake_waiters)
+            except Exception:
+                pass
+        is_active = getattr(rpc_context, "is_active", None)
+        cancel_check = (
+            (lambda: not bool(is_active())) if callable(is_active) else None
+        )
         meta, blob = hub.wait_chunk(
             mx_source_id=str(req.get("mx_source_id", "")),
             worker_id=req.get("worker_id"),
             chunk_index=int(req["chunk_index"]),
-            wait_timeout_s=float(req.get("wait_timeout_ms", 5000)) / 1000.0,
+            wait_timeout_s=req_wait_s,
             slot_lease_id=str(req.get("slot_lease_id", "")),
+            cancel_check=cancel_check,
         )
         return _pack_frame(meta, blob)
+
+    def _ping(raw_req: bytes, _context) -> bytes:
+        req, _ = _unpack_frame(raw_req)
+        return _pack_frame(
+            hub.ping_status(
+                mx_source_id=str(req.get("mx_source_id", "")),
+                worker_id=req.get("worker_id"),
+            )
+        )
 
     return grpc.method_handlers_generic_handler(
         STREAM_SERVICE_NAME,
@@ -523,6 +631,7 @@ def build_tensor_stream_generic_handler(hub: TensorStreamHub) -> grpc.GenericRpc
             "AcquireSlot": grpc.unary_unary_rpc_method_handler(_acquire),
             "ReleaseSlot": grpc.unary_unary_rpc_method_handler(_release),
             "WaitChunk": grpc.unary_unary_rpc_method_handler(_wait_chunk),
+            "PingStream": grpc.unary_unary_rpc_method_handler(_ping),
         },
     )
 
@@ -547,6 +656,9 @@ class TensorStreamClient:
         )
         self._wait_rpc = self._channel.unary_unary(
             f"/{STREAM_SERVICE_NAME}/WaitChunk"
+        )
+        self._ping_rpc = self._channel.unary_unary(
+            f"/{STREAM_SERVICE_NAME}/PingStream"
         )
 
     def close(self) -> None:
@@ -617,6 +729,25 @@ class TensorStreamClient:
         )
         return _unpack_frame(raw)
 
+    def ping(
+        self,
+        *,
+        mx_source_id: str = "",
+        worker_id: str = "",
+        timeout: float = 2.0,
+    ) -> dict[str, Any]:
+        raw = self._ping_rpc(
+            _pack_frame(
+                {
+                    "mx_source_id": mx_source_id,
+                    "worker_id": worker_id or None,
+                }
+            ),
+            timeout=timeout,
+        )
+        meta, _ = _unpack_frame(raw)
+        return meta
+
 
 def endpoint_host(endpoint: str) -> str:
     """Extract the host component of `host:port` or `[ipv6]:port`."""
@@ -658,11 +789,78 @@ def select_and_acquire_stream_parent(
     identity = ctx.p2p_source_identity or ctx.identity
     target_accel = ctx.accelerator_backend.name
 
-    while time.monotonic() < deadline:
+    def _try_attach(
+        inst: p2p_pb2.SourceInstanceRef,
+        w: p2p_pb2.WorkerMetadata,
+        allow_dup_remote: bool,
+    ) -> _StreamParentSession | None:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return None
+        client = TensorStreamClient(w.worker_grpc_endpoint)
+        try:
+            reply = client.acquire_slot(
+                mx_source_id=inst.mx_source_id,
+                worker_id=inst.worker_id,
+                follower_worker_id=ctx.worker_id,
+                follower_host=local_host,
+                allow_duplicate_remote_host=allow_dup_remote,
+                timeout=min(5.0, rem),
+            )
+        except grpc.RpcError as rpc_err:
+            client.close()
+            # Legacy source without TensorStreamService: signal caller if READY.
+            if (
+                rpc_err.code() == grpc.StatusCode.UNIMPLEMENTED
+                and w.status == p2p_pb2.SOURCE_STATUS_READY
+            ):
+                raise NotImplementedError(
+                    f"Peer {inst.worker_id} does not implement TensorStreamService"
+                ) from rpc_err
+            return None
+        except Exception:
+            client.close()
+            return None
+
+        if not reply.get("accepted"):
+            client.close()
+            if reply.get("stream_aborted"):
+                excluded_workers.add(inst.worker_id)
+            return None
+
+        chain = tuple(str(x) for x in reply.get("upstream_chain", ()))
+        logger.info(
+            "[Worker %d] Attached to streaming parent %s at %s "
+            "(same_host=%s, chunks_published=%s, depth=%d)",
+            ctx.global_rank,
+            inst.worker_id,
+            w.worker_grpc_endpoint,
+            endpoint_host(w.worker_grpc_endpoint) == local_host,
+            reply.get("chunks_published", 0),
+            len(chain),
+        )
+        return _StreamParentSession(
+            client=client,
+            mx_source_id=inst.mx_source_id,
+            worker_id=inst.worker_id,
+            endpoint=w.worker_grpc_endpoint,
+            slot_lease_id=str(reply["slot_lease_id"]),
+            agent_name=str(reply.get("agent_name") or w.agent_name),
+            upstream_chain=chain,
+        )
+
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
         elapsed = time.monotonic() - started
         allow_dup_remote = elapsed >= _REMOTE_GATEWAY_RELAX_S
         try:
-            resp = ctx.mx_client.list_sources(identity=identity)
+            resp = _call_with_optional_timeout(
+                ctx.mx_client.list_sources,
+                identity=identity,
+                timeout=min(10.0, rem),
+            )
             instances = [
                 inst
                 for inst in resp.instances
@@ -685,14 +883,19 @@ def select_and_acquire_stream_parent(
             )
             instances = []
 
-        same_host_peers: list[tuple[p2p_pb2.SourceInstanceRef, p2p_pb2.WorkerMetadata]] = []
+        same_host_init: list[tuple[p2p_pb2.SourceInstanceRef, p2p_pb2.WorkerMetadata]] = []
         remote_peers: list[tuple[p2p_pb2.SourceInstanceRef, p2p_pb2.WorkerMetadata]] = []
 
         for inst in instances:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
             try:
-                meta_resp = ctx.mx_client.get_metadata(
+                meta_resp = _call_with_optional_timeout(
+                    ctx.mx_client.get_metadata,
                     mx_source_id=inst.mx_source_id,
                     worker_id=inst.worker_id,
+                    timeout=min(5.0, rem),
                 )
             except Exception:
                 continue
@@ -702,22 +905,28 @@ def select_and_acquire_stream_parent(
             if (
                 w.status == p2p_pb2.SOURCE_STATUS_STALE
                 or not w.worker_grpc_endpoint
+                or not accelerators_compatible(
+                    target_accel,
+                    w.accelerator,
+                    mx_source_type=ctx.identity.mx_source_type,
+                    quantization=ctx.identity.quantization,
+                    dtype=ctx.identity.dtype,
+                    defer_unknown=False,
+                )
             ):
                 continue
             peer_host = endpoint_host(w.worker_grpc_endpoint)
             if local_host and peer_host == local_host:
-                same_host_peers.append((inst, w))
+                if w.status == p2p_pb2.SOURCE_STATUS_READY:
+                    attached = _try_attach(inst, w, allow_dup_remote)
+                    if attached is not None:
+                        return attached
+                else:
+                    same_host_init.append((inst, w))
             else:
                 remote_peers.append((inst, w))
 
-        # Prefer READY peers over INITIALIZING peers within each locality tier so
-        # trees stay shallow and fast producers are favored first.
-        same_host_peers.sort(
-            key=lambda item: (
-                0 if item[1].status == p2p_pb2.SOURCE_STATUS_READY else 1,
-                item[0].worker_id,
-            )
-        )
+        same_host_init.sort(key=lambda item: item[0].worker_id)
         remote_peers.sort(
             key=lambda item: (
                 0 if item[1].status == p2p_pb2.SOURCE_STATUS_READY else 1,
@@ -725,60 +934,17 @@ def select_and_acquire_stream_parent(
             )
         )
 
-        for inst, w in (*same_host_peers, *remote_peers):
-            client = TensorStreamClient(w.worker_grpc_endpoint)
-            try:
-                reply = client.acquire_slot(
-                    mx_source_id=inst.mx_source_id,
-                    worker_id=inst.worker_id,
-                    follower_worker_id=ctx.worker_id,
-                    follower_host=local_host,
-                    allow_duplicate_remote_host=allow_dup_remote,
-                    timeout=min(5.0, max(0.5, deadline - time.monotonic())),
-                )
-            except grpc.RpcError as rpc_err:
-                client.close()
-                # Legacy source without TensorStreamService: signal caller if READY.
-                if (
-                    rpc_err.code() == grpc.StatusCode.UNIMPLEMENTED
-                    and w.status == p2p_pb2.SOURCE_STATUS_READY
-                ):
-                    raise NotImplementedError(
-                        f"Peer {inst.worker_id} does not implement TensorStreamService"
-                    ) from rpc_err
-                continue
-            except Exception:
-                client.close()
-                continue
+        for inst, w in (*same_host_init, *remote_peers):
+            if time.monotonic() >= deadline:
+                break
+            attached = _try_attach(inst, w, allow_dup_remote)
+            if attached is not None:
+                return attached
 
-            if not reply.get("accepted"):
-                client.close()
-                if reply.get("stream_aborted"):
-                    excluded_workers.add(inst.worker_id)
-                continue
-
-            chain = tuple(str(x) for x in reply.get("upstream_chain", ()))
-            logger.info(
-                "[Worker %d] Attached to streaming parent %s at %s "
-                "(same_host=%s, chunks_published=%s, depth=%d)",
-                ctx.global_rank,
-                inst.worker_id,
-                w.worker_grpc_endpoint,
-                endpoint_host(w.worker_grpc_endpoint) == local_host,
-                reply.get("chunks_published", 0),
-                len(chain),
-            )
-            return _StreamParentSession(
-                client=client,
-                mx_source_id=inst.mx_source_id,
-                worker_id=inst.worker_id,
-                endpoint=w.worker_grpc_endpoint,
-                slot_lease_id=str(reply["slot_lease_id"]),
-                agent_name=str(reply.get("agent_name") or w.agent_name),
-                upstream_chain=chain,
-            )
-
-        time.sleep(min(0.15, max(0.01, deadline - time.monotonic())))
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        time.sleep(min(0.15, rem))
 
     raise TimeoutError("Timed out waiting to attach to a streaming cold-start parent")
 
@@ -795,7 +961,7 @@ def pull_and_relay_stream_chunks(
     """Pull progressive chunks from an upstream tree parent via NIXL RDMA READ
     and immediately relay each completed chunk to downstream children."""
     start_time = time.perf_counter()
-    deadline = start_time + timeout_s
+    deadline = time.monotonic() + timeout_s
     excluded_workers: set[str] = set()
     next_chunk_index = 0
     total_bytes = 0
@@ -805,13 +971,28 @@ def pull_and_relay_stream_chunks(
     last_source_metadata = b""
     remote_agent_name: str | None = None
 
+    def _drop_current_parent() -> None:
+        nonlocal parent, remote_agent_name, last_source_metadata
+        if remote_agent_name is not None:
+            try:
+                nixl_manager.remove_remote_agent(remote_agent_name)
+            except Exception:
+                pass
+            remote_agent_name = None
+        last_source_metadata = b""
+        if relay_hub is not None:
+            relay_hub.set_upstream_chain(())
+        if parent is not None:
+            excluded_workers.add(parent.worker_id)
+            parent.close()
+            parent = None
+
     try:
         while True:
-            if time.monotonic() >= deadline:
-                raise TimeoutError(
-                    f"Streaming cold-start RDMA timed out at chunk {next_chunk_index}"
-                )
+            _remaining_budget(deadline, f"chunk({next_chunk_index})")
             if parent is None:
+                if relay_hub is not None:
+                    relay_hub.set_upstream_chain(())
                 parent = select_and_acquire_stream_parent(
                     ctx,
                     local_host=local_host,
@@ -824,17 +1005,24 @@ def pull_and_relay_stream_chunks(
                 remote_agent_name = None
 
             try:
-                remaining = max(1.0, deadline - time.monotonic())
-                wait_ms = int(min(5000.0, remaining * 1000.0))
+                rem = _remaining_budget(deadline, f"wait_chunk({next_chunk_index})")
+                wait_ms = max(1, int(min(5000.0, rem * 1000.0)))
+                rpc_budget = min(rem, wait_ms / 1000.0 + 5.0)
                 meta, source_metadata = parent.client.wait_chunk(
                     mx_source_id=parent.mx_source_id,
                     worker_id=parent.worker_id,
                     chunk_index=next_chunk_index,
                     slot_lease_id=parent.slot_lease_id,
                     wait_timeout_ms=wait_ms,
-                    rpc_timeout=max(5.0, wait_ms / 1000.0 + 5.0),
+                    rpc_timeout=rpc_budget,
                 )
+            except TimeoutError:
+                raise
             except Exception as exc:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Streaming cold-start RDMA timed out at chunk {next_chunk_index}"
+                    ) from exc
                 logger.warning(
                     "[Worker %d] Lost streaming parent %s at chunk %d (%s); re-parenting",
                     ctx.global_rank,
@@ -842,9 +1030,7 @@ def pull_and_relay_stream_chunks(
                     next_chunk_index,
                     exc,
                 )
-                excluded_workers.add(parent.worker_id)
-                parent.close()
-                parent = None
+                _drop_current_parent()
                 continue
 
             if meta.get("aborted"):
@@ -855,9 +1041,7 @@ def pull_and_relay_stream_chunks(
                     next_chunk_index,
                     meta.get("error_message"),
                 )
-                excluded_workers.add(parent.worker_id)
-                parent.close()
-                parent = None
+                _drop_current_parent()
                 continue
 
             if not meta.get("ready"):
@@ -866,22 +1050,11 @@ def pull_and_relay_stream_chunks(
             slices = [TensorByteSlice.from_dict(d) for d in meta.get("slices", ())]
             is_final = bool(meta.get("is_final", False))
 
-            if source_metadata and source_metadata != last_source_metadata:
-                if remote_agent_name is not None:
-                    nixl_manager.remove_remote_agent(remote_agent_name)
-                remote_agent_name = nixl_manager.add_remote_agent(source_metadata)
-                last_source_metadata = source_metadata
-            elif remote_agent_name is None:
-                raise RuntimeError(
-                    f"Chunk {next_chunk_index} from {parent.worker_id} omitted NIXL metadata"
-                )
-
-            # Group byte ranges by (remote_mem_type, local_mem_type) and execute
-            # batched one-sided RDMA READs directly into pre-registered local memory.
             grouped_ranges: dict[
                 tuple[str, str], list[tuple[int, int, int, int]]
             ] = {}
             local_relay_slices: list[TensorByteSlice] = []
+            chunk_covered: list[tuple[str, tuple[int, int]]] = []
 
             for sl in slices:
                 local_t = local_tensors.get(sl.name)
@@ -902,10 +1075,15 @@ def pull_and_relay_stream_chunks(
                         f"Streaming tensor {sl.name!r} dtype mismatch: "
                         f"source={sl.dtype}, local={local_t.dtype}"
                     )
-                if sl.byte_offset + sl.length > local_full_size:
+                if (
+                    sl.byte_offset < 0
+                    or sl.length < 0
+                    or sl.byte_offset > local_full_size
+                    or sl.length > local_full_size - sl.byte_offset
+                ):
                     raise RuntimeError(
                         f"Streaming slice [{sl.byte_offset}, {sl.byte_offset + sl.length}) "
-                        f"exceeds tensor {sl.name!r} size {local_full_size}"
+                        f"is out of bounds for tensor {sl.name!r} size {local_full_size}"
                     )
                 local_mem_enum = ctx.accelerator_backend.tensor_mem_type(local_t)
                 local_nixl_dev = (
@@ -928,8 +1106,8 @@ def pull_and_relay_stream_chunks(
                     grouped_ranges.setdefault((r_mem, l_mem), []).append(
                         (sl.addr, local_slice_addr, sl.length, sl.device_id)
                     )
-                covered_ranges.setdefault(sl.name, []).append(
-                    (sl.byte_offset, sl.byte_offset + sl.length)
+                chunk_covered.append(
+                    (sl.name, (sl.byte_offset, sl.byte_offset + sl.length))
                 )
                 local_relay_slices.append(
                     TensorByteSlice(
@@ -944,17 +1122,57 @@ def pull_and_relay_stream_chunks(
                     )
                 )
 
-            per_chunk_timeout = max(5.0, deadline - time.monotonic())
-            for (r_mem, l_mem), ranges in grouped_ranges.items():
-                moved_bytes, _num_reads, _dur = nixl_manager.execute_read_batch(
-                    remote_agent_name,
-                    ranges,
-                    mem_type=r_mem,
-                    local_mem_type=l_mem,
-                    timeout_seconds=per_chunk_timeout,
+            try:
+                if source_metadata and source_metadata != last_source_metadata:
+                    if remote_agent_name is not None:
+                        nixl_manager.remove_remote_agent(remote_agent_name)
+                        remote_agent_name = None
+                    remote_agent_name = nixl_manager.add_remote_agent(source_metadata)
+                    last_source_metadata = source_metadata
+                elif remote_agent_name is None:
+                    raise RuntimeError(
+                        f"Chunk {next_chunk_index} from {parent.worker_id} omitted NIXL metadata"
+                    )
+
+                chunk_bytes_moved = 0
+                for (r_mem, l_mem), ranges in grouped_ranges.items():
+                    rem = _remaining_budget(
+                        deadline, f"execute_read_batch({next_chunk_index})"
+                    )
+                    moved_bytes, _num_reads, _dur = nixl_manager.execute_read_batch(
+                        remote_agent_name,
+                        ranges,
+                        mem_type=r_mem,
+                        local_mem_type=l_mem,
+                        timeout_seconds=rem,
+                    )
+                    chunk_bytes_moved += moved_bytes
+                ctx.accelerator_backend.synchronize(ctx.device_id)
+            except TimeoutError:
+                raise
+            except Exception as xfer_exc:
+                try:
+                    ctx.accelerator_backend.synchronize(ctx.device_id)
+                except Exception:
+                    pass
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Streaming cold-start RDMA timed out at chunk {next_chunk_index}"
+                    ) from xfer_exc
+                logger.warning(
+                    "[Worker %d] RDMA read from streaming parent %s failed at chunk %d "
+                    "(%s); re-parenting and retrying chunk",
+                    ctx.global_rank,
+                    parent.worker_id if parent is not None else "?",
+                    next_chunk_index,
+                    xfer_exc,
                 )
-                total_bytes += moved_bytes
-            ctx.accelerator_backend.synchronize(ctx.device_id)
+                _drop_current_parent()
+                continue
+
+            total_bytes += chunk_bytes_moved
+            for t_name, rng in chunk_covered:
+                covered_ranges.setdefault(t_name, []).append(rng)
 
             if relay_hub is not None:
                 relay_hub.publish_chunk(

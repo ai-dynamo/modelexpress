@@ -33,6 +33,7 @@ from ..topology import (
     warn_if_no_domain_match,
 )
 from ..transfer_safety import check_transfer_allowed
+from ..tensor_utils import undiscovered_parameters
 from ..types import TensorDescriptor
 from .base import (
     LoadContext,
@@ -510,6 +511,7 @@ class RdmaStrategy(LoadStrategy):
                         accelerator=ctx.accelerator_backend.name,
                         publication_namespace=ctx.publication_namespace,
                         port_offset=ctx.port_offset,
+                        is_stream_root=False,
                     )
                 )
             else:
@@ -567,12 +569,25 @@ class RdmaStrategy(LoadStrategy):
             if relay_hub is not None:
                 relay_hub.abort("falling back to legacy whole-model RDMA")
             if grpc_server is not None:
-                unpublish_metadata(ctx)
-            self.rollback(ctx)
-            reinitialized = ctx.adapter.reinit_for_retry(result)
-            if reinitialized is not result:
-                vars(result).update(vars(reinitialized))
+                try:
+                    unpublish_metadata(ctx)
+                except Exception:
+                    logger.debug(
+                        "Failed to unpublish legacy-fallback streaming follower",
+                        exc_info=True,
+                    )
+            try:
+                self.rollback(ctx)
+                reinitialized = ctx.adapter.reinit_for_retry(result)
+                if reinitialized is not result:
+                    vars(result).update(vars(reinitialized))
+            except Exception as recovery_err:
+                raise StrategyRecoveryError(
+                    f"Failed to recover target after legacy P2P fallback: {recovery_err}"
+                ) from recovery_err
             return None
+        except StrategyRecoveryError:
+            raise
         except Exception as exc:
             logger.exception(
                 "[Worker %d] Streaming tree RDMA follower failed: %s",
@@ -588,7 +603,12 @@ class RdmaStrategy(LoadStrategy):
                     logger.debug(
                         "Failed to unpublish aborted streaming follower", exc_info=True
                     )
-            self.rollback(ctx)
+            try:
+                self.rollback(ctx)
+            except Exception as cleanup_err:
+                raise StrategyRecoveryError(
+                    f"Failed to clean up target after streaming RDMA failure: {cleanup_err}"
+                ) from cleanup_err
             selection_metrics.observe_transfer_seconds(
                 policy, "fallback", time.perf_counter() - transfer_start
             )

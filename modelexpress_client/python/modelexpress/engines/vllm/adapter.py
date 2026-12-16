@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 from contextlib import nullcontext
 import gc
+import importlib.util
 import inspect
 import json
 import logging
@@ -735,7 +736,9 @@ class VllmAdapter(EngineAdapter):
             raise RuntimeError("vLLM weight iterator loading requires result.model")
         recorded: dict[str, torch.Tensor] = {}
         _clear_pending_indexer_pairs(result.model)
-        result.model.load_weights(_own_buffered_indexer_tensors(weights_iter, recorded))
+        self._last_loaded_weights = result.model.load_weights(
+            _own_buffered_indexer_tensors(weights_iter, recorded)
+        )
         _rewrite_indexer_wk_pairs(result.model, recorded)
         return result
 
@@ -1068,24 +1071,75 @@ class VllmAdapter(EngineAdapter):
 
         disk_config = cold_start_load_config(self.load_config)
         native_loader = DefaultModelLoader(disk_config)
-        model_or_path = (
-            getattr(self.model_config, "model_weights", None)
-            or self.model_config.model
-        )
-        revision = getattr(self.model_config, "revision", None)
-        source = DefaultModelLoader.Source.init_new(self.model_config, result.model)
-        hf_weights_files = native_loader._prepare_weights(
-            source.model_or_path,
-            source.revision,
-            fall_back_to_pt=False,
-            allow_patterns_overrides=source.allow_patterns_overrides,
-        )
-        if not hf_weights_files or not all(
-            f.endswith(".safetensors") and os.path.isfile(f) for f in hf_weights_files
-        ):
-            raise RuntimeError(
-                "Progressive streaming donor requires local .safetensors shards"
+        init_ep = getattr(native_loader, "_init_ep_weight_filter", None)
+        if callable(init_ep):
+            init_ep(result.model, self.model_config)
+        init_mm = getattr(native_loader, "_init_mm_encoder_only_weight_filter", None)
+        if callable(init_mm):
+            init_mm(result.model, self.model_config)
+
+        init_new = getattr(DefaultModelLoader.Source, "init_new", None)
+        if callable(init_new):
+            primary_source = init_new(self.model_config, result.model)
+        else:
+            model_or_path = (
+                getattr(self.model_config, "model_weights", None)
+                or self.model_config.model
             )
+            src_kwargs: dict[str, Any] = {
+                "prefix": "",
+                "fall_back_to_pt": getattr(
+                    result.model, "fall_back_to_pt_during_load", True
+                ),
+                "allow_patterns_overrides": getattr(
+                    result.model, "allow_patterns_overrides", None
+                ),
+            }
+            if (
+                "is_unused_weight"
+                in inspect.signature(DefaultModelLoader.Source).parameters
+            ):
+                src_kwargs["is_unused_weight"] = getattr(
+                    result.model, "is_unused_checkpoint_weight", None
+                )
+            primary_source = DefaultModelLoader.Source(
+                model_or_path,
+                getattr(self.model_config, "revision", None),
+                **src_kwargs,
+            )
+
+        secondary_sources = list(getattr(result.model, "secondary_weights", ()) or ())
+        all_sources = [primary_source, *secondary_sources]
+        prepared_sources: list[tuple[Any, list[str]]] = []
+        prep_params = list(inspect.signature(native_loader._prepare_weights).parameters)
+        has_subfolder_arg = len(prep_params) >= 2 and prep_params[1] == "subfolder"
+
+        for src in all_sources:
+            if has_subfolder_arg:
+                prep = native_loader._prepare_weights(
+                    src.model_or_path,
+                    getattr(src, "subfolder", None),
+                    src.revision,
+                    fall_back_to_pt=False,
+                    allow_patterns_overrides=src.allow_patterns_overrides,
+                )
+            else:
+                prep = native_loader._prepare_weights(
+                    src.model_or_path,
+                    src.revision,
+                    fall_back_to_pt=False,
+                    allow_patterns_overrides=src.allow_patterns_overrides,
+                )
+            shard_files = prep[1] if isinstance(prep, tuple) else prep
+            if not shard_files or not all(
+                isinstance(f, str) and f.endswith(".safetensors") and os.path.isfile(f)
+                for f in shard_files
+            ):
+                raise RuntimeError(
+                    "Progressive streaming donor requires local .safetensors shards "
+                    "for primary and all secondary weight sources"
+                )
+            prepared_sources.append((src, list(shard_files)))
 
         # Initialize NIXL + publish INITIALIZING endpoint upfront so followers
         # exit cold_start.coordinate immediately and build their target layouts
@@ -1129,22 +1183,30 @@ class VllmAdapter(EngineAdapter):
                             engrams_by_idx[idx] = (f"{prefix}.engram", engram_child)
 
             # Parse lightweight 8-byte + JSON safetensors headers (~2 ms total)
-            # and group checkpoint tensors into ordered module completion units.
+            # across primary and secondary sources, grouping checkpoint tensors
+            # into ordered module completion units.
             units_map: dict[
-                tuple[int, int, int, str], list[tuple[str, str, int]]
+                tuple[int, int, int, str], list[tuple[str, str, str, int]]
             ] = defaultdict(list)
-            for shard_path in hf_weights_files:
-                with open(shard_path, "rb") as f:
-                    (hdr_len,) = struct.unpack("<Q", f.read(8))
-                    hdr = json.loads(f.read(hdr_len).decode("utf-8"))
-                for ckpt_name, info in hdr.items():
-                    if ckpt_name == "__metadata__":
-                        continue
-                    offsets = info.get("data_offsets", (0, 0))
-                    nbytes = int(offsets[1]) - int(offsets[0])
-                    full_name = f"{source.prefix}{ckpt_name}"
-                    unit_key = _classify_streaming_unit(full_name)
-                    units_map[unit_key].append((shard_path, ckpt_name, nbytes))
+            for src, shard_files in prepared_sources:
+                unused_fn = getattr(src, "is_unused_weight", None)
+                src_prefix = getattr(src, "prefix", "") or ""
+                for shard_path in shard_files:
+                    with open(shard_path, "rb") as f:
+                        (hdr_len,) = struct.unpack("<Q", f.read(8))
+                        hdr = json.loads(f.read(hdr_len).decode("utf-8"))
+                    for ckpt_name, info in hdr.items():
+                        if ckpt_name == "__metadata__":
+                            continue
+                        if callable(unused_fn) and unused_fn(ckpt_name):
+                            continue
+                        offsets = info.get("data_offsets", (0, 0))
+                        nbytes = int(offsets[1]) - int(offsets[0])
+                        full_name = f"{src_prefix}{ckpt_name}"
+                        unit_key = _classify_streaming_unit(full_name)
+                        units_map[unit_key].append(
+                            (src_prefix, shard_path, ckpt_name, nbytes)
+                        )
 
             ordered_units = sorted(units_map.keys())
             pinned_cap = 64 * 1024 * 1024
@@ -1156,6 +1218,55 @@ class VllmAdapter(EngineAdapter):
                     )
                 except Exception:
                     pinned_staging = None
+
+            try:
+                from vllm.model_executor.model_loader.mtp_validation import (
+                    disable_mtp_completeness_check,
+                )
+            except ImportError:
+                disable_mtp_completeness_check = None
+
+            try:
+                from vllm.model_executor.model_loader.reload.direct import (
+                    direct_reload_enabled,
+                    record_checkpoint_layout,
+                    track_loaded_params,
+                )
+            except ImportError:
+                direct_reload_enabled = lambda: False  # noqa: E731
+                record_checkpoint_layout = None
+                track_loaded_params = None
+
+            try:
+                from vllm.model_executor.model_loader.utils import (
+                    maybe_retie_word_embeddings,
+                )
+            except ImportError:
+                try:
+                    from vllm.model_executor.model_loader.weight_utils import (
+                        maybe_retie_word_embeddings,
+                    )
+                except ImportError:
+                    maybe_retie_word_embeddings = None
+
+            if direct_reload_enabled() and callable(track_loaded_params):
+                track_loaded_params(result.model)
+
+            layout_recorded = False
+
+            def _ensure_checkpoint_layout_recorded() -> None:
+                nonlocal layout_recorded
+                if layout_recorded:
+                    return
+                with capture_tensor_attrs(self.accelerator_backend):
+                    if callable(maybe_retie_word_embeddings):
+                        maybe_retie_word_embeddings(result.model, self.model_config)
+                    if direct_reload_enabled() and callable(record_checkpoint_layout):
+                        record_checkpoint_layout(result.model)
+                        req = result.model.__dict__.get("_required_params")
+                        if isinstance(req, set):
+                            result.model._loaded_params = set(req)
+                layout_recorded = True
 
             processed_quant: set[torch.nn.Module] = set()
             processed_hooks: set[torch.nn.Module] = set()
@@ -1169,64 +1280,150 @@ class VllmAdapter(EngineAdapter):
             def exclude(obj: object) -> bool:
                 return id(obj) in local_ids or self._exclude_hidden_tensor_object(obj)
 
-            def _iter_unit_weights(items: list[tuple[str, str, int]]):
-                by_shard: dict[str, list[tuple[str, int]]] = defaultdict(list)
-                for sp, cn, nb in items:
-                    by_shard[sp].append((cn, nb))
-                for sp, entries in by_shard.items():
-                    with safe_open(sp, framework="pt", device="cpu") as sf:
-                        for cn, nb in entries:
-                            t = sf.get_tensor(cn)
-                            if (
-                                pinned_staging is not None
-                                and 0 < nb <= pinned_cap
-                                and t.is_contiguous()
-                                and "engram" not in cn
-                            ):
-                                raw_src = t.view(torch.uint8).reshape(-1)
-                                dst = pinned_staging[: raw_src.numel()]
-                                dst.copy_(raw_src)
-                                t = dst.view(t.dtype).reshape(t.shape)
-                            yield f"{source.prefix}{cn}", t
+            # Launch an 8-thread 16 MiB pread background shard prefetcher in exact
+            # ordered_units visit order so CPU Engram and mmap reads hit warm RAM
+            # instead of serialized 4 KiB page faults.
+            import concurrent.futures
+            import threading
 
-            for tier, layer_idx, sub_tier, tag in ordered_units:
-                items = units_map[(tier, layer_idx, sub_tier, tag)]
-                self.apply_weight_iter(result, _iter_unit_weights(items))
+            prefetch_stop = threading.Event()
+            ordered_shards: list[str] = []
+            seen_shards: set[str] = set()
+            for ukey in ordered_units:
+                for _pfx, sp, _cn, _nb in units_map[ukey]:
+                    if sp not in seen_shards:
+                        seen_shards.add(sp)
+                        ordered_shards.append(sp)
 
-                # Resolve completed submodule for immediate post-processing & streaming.
+            def _prefetch_one_shard(path: str) -> None:
+                if prefetch_stop.is_set():
+                    return
+                buf = bytearray(16 * 1024 * 1024)
+                mv = memoryview(buf)
+                try:
+                    with open(path, "rb", buffering=0) as f:
+                        while not prefetch_stop.is_set():
+                            n = f.readinto(mv)
+                            if not n:
+                                break
+                except Exception:
+                    pass
+
+            from contextlib import ExitStack
+
+            hf_cfg = getattr(self.model_config, "hf_config", None)
+            text_cfg = getattr(hf_cfg, "text_config", None)
+            tied_emb = bool(
+                getattr(hf_cfg, "tie_word_embeddings", False)
+                or getattr(text_cfg, "tie_word_embeddings", False)
+            )
+            use_instanttensor = bool(
+                envs.MX_INSTANT_TENSOR
+                and importlib.util.find_spec("instanttensor") is not None
+                and self.is_cuda_alike()
+                and not tied_emb
+                and not getattr(native_loader, "ep_filter_enabled", False)
+            )
+
+            prefetch_pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=4, thread_name_prefix="mx-stream-prefetch"
+            )
+            if not use_instanttensor:
+                for sp_path in ordered_shards:
+                    prefetch_pool.submit(_prefetch_one_shard, sp_path)
+
+            shard_stack = ExitStack()
+            open_shards: dict[str, Any] = {}
+
+            def _get_open_shard(sp: str):
+                sf = open_shards.get(sp)
+                if sf is None:
+                    sf = shard_stack.enter_context(
+                        safe_open(sp, framework="pt", device="cpu")
+                    )
+                    open_shards[sp] = sf
+                return sf
+
+            def _iter_unit_weights(items: list[tuple[str, str, str, int]]):
+                by_shard: dict[tuple[str, str], list[tuple[str, int]]] = defaultdict(
+                    list
+                )
+                for pfx, sp, cn, nb in items:
+                    by_shard[(pfx, sp)].append((cn, nb))
+                for (pfx, sp), entries in by_shard.items():
+                    sf = _get_open_shard(sp)
+                    for cn, nb in entries:
+                        t = sf.get_tensor(cn)
+                        if (
+                            pinned_staging is not None
+                            and 0 < nb <= pinned_cap
+                            and t.is_contiguous()
+                            and "engram" not in cn.lower()
+                        ):
+                            raw_src = t.view(torch.uint8).reshape(-1)
+                            dst = pinned_staging[: raw_src.numel()]
+                            dst.copy_(raw_src)
+                            t = dst.view(t.dtype).reshape(t.shape)
+                        yield f"{pfx}{cn}", t
+
+            def _publish_completed_unit(
+                tier: int, layer_idx: int, sub_tier: int
+            ) -> None:
                 target_entry: tuple[str, torch.nn.Module] | None = None
                 if tier == 1 and sub_tier == 0:
                     target_entry = engrams_by_idx.get(layer_idx)
                 elif tier == 1 and sub_tier == 1:
                     target_entry = layers_by_idx.get(layer_idx)
-
                 if target_entry is None:
-                    continue
+                    return
 
+                _ensure_checkpoint_layout_recorded()
                 sub_prefix, sub_mod = target_entry
-                _incremental_postprocess_submodule(
-                    sub_mod,
-                    self.model_config,
-                    self.target_device,
-                    self.accelerator_backend,
-                    finalized_pre_rdma=finalized_pre_rdma,
-                    processed_quant=processed_quant,
-                    processed_hooks=processed_hooks,
-                )
-                adopt_hidden_tensors(sub_mod, self.accelerator_backend, exclude=exclude)
-                rel_tensors = collect_module_tensors(
-                    sub_mod,
-                    self.accelerator_backend,
-                    preserve_local=local_tensors,
-                    include_host_parameters=self.discovers_host_parameters(),
-                )
+
+                # Keep an engram child isolated to its dedicated (1, layer_idx, 0)
+                # unit so GPU layer weights streamed ahead of CPU Engram tables
+                # can post-process and stream immediately without touching an
+                # unloaded engram child.
+                masked_engram: torch.nn.Module | None = None
+                engram_pair = engrams_by_idx.get(layer_idx)
+                if (
+                    sub_tier == 1
+                    and engram_pair is not None
+                    and sub_mod._modules.get("engram") is engram_pair[1]
+                ):
+                    masked_engram = engram_pair[1]
+                    sub_mod._modules["engram"] = None
+
+                try:
+                    _incremental_postprocess_submodule(
+                        sub_mod,
+                        self.model_config,
+                        self.target_device,
+                        self.accelerator_backend,
+                        finalized_pre_rdma=finalized_pre_rdma,
+                        processed_quant=processed_quant,
+                        processed_hooks=processed_hooks,
+                    )
+                    adopt_hidden_tensors(
+                        sub_mod, self.accelerator_backend, exclude=exclude
+                    )
+                    rel_tensors = collect_module_tensors(
+                        sub_mod,
+                        self.accelerator_backend,
+                        preserve_local=local_tensors,
+                        include_host_parameters=self.discovers_host_parameters(),
+                    )
+                finally:
+                    if masked_engram is not None:
+                        sub_mod._modules["engram"] = masked_engram
+
                 new_unit_tensors = {
                     f"{sub_prefix}.{rel_name}": t
                     for rel_name, t in rel_tensors.items()
                     if f"{sub_prefix}.{rel_name}" not in published_names
                 }
                 if not new_unit_tensors:
-                    continue
+                    return
 
                 # Ensure GPU post-processing kernels have retired before RDMA READs.
                 self.accelerator_backend.synchronize(ctx.device_id)
@@ -1243,8 +1440,115 @@ class VllmAdapter(EngineAdapter):
                     hub.publish_chunk(chunk_slices, meta_blob, is_final=False)
                 published_names.update(new_unit_tensors.keys())
 
-            # Finalize root model (skipping already-processed submodules!) and
-            # publish the closing chunk with is_final=True.
+            accumulated_loaded: set[str] | None = set()
+            try:
+                if use_instanttensor:
+                    _ensure_checkpoint_layout_recorded()
+                    key_to_unit: dict[str, tuple[int, int, int, str]] = {}
+                    remaining_keys: dict[tuple[int, int, int, str], int] = defaultdict(
+                        int
+                    )
+                    for ukey, uitems in units_map.items():
+                        for pfx, _sp, cn, _nb in uitems:
+                            fname = f"{pfx}{cn}"
+                            # Count every shard occurrence (not just unique names)
+                            # so overridden keys across shards never trigger early
+                            # layer post-processing before the final shard writes.
+                            key_to_unit[fname] = ukey
+                            remaining_keys[ukey] += 1
+
+                    weights_stream = self.build_instanttensor_weight_iter(
+                        model=result.model
+                    )
+                    with ExitStack() as it_stack:
+                        close_fn = getattr(weights_stream, "close", None)
+                        if callable(close_fn):
+                            it_stack.callback(close_fn)
+                        it = iter(weights_stream)
+                        exhausted = False
+                        completed_batch: list[tuple[int, int, int, str]] = []
+                        while not exhausted:
+                            completed_batch.clear()
+
+                            def _next_stream_batch():
+                                nonlocal exhausted
+                                for fname, tensor in it:
+                                    yield fname, tensor
+                                    ukey = key_to_unit.get(fname)
+                                    if ukey is not None:
+                                        rem_k = remaining_keys[ukey] - 1
+                                        remaining_keys[ukey] = rem_k
+                                        if rem_k == 0:
+                                            completed_batch.append(ukey)
+                                            if ukey[0] == 1:
+                                                return
+                                exhausted = True
+
+                            mtp_ctx = (
+                                disable_mtp_completeness_check()
+                                if callable(disable_mtp_completeness_check)
+                                else nullcontext()
+                            )
+                            with mtp_ctx:
+                                self._last_loaded_weights = None
+                                self.apply_weight_iter(result, _next_stream_batch())
+                                unit_loaded = self._last_loaded_weights
+                            if unit_loaded is None:
+                                accumulated_loaded = None
+                            elif accumulated_loaded is not None:
+                                accumulated_loaded.update(unit_loaded)
+
+                            for c_tier, c_lidx, c_sub, _c_tag in completed_batch:
+                                _publish_completed_unit(c_tier, c_lidx, c_sub)
+                else:
+                    for unit_pos, (tier, layer_idx, sub_tier, tag) in enumerate(
+                        ordered_units
+                    ):
+                        items = units_map[(tier, layer_idx, sub_tier, tag)]
+                        mtp_ctx = (
+                            disable_mtp_completeness_check()
+                            if callable(disable_mtp_completeness_check)
+                            and unit_pos + 1 < len(ordered_units)
+                            else nullcontext()
+                        )
+                        with mtp_ctx:
+                            self._last_loaded_weights = None
+                            self.apply_weight_iter(result, _iter_unit_weights(items))
+                            unit_loaded = self._last_loaded_weights
+                        if unit_loaded is None:
+                            accumulated_loaded = None
+                        elif accumulated_loaded is not None:
+                            accumulated_loaded.update(unit_loaded)
+
+                        _publish_completed_unit(tier, layer_idx, sub_tier)
+            finally:
+                prefetch_stop.set()
+                prefetch_pool.shutdown(wait=False, cancel_futures=True)
+                open_shards.clear()
+                shard_stack.close()
+
+            # Validate loaded-parameter completeness across primary + secondary sources
+            # and finalize root model (skipping already-processed submodules!).
+            enable_track = getattr(native_loader, "enable_weights_track", None)
+            if enable_track is None:
+                enable_track = (
+                    self.model_config.quantization is None
+                    and accumulated_loaded is not None
+                )
+            track_fn = getattr(native_loader, "track_weights_loading", None)
+            if enable_track and callable(track_fn):
+                track_fn(
+                    result.model,
+                    accumulated_loaded,
+                    quantized=self.model_config.quantization is not None,
+                )
+
+            _ensure_checkpoint_layout_recorded()
+            if "_loaded_params" in result.model.__dict__:
+                tracked = result.model.__dict__.pop("_loaded_params")
+                if "_required_params" in result.model.__dict__:
+                    result.model._required_params = tracked
+
             _incremental_finish_root_model(
                 result.model,
                 self.model_config,
@@ -1314,7 +1618,9 @@ _STREAM_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.(.+)$")
 
 def _classify_streaming_unit(ckpt_name: str) -> tuple[int, int, int, str]:
     """Group checkpoint tensor names into ordered module completion units."""
-    if ckpt_name.startswith(("vision.", "aligner.", "image_", "mtp.", "model.mtp.")):
+    if ckpt_name.startswith(
+        ("vision.", "aligner.", "image_", "mtp.", "model.mtp.")
+    ) or any(seg in ckpt_name for seg in (".vision.", ".aligner.", ".mtp.")):
         return (2, 0, 0, "tail")
     m = _STREAM_LAYER_RE.search(ckpt_name)
     if m is not None:
@@ -1325,9 +1631,18 @@ def _classify_streaming_unit(ckpt_name: str) -> tuple[int, int, int, str]:
         return (1, layer_idx, 1, f"layers.{layer_idx}")
     if any(
         tok in ckpt_name
-        for tok in ("embed.", "embed_tokens.", "wte.", "tok_embeddings.")
+        for tok in (
+            "embed.",
+            "embed_tokens.",
+            "wte.",
+            "wpe.",
+            "tok_embeddings.",
+            "word_embeddings.",
+            "lm_head.",
+            "output.",
+        )
     ):
-        return (0, 0, 0, "embed")
+        return (0, 0, 0, "embed_head")
     return (2, 0, 0, "tail")
 
 
@@ -1426,17 +1741,30 @@ def _incremental_finish_root_model(
     processed_quant: set[torch.nn.Module],
     processed_hooks: set[torch.nn.Module],
 ) -> None:
-    from vllm.model_executor.model_loader.reload.direct import (
-        direct_reload_enabled,
-        record_checkpoint_layout,
-    )
-    from vllm.model_executor.model_loader.weight_utils import (
-        maybe_retie_word_embeddings,
-    )
+    try:
+        from vllm.model_executor.model_loader.reload.direct import (
+            direct_reload_enabled,
+            record_checkpoint_layout,
+        )
+    except ImportError:
+        direct_reload_enabled = lambda: False  # noqa: E731
+        record_checkpoint_layout = None
+    try:
+        from vllm.model_executor.model_loader.utils import (
+            maybe_retie_word_embeddings,
+        )
+    except ImportError:
+        try:
+            from vllm.model_executor.model_loader.weight_utils import (
+                maybe_retie_word_embeddings,
+            )
+        except ImportError:
+            maybe_retie_word_embeddings = None
 
     with capture_tensor_attrs(accelerator_backend):
-        maybe_retie_word_embeddings(model, model_config)
-        if direct_reload_enabled():
+        if callable(maybe_retie_word_embeddings):
+            maybe_retie_word_embeddings(model, model_config)
+        if direct_reload_enabled() and callable(record_checkpoint_layout):
             record_checkpoint_layout(model)
         _run_module_quant_and_hooks(
             model,

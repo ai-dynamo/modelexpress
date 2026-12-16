@@ -406,8 +406,10 @@ def start_streaming_publication(
     publication_namespace: str = "",
     port_offset: int = 0,
     max_children: int | None = None,
+    is_stream_root: bool = True,
 ) -> tuple["WorkerGrpcServer", Any, str, str]:
     """Start a WorkerGrpcServer with TensorStreamHub and publish INITIALIZING metadata."""
+    from ..nic_metrics import make_source_load_provider
     from ..streaming_fanout import TensorStreamHub
     from ..topology import local_topology, wait_for_domain
     from .worker_server import WorkerGrpcServer
@@ -427,6 +429,7 @@ def start_streaming_publication(
         agent_name=nixl_manager.agent_name,
         metadata_endpoint=metadata_endpoint,
         max_children=max_children,
+        is_root=is_stream_root,
     )
     grpc_server = WorkerGrpcServer(
         tensor_protos=[],
@@ -465,6 +468,14 @@ def start_streaming_publication(
             worker_id=worker_id,
             worker_rank=worker_rank,
         )
+        # Synchronously stamp INITIALIZING status before any GIL-heavy shard I/O
+        # begins so waiting cold-start followers discover this source immediately.
+        mx_client.update_status(
+            mx_source_id=mx_source_id,
+            worker_id=worker_id,
+            worker_rank=worker_rank,
+            status=p2p_pb2.SOURCE_STATUS_INITIALIZING,
+        )
     except BaseException:
         if _worker_servers.get(device_key) is grpc_server:
             _worker_servers.pop(device_key, None)
@@ -472,14 +483,49 @@ def start_streaming_publication(
         raise
 
     grpc_server.set_mx_source_id(mx_source_id)
+    worker_key = publication_key(worker_rank, publication_namespace)
+
+    def init_publish_fn() -> str:
+        sid = _publish_metadata_to_server(
+            mx_client=mx_client,
+            identity=identity,
+            worker=worker,
+            worker_id=worker_id,
+            worker_rank=worker_rank,
+        )
+        grpc_server.set_mx_source_id(sid)
+        return sid
+
+    def cleanup_fn() -> None:
+        if _worker_servers.get(device_key) is grpc_server:
+            _worker_servers.pop(device_key, None)
+        grpc_server.stop()
+
+    old_pub = _heartbeat_threads.pop(worker_key, None)
+    if old_pub is not None:
+        old_pub.stop()
+    publisher = PublisherThread(
+        mx_client=mx_client,
+        mx_source_id=mx_source_id,
+        worker_id=worker_id,
+        worker_rank=worker_rank,
+        nixl_manager=nixl_manager,
+        publish_fn=init_publish_fn,
+        cleanup_fn=cleanup_fn,
+        source_load_provider=make_source_load_provider(device_id),
+        hold_initializing_until_ready=True,
+    )
+    publisher.start()
+    _heartbeat_threads[worker_key] = publisher
     logger.info(
         "[Worker %d] Published INITIALIZING streaming endpoint %s:%d "
-        "(mx_source_id=%s, fanout=%d)",
+        "(mx_source_id=%s, fanout=%d, root=%s)",
         worker_rank,
         host,
         actual_port,
         mx_source_id,
         hub.max_children,
+        is_stream_root,
     )
     return grpc_server, hub, mx_source_id, host
 
@@ -544,6 +590,11 @@ def promote_streaming_publication_to_ready(
             _worker_servers.pop(device_key, None)
         grpc_server.stop()
 
+    existing = _heartbeat_threads.get(worker_key)
+    if existing is not None:
+        existing.promote_to_ready(ready_fn=ready_fn, publish_fn=publish_fn)
+        return
+
     publisher = PublisherThread(
         mx_client=mx_client,
         mx_source_id=mx_source_id,
@@ -554,6 +605,9 @@ def promote_streaming_publication_to_ready(
         ready_fn=ready_fn,
         cleanup_fn=cleanup_fn,
         source_load_provider=make_source_load_provider(device_id),
+        hold_initializing_until_ready=(ready_fn is not None),
     )
+    if ready_fn is not None:
+        publisher.promote_to_ready(ready_fn=ready_fn, publish_fn=publish_fn)
     publisher.start()
     _heartbeat_threads[worker_key] = publisher
