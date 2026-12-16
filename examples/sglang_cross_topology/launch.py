@@ -9,6 +9,7 @@ file selects a native-disk baseline or the opt-in cross-topology path.
 import json
 import logging
 import runpy
+import sys
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -80,4 +81,7 @@ def audited_load(self, *, model, model_config, device_config):
 MxModelLoader.load_model = audited_load
 
 if __name__ == "__main__":
+    from modelexpress.engines.sglang.startup import prepare_launch
+
+    sys.argv[1:] = prepare_launch(sys.argv[1:])
     runpy.run_module("sglang.launch_server", run_name="__main__")

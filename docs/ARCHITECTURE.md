@@ -1633,3 +1633,13 @@ Both modes preserve the registered CPU representation for native receivers.
 
 There is no source weight all-gather. See the
 experimental cross-topology section in `DEPLOYMENT.md` for scope and validation.
+
+### Target startup artifacts for SGLang cross-topology loading
+
+The [optional target launcher](DEPLOYMENT.md#optional-sglang-target-startup)
+runs before graph settings are resolved. It can reduce prefill capture
+sizes and install an MX FlashInfer archive containing one complete target
+tuning set. Both require `optimized_install`. A prior matching target
+provides the artifact independently of the weight source. Each node stages
+the entire set to avoid dependence on node-rank discovery. SGLang selects
+the native tuning entries, initializes kernels and captures graphs locally.
