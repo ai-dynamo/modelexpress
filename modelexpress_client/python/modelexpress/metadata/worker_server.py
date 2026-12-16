@@ -183,6 +183,9 @@ class WorkerServiceServicer(p2p_pb2_grpc.WorkerServiceServicer):
         # atomic reference swap.
         self._tensor_protos = [*self._tensor_protos, *tensor_protos]
 
+    def replace_tensors(self, tensor_protos: list[p2p_pb2.TensorDescriptor]) -> None:
+        self._tensor_protos = list(tensor_protos)
+
     def GetTensorManifest(self, request, context):
         self._validate_tensor_source(
             request.mx_source_id,
@@ -503,9 +506,12 @@ class WorkerGrpcServer:
         artifact_chunk_manager: Any | None = None,
         max_workers: int = 4,
         worker_id: str = "",
+        stream_hub: Any | None = None,
     ):
         if max_workers <= 0:
             raise ValueError("worker gRPC max_workers must be positive")
+        if stream_hub is not None and max_workers < 16:
+            max_workers = 16
         self._tensor_protos = tensor_protos
         self._mx_source_id = mx_source_id
         self._requested_port = port
@@ -517,6 +523,7 @@ class WorkerGrpcServer:
         self._artifact_chunk_manager = artifact_chunk_manager
         self._max_workers = max_workers
         self._worker_id = worker_id
+        self._stream_hub = stream_hub
         self._server: grpc.Server | None = None
         self._servicer: WorkerServiceServicer | None = None
         self._port: int | None = None
@@ -525,11 +532,17 @@ class WorkerGrpcServer:
     def port(self) -> int | None:
         return self._port
 
+    @property
+    def stream_hub(self) -> Any | None:
+        return self._stream_hub
+
     def set_mx_source_id(self, mx_source_id: str) -> None:
         if self._servicer is None:
             raise RuntimeError("Server must be started before setting mx_source_id")
         self._mx_source_id = mx_source_id
         self._servicer.set_mx_source_id(mx_source_id)
+        if self._stream_hub is not None:
+            self._stream_hub.set_mx_source_id(mx_source_id)
 
     def register_artifact_source(
         self,
@@ -568,6 +581,11 @@ class WorkerGrpcServer:
             f"({len(self._tensor_protos)} total)"
         )
 
+    def replace_tensors(self, tensor_protos: list[p2p_pb2.TensorDescriptor]) -> None:
+        self._tensor_protos = list(tensor_protos)
+        if self._servicer is not None:
+            self._servicer.replace_tensors(tensor_protos)
+
     def start(self) -> int:
         """Start the gRPC server. Returns the actual bound port."""
         # Without SO_REUSEPORT a second server on this port fails to bind
@@ -588,6 +606,12 @@ class WorkerGrpcServer:
             worker_id=self._worker_id,
         )
         p2p_pb2_grpc.add_WorkerServiceServicer_to_server(self._servicer, self._server)
+        if self._stream_hub is not None:
+            from ..streaming_fanout import build_tensor_stream_generic_handler
+
+            self._server.add_generic_rpc_handlers(
+                (build_tensor_stream_generic_handler(self._stream_hub),)
+            )
 
         address = f"[::]:{self._requested_port or 0}"
         bind_error: Exception | None = None
@@ -625,6 +649,8 @@ class WorkerGrpcServer:
         if self._servicer is None:
             raise RuntimeError("Server must be started before draining tensor reads")
         self._servicer.drain_tensor_reads(timeout)
+        if self._stream_hub is not None:
+            self._stream_hub.drain_slots(timeout)
 
 
 class TensorReadLease:

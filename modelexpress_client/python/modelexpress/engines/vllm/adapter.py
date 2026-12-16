@@ -568,6 +568,26 @@ class VllmAdapter(EngineAdapter):
     def discovers_host_parameters(self) -> bool:
         return True
 
+    def ignored_undiscovered_parameters(
+        self, model: torch.nn.Module
+    ) -> frozenset[str]:
+        """Ignore direct ``meta`` parameters on modules where vLLM's
+        ``no_init_weights`` stubbed out a modality tower or stage with
+        ``StageMissingLayer`` (e.g. ``--language-model-only`` or ``PP > 1``)."""
+        ignored: set[str] = set()
+        for mod_name, mod in model.named_modules():
+            has_stubbed_stage = any(
+                child is not None and type(child).__name__ == "StageMissingLayer"
+                for child in mod._modules.values()
+            )
+            if not has_stubbed_stage:
+                continue
+            for p_name, param in mod._parameters.items():
+                if param is not None and param.device.type == "meta":
+                    qual = f"{mod_name}.{p_name}" if mod_name else p_name
+                    ignored.add(qual)
+        return frozenset(ignored)
+
     def discover_tensors(self, result: LoadResult) -> dict[str, torch.Tensor]:
         """Collect transferable tensors while preserving process-local state."""
         if result.model is None:
@@ -1003,6 +1023,428 @@ class VllmAdapter(EngineAdapter):
         return (
             tp_size > 1
             and envs.MX_MS_DISTRIBUTED
+        )
+
+    def can_stream_cold_start_donor(self, ctx: LoadContext) -> bool:
+        """True when this model can stream layer/chunk weights progressively."""
+        if envs.MX_MODEL_URI:
+            return False
+        fmt = validate_cold_start_format()
+        if fmt not in ("auto", "hf", "safetensors", "fastsafetensors", "instanttensor"):
+            return False
+        model_ref = getattr(self.model_config, "model_weights", None) or getattr(
+            self.model_config, "model", ""
+        )
+        return isinstance(model_ref, str) and bool(model_ref)
+
+    def load_streaming_donor(
+        self,
+        result: LoadResult,
+        ctx: LoadContext,
+    ) -> LoadResult:
+        """Read local safetensors layer-by-layer with pinned host staging,
+        run incremental post-load processing per completed unit, register newly
+        finalized tensors with NIXL, and publish bounded byte-slice chunks."""
+        if result.model is None:
+            raise RuntimeError("vLLM streaming donor requires result.model")
+
+        import struct
+        from collections import defaultdict
+        from safetensors import safe_open
+        from vllm.model_executor.model_loader.base_loader import _has_online_quant
+        from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+
+        from ...load_strategy.base import _init_nixl_manager, unpublish_metadata
+        from ...metadata.publish import (
+            promote_streaming_publication_to_ready,
+            start_streaming_publication,
+        )
+        from ...streaming_fanout import slice_tensors_into_chunks
+
+        if _has_online_quant(result.model):
+            raise RuntimeError(
+                "Online meta-deferred quantization is not supported by streaming donor"
+            )
+
+        disk_config = cold_start_load_config(self.load_config)
+        native_loader = DefaultModelLoader(disk_config)
+        model_or_path = (
+            getattr(self.model_config, "model_weights", None)
+            or self.model_config.model
+        )
+        revision = getattr(self.model_config, "revision", None)
+        source = DefaultModelLoader.Source.init_new(self.model_config, result.model)
+        hf_weights_files = native_loader._prepare_weights(
+            source.model_or_path,
+            source.revision,
+            fall_back_to_pt=False,
+            allow_patterns_overrides=source.allow_patterns_overrides,
+        )
+        if not hf_weights_files or not all(
+            f.endswith(".safetensors") and os.path.isfile(f) for f in hf_weights_files
+        ):
+            raise RuntimeError(
+                "Progressive streaming donor requires local .safetensors shards"
+            )
+
+        # Initialize NIXL + publish INITIALIZING endpoint upfront so followers
+        # exit cold_start.coordinate immediately and build their target layouts
+        # and two-tier relay tree in parallel with our first shard read.
+        if ctx.nixl_manager is None:
+            listen_port = envs.MX_METADATA_PORT + ctx.port_offset + ctx.device_id
+            ctx.nixl_manager = _init_nixl_manager(
+                ctx.global_rank,
+                ctx.device_id,
+                "auto",
+                listen_port,
+                ctx.accelerator_backend,
+            )
+        grpc_server, hub, mx_source_id, _host = start_streaming_publication(
+            mx_client=ctx.mx_client,
+            nixl_manager=ctx.nixl_manager,
+            worker_rank=ctx.worker_rank,
+            device_id=ctx.device_id,
+            identity=ctx.identity,
+            worker_id=ctx.worker_id,
+            accelerator=ctx.accelerator_backend.name,
+            publication_namespace=ctx.publication_namespace,
+            port_offset=ctx.port_offset,
+        )
+
+        try:
+            # Map layer index -> (full_prefix, module) across standard & VL wrappers.
+            layers_by_idx: dict[int, tuple[str, torch.nn.Module]] = {}
+            engrams_by_idx: dict[int, tuple[str, torch.nn.Module]] = {}
+            for mod_name, mod in result.model.named_modules():
+                if (
+                    mod_name == "layers" or mod_name.endswith(".layers")
+                ) and isinstance(mod, torch.nn.ModuleList):
+                    for idx, child in enumerate(mod):
+                        if type(child).__name__ == "PPMissingLayer":
+                            continue
+                        prefix = f"{mod_name}.{idx}"
+                        layers_by_idx[idx] = (prefix, child)
+                        engram_child = getattr(child, "engram", None)
+                        if isinstance(engram_child, torch.nn.Module):
+                            engrams_by_idx[idx] = (f"{prefix}.engram", engram_child)
+
+            # Parse lightweight 8-byte + JSON safetensors headers (~2 ms total)
+            # and group checkpoint tensors into ordered module completion units.
+            units_map: dict[
+                tuple[int, int, int, str], list[tuple[str, str, int]]
+            ] = defaultdict(list)
+            for shard_path in hf_weights_files:
+                with open(shard_path, "rb") as f:
+                    (hdr_len,) = struct.unpack("<Q", f.read(8))
+                    hdr = json.loads(f.read(hdr_len).decode("utf-8"))
+                for ckpt_name, info in hdr.items():
+                    if ckpt_name == "__metadata__":
+                        continue
+                    offsets = info.get("data_offsets", (0, 0))
+                    nbytes = int(offsets[1]) - int(offsets[0])
+                    full_name = f"{source.prefix}{ckpt_name}"
+                    unit_key = _classify_streaming_unit(full_name)
+                    units_map[unit_key].append((shard_path, ckpt_name, nbytes))
+
+            ordered_units = sorted(units_map.keys())
+            pinned_cap = 64 * 1024 * 1024
+            pinned_staging: torch.Tensor | None = None
+            if torch.cuda.is_available():
+                try:
+                    pinned_staging = torch.empty(
+                        pinned_cap, dtype=torch.uint8, pin_memory=True
+                    )
+                except Exception:
+                    pinned_staging = None
+
+            processed_quant: set[torch.nn.Module] = set()
+            processed_hooks: set[torch.nn.Module] = set()
+            finalized_pre_rdma: set[torch.nn.Module] = set()
+            published_names: set[str] = set()
+            chunk_bytes = envs.MX_P2P_STREAM_CHUNK_BYTES
+
+            local_tensors = _local_runtime_tensors(result.model)
+            local_ids = {id(t) for t in local_tensors}
+
+            def exclude(obj: object) -> bool:
+                return id(obj) in local_ids or self._exclude_hidden_tensor_object(obj)
+
+            def _iter_unit_weights(items: list[tuple[str, str, int]]):
+                by_shard: dict[str, list[tuple[str, int]]] = defaultdict(list)
+                for sp, cn, nb in items:
+                    by_shard[sp].append((cn, nb))
+                for sp, entries in by_shard.items():
+                    with safe_open(sp, framework="pt", device="cpu") as sf:
+                        for cn, nb in entries:
+                            t = sf.get_tensor(cn)
+                            if (
+                                pinned_staging is not None
+                                and 0 < nb <= pinned_cap
+                                and t.is_contiguous()
+                                and "engram" not in cn
+                            ):
+                                raw_src = t.view(torch.uint8).reshape(-1)
+                                dst = pinned_staging[: raw_src.numel()]
+                                dst.copy_(raw_src)
+                                t = dst.view(t.dtype).reshape(t.shape)
+                            yield f"{source.prefix}{cn}", t
+
+            for tier, layer_idx, sub_tier, tag in ordered_units:
+                items = units_map[(tier, layer_idx, sub_tier, tag)]
+                self.apply_weight_iter(result, _iter_unit_weights(items))
+
+                # Resolve completed submodule for immediate post-processing & streaming.
+                target_entry: tuple[str, torch.nn.Module] | None = None
+                if tier == 1 and sub_tier == 0:
+                    target_entry = engrams_by_idx.get(layer_idx)
+                elif tier == 1 and sub_tier == 1:
+                    target_entry = layers_by_idx.get(layer_idx)
+
+                if target_entry is None:
+                    continue
+
+                sub_prefix, sub_mod = target_entry
+                _incremental_postprocess_submodule(
+                    sub_mod,
+                    self.model_config,
+                    self.target_device,
+                    self.accelerator_backend,
+                    finalized_pre_rdma=finalized_pre_rdma,
+                    processed_quant=processed_quant,
+                    processed_hooks=processed_hooks,
+                )
+                adopt_hidden_tensors(sub_mod, self.accelerator_backend, exclude=exclude)
+                rel_tensors = collect_module_tensors(
+                    sub_mod,
+                    self.accelerator_backend,
+                    preserve_local=local_tensors,
+                    include_host_parameters=self.discovers_host_parameters(),
+                )
+                new_unit_tensors = {
+                    f"{sub_prefix}.{rel_name}": t
+                    for rel_name, t in rel_tensors.items()
+                    if f"{sub_prefix}.{rel_name}" not in published_names
+                }
+                if not new_unit_tensors:
+                    continue
+
+                # Ensure GPU post-processing kernels have retired before RDMA READs.
+                self.accelerator_backend.synchronize(ctx.device_id)
+                meta_blob = ctx.nixl_manager.register_additional_tensors(
+                    new_unit_tensors
+                )
+                chunks = slice_tensors_into_chunks(
+                    new_unit_tensors,
+                    ctx.device_id,
+                    self.accelerator_backend,
+                    chunk_bytes,
+                )
+                for chunk_slices in chunks:
+                    hub.publish_chunk(chunk_slices, meta_blob, is_final=False)
+                published_names.update(new_unit_tensors.keys())
+
+            # Finalize root model (skipping already-processed submodules!) and
+            # publish the closing chunk with is_final=True.
+            _incremental_finish_root_model(
+                result.model,
+                self.model_config,
+                self.target_device,
+                self.accelerator_backend,
+                finalized_pre_rdma=finalized_pre_rdma,
+                processed_quant=processed_quant,
+                processed_hooks=processed_hooks,
+            )
+            self.accelerator_backend.synchronize(ctx.device_id)
+            all_tensors = self.discover_tensors(result)
+            ctx.tensors = all_tensors
+            remaining = {
+                k: v for k, v in all_tensors.items() if k not in published_names
+            }
+            if remaining:
+                meta_blob = ctx.nixl_manager.register_additional_tensors(remaining)
+                tail_chunks = slice_tensors_into_chunks(
+                    remaining,
+                    ctx.device_id,
+                    self.accelerator_backend,
+                    chunk_bytes,
+                )
+            else:
+                meta_blob = ctx.nixl_manager.nixl_metadata
+                tail_chunks = [[]]
+            if not tail_chunks:
+                tail_chunks = [[]]
+            for idx_c, chunk_slices in enumerate(tail_chunks):
+                hub.publish_chunk(
+                    chunk_slices,
+                    meta_blob,
+                    is_final=(idx_c == len(tail_chunks) - 1),
+                )
+
+            promote_streaming_publication_to_ready(
+                mx_client=ctx.mx_client,
+                nixl_manager=ctx.nixl_manager,
+                tensors=ctx.tensors,
+                worker_rank=ctx.worker_rank,
+                device_id=ctx.device_id,
+                identity=ctx.identity,
+                worker_id=ctx.worker_id,
+                mx_source_id=mx_source_id,
+                grpc_server=grpc_server,
+                accelerator=ctx.accelerator_backend.name,
+                ready_fn=ctx.source_ready_fn,
+                publication_namespace=ctx.publication_namespace,
+                accelerator_backend=self.accelerator_backend,
+            )
+            ctx.already_published_by_stream = True
+            logger.info(
+                "[Worker %d] Streaming donor finished: %d chunks, %d tensors published",
+                ctx.global_rank,
+                hub.chunks_published,
+                len(ctx.tensors),
+            )
+            return result
+        except BaseException as exc:
+            hub.abort(str(exc))
+            unpublish_metadata(ctx)
+            raise
+
+
+_STREAM_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.(.+)$")
+
+
+def _classify_streaming_unit(ckpt_name: str) -> tuple[int, int, int, str]:
+    """Group checkpoint tensor names into ordered module completion units."""
+    if ckpt_name.startswith(("vision.", "aligner.", "image_", "mtp.", "model.mtp.")):
+        return (2, 0, 0, "tail")
+    m = _STREAM_LAYER_RE.search(ckpt_name)
+    if m is not None:
+        layer_idx = int(m.group(1))
+        rest = m.group(2)
+        if rest.startswith("engram.") or ".engram." in rest:
+            return (1, layer_idx, 0, f"layers.{layer_idx}.engram")
+        return (1, layer_idx, 1, f"layers.{layer_idx}")
+    if any(
+        tok in ckpt_name
+        for tok in ("embed.", "embed_tokens.", "wte.", "tok_embeddings.")
+    ):
+        return (0, 0, 0, "embed")
+    return (2, 0, 0, "tail")
+
+
+def _run_module_quant_and_hooks(
+    root_module: torch.nn.Module,
+    model_config,
+    target_device: torch.device,
+    *,
+    finalized_pre_rdma: set[torch.nn.Module],
+    processed_quant: set[torch.nn.Module],
+    processed_hooks: set[torch.nn.Module],
+) -> None:
+    """Run vLLM pre-RDMA finalizers, quant_method post-processing, and module
+    post-load hooks once per submodule in post-order without ever repeating."""
+    from vllm.model_executor.layers.attention import is_deferred_attention_layer
+    from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+    from vllm.model_executor.model_loader.utils import device_loading_context
+
+    for _name, module in root_module.named_modules():
+        if module not in finalized_pre_rdma:
+            for finalizer_name in _VLLM_PRE_RDMA_FINALIZER_NAMES:
+                fn = getattr(module, finalizer_name, None)
+                if callable(fn):
+                    fn()
+                    finalized_pre_rdma.add(module)
+
+    for _name, module in root_module.named_modules():
+        if module in processed_quant:
+            continue
+        quant_method = getattr(module, "quant_method", None)
+        if isinstance(quant_method, QuantizeMethodBase):
+            loading_ctx = (
+                device_loading_context(module, target_device)
+                if quant_method.requires_device_loading
+                else nullcontext()
+            )
+            with loading_ctx:
+                shared_expert_loader = getattr(
+                    module, "shared_expert_online_loader", None
+                )
+                if shared_expert_loader is not None:
+                    shared_expert_loader.finalize(module)
+                quant_method.process_weights_after_loading(module)
+            if hasattr(module, "update_param_tp_status"):
+                module.update_param_tp_status()
+            processed_quant.add(module)
+
+    def _children_first(mod: torch.nn.Module):
+        quantized = isinstance(getattr(mod, "quant_method", None), QuantizeMethodBase)
+        for child in () if quantized else mod.children():
+            if child not in processed_hooks:
+                processed_hooks.add(child)
+                yield from _children_first(child)
+        yield mod
+
+    if root_module not in processed_hooks:
+        processed_hooks.add(root_module)
+        for mod in _children_first(root_module):
+            if isinstance(mod, QuantizeMethodBase):
+                continue
+            hook = getattr(mod, "process_weights_after_loading", None)
+            if callable(hook):
+                dev = target_device if is_deferred_attention_layer(mod) else None
+                with device_loading_context(mod, dev):
+                    hook()
+
+
+def _incremental_postprocess_submodule(
+    submod: torch.nn.Module,
+    model_config,
+    target_device: torch.device,
+    accelerator_backend,
+    *,
+    finalized_pre_rdma: set[torch.nn.Module],
+    processed_quant: set[torch.nn.Module],
+    processed_hooks: set[torch.nn.Module],
+) -> None:
+    with capture_tensor_attrs(accelerator_backend):
+        _run_module_quant_and_hooks(
+            submod,
+            model_config,
+            target_device,
+            finalized_pre_rdma=finalized_pre_rdma,
+            processed_quant=processed_quant,
+            processed_hooks=processed_hooks,
+        )
+
+
+def _incremental_finish_root_model(
+    model: torch.nn.Module,
+    model_config,
+    target_device: torch.device,
+    accelerator_backend,
+    *,
+    finalized_pre_rdma: set[torch.nn.Module],
+    processed_quant: set[torch.nn.Module],
+    processed_hooks: set[torch.nn.Module],
+) -> None:
+    from vllm.model_executor.model_loader.reload.direct import (
+        direct_reload_enabled,
+        record_checkpoint_layout,
+    )
+    from vllm.model_executor.model_loader.weight_utils import (
+        maybe_retie_word_embeddings,
+    )
+
+    with capture_tensor_attrs(accelerator_backend):
+        maybe_retie_word_embeddings(model, model_config)
+        if direct_reload_enabled():
+            record_checkpoint_layout(model)
+        _run_module_quant_and_hooks(
+            model,
+            model_config,
+            target_device,
+            finalized_pre_rdma=finalized_pre_rdma,
+            processed_quant=processed_quant,
+            processed_hooks=processed_hooks,
         )
 
 

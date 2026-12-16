@@ -73,6 +73,9 @@ if TYPE_CHECKING:
     MX_P2P_METADATA: str
     MX_P2P_COLD_START: bool
     MX_P2P_COLD_START_WAIT_TIMEOUT_SECS: float
+    MX_P2P_STREAM_COLD_START: bool
+    MX_P2P_STREAM_CHUNK_BYTES: int
+    MX_P2P_STREAM_TREE_FANOUT: int
     MX_DISABLE_DRAFT_P2P: bool
     MX_ENABLE_SEPARATE_DRAFT_P2P: bool
     # Kubernetes service backend
@@ -292,6 +295,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MX_HEARTBEAT_INTERVAL_SECS": lambda: _env_int("MX_HEARTBEAT_INTERVAL_SECS", 30),
     "MX_P2P_COLD_START": lambda: _env_bool("MX_P2P_COLD_START", False),
     "MX_P2P_COLD_START_WAIT_TIMEOUT_SECS": _cold_start_wait_timeout,
+    "MX_P2P_STREAM_COLD_START": lambda: _env_bool("MX_P2P_STREAM_COLD_START", True),
+    "MX_P2P_STREAM_CHUNK_BYTES": lambda: max(
+        1024 * 1024, _env_int("MX_P2P_STREAM_CHUNK_BYTES", 2 * 1024 * 1024 * 1024)
+    ),
+    "MX_P2P_STREAM_TREE_FANOUT": lambda: max(
+        1, _env_int("MX_P2P_STREAM_TREE_FANOUT", 2)
+    ),
     "MX_PUBLISH_TIMEOUT_SECS": lambda: _env_int("MX_PUBLISH_TIMEOUT_SECS", 30 * 60),
     "MX_MODEL_REVISION": lambda: os.environ.get("MX_MODEL_REVISION", ""),
     "MX_DRAFT_MODEL_REVISION": lambda: os.environ.get("MX_DRAFT_MODEL_REVISION", ""),

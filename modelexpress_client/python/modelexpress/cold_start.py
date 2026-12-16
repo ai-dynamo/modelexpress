@@ -45,6 +45,33 @@ def _ready(ctx, ranks, timeout=30):
     return set(range(ranks)).issubset(found)
 
 
+def _streaming_available(ctx, ranks, timeout=10):
+    """True when every rank already has an INITIALIZING or READY streaming source."""
+    if not envs.MX_P2P_STREAM_COLD_START:
+        return False
+    try:
+        resp = ctx.mx_client.list_sources(
+            identity=ctx.identity,
+            timeout=timeout,
+        )
+    except Exception:
+        return False
+    instances = getattr(resp, "instances", None) or ()
+    found = {
+        instance.worker_rank
+        for instance in instances
+        if getattr(instance, "worker_id", "") != getattr(ctx, "worker_id", "")
+        and accelerators_compatible(
+            ctx.accelerator_backend.name,
+            instance.accelerator,
+            mx_source_type=ctx.identity.mx_source_type,
+            quantization=ctx.identity.quantization,
+            dtype=ctx.identity.dtype,
+        )
+    }
+    return set(range(ranks)).issubset(found)
+
+
 class DonorLease:
     def __init__(self, ctx, token, ranks, acquired_at):
         self.ctx, self.token, self.ranks = ctx, token, ranks
@@ -221,6 +248,9 @@ def coordinate(ctx, expected):
                         acquired = False
                         decision = ("donor", "")
                     break
+                if _streaming_available(ctx, ranks, timeout=min(10, remaining())):
+                    decision = ("follower", "streaming")
+                    break
                 time.sleep(min(POLL_INTERVAL, remaining()))
         except Exception as exc:
             if token is not None:
@@ -236,6 +266,9 @@ def coordinate(ctx, expected):
                     exc,
                 )
             decision = ("fallback", "")
-    role, _ = ctx.adapter.broadcast_state(decision)
+    role, mode = ctx.adapter.broadcast_state(decision)
     ctx.skip_rdma = role in ("donor", "fallback")
-    logger.info("MX cold start: %s", role)
+    ctx.cold_start_streaming = bool(
+        envs.MX_P2P_STREAM_COLD_START and (role == "donor" or mode == "streaming")
+    )
+    logger.info("MX cold start: %s%s", role, f" ({mode})" if mode else "")

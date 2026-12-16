@@ -251,6 +251,10 @@ class MxModelLoader(BaseModelLoader):
         # Set by on_sleep(), consulted by on_wake_up(): wake_up(tags) doesn't
         # carry the preceding sleep's level, so this loader remembers it.
         self._last_sleep_level: int | None = None
+        # True only while an initial MX_P2P_COLD_START load is actively running.
+        # Once cold-start load_model completes, sleep/wake and reload_model are
+        # permitted and release any held donor lease + drain readers cleanly.
+        self._cold_start_in_progress: bool = False
 
     def load_model(
         self,
@@ -301,8 +305,10 @@ class MxModelLoader(BaseModelLoader):
             raise ValueError(
                 "MxModelLoader.reload_model does not support is_checkpoint_format=False"
             )
-        if envs.MX_P2P_COLD_START:
-            raise RuntimeError("MX cold start does not support model reload")
+        if self._cold_start_in_progress:
+            raise RuntimeError(
+                "MX cold start cannot reload while initial cold start is in progress"
+            )
         if self._last_sleep_level is None:
             self._stop_serving()
         return self._load_or_reload_model(
@@ -409,6 +415,11 @@ class MxModelLoader(BaseModelLoader):
             f"(model={ctx.identity.model_name}, p2p_enabled={ctx.p2p_enabled}, "
             f"p2p_role={ctx.p2p_role})"
         )
+        entered_cold_start = bool(
+            envs.MX_P2P_COLD_START and not ctx.is_reload and not is_speculative_draft
+        )
+        if entered_cold_start:
+            self._cold_start_in_progress = True
         try:
             model = self._load_model(
                 vllm_config, model_config, prefix, ctx, is_speculative_draft, model
@@ -420,6 +431,8 @@ class MxModelLoader(BaseModelLoader):
                 main_ctx.donor_lease.stop()
             raise
         finally:
+            if entered_cold_start:
+                self._cold_start_in_progress = False
             if draft_gate is not None:
                 draft_gate.release()
             main_gate_pending = _draft_publication_gates.get(ctx.device_id)
@@ -480,6 +493,7 @@ class MxModelLoader(BaseModelLoader):
 
                     if (
                         envs.MX_P2P_COLD_START
+                        and not ctx.is_reload
                         and ctx.p2p_role == "main"
                         and ctx.serve_p2p_source
                     ):
@@ -562,8 +576,10 @@ class MxModelLoader(BaseModelLoader):
         virtual addresses, so a peer's RDMA read against either would hit
         invalid memory.
         """
-        if envs.MX_P2P_COLD_START:
-            raise RuntimeError("MX cold start does not support sleep/wake")
+        if self._cold_start_in_progress:
+            raise RuntimeError(
+                "MX cold start cannot sleep while initial cold start is in progress"
+            )
         self._last_sleep_level = level
         self._stop_serving()
 
@@ -596,6 +612,17 @@ class MxModelLoader(BaseModelLoader):
         if self._ctx is None:
             return
 
+        try:
+            drain_tensor_readers(
+                self._ctx,
+                timeout=min(30.0, float(max(1, envs.MX_TRANSFER_TIMEOUT))),
+            )
+        except Exception as exc:
+            logger.debug(
+                "[Worker %s] Best-effort drain before stop_serving skipped/failed: %s",
+                self._ctx.global_rank,
+                exc,
+            )
         unpublish_metadata(self._ctx)
         if self._ctx.donor_lease is not None:
             self._ctx.donor_lease.stop()

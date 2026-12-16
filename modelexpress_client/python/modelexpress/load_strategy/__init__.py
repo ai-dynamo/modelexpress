@@ -75,6 +75,7 @@ class LoadStrategyChain:
         Raises RuntimeError if no strategy succeeds.
         """
         from .rdma_strategy import RdmaStrategy
+        from .streaming_donor_strategy import StreamingDonorStrategy
         from .server_cache_strategy import ServerCacheStrategy
         from .instant_tensor_strategy import InstantTensorStrategy
         from .model_streamer_strategy import ModelStreamerStrategy
@@ -90,6 +91,7 @@ class LoadStrategyChain:
 
         all_strategies: list[LoadStrategy] = [
             RdmaStrategy(),
+            StreamingDonorStrategy(),
             ServerCacheStrategy(),
             InstantTensorStrategy(),
             ModelStreamerStrategy(),
