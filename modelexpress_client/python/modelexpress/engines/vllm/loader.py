@@ -83,6 +83,33 @@ _loader_registry: dict[int, MxModelLoader] = {}
 _draft_publication_gates: dict[int, DraftPublicationGate] = {}
 # Set once the sleep-hook guard has explained itself in this process.
 _sleep_hook_guard_warned = False
+_cudagraph_thread_local_patched = False
+
+
+def _enable_thread_local_cudagraph_capture() -> None:
+    """Switch default ``CUDAGraph.capture_begin`` mode from ``global`` to
+    ``thread_local`` while a NIXL P2P background thread is active in this
+    process so UCX ``cuda_copy`` stream synchronizations on listener threads
+    do not abort main-thread CUDA graph capture."""
+    global _cudagraph_thread_local_patched
+    if _cudagraph_thread_local_patched:
+        return
+    cuda_mod = getattr(torch, "cuda", None)
+    graph_cls = getattr(cuda_mod, "CUDAGraph", None)
+    orig_begin = getattr(graph_cls, "capture_begin", None)
+    if not isinstance(graph_cls, type) or not callable(orig_begin):
+        return
+
+    def _capture_begin(self, pool=None, capture_error_mode: str = "global"):
+        if capture_error_mode == "global" and _nixl_managers:
+            capture_error_mode = "thread_local"
+        return orig_begin(self, pool=pool, capture_error_mode=capture_error_mode)
+
+    try:
+        graph_cls.capture_begin = _capture_begin  # type: ignore[method-assign]
+        _cudagraph_thread_local_patched = True
+    except TypeError:
+        pass
 
 
 def _sleep_hook_gap(load_format) -> str | None:
@@ -517,6 +544,7 @@ class MxModelLoader(BaseModelLoader):
                         _tensor_registry[ctx.device_id] = ctx.tensors
                         if ctx.nixl_manager is not None:
                             _nixl_managers[ctx.device_id] = ctx.nixl_manager
+                            _enable_thread_local_cudagraph_capture()
                         else:
                             _nixl_managers.pop(ctx.device_id, None)
 
