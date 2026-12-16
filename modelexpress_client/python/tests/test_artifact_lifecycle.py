@@ -1101,7 +1101,7 @@ def test_shared_mooncake_miss_can_be_published_by_the_querying_process(
         ctx,
         lambda: [(transfer, identity)],
         engine_label="vLLM",
-        ready_fn_factory=lambda _roots: lambda: True,
+        ready_fn_factory=lambda _roots: MagicMock(return_value=True),
         artifact_publish_fn=MagicMock(),
         scheduled_publishers=scheduled,
     )
@@ -1146,7 +1146,7 @@ def test_nixl_schedule_preserves_publish_retries(monkeypatch, tmp_path):
         _publish_context(),
         lambda: [(transfer, _identity())],
         engine_label="vLLM",
-        ready_fn_factory=lambda _roots: lambda: True,
+        ready_fn_factory=lambda _roots: MagicMock(return_value=True),
         artifact_publish_fn=MagicMock(),
         scheduled_publishers={},
     )
@@ -1210,6 +1210,71 @@ def _publish_context():
         nixl_manager=object(),
         accelerator_backend=SimpleNamespace(name="cuda"),
     )
+
+
+@pytest.mark.parametrize(
+    ("engine_ready", "file_time", "level", "reason"),
+    [
+        (True, None, logging.INFO, "no cache files were found"),
+        (False, None, logging.WARNING, "engine did not become ready"),
+        (True, 9, logging.WARNING, "cache files did not become ready"),
+        (True, 1, logging.WARNING, "publication did not succeed"),
+    ],
+)
+def test_artifact_publish_timeout_names_cache(
+    monkeypatch, tmp_path, caplog, engine_ready, file_time, level, reason
+):
+    monkeypatch.setenv("MX_ARTIFACT_TRANSFER", "1")
+    monkeypatch.setenv("MX_ARTIFACT_READY_TIMEOUT_SECS", "10")
+    monkeypatch.setattr(
+        artifact_lifecycle,
+        "_create_artifact_transport",
+        lambda *args, **kwargs: artifact_lifecycle.NixlArtifactTransport(),
+    )
+    monkeypatch.setattr(artifact_lifecycle.PublisherThread, "start", lambda self: None)
+    monkeypatch.setattr(artifact_lifecycle.tempfile, "gettempdir", lambda: str(tmp_path))
+    clock = MagicMock(return_value=0)
+    monkeypatch.setattr(artifact_lifecycle.time, "monotonic", clock)
+    cache_root = tmp_path / "cache"
+    cache_root.mkdir()
+    transfer = SimpleNamespace(
+        name="triton_cache",
+        mx_source_type=p2p_pb2.MX_SOURCE_TYPE_TRITON_CACHE,
+        roots=(ArtifactCacheRoot("primary", cache_root, cache_root),),
+    )
+    scheduled = {}
+    publish = MagicMock(side_effect=RuntimeError("publish failed"))
+    artifact_lifecycle.schedule_artifact_publish(
+        _publish_context(),
+        lambda: [(transfer, _identity())],
+        engine_label="vLLM",
+        ready_fn_factory=lambda roots: artifact_lifecycle.ArtifactReadiness(
+            roots, lambda: engine_ready
+        ),
+        artifact_publish_fn=publish,
+        scheduled_publishers=scheduled,
+    )
+
+    publisher = next(iter(scheduled.values()))
+    assert not publisher._try_publish()
+    if file_time is not None:
+        clock.return_value = file_time
+        (cache_root / "kernel").write_text("cache")
+        assert not publisher._try_publish()
+    clock.return_value = 10
+    assert not publisher._try_publish()
+    assert not publisher._stop_event.is_set()
+    assert publish.call_count == int(file_time == 1)
+
+    with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
+        clock.return_value = 11
+        assert not publisher._try_publish()
+
+    assert publisher._stop_event.is_set()
+    record = caplog.records[-1]
+    assert record.levelno == level
+    assert f"name=triton_cache elapsed=11s timeout=10s ({reason})" in record.message
+    assert "Giving up on source publish" not in caplog.text
 
 
 def test_nixl_publish_retries_unknown_domain_without_preparing_cache(monkeypatch, tmp_path):

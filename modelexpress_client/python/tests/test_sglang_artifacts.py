@@ -332,7 +332,7 @@ def test_sglang_artifact_ready_fn_uses_sglang_health(monkeypatch):
     shared_ready_fn = MagicMock(return_value=ready_fn)
     monkeypatch.setattr(
         artifacts._common_artifacts,
-        "artifact_ready_fn",
+        "ArtifactReadiness",
         shared_ready_fn,
     )
 

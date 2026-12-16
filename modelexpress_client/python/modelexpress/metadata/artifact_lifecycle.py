@@ -16,6 +16,7 @@ import urllib.parse
 import urllib.request
 from contextlib import contextmanager
 from fcntl import LOCK_EX, LOCK_NB, LOCK_UN, flock
+from functools import partial
 from getpass import getuser
 from hashlib import sha256
 from importlib.metadata import version as pkg_version
@@ -201,7 +202,7 @@ def schedule_artifact_publish(
     transfers_factory: Callable[[], list[ArtifactEntry]],
     *,
     engine_label: str,
-    ready_fn_factory: Callable[[tuple[ArtifactCacheRoot, ...]], Callable[[], bool]],
+    ready_fn_factory: Callable[[tuple[ArtifactCacheRoot, ...]], ArtifactReadiness],
     artifact_publish_fn: Callable[
         [ArtifactTransfer, p2p_pb2.SourceIdentity], PublicationHandle
     ],
@@ -241,6 +242,7 @@ def schedule_artifact_publish(
             previous.stop()
 
         source_roots = transfer.roots
+        readiness = ready_fn_factory(source_roots)
         publisher_ref: list[PublisherThread | None] = [None]
         publisher = PublisherThread(
             mx_client=ctx.mx_client,
@@ -250,8 +252,11 @@ def schedule_artifact_publish(
             publish_fn=lambda transfer=transfer, identity=identity: (
                 artifact_publish_fn(transfer, identity).identifier
             ),
-            ready_fn=ready_fn_factory(source_roots),
+            ready_fn=readiness,
             publish_timeout_secs=envs.MX_ARTIFACT_READY_TIMEOUT_SECS,
+            on_publish_timeout=partial(
+                readiness.log_timeout, log, ctx.global_rank, transfer.name
+            ),
             interval_secs=READY_POLL_SECS,
             heartbeat_after_publish=False,
             retry_publish_on_failure=transport.retry_publish_on_failure,
@@ -392,39 +397,71 @@ def publish_artifact(
     return published
 
 
-def artifact_ready_fn(
-    source_roots: tuple[ArtifactCacheRoot, ...],
-    ready_fn: Callable[[], bool],
-) -> Callable[[], bool]:
+class ArtifactReadiness:
     """Wait for engine readiness and stable artifact cache files."""
-    engine_ready = False
-    stable_since: float | None = None
-    last_signature: tuple[int, int, int] | None = None
 
-    def ready() -> bool:
-        nonlocal engine_ready, stable_since, last_signature
-        if not engine_ready:
-            if not ready_fn():
-                stable_since = None
-                last_signature = None
+    def __init__(
+        self,
+        source_roots: tuple[ArtifactCacheRoot, ...],
+        ready_fn: Callable[[], bool],
+    ) -> None:
+        self._source_roots = source_roots
+        self._ready_fn = ready_fn
+        self._engine_ready = False
+        self._stable_since: float | None = None
+        self._last_signature: tuple[int, int, int] | None = None
+        self._was_ready = False
+
+    def __call__(self) -> bool:
+        if not self._engine_ready:
+            if not self._ready_fn():
                 return False
-            engine_ready = True
+            self._engine_ready = True
 
-        signature = cache_signature(source_roots)
+        signature = cache_signature(self._source_roots)
         if signature is None:
-            stable_since = None
-            last_signature = None
+            self._stable_since = None
+            self._last_signature = None
             return False
-        if signature != last_signature:
-            last_signature = signature
-            stable_since = time.monotonic()
+        now = time.monotonic()
+        if signature != self._last_signature or self._stable_since is None:
+            self._last_signature = signature
+            self._stable_since = now
             return False
-        if stable_since is None:
-            stable_since = time.monotonic()
-            return False
-        return time.monotonic() - stable_since >= CACHE_SETTLE_SECS
+        is_ready = now - self._stable_since >= CACHE_SETTLE_SECS
+        self._was_ready |= is_ready
+        return is_ready
 
-    return ready
+    def log_timeout(
+        self, log: logging.Logger, rank: int, name: str, elapsed: float, timeout: int
+    ) -> None:
+        level = logging.WARNING
+        if not self._engine_ready:
+            reason = "engine did not become ready"
+        elif self._was_ready:
+            reason = "publication did not succeed"
+        else:
+            try:
+                has_cache_files = any(
+                    has_files(root.source_root) for root in self._source_roots
+                )
+            except OSError:
+                reason = "cache files could not be inspected"
+            else:
+                if has_cache_files:
+                    reason = "cache files did not become ready"
+                else:
+                    level = logging.INFO
+                    reason = "no cache files were found"
+        log.log(
+            level,
+            "[Worker %s] Skipped artifact publication: name=%s elapsed=%.0fs timeout=%ss (%s)",
+            rank,
+            name,
+            elapsed,
+            timeout,
+            reason,
+        )
 
 
 def artifact_health_ready(url: str, *, timeout_secs: float = 1.0) -> bool:

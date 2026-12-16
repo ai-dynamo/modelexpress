@@ -71,6 +71,8 @@ class PublisherThread:
             failure. The failure is logged at error level and cleanup runs.
         source_load_provider: Optional callback used to sample the source's
             current load for heartbeat status updates.
+        on_publish_timeout: Optional callback to log the publication timeout,
+            called with the elapsed time and configured timeout in seconds.
     """
 
     def __init__(
@@ -88,6 +90,7 @@ class PublisherThread:
         heartbeat_after_publish: bool = True,
         retry_publish_on_failure: bool = True,
         source_load_provider: Callable[[], float | None] | None = None,
+        on_publish_timeout: Callable[[float, int], None] | None = None,
     ):
         if mx_source_id is None and publish_fn is None:
             raise ValueError("PublisherThread requires mx_source_id or publish_fn")
@@ -105,6 +108,7 @@ class PublisherThread:
         self._cleanup_fn = cleanup_fn
         self._heartbeat_after_publish = heartbeat_after_publish
         self._retry_publish_on_failure = retry_publish_on_failure
+        self._on_publish_timeout = on_publish_timeout
 
         self._publish_timeout = (
             publish_timeout_secs
@@ -328,11 +332,14 @@ class PublisherThread:
         if elapsed <= self._publish_timeout:
             return False
         if not self._publish_given_up:
-            logger.warning(
-                f"[Worker {self._worker_rank}] Giving up on source publish "
-                f"after {elapsed:.0f}s (timeout={self._publish_timeout}s). "
-                f"Worker will continue without this source."
-            )
+            if self._on_publish_timeout is None:
+                logger.warning(
+                    f"[Worker {self._worker_rank}] Giving up on source publish "
+                    f"after {elapsed:.0f}s (timeout={self._publish_timeout}s). "
+                    f"Worker will continue without this source."
+                )
+            else:
+                self._on_publish_timeout(elapsed, self._publish_timeout)
             self._publish_given_up = True
         self._stop_event.set()
         self._cleanup()
