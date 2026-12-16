@@ -1612,7 +1612,7 @@ mod tests {
 
     fn test_identity() -> modelexpress_common::grpc::p2p::SourceIdentity {
         modelexpress_common::grpc::p2p::SourceIdentity {
-            mx_version: "0.8.0".to_string(),
+            mx_version: "0.10.0".to_string(),
             mx_source_type: 0,
             model_name: "deepseek-ai/DeepSeek-V3".to_string(),
             backend_framework: 1,
@@ -1638,7 +1638,7 @@ mod tests {
         let attr = SourceAttributesJson::from(&id);
 
         assert_eq!(attr.model_name, "deepseek-ai/DeepSeek-V3");
-        assert_eq!(attr.mx_version, "0.8.0");
+        assert_eq!(attr.mx_version, "0.10.0");
         assert_eq!(attr.tensor_parallel_size, 8);
         assert_eq!(attr.pipeline_parallel_size, 2);
         assert_eq!(attr.expert_parallel_size, 4);
@@ -1651,7 +1651,7 @@ mod tests {
     fn test_source_attributes_include_artifact_identity_fields() {
         let mut id = test_identity();
         id.revision = "abc123".to_string();
-        id.backend_framework_version = "0.10.0".to_string();
+        id.backend_framework_version = "vllm-0.10.0".to_string();
         id.torch_version = "2.8.0+cu128".to_string();
         id.cuda_version = "12.8".to_string();
         id.triton_version = "3.4.0".to_string();
@@ -1661,7 +1661,7 @@ mod tests {
         let attr = SourceAttributesJson::from(&id);
 
         assert_eq!(attr.revision, "abc123");
-        assert_eq!(attr.backend_framework_version, "0.10.0");
+        assert_eq!(attr.backend_framework_version, "vllm-0.10.0");
         assert_eq!(attr.torch_version, "2.8.0+cu128");
         assert_eq!(attr.cuda_version, "12.8");
         assert_eq!(attr.triton_version, "3.4.0");
