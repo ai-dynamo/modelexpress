@@ -48,6 +48,25 @@ def _discover(model, backend):
     return adapter.discover_tensors(LoadResult(value=model, model=model))
 
 
+def test_ascend_attention_scratch_and_alias_stay_local(mock_accelerator_backend_cls):
+    model, _ = _model(backend_name="ASCEND_SFA")
+    workspace = torch.ones(16)
+    model.impl.topk_indices_buffer = workspace
+    model.register_buffer("scratch_view", workspace[2:5])
+    builder_cls = type(
+        "AscendMLAMetadataBuilder", (), {"__module__": "vllm_ascend.attention.mla_v1"}
+    )
+    model.builder = builder_cls()
+    model.builder.chunked_prefill_workspace = torch.ones(4)
+    backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+    tensors = _discover(model, backend)
+    assert "scratch_view" not in tensors
+    assert all(tensor.data_ptr() != workspace.data_ptr() for tensor in tensors.values())
+    assert all("chunked_prefill_workspace" not in name for name in tensors)
+    assert "weight" in tensors
+    assert any("scale_recip" in name for name in tensors)
+
+
 @pytest.mark.parametrize("registered", [False, True])
 @pytest.mark.parametrize("subclass", [False, True])
 def test_counter_and_aliases_stay_local(registered, subclass, mock_accelerator_backend_cls):

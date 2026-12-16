@@ -21,6 +21,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from modelexpress import p2p_pb2
+from modelexpress.hixl_transfer import HixlTransferManager
 from modelexpress.load_strategy.base import SourceTransferError
 from modelexpress.load_strategy.rdma_strategy import RdmaStrategy
 from modelexpress.types import ManifestMismatchError
@@ -30,7 +31,7 @@ BLOB_AGENT = "agent-from-blob"
 
 
 def _descriptor(name="w0", mem_type=p2p_pb2.TENSOR_MEMORY_TYPE_VRAM):
-    return SimpleNamespace(
+    return p2p_pb2.TensorDescriptor(
         name=name, addr=4096, size=128, device_id=0, dtype="torch.bfloat16", mem_type=mem_type
     )
 
@@ -120,6 +121,30 @@ def _receive(manager, p2p=True, ctx=None, leased=True, register=None):
             "source-worker-1",
         )
     return prepare_read
+
+
+@pytest.mark.parametrize("p2p", [True, False])
+def test_hixl_receive_uses_engine_endpoint_without_nixl(monkeypatch, p2p):
+    monkeypatch.setitem(globals(), "P2P_AGENT", "hixl-peer")
+    manager = MagicMock(spec=HixlTransferManager)
+    manager.receive_from_peer.return_value = (128, 1, 0.01)
+    ctx = _ctx(manager)
+    ctx.accelerator_backend.name = "npu"
+    ctx.identity.extra_parameters = {"npu_transfer_backend": "hixl"}
+    _receive(manager, p2p=p2p, ctx=ctx)
+    endpoint, tensors, timeout = manager.receive_from_peer.call_args.args
+    assert endpoint == "10.0.18.37:5555"
+    assert [tensor.name for tensor in tensors] == ["w0"]
+    assert timeout > 0
+
+
+def test_hixl_rejects_nixl_agent_and_releases_read():
+    manager = MagicMock(spec=HixlTransferManager)
+    manager._tensor_lease_release = MagicMock()
+    with pytest.raises(SourceTransferError, match="HIXL source"):
+        _receive(manager)
+    manager.receive_from_peer.assert_not_called()
+    manager._tensor_lease_release.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -309,6 +334,28 @@ def test_source_memory_type_reaches_receive(p2p):
         _receive(manager, p2p=p2p)
     source_tensors = manager.receive_from_source.call_args.kwargs["source_tensors"]
     assert source_tensors[0].mem_type == p2p_pb2.TENSOR_MEMORY_TYPE_DRAM
+
+
+@pytest.mark.parametrize("p2p", [False, True])
+def test_npu_layout_reaches_receive_in_both_metadata_modes(p2p):
+    manager = _manager()
+    ctx = _ctx(manager)
+    ctx.accelerator_backend.name = "npu"
+    source = _source_worker(p2p)
+    source.accelerator = "npu"
+    desc = _descriptor()
+    desc.storage_layout = "test-layout"
+    with patch(__name__ + "._descriptor", return_value=desc), patch(
+        __name__ + "._source_worker", return_value=source
+    ):
+        _receive(manager, p2p=p2p, ctx=ctx)
+    received = manager.receive_from_source.call_args.kwargs["source_tensors"]
+    assert received[0].storage_layout == desc.storage_layout
+    if p2p:
+        manager.fetch_remote_and_wait.assert_called_once()
+    else:
+        manager.fetch_remote_and_wait.assert_not_called()
+        manager.add_remote_agent.assert_called_once_with(b"blob")
 
 
 def test_draft_preparation_uses_model_names_before_namespaced_registration():

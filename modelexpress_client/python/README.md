@@ -12,8 +12,11 @@ via GPUDirect RDMA, bypassing the CPU entirely.
 # From PyPI (coming soon)
 pip install modelexpress
 
-# Editable install from source
+# Editable install inside a preconfigured vLLM-Ascend environment
 pip install -e .
+
+# CUDA pool registration and InstantTensor loading
+pip install -e ".[cuda]"
 
 # With test dependencies
 pip install -e ".[dev]"
@@ -26,6 +29,10 @@ NIXL is expected to be supplied by the runtime environment (TRT-LLM,
 SGLang, Dynamo, and NemoRL runtime images all ship `nixl-cu12` or
 `nixl-cu13`). For a bare-environment install, run `pip install nixl-cu12`
 or `pip install nixl-cu13` separately, matching your host CUDA toolkit.
+For Ascend workers, set `MX_NPU_TRANSFER_BACKEND=hixl` to use CANN's Python
+`hixl` bindings with `vllm serve --load-format modelexpress`. The default
+`nixl` path requires a plugin that can register and read NPU HBM.
+See the [Ascend deployment notes](../../docs/DEPLOYMENT.md#ascend-npu-workers).
 
 The collective refit path in `modelexpress_rl.collective` needs NCCL M2N,
 which ships separately from `nccl4py` as the `nccl-extensions` distribution
@@ -46,10 +53,11 @@ image ships 2.30.5 and needs the newer library preloaded.
 
 - Python >= 3.11
 - protobuf >= 5.27.2 and < 7
-- NVIDIA GPUs with RDMA/InfiniBand support
-- [NIXL](https://github.com/ai-dynamo/nixl) (NVIDIA Interconnect eXchange Library)
+- Compatible accelerators and an RDMA-capable transport for device-to-device loading.
+  The experimental Ascend inference path targets 910C with vLLM-Ascend.
+- [NIXL](https://github.com/ai-dynamo/nixl) for NIXL transfers or CANN HIXL for Ascend
 - [NCCL M2N](https://pypi.org/project/nccl-extensions/) (`nccl-extensions`, collective refit only)
-- A running [ModelExpress server](https://github.com/ai-dynamo/modelexpress/tree/main/modelexpress_server) (Rust gRPC service backed by Redis)
+- A running [ModelExpress server](https://github.com/ai-dynamo/modelexpress/tree/main/modelexpress_server) for centralized metadata, or the `k8s-service` backend for peer discovery
 
 ## Quick Start with vLLM
 

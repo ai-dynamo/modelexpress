@@ -678,6 +678,40 @@ Trainer NIXL refit stages ordered source replay batches for engine installation.
 Direct generator-peer refit owns its donor leases and reads in the runtime-tensor
 update method, borrowing the inference NIXL manager independently of trainer staging.
 
+### Ascend inference weights
+
+The vLLM adapter uses `NpuAcceleratorBackend` for TorchNPU device selection,
+synchronization and tensor discovery. It publishes the vLLM-Ascend version
+and SoC with the weight identity. Process-local communication and attention
+workspaces and the derived Ascend RoPE sine and cosine caches stay with the
+worker that allocated them.
+
+The vLLM loader selects native HIXL when `MX_NPU_TRANSFER_BACKEND=hixl`.
+It includes that selection in the source identity to separate workers from
+the default NIXL transport. The RDMA strategy uses the existing discovery,
+read lease and publication lifecycle. The worker advertises the HIXL engine
+address in `metadata_endpoint` and a `hixl-` agent name. The worker gRPC
+endpoint serves the tensor manifest separately.
+
+`HixlTransferManager` registers the TorchNPU allocator segments containing
+the weights once per worker. It verifies the complete tensor catalog, data
+types, memory types, physical byte lengths and storage layouts before issuing
+batched synchronous READs for the tensor ranges. It synchronizes the NPU and
+disconnects the peer before releasing the manifest lease. The loaded replica
+can then publish its own weights. HIXL handles main model weights only.
+
+NIXL registers NPU HBM by address, physical byte count and logical device
+ordinal. Both transports use the logical bytes of dense ND tensors, including
+transposes with matching strides. For
+a formatted tensor the client verifies that the tensor covers its complete
+base and that its physical dimensions account for the backing storage. The
+publisher includes a layout signature in `TensorDescriptor.storage_layout`.
+The receiver checks the signature before issuing a read. Redis and Kubernetes
+metadata records preserve the optional field and accept older records without
+it. A legacy manifest missing a required NPU layout cannot supply that tensor.
+See the [Ascend deployment notes](DEPLOYMENT.md#ascend-npu-workers) for the
+plugin contract and the hardware test.
+
 ### MxClient
 
 gRPC client wrapping the P2P service stubs:

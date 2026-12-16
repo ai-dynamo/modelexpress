@@ -10,6 +10,20 @@ import torch
 from modelexpress._nixl import load_nixl_api
 
 
+def test_npu_runtime_only_loads_generic_nixl(monkeypatch) -> None:
+    monkeypatch.setattr(torch.version, "cuda", None)
+    monkeypatch.setattr(torch, "npu", object(), raising=False)
+    attempted = []
+
+    def missing(name):
+        attempted.append(name)
+        raise ModuleNotFoundError(name, name=name)
+
+    monkeypatch.setattr(importlib, "import_module", missing)
+    assert load_nixl_api() is None
+    assert attempted == ["nixl._api"]
+
+
 @pytest.mark.parametrize("cuda", ["12.9", "13.0"])
 def test_load_nixl_api_prefers_matching_cuda_package(monkeypatch, cuda) -> None:
     monkeypatch.setattr(torch.version, "cuda", cuda)

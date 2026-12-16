@@ -15,6 +15,7 @@ import torch
 import torch.nn as nn
 
 from .accelerators import AcceleratorBackend, CudaAcceleratorBackend
+from .accelerators.npu_storage import describe_npu_storage
 
 logger = logging.getLogger("modelexpress.tensor_utils")
 
@@ -426,6 +427,7 @@ def collect_module_tensors(
     accelerator_backend: AcceleratorBackend | None = None,
     *,
     preserve_local: Iterable[torch.Tensor] = (),
+    local_buffer_names: tuple[str, ...] = (),
     include_host_parameters: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Collect all accelerator tensors from a module tree into a flat dict.
@@ -468,11 +470,15 @@ def collect_module_tensors(
             local, backend, include_host_parameters
         ):
             continue
-        if not local.is_contiguous():
+        if backend.name == "npu" and backend.is_accel_tensor(local):
+            local_size, _ = describe_npu_storage(local)
+        elif not local.is_contiguous():
             raise ValueError("Local runtime tensors must be contiguous")
+        else:
+            local_size = local.numel() * local.element_size()
         start = local.data_ptr()
         local_ranges.setdefault(local.device, set()).add(
-            (start, start + local.numel() * local.element_size())
+            (start, start + local_size)
         )
 
     def overlaps_local(tensor: torch.Tensor) -> bool:
@@ -489,12 +495,13 @@ def collect_module_tensors(
     storage_view_count = 0
     skipped_duplicate = 0
 
-    def keep(key: str, entry: torch.Tensor) -> bool:
+    def keep(key: str, entry: torch.Tensor, nbytes: int | None = None) -> bool:
         """Add ``entry`` unless an entry at the same start address already
         covers it; replace a shorter entry at that address."""
         nonlocal storage_view_count, skipped_duplicate
         ptr = entry.data_ptr()
-        nbytes = entry.numel() * entry.element_size()
+        if nbytes is None:
+            nbytes = entry.numel() * entry.element_size()
         prev = kept_at.get(ptr)
         if prev is not None:
             prev_nbytes, prev_key = prev
@@ -519,19 +526,28 @@ def collect_module_tensors(
     for name, tensor, tensor_type in iter_module_tensors(
         model, backend, include_host_parameters=include_host_parameters
     ):
+        if tensor_type == "buffer" and name.rsplit(".", 1)[-1] in local_buffer_names:
+            continue
         t = tensor.data if hasattr(tensor, "data") else tensor
 
         if t.numel() == 0:
             tensors[name] = t
             continue
 
+        # Preserve the NPU layout before any generic flat byte view can erase it.
+        npu_size = None
+        if backend.name == "npu" and backend.is_accel_tensor(t):
+            try:
+                npu_size, _ = describe_npu_storage(t)
+            except ValueError as exc:
+                raise ValueError(f"Cannot transfer '{name}': {exc}") from exc
         ranges = local_ranges.get(t.device, ())
         if ranges:
             start = t.data_ptr()
             span = 1 + sum(
                 (size - 1) * stride for size, stride in zip(t.shape, t.stride())
             )
-            end = start + span * t.element_size()
+            end = start + (npu_size if npu_size is not None else span * t.element_size())
             if any(start < right and left < end for left, right in ranges):
                 if tensor_type == "buffer" and any(
                     left <= start and end <= right for left, right in ranges
@@ -542,8 +558,8 @@ def collect_module_tensors(
                     f"Transfer tensor '{name}' overlaps local runtime state"
                 )
 
-        if t.is_contiguous():
-            keep(name, t)
+        if npu_size is not None or t.is_contiguous():
+            keep(name, t, npu_size)
         else:
             sv = storage_view(t)
             if overlaps_local(sv):

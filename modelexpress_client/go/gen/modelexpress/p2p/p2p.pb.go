@@ -516,7 +516,10 @@ type TensorDescriptor struct {
 	Dtype string `protobuf:"bytes,5,opt,name=dtype,proto3" json:"dtype,omitempty"`
 	// Memory type of addr. Old publishers leave this unset, which decodes as
 	// VRAM, the only kind published before this field existed.
-	MemType       TensorMemoryType `protobuf:"varint,6,opt,name=mem_type,json=memType,proto3,enum=model_express.p2p.TensorMemoryType" json:"mem_type,omitempty"`
+	MemType TensorMemoryType `protobuf:"varint,6,opt,name=mem_type,json=memType,proto3,enum=model_express.p2p.TensorMemoryType" json:"mem_type,omitempty"`
+	// Accelerator-specific physical layout signature. NPU peers require an
+	// exact match before transferring raw device storage, including padding.
+	StorageLayout string `protobuf:"bytes,7,opt,name=storage_layout,json=storageLayout,proto3" json:"storage_layout,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -591,6 +594,13 @@ func (x *TensorDescriptor) GetMemType() TensorMemoryType {
 		return x.MemType
 	}
 	return TensorMemoryType_TENSOR_MEMORY_TYPE_VRAM
+}
+
+func (x *TensorDescriptor) GetStorageLayout() string {
+	if x != nil {
+		return x.StorageLayout
+	}
+	return ""
 }
 
 // Small discovery summary for file-backed artifact sources. This does not carry
@@ -3179,14 +3189,15 @@ const file_p2p_proto_rawDesc = "" +
 	"\x15compile_config_digest\x18\x11 \x01(\tR\x13compileConfigDigest\x1aB\n" +
 	"\x14ExtraParametersEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xc1\x01\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xe8\x01\n" +
 	"\x10TensorDescriptor\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x12\n" +
 	"\x04addr\x18\x02 \x01(\x04R\x04addr\x12\x12\n" +
 	"\x04size\x18\x03 \x01(\x04R\x04size\x12\x1b\n" +
 	"\tdevice_id\x18\x04 \x01(\rR\bdeviceId\x12\x14\n" +
 	"\x05dtype\x18\x05 \x01(\tR\x05dtype\x12>\n" +
-	"\bmem_type\x18\x06 \x01(\x0e2#.model_express.p2p.TensorMemoryTypeR\amemType\"\xb5\x01\n" +
+	"\bmem_type\x18\x06 \x01(\x0e2#.model_express.p2p.TensorMemoryTypeR\amemType\x12%\n" +
+	"\x0estorage_layout\x18\a \x01(\tR\rstorageLayout\"\xb5\x01\n" +
 	"\x16ArtifactSourceMetadata\x12\x1f\n" +
 	"\vartifact_id\x18\x01 \x01(\tR\n" +
 	"artifactId\x12\x1d\n" +

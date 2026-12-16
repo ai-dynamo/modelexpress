@@ -339,6 +339,8 @@ struct TensorRecordJson {
     // VRAM is not written, so VRAM-only records keep their previous size.
     #[serde(default, skip_serializing_if = "super::is_vram_mem_type")]
     pub mem_type: i32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub storage_layout: String,
 }
 
 fn serialize_u64_as_string<S>(value: &u64, serializer: S) -> Result<S::Ok, S::Error>
@@ -402,6 +404,7 @@ impl From<TensorRecord> for TensorRecordJson {
             device_id: record.device_id,
             dtype: record.dtype,
             mem_type: record.mem_type,
+            storage_layout: record.storage_layout,
         }
     }
 }
@@ -415,6 +418,7 @@ impl From<TensorRecordJson> for TensorRecord {
             device_id: json.device_id,
             dtype: json.dtype,
             mem_type: json.mem_type,
+            storage_layout: json.storage_layout,
         }
     }
 }
@@ -1338,6 +1342,7 @@ mod tests {
             device_id: 3,
             dtype: "bfloat16".to_string(),
             mem_type: TensorMemoryType::Dram as i32,
+            storage_layout: "layout".to_string(),
         };
         let json_record = TensorRecordJson::from(record.clone());
         let json = serde_json::to_string(&json_record).expect("serialize");
@@ -1353,6 +1358,7 @@ mod tests {
         assert_eq!(back.device_id, record.device_id);
         assert_eq!(back.dtype, record.dtype);
         assert_eq!(back.mem_type, record.mem_type);
+        assert_eq!(back.storage_layout, record.storage_layout);
     }
 
     #[test]
@@ -1408,6 +1414,7 @@ mod tests {
                 device_id: 2,
                 dtype: "float16".to_string(),
                 mem_type: TensorMemoryType::Vram as i32,
+                storage_layout: String::new(),
             }],
             status: 2, // SOURCE_STATUS_READY
             updated_at: 1_700_000_000_000,

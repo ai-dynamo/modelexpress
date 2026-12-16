@@ -16,6 +16,7 @@ from torch.cuda._utils import _get_device_index
 from modelexpress import p2p_pb2
 from modelexpress.accelerators import (
     CudaAcceleratorBackend,
+    NpuAcceleratorBackend,
     XpuAcceleratorBackend,
     accelerator_backend_for,
 )
@@ -226,6 +227,77 @@ class TestXpuAcceleratorBackend:
 
         with pytest.raises(ValueError, match="torch.xpu is not available"):
             accelerator_backend_for(torch.device("xpu:0"))
+
+
+class TestNpuAcceleratorBackend:
+    def test_capabilities_and_memory_types(self):
+        backend = NpuAcceleratorBackend()
+        assert backend.name == backend.torch_device_type == "npu"
+        assert backend.nixl_mem_type == "VRAM"
+        assert backend.supports_rdma_p2p()
+        assert not backend.supports_vmm()
+        assert not backend.supports_pool_reg()
+        assert not backend.supports_gds()
+        assert not backend.requires_classic_alloc_pool()
+
+        tensor = SimpleNamespace(device=SimpleNamespace(type="npu"))
+        assert backend.is_accel_tensor(tensor)
+        assert backend.tensor_mem_type(tensor) == p2p_pb2.TENSOR_MEMORY_TYPE_VRAM
+        assert backend.tensor_mem_type(torch.zeros(1)) == p2p_pb2.TENSOR_MEMORY_TYPE_DRAM
+        with pytest.raises(ValueError, match="meta"):
+            backend.tensor_mem_type(torch.empty(1, device="meta"))
+
+    def test_device_control(self, monkeypatch):
+        runtime = MagicMock()
+        runtime.current_device.return_value = 2
+        monkeypatch.setattr(torch, "npu", runtime, raising=False)
+        backend = NpuAcceleratorBackend()
+        backend.set_device(2)
+        assert backend.current_device() == 2
+        backend.synchronize(2)
+        backend.synchronize()
+        backend.empty_cache()
+        runtime.set_device.assert_called_once_with(2)
+        assert [args.args for args in runtime.synchronize.call_args_list] == [(2,), (None,)]
+        runtime.empty_cache.assert_called_once_with()
+        with patch.object(torch, "device") as device:
+            assert backend.torch_device(2) is device.return_value
+            device.assert_called_once_with("npu", 2)
+
+    def test_loads_extension_before_parsing_device(self, monkeypatch):
+        monkeypatch.delattr(torch, "npu", raising=False)
+        runtime = SimpleNamespace(is_available=lambda: True)
+
+        def load_extension(name):
+            assert name == "torch_npu"
+            monkeypatch.setattr(torch, "npu", runtime, raising=False)
+
+        def parse_device(device):
+            assert torch.npu is runtime
+            assert device == "npu:1"
+            return SimpleNamespace(type="npu", index=1)
+
+        with patch("modelexpress.accelerators.npu.import_module", side_effect=load_extension):
+            with patch.object(torch, "device", side_effect=parse_device):
+                assert isinstance(accelerator_backend_for("npu:1"), NpuAcceleratorBackend)
+
+    def test_missing_extension(self, monkeypatch):
+        monkeypatch.delattr(torch, "npu", raising=False)
+        with patch("modelexpress.accelerators.npu.import_module", side_effect=ImportError):
+            with pytest.raises(ValueError, match="torch_npu"):
+                accelerator_backend_for("npu:0")
+
+    def test_unavailable_runtime(self, monkeypatch):
+        monkeypatch.setattr(torch, "npu", SimpleNamespace(is_available=lambda: False), raising=False)
+        with patch.object(torch, "device", return_value=SimpleNamespace(type="npu")):
+            with pytest.raises(ValueError, match=r"torch\.npu is not available"):
+                accelerator_backend_for("npu:0")
+
+    def test_cuda_selection_does_not_load_npu_extension(self, monkeypatch):
+        monkeypatch.delattr(torch, "npu", raising=False)
+        with patch("modelexpress.accelerators.npu.import_module") as load_extension:
+            assert isinstance(accelerator_backend_for("cuda"), CudaAcceleratorBackend)
+        load_extension.assert_not_called()
 
 
 class TestAcceleratorCapabilityGates:

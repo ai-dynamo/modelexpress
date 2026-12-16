@@ -474,8 +474,6 @@ class TestAbstractMethodCompleteness:
     def test_load_model_installs_and_schedules_vllm_artifacts(
         self, ready_url, health_gated
     ):
-        from modelexpress.engines.vllm import loader as loader_mod
-
         loader = _make_loader()
         model = MagicMock()
         ctx = _make_load_context(device_id=3)
@@ -2049,6 +2047,63 @@ class TestInitNixlManager:
         assert mgr._listen_port == 6002
 
 
+@pytest.mark.parametrize(
+    "device,peer_metadata,requires_peer,port",
+    [
+        ("npu", "0", False, None),
+        ("npu", "1", False, 6202),
+        ("npu", "0", True, 6202),
+        ("cuda", "0", False, 6202),
+        ("xpu", "0", False, 6202),
+    ],
+)
+def test_nixl_listener_for_registration(monkeypatch, device, peer_metadata, requires_peer, port):
+    from modelexpress.load_strategy.base import register_tensors
+
+    monkeypatch.setenv("MX_SERVER_ADDRESS", "localhost:8001")
+    monkeypatch.setenv("MX_P2P_METADATA", peer_metadata)
+    monkeypatch.setenv("MX_METADATA_PORT", "6200")
+    backend = SimpleNamespace(name=device)
+    ctx = _make_load_context(
+        device_id=2,
+        accelerator_backend=backend,
+        mx_client=SimpleNamespace(REQUIRES_P2P_METADATA=requires_peer),
+    )
+    ctx.tensors = {"weight": torch.ones(1)}
+    with patch("modelexpress.load_strategy.base.is_nixl_available", return_value=True), patch(
+        "modelexpress.load_strategy.base._init_nixl_manager"
+    ) as init:
+        register_tensors(MagicMock(), ctx, reuse_discovered=True)
+    init.assert_called_once_with(ctx.global_rank, 2, "auto", port, backend)
+
+
+def test_hixl_registration_and_rdma_without_nixl(monkeypatch):
+    from modelexpress.load_strategy.base import register_tensors
+    from modelexpress.load_strategy.rdma_strategy import RdmaStrategy
+
+    monkeypatch.setenv("MX_METADATA_PORT", "6200")
+    monkeypatch.setenv("MX_WORKER_HOST", "127.0.0.1")
+    backend = SimpleNamespace(name="npu", supports_rdma_p2p=lambda: True)
+    ctx = _make_load_context(
+        device_id=2,
+        accelerator_backend=backend,
+        mx_client=SimpleNamespace(REQUIRES_P2P_METADATA=True),
+    )
+    ctx.identity.extra_parameters["npu_transfer_backend"] = "hixl"
+    ctx.tensors = {"weight": torch.ones(1)}
+    with (
+        patch("modelexpress.load_strategy.base.is_nixl_available", return_value=False),
+        patch("modelexpress.load_strategy.rdma_strategy.is_nixl_available", return_value=False),
+        patch("modelexpress.load_strategy.base.HixlTransferManager") as manager,
+    ):
+        manager.return_value.tensor_descriptors = []
+        assert RdmaStrategy().is_available(ctx)
+        register_tensors(MagicMock(), ctx, reuse_discovered=True)
+    manager.assert_called_once_with(2, backend, "127.0.0.1:6202")
+    manager.return_value.initialize.assert_called_once()
+    manager.return_value.register_tensors.assert_called_once_with(ctx.tensors)
+
+
 class TestRegisterTensorsErrorHandling:
     """Verify register_tensors never raises — failures are logged as warnings."""
 
@@ -3248,6 +3303,38 @@ class TestRdmaStrategyLoad:
 
 
 class TestPublishMetadataAndReady:
+    @pytest.mark.parametrize("p2p", ["0", "1"])
+    def test_hixl_publishes_engine_endpoint(self, monkeypatch, p2p):
+        from modelexpress.hixl_transfer import HixlTransferManager
+        from modelexpress.metadata import publish
+
+        monkeypatch.setenv("MX_P2P_METADATA", p2p)
+        monkeypatch.setenv("MX_WORKER_HOST", "127.0.0.1")
+        monkeypatch.setattr(publish, "_heartbeat_threads", {})
+        monkeypatch.setattr(publish, "_worker_servers", {})
+        monkeypatch.setattr(publish, "_central_manifests", {})
+        client = MagicMock()
+        manager = HixlTransferManager(0, SimpleNamespace(name="npu"), "127.0.0.1:6200")
+        with (
+            patch("modelexpress.metadata.worker_server.WorkerGrpcServer") as grpc_server,
+            patch.object(publish, "PublisherThread") as publisher,
+        ):
+            grpc_server.return_value.start.return_value = 6555
+            publish.publish_metadata_and_ready(
+                client, manager, {}, 0, 0, _make_identity(), "source", accelerator="npu"
+            )
+            publisher.call_args.kwargs["publish_fn"]()
+        worker = client.publish_metadata.call_args.args[1]
+        assert worker.agent_name == manager.agent_name
+        assert worker.metadata_endpoint == manager.endpoint
+        assert not worker.nixl_metadata
+        if p2p == "1":
+            assert worker.worker_grpc_endpoint == "127.0.0.1:6555"
+            assert grpc_server.call_args.kwargs["metadata_endpoint"] == manager.endpoint
+        else:
+            grpc_server.assert_not_called()
+            assert not worker.worker_grpc_endpoint
+
     def test_starts_publisher_with_publish_fn(self):
         from modelexpress.metadata.publish import publish_metadata_and_ready
 

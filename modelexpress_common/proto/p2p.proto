@@ -152,6 +152,10 @@ message TensorDescriptor {
   // Memory type of addr. Old publishers leave this unset, which decodes as
   // VRAM, the only kind published before this field existed.
   TensorMemoryType mem_type = 6;
+
+  // Accelerator-specific physical layout signature. NPU peers require an
+  // exact match before transferring raw device storage, including padding.
+  string storage_layout = 7;
 }
 
 // Small discovery summary for file-backed artifact sources. This does not carry

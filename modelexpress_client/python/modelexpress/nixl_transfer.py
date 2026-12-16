@@ -36,6 +36,7 @@ from .accelerators import (
     AcceleratorBackend,
     CudaAcceleratorBackend,
 )
+from .tensor_descriptor import describe_tensor
 from .types import ManifestMismatchError, TensorDescriptor
 
 if TYPE_CHECKING:
@@ -98,12 +99,14 @@ def is_nixl_available() -> bool:
     return NIXL_AVAILABLE
 
 
-def _resolve_nixl_backend() -> str:
+def _resolve_nixl_backend(accelerator: str = "cuda") -> str:
     """Resolve the NIXL backend from MX_NIXL_BACKEND.
 
     Defaults to UCX. Set MX_NIXL_BACKEND=LIBFABRIC on AWS EFA.
     """
     raw = envs.MX_NIXL_BACKEND
+    if accelerator == "npu" and raw:
+        return raw
     if raw not in SUPPORTED_NIXL_BACKENDS:
         raise ValueError(
             f"MX_NIXL_BACKEND={raw!r} is not supported. "
@@ -220,7 +223,7 @@ class NixlTransferManager:
         self._listen_port = listen_port
         self._accelerator_backend = accelerator_backend or CudaAcceleratorBackend()
 
-        self._backend = _resolve_nixl_backend()
+        self._backend = _resolve_nixl_backend(self._accelerator_backend.name)
         self._backends = [self._backend]
 
         self._agent: Any = None
@@ -332,7 +335,8 @@ class NixlTransferManager:
         # lifetime so any subsequently-created UCP contexts also pin.
         # No-op unless MX_RDMA_NIC_PIN is set. See ucx_utils for full env
         # semantics and the topology probe.
-        ucx_utils.apply_nic_pin_for_device(self._device_id)
+        if self._backend == "UCX" and self._accelerator_backend.name == "cuda":
+            ucx_utils.apply_nic_pin_for_device(self._device_id)
 
         # Opt-in UCX_MEM_EVENTS=n (MX_UCX_DISABLE_MEM_EVENTS): off by
         # default. This is process-wide, not scoped to this agent - UCX's
@@ -369,7 +373,14 @@ class NixlTransferManager:
                 config = nixl_agent_config(backends=self._backends)
             else:
                 config = None
-            self._agent = NixlAgent(self._agent_name, config)
+            agent = NixlAgent(self._agent_name, config)
+            if self._accelerator_backend.name == "npu":
+                if self._backend not in agent.get_plugin_list():
+                    raise RuntimeError(f"NIXL plugin {self._backend!r} is not installed")
+                mem_type = self._accelerator_backend.nixl_mem_type
+                if mem_type not in agent.get_backend_mem_types(self._backend):
+                    raise RuntimeError(f"NIXL plugin {self._backend!r} lacks {mem_type} support")
+            self._agent = agent
             self._register_atexit()
             logger.info(
                 f"NIXL agent '{self._agent_name}' created on device "
@@ -419,6 +430,7 @@ class NixlTransferManager:
             descriptor = self._describe_tensor(name, tensor)
             if (
                 _has_memory_range(descriptor.size, descriptor.addr)
+                and not descriptor.storage_layout
                 and not tensor.is_contiguous()
             ):
                 raise RuntimeError(
@@ -430,17 +442,19 @@ class NixlTransferManager:
         return tensor_descriptors
 
     def _describe_tensor(self, name: str, tensor: torch.Tensor) -> TensorDescriptor:
-        mem_type = self._accelerator_backend.tensor_mem_type(tensor)
-        return TensorDescriptor(
-            name=name,
-            addr=tensor.data_ptr(),
-            size=tensor.numel() * tensor.element_size(),
-            # NIXL registers host memory under device 0.
-            device_id=(
-                0 if mem_type == p2p_pb2.TENSOR_MEMORY_TYPE_DRAM else self._device_id
-            ),
-            dtype=str(tensor.dtype),
-            mem_type=mem_type,
+        return describe_tensor(name, tensor, self._device_id, self._accelerator_backend)
+
+    def _register_vram_descriptors(
+        self, descriptors: list[TensorDescriptor], tensors: dict[str, torch.Tensor]
+    ) -> Any:
+        if self._accelerator_backend.name == "npu":
+            return self._agent.register_memory(
+                [(d.addr, d.size, d.device_id, "") for d in descriptors],
+                mem_type=self._accelerator_backend.nixl_mem_type,
+                backends=self._backends,
+            )
+        return self._agent.register_memory(
+            [tensors[d.name] for d in descriptors], backends=self._backends
         )
 
     def _nixl_mem_type_name(self, mem_type: int) -> str:
@@ -572,10 +586,7 @@ class NixlTransferManager:
         elif vram_tensors:
             outermost = _outermost_descriptors(vram_descriptors)
             self._registered_memory.append(
-                self._agent.register_memory(
-                    [self._tensors[d.name] for d in outermost],
-                    backends=self._backends,
-                )
+                self._register_vram_descriptors(outermost, self._tensors)
             )
             reg_count = len(outermost)
             self._base_registration_ranges = [
@@ -644,6 +655,7 @@ class NixlTransferManager:
             raise RuntimeError("NIXL agent not initialized")
 
         new_tensors: dict[str, torch.Tensor] = {}
+        new_descriptors = []
         for name, tensor in tensors.items():
             existing = self._tensors.get(name)
             if existing is not None:
@@ -652,20 +664,21 @@ class NixlTransferManager:
                 raise ValueError(
                     f"Tensor '{name}' is already registered at a different address"
                 )
-            if _has_memory_range(
-                tensor.numel() * tensor.element_size(), tensor.data_ptr()
-            ) and not tensor.is_contiguous():
+            descriptor = self._describe_tensor(name, tensor)
+            if (
+                _has_memory_range(descriptor.size, descriptor.addr)
+                and not descriptor.storage_layout
+                and not tensor.is_contiguous()
+            ):
                 raise RuntimeError(
                     f"Tensor '{name}' is not contiguous. "
                     "Non-contiguous tensors cannot be used for RDMA transfers."
                 )
             new_tensors[name] = tensor
+            new_descriptors.append(descriptor)
         if not new_tensors:
             return self._metadata
 
-        new_descriptors = [
-            self._describe_tensor(name, tensor) for name, tensor in new_tensors.items()
-        ]
         # A view can be smaller than its already-registered parent. Register
         # only maximal uncovered ranges, while publishing every tensor name.
         existing_registrations = [
@@ -696,9 +709,9 @@ class NixlTransferManager:
                 new_ranges.append((start, end))
         reused_registrations: dict[str, tuple[Any, int, int] | None] = {}
         new_registration_ranges: dict[str, tuple[int, int]] = {}
-        for name, tensor in new_tensors.items():
-            size = tensor.numel() * tensor.element_size()
-            start, end = tensor.data_ptr(), tensor.data_ptr() + size
+        for descriptor in new_descriptors:
+            name, size = descriptor.name, descriptor.size
+            start, end = descriptor.addr, descriptor.addr + size
             if not _has_memory_range(size, start) or any(
                 base_start <= start and end <= base_end
                 for base_start, base_end in self._base_registration_ranges
@@ -722,8 +735,7 @@ class NixlTransferManager:
                     if region[0] <= start and end <= region[1]
                 )
         vram_registrable = [
-            new_tensors[d.name]
-            for d in registrable
+            d for d in registrable
             if d.mem_type != p2p_pb2.TENSOR_MEMORY_TYPE_DRAM
         ]
         dram_registrable = [
@@ -733,9 +745,7 @@ class NixlTransferManager:
         try:
             if vram_registrable:
                 registrations[p2p_pb2.TENSOR_MEMORY_TYPE_VRAM] = (
-                    self._agent.register_memory(
-                        vram_registrable, backends=self._backends
-                    )
+                    self._register_vram_descriptors(vram_registrable, new_tensors)
                 )
             if dram_registrable:
                 registrations[p2p_pb2.TENSOR_MEMORY_TYPE_DRAM] = (
@@ -1300,7 +1310,23 @@ class NixlTransferManager:
             local_tensor = local_tensors.get(src_tensor.name)
             if local_tensor is None:
                 continue
-            local_size = local_tensor.numel() * local_tensor.element_size()
+            local_layout = ""
+            npu_transfer = self._accelerator_backend.name == "npu"
+            if npu_transfer and self._accelerator_backend.is_accel_tensor(local_tensor):
+                local_desc = self._describe_tensor(src_tensor.name, local_tensor)
+                local_size, local_layout = local_desc.size, local_desc.storage_layout
+            else:
+                local_size = local_tensor.numel() * local_tensor.element_size()
+            if local_layout != src_tensor.storage_layout or (
+                npu_transfer
+                and src_tensor.mem_type == p2p_pb2.TENSOR_MEMORY_TYPE_VRAM
+                and not src_tensor.storage_layout
+            ):
+                transfer_metrics.record_nixl_receive("rejected")
+                raise ManifestMismatchError(
+                    f"Tensor '{src_tensor.name}' storage layout mismatch: "
+                    f"source={src_tensor.storage_layout!r}, local={local_layout!r}"
+                )
             if local_size != src_tensor.size:
                 transfer_metrics.record_nixl_receive("rejected")
                 raise ManifestMismatchError(

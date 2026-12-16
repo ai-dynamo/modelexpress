@@ -194,6 +194,16 @@ def test_vllm_device_id_uses_current_platform_device(monkeypatch):
     assert _get_vllm_device_id(torch.device("cuda")) == 2
 
 
+def test_npu_device_id_uses_visible_ordinal(monkeypatch):
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "6,7")
+    backend = SimpleNamespace(current_device=lambda: 1)
+    monkeypatch.setattr(
+        "modelexpress.engines.vllm.adapter.accelerator_backend_for", lambda device: backend
+    )
+    assert _get_vllm_device_id(SimpleNamespace(type="npu", index=None)) == 1
+    assert _get_vllm_device_id(SimpleNamespace(type="npu", index=0)) == 0
+
+
 def test_vllm_is_cuda_alike_uses_current_platform(
     monkeypatch,
     mock_accelerator_backend_cls,
@@ -306,8 +316,7 @@ def test_identity_name_is_resolved_once_without_changing_loader_config(
 def test_build_vllm_load_context_uses_current_platform_for_bare_cuda(monkeypatch):
     """Resolve a bare CUDA device through vLLM's current platform."""
     _stub_vllm_current_device(monkeypatch, current_device=2)
-    _stub_metadata_client(monkeypatch)
-    sys.modules["vllm.distributed"].get_world_group.return_value.local_rank = 2
+    _stub_worker_context(monkeypatch, local_rank=2)
     vllm_config = _context_config(load_device=None)
 
     ctx = build_vllm_load_context(vllm_config, _model_config())
@@ -325,8 +334,7 @@ def test_build_vllm_load_context_uses_current_platform_for_bare_cuda(monkeypatch
 def test_build_vllm_load_context_keeps_explicit_cuda_index(monkeypatch):
     """Preserve an explicitly configured CUDA device index."""
     _stub_vllm_current_device(monkeypatch, current_device=2)
-    _stub_metadata_client(monkeypatch)
-    sys.modules["vllm.distributed"].get_world_group.return_value.local_rank = 3
+    _stub_worker_context(monkeypatch, local_rank=3)
     vllm_config = _context_config(load_device="cuda:3")
 
     ctx = build_vllm_load_context(vllm_config, _model_config())
@@ -339,8 +347,7 @@ def test_build_vllm_load_context_keeps_explicit_cuda_index(monkeypatch):
 
 def test_build_vllm_load_context_uses_node_rank_as_node_rank(monkeypatch):
     """Populate node rank from vLLM's parallel configuration."""
-    _stub_metadata_client(monkeypatch)
-    sys.modules["vllm.distributed"].get_world_group.return_value.local_rank = 0
+    _stub_worker_context(monkeypatch, local_rank=0)
     vllm_config = _context_config(load_device="cuda:0")
     vllm_config.parallel_config.node_rank = 1
 
@@ -1215,7 +1222,12 @@ def _stub_vllm_process_weights_after_loading(monkeypatch, process_fn) -> None:
     monkeypatch.setitem(sys.modules, reload_module.__name__, reload_module)
 
 
-def _stub_metadata_client(monkeypatch) -> None:
+def _stub_worker_context(monkeypatch, local_rank: int) -> None:
+    monkeypatch.setattr(
+        sys.modules["vllm.distributed"], "get_world_group",
+        lambda: SimpleNamespace(local_rank=local_rank),
+        raising=False,
+    )
     monkeypatch.setattr(
         "modelexpress.engines.vllm.adapter.create_metadata_client",
         lambda worker_rank: object(),
@@ -1579,7 +1591,9 @@ class TestModelOwnedShardSelection:
         adapter.load_config = SimpleNamespace(model_loader_extra_config={})
         adapter.model_config = SimpleNamespace(revision="pinned")
         adapter.vllm_config = SimpleNamespace()
-        rule = lambda _name: False
+
+        def rule(_name):
+            return False
 
         adapter.build_model_streamer_weight_iter(
             str(tmp_path), model=SimpleNamespace(is_unused_checkpoint_weight=rule)
@@ -1908,10 +1922,29 @@ class TestTargetSharedDraftPrefixes:
             speculative_config=object(), parallel_config=config.parallel_config
         )
         adapter.model_config = SimpleNamespace(runner_type="draft")
-        adapter.accelerator_backend = object()
+        adapter.accelerator_backend = SimpleNamespace(name="cuda")
         assert "layers.0.shared_head.head.weight" in adapter.discover_tensors(
             LoadResult(value=model, model=model)
         )
+
+
+def test_npu_keeps_derived_rope_views_local(monkeypatch, mock_accelerator_backend_cls):
+    adapter = VllmAdapter(_context_config(load_device="cpu"), _model_config())
+    adapter.accelerator_backend = mock_accelerator_backend_cls(
+        name="npu", torch_device_type="cpu"
+    )
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(get_npu_format=lambda t: 2))
+    model = nn.Module()
+    model.rotary_emb = nn.Module()
+    cache = torch.ones(8, 16)
+    model.rotary_emb.register_buffer("_rope_derived_cos_cache", cache[:, :8], persistent=False)
+    model.rotary_emb.register_buffer("_rope_derived_sin_cache", cache[:, 8:], persistent=False)
+    model.rotary_emb.register_buffer("cos_sin_cache", cache.clone())
+    model.weight = nn.Parameter(torch.ones(2, 4))
+
+    tensors = adapter.discover_tensors(LoadResult(value=model, model=model))
+
+    assert set(tensors) == {"weight", "rotary_emb.cos_sin_cache"}
 
 
 def test_discovery_includes_host_parameters(mock_accelerator_backend_cls):
@@ -1965,6 +1998,9 @@ def test_discovery_keeps_exact_k3_collective_state_local(
     "class_module,subclass,excluded",
     [
         ("vllm.distributed.parallel_state", False, True),
+        ("vllm_ascend.distributed.device_communicators.npu_communicator", True, True),
+        ("vllm_ascend.ops.fused_moe.moe_comm_method", False, True),
+        ("vllm_ascend.ops.fused_moe.moe_comm_method_custom", False, False),
         ("vllm.distributed.device_communicators.cuda_communicator", False, True),
         ("vllm.distributed.device_communicators.custom_all_reduce", False, True),
         ("torch.distributed.distributed_c10d", False, True),
@@ -2121,8 +2157,7 @@ def test_fp8_indexer_replay_preserves_vllm_fused_projection(monkeypatch, scale_f
 def test_vllm_context_supplies_artifact_readiness_callback(monkeypatch):
     from modelexpress.engines.vllm import artifacts
 
-    _stub_metadata_client(monkeypatch)
-    sys.modules["vllm.distributed"].get_world_group.return_value.local_rank = 0
+    _stub_worker_context(monkeypatch, local_rank=0)
     config = _context_config(load_device="cuda:0")
     config.load_config.model_loader_extra_config = {"modelexpress_artifact_ready_url": "http://127.0.0.1:9007/health"}
     config.parallel_config.master_addr = "head.internal"

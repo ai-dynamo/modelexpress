@@ -51,6 +51,10 @@ _CACHE_SCAN_DEPTH = 4
 
 def install_vllm_cache_artifacts(ctx: LoadContext) -> None:
     """Best-effort install of compatible vLLM cache artifacts before load."""
+    if _is_ascend_worker(ctx):
+        if _artifact_transfer_enabled():
+            logger.warning("Skipping vLLM cache artifact transfer on Ascend NPU")
+        return
     device_id = getattr(ctx, "device_id", None)
     if device_id is not None:
         _installed_compile_cache_dirs.pop(device_id, None)
@@ -235,6 +239,8 @@ def _warn_if_compile_cache_unused(ctx: LoadContext) -> None:
 
 def schedule_vllm_cache_artifact_publish(ctx: LoadContext) -> None:
     """Schedule publication of local vLLM artifacts after server readiness."""
+    if _is_ascend_worker(ctx):
+        return
     _artifact_lifecycle.schedule_artifact_publish(
         ctx,
         lambda: _vllm_artifact_transfers(ctx),
@@ -293,6 +299,10 @@ def _publish_vllm_cache_artifact(
 
 def _artifact_transfer_enabled() -> bool:
     return envs.MX_ARTIFACT_TRANSFER
+
+
+def _is_ascend_worker(ctx: LoadContext) -> bool:
+    return getattr(getattr(ctx, "accelerator_backend", None), "name", None) == "npu"
 
 
 def _vllm_artifact_transfers(
