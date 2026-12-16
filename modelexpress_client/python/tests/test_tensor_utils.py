@@ -83,27 +83,27 @@ class TestFindHiddenAccelTensors:
         config = QuantConfig(device="cpu")
         # CUDA backend: CPU tensors must be ignored.
         results = _find_hidden_accel_tensors(
-            config, visited=set(), accelerator_backend=CudaAcceleratorBackend()
+            config, visited={}, accelerator_backend=CudaAcceleratorBackend()
         )
         assert len(results) == 0
 
     def test_finds_backend_tensor_on_plain_object(self, mock_accelerator_backend_cls):
         backend = mock_accelerator_backend_cls(torch_device_type="cpu")
         config = QuantConfig(device="cpu")
-        results = _find_hidden_accel_tensors(config, visited=set(), accelerator_backend=backend)
+        results = _find_hidden_accel_tensors(config, visited={}, accelerator_backend=backend)
         assert len(results) == 2  # a1_gscale, a2_gscale
 
     def test_finds_tensors_in_nested_dicts_and_lists(self, mock_accelerator_backend_cls):
         backend = mock_accelerator_backend_cls(torch_device_type="cpu")
         nested = NestedObj(device="cpu")
-        results = _find_hidden_accel_tensors(nested, visited=set(), accelerator_backend=backend)
+        results = _find_hidden_accel_tensors(nested, visited={}, accelerator_backend=backend)
         assert len(results) == 3  # w1, w2, buffers[0]
 
     def test_skips_non_tensor_attrs(self):
         config = QuantConfig(device="cpu")
         # CUDA backend: CPU tensors must be ignored.
         results = _find_hidden_accel_tensors(
-            config, visited=set(), accelerator_backend=CudaAcceleratorBackend()
+            config, visited={}, accelerator_backend=CudaAcceleratorBackend()
         )
         # CPU tensors are not CUDA; ints and strings are not tensors.
         # Nothing should be found.
@@ -117,7 +117,7 @@ class TestFindHiddenAccelTensors:
         obj.self_ref = obj
         # CUDA backend: this no-op CPU object graph must stay ignored.
         results = _find_hidden_accel_tensors(
-            obj, visited=set(), accelerator_backend=CudaAcceleratorBackend()
+            obj, visited={}, accelerator_backend=CudaAcceleratorBackend()
         )
         assert len(results) == 0
 
@@ -136,7 +136,7 @@ class TestFindHiddenAccelTensors:
             current = child
         current.tensor = torch.randn(4)
 
-        results = _find_hidden_accel_tensors(root, visited=set(), accelerator_backend=backend)
+        results = _find_hidden_accel_tensors(root, visited={}, accelerator_backend=backend)
         # Depth 20 limit should prevent finding the deep tensor
         assert len(results) == 0
 
@@ -211,6 +211,52 @@ class TestAdoptHiddenTensors:
         # The collision forced a numeric suffix onto the second buffer.
         buf_names = {name for name, _ in module.named_buffers()}
         assert any(name.endswith("_0") for name in buf_names)
+
+    def test_shared_object_scanned_once(self, mock_accelerator_backend_cls, monkeypatch):
+        backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+        shared = QuantConfig(device="cpu")
+        model = nn.Sequential(*(ModuleWithQuant() for _ in range(8)))
+        for layer in model:
+            layer.quant_config = shared
+
+        # Each attribute still reaches `shared`; what must happen once is the walk into it.
+        inner_visits = 0
+        original = tensor_utils._find_hidden_accel_tensors
+
+        def counting(obj, *args, **kwargs):
+            nonlocal inner_visits
+            if obj is shared.a1_gscale:
+                inner_visits += 1
+            return original(obj, *args, **kwargs)
+
+        monkeypatch.setattr(tensor_utils, "_find_hidden_accel_tensors", counting)
+
+        # 8 layers x 2 own quant_method tensors, plus the shared config's 2 once.
+        assert adopt_hidden_tensors(model, backend) == 18
+        assert inner_visits == 1
+        first_buffers = {name for name, _ in model[0].named_buffers()}
+        assert any(name.startswith("_mx_quant_config_") for name in first_buffers)
+        for layer in list(model)[1:]:
+            assert not any(
+                name.startswith("_mx_quant_config_") for name, _ in layer.named_buffers()
+            )
+
+    def test_shallower_path_revisits_object_cut_off_by_depth_limit(
+        self, mock_accelerator_backend_cls
+    ):
+        backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+        shared = QuantConfig(device="cpu")
+        deep: object = shared
+        for _ in range(20):
+            deep = [deep]
+        module = nn.Module()
+        # `deep` is scanned first and reaches `shared` at the depth limit, too deep for its tensors.
+        module.deep = deep
+        module.shallow = shared
+
+        assert adopt_hidden_tensors(module, backend) == 2
+        buffer_names = {name for name, _ in module.named_buffers()}
+        assert any(name.startswith("_mx_shallow_") for name in buffer_names)
 
 
 class TestAdoptBareTensors:
@@ -644,7 +690,7 @@ class TestTraversalRobustness:
         backend = mock_accelerator_backend_cls(torch_device_type="cpu")
         holder = {"weight": torch.randn(4), "proxy": LazyProxy()}
         found = _find_hidden_accel_tensors(
-            holder, visited=set(), accelerator_backend=backend
+            holder, visited={}, accelerator_backend=backend
         )
         assert [t.numel() for _, t in found] == [4]
 
@@ -653,7 +699,7 @@ class TestTraversalRobustness:
         holder = {"weight": torch.randn(4)}
         holder["proxy"] = CachingProxy(holder)
         found = _find_hidden_accel_tensors(
-            holder, visited=set(), accelerator_backend=backend
+            holder, visited={}, accelerator_backend=backend
         )
         assert any(t.numel() == 4 for _, t in found)
 
@@ -664,7 +710,7 @@ class TestTraversalRobustness:
         mod.lazy = LazyProxy()
         holder = {"weight": torch.randn(4), "mod": mod}
         found = _find_hidden_accel_tensors(
-            holder, visited=set(), accelerator_backend=backend
+            holder, visited={}, accelerator_backend=backend
         )
         assert [t.numel() for _, t in found] == [4]
 
@@ -675,9 +721,9 @@ def test_hidden_tensor_exclusion_is_optional_and_recursive(mock_accelerator_back
     local = types.SimpleNamespace(tensor=torch.zeros(8))
     quant = torch.ones(4)
     graph = types.SimpleNamespace(nested=[{"local": local, "quant": quant}])
-    found = _find_hidden_accel_tensors(graph, set(), backend)
+    found = _find_hidden_accel_tensors(graph, {}, backend)
     assert {t.data_ptr() for _, t in found} == {local.tensor.data_ptr(), quant.data_ptr()}
     found = _find_hidden_accel_tensors(
-        graph, set(), backend, exclude=lambda obj: obj is local
+        graph, {}, backend, exclude=lambda obj: obj is local
     )
     assert [t.data_ptr() for _, t in found] == [quant.data_ptr()]

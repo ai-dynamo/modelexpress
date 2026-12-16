@@ -112,7 +112,7 @@ def _has_own_dict(obj: object) -> bool:
 
 def _find_hidden_accel_tensors(
     obj: object,
-    visited: set[int],
+    visited: dict[int, int],
     accelerator_backend: AcceleratorBackend,
     depth: int = 0,
     *,
@@ -120,14 +120,21 @@ def _find_hidden_accel_tensors(
 ) -> list[tuple[str, torch.Tensor]]:
     """Recursively find accelerator tensors in a non-Module Python object graph.
 
+    ``visited`` maps each object's id to the shallowest depth it was explored
+    at. An object reached again at a smaller depth is explored again, because
+    the depth limit may have cut off its earlier exploration.
+
     Known limitation: objects using ``__slots__`` are skipped because they
     lack ``__dict__``. No current vLLM quant class uses slots, but any
     upstream adoption would silently cause hidden tensors to be missed —
     which is exactly the bug class this function exists to fix.
     """
-    if depth > 20 or id(obj) in visited:
+    if depth > 20:
         return []
-    visited.add(id(obj))
+    explored_at = visited.get(id(obj))
+    if explored_at is not None and explored_at <= depth:
+        return []
+    visited[id(obj)] = depth
 
     if exclude is not None and exclude(obj):
         return []
@@ -256,6 +263,9 @@ def adopt_hidden_tensors(
         existing_ptrs.add(b.data_ptr())
 
     adopted = 0
+    # Shared across every module attribute: layers commonly reference one large
+    # config graph, and rescanning it per attribute is quadratic in module count.
+    visited: dict[int, int] = {}
     for _module_name, module in model.named_modules():
         for attr_name in list(vars(module)):
             if attr_name in _NEVER_ADOPTED_ATTRS:
@@ -268,7 +278,7 @@ def adopt_hidden_tensors(
 
             tensors = _find_hidden_accel_tensors(
                 attr_val,
-                visited=set(),
+                visited=visited,
                 accelerator_backend=backend,
                 exclude=exclude,
             )
