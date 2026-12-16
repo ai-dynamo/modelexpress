@@ -491,6 +491,33 @@ class _VllmInstaller(EngineInstaller):
             ),
         )
 
+    def validate_installation(self, prepared: PreparedArtifact) -> None:
+        if self._checkpoint_load_plan is None:
+            return
+        self._checkpoint_load_plan.check_healthy()
+        peers = _tensor_parallel_peers()
+        if peers is None:
+            return
+        # Rendezvous after staging, before a shared lock can block another
+        # rank's bootstrap or a peer read can overwrite live weights.
+        checkpoint = isinstance(prepared, PreparedCheckpointArtifact)
+        routes = torch.tensor(
+            [
+                checkpoint and not prepared.is_streamed,
+                checkpoint and prepared.is_streamed,
+                isinstance(prepared, PreparedRuntimeTensors),
+                isinstance(prepared, PreparedEngineTensors),
+                isinstance(prepared, PreparedStreamingTensors),
+            ],
+            dtype=torch.int32,
+            device="cpu",
+        )
+        if not peers.agree(routes).any():
+            raise IncompleteRefit(
+                "tensor-parallel ranks selected different installation paths; "
+                "retry with a common source on all ranks"
+            )
+
     def install(self, prepared: PreparedArtifact) -> dict[str, float]:
         if self._checkpoint_load_plan is not None:
             self._checkpoint_load_plan.check_healthy()

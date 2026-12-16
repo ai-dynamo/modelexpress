@@ -1869,8 +1869,14 @@ planned installation or 0 for the ordinary loader.
 
 Keep inference paused until installation succeeds on all ranks. Every full
 update reloads all weights and runs vLLM post-processing. The first update also
-builds the plan. All tensor-parallel ranks must take the same installation
-path for the same update. They agree on validation before reload and on the
-result after synchronization. A validation failure permits a corrected retry.
+builds the plan. All tensor-parallel ranks must apply the same update. With
+load plans enabled, ranks wait for each other after staging and compare their
+installation paths before taking cache locks or writing live weights. If only
+some ranks found a donor, the update fails before transfer. Release the staged
+handles and retry with a common source. Set `MX_GENERATOR_SOURCE_ORDER=OBJECT_STORAGE`
+on every receiver at startup to use object storage consistently.
+
+Ranks also agree on validation before reload and on the result after
+synchronization. A validation failure permits a corrected retry.
 After any reload failure, keep the replica paused and recreate the engine
 across ranks before serving again.

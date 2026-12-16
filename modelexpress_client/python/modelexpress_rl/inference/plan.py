@@ -456,6 +456,9 @@ class EngineInstaller(ABC):
     def configure_checkpoint(self, seed_checkpoint_path: str | Path | None) -> None:
         """Configure optional checkpoint installation before starting the receiver."""
 
+    def validate_installation(self, prepared: PreparedArtifact) -> None:
+        """Check the staged choice before the method takes locks or starts writes."""
+
     @abstractmethod
     def install(self, prepared: PreparedArtifact) -> Any:
         """Install a prepared artifact at the caller's safe point."""

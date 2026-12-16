@@ -4,8 +4,10 @@
 """Checkpoint source ownership and orchestration of public vLLM reload APIs."""
 
 import sys
+import time
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -313,7 +315,93 @@ def test_delta_install_precedes_checkpoint_load_plan(case, monkeypatch, outcome)
             assert "load" in api.events
 
 
-def _run_tp_rank(rank, root):
+def _exercise_staged_routes(rank, root, target, patch, scenario, ready):
+    from modelexpress_rl.inference.methods import (
+        CanonicalDeltaUpdateMethod,
+        RuntimeTensorNixlUpdateMethod,
+        canonical_delta,
+    )
+    from modelexpress_rl.inference.plan import GeneratorPeerUpdateSource, WeightSource
+    from modelexpress_rl.inference.receiver import ObjectStorageGeneratorConfig
+    from modelexpress_rl.inference.session import WeightUpdateSession
+    from modelexpress_rl.inference.source import ObjectStorageSourceResolver
+
+    from tests.test_refit_s3_receiver import _full_artifact, _full_inputs, _MemoryS3
+
+    version = _full_inputs()
+    weights = torch.full((2, 2), 7.0)
+    storage = _MemoryS3(_full_artifact(weights))
+    patch.setattr(canonical_delta, "S3Client", lambda **kwargs: storage)
+    checkpoint = CanonicalDeltaUpdateMethod(
+        model_name="test/model",
+        config=ObjectStorageGeneratorConfig(
+            storage_type=version.object_storage.storage_type,
+            initial_base_version_id="base-a",
+            seed_checkpoint_path=None,
+            refit_checkpoint_dir=root / "shared",
+        ),
+    )
+    peer = RuntimeTensorNixlUpdateMethod(
+        manager=Mock(),
+        device_id=rank,
+        accelerator="cpu",
+        runtime_tensors={"weight": target._model.weight},
+    )
+    donor = GeneratorPeerUpdateSource(
+        worker=Mock(), mx_source_id="donor", worker_id="worker", identity=Mock()
+    )
+    resolver = Mock(kind=WeightSource.GENERATOR)
+    resolver.supports.return_value = True
+    resolver.payload_format.return_value = donor.payload_format
+    mixed = scenario == "mixed"
+    resolver.candidates.return_value = [donor] if mixed and rank == 0 else []
+    patch.setattr(peer, "_prepare_peer_read", Mock())
+    receive = Mock(side_effect=AssertionError("unexpected live peer write"))
+    patch.setattr(peer, "_receive_peer", receive)
+    session = WeightUpdateSession(
+        resolvers=(resolver, ObjectStorageSourceResolver()),
+        methods=(peer, checkpoint),
+        installer=target,
+        max_transfer_attempts=1,
+        start_lease=Mock(),
+        resolve_replay_chain=lambda v: (v,),
+    )
+    try:
+        # Both methods must see an empty cache before the first rank stages.
+        assert checkpoint.requires_full_root
+        torch.distributed.barrier()
+        if rank == 1:
+            assert ready.wait(timeout=10)
+            time.sleep(0.4)
+        update = session.stage(version)
+        if rank == 0:
+            ready.set()
+        if mixed:
+            try:
+                assert update.plan.method is (peer if rank == 0 else checkpoint)
+                before = target._model.weight.detach().clone()
+                with pytest.raises(IncompleteRefit, match="installation path"):
+                    session.apply(update)
+                assert not update.installation_started
+                receive.assert_not_called()
+                assert torch.equal(target._model.weight, before)
+            finally:
+                session.release(update)
+            # Restage with no donors so both ranks use object storage.
+            resolver.candidates.return_value = []
+            update = session.stage(version)
+        try:
+            session.apply(update)
+            assert update.applied
+            assert torch.equal(target._model.weight, weights)
+        finally:
+            session.release(update)
+    finally:
+        peer.close()
+        checkpoint.close()
+
+
+def _run_tp_rank(rank, root, scenario, ready):
     import torch.distributed as dist
 
     dist.init_process_group(
@@ -340,6 +428,9 @@ def _run_tp_rank(rank, root):
             path.mkdir()
             target, api, _ = _make_case(path, patch)
             target.configure_checkpoint(None)
+            if scenario != "failure":
+                _exercise_staged_routes(rank, root, target, patch, scenario, ready)
+                return
             artifact = PreparedCheckpointArtifact(
                 checkpoint=PreparedCheckpoint(
                     target_version="v1", path=path, metrics={}
@@ -375,5 +466,9 @@ def _run_tp_rank(rank, root):
 
 
 @pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires Gloo")
-def test_tp_ranks_agree_before_writes_and_before_commit(tmp_path):
-    torch.multiprocessing.spawn(_run_tp_rank, args=(tmp_path,), nprocs=2)
+@pytest.mark.parametrize("scenario", ["bootstrap", "mixed", "failure"])
+def test_tp_ranks_agree_before_writes_and_before_commit(tmp_path, scenario):
+    ready = torch.multiprocessing.get_context("spawn").Event()
+    torch.multiprocessing.spawn(
+        _run_tp_rank, args=(tmp_path, scenario, ready), nprocs=2
+    )

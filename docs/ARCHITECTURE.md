@@ -1554,8 +1554,14 @@ In-place deltas retain priority. Streaming, surgical and tensor-transfer routes
 keep their existing installers.
 
 At receiver initialization, MX calls vLLM's `check_plannable` to verify direct
-reload mode and reject EPLB. During a paused full update, each worker performs
-the following steps.
+reload mode and reject EPLB. With load plans enabled, `WeightUpdateSession.apply`
+asks the installer to compare staged artifact types across tensor-parallel ranks
+before entering the method's `installation_context`. This lets a slow rank
+finish bootstrapping the shared cache under an exclusive lock before any rank
+takes a shared installation lock. If one rank chose a generator peer and another
+chose object storage, both fail before the peer read can write live weights.
+
+During a paused full update, each worker performs the following steps.
 
 1. Read the prepared safetensors through vLLM's `DefaultModelLoader`. Check the
    required names and shapes against the headers at `seed_checkpoint_path`,
