@@ -55,29 +55,28 @@ def safe_checksum(tensor: torch.Tensor) -> str:
         return f"err:{e}"
 
 
-class _ClassDefaultBuffer:
-    """Keep class defaults while reading registered values from module state."""
-
-    def __init__(self, name: str, default: object) -> None:
-        self.name = name
-        self.default = default
-
-    def __get__(self, instance: nn.Module | None, owner: type) -> object:
-        if instance is not None:
-            buffers = vars(instance).get("_buffers", {})
-            if self.name in buffers:
-                return buffers[self.name]
-        getter = getattr(self.default, "__get__", None)
-        return getter(instance, owner) if getter is not None else self.default
-
-
 def _register_bare_buffer(module: nn.Module, name: str, value: torch.Tensor) -> None:
     """Register a non-persistent buffer without shadowing it with a class default."""
     for cls in type(module).__mro__:
         if name in vars(cls):
             default = vars(cls)[name]
-            if not isinstance(default, _ClassDefaultBuffer):
-                setattr(type(module), name, _ClassDefaultBuffer(name, default))
+            if not isinstance(default, property):
+                def get_buffer(instance):
+                    buffers = instance._buffers
+                    if name in buffers:
+                        return buffers[name]
+                    if name in instance.__dict__:
+                        return instance.__dict__[name]
+                    getter = getattr(default, "__get__", None)
+                    return getter(instance, type(instance)) if getter is not None else default
+
+                def set_default(instance, new_value):
+                    instance.__dict__[name] = new_value
+
+                def delete_default(instance):
+                    del instance.__dict__[name]
+
+                setattr(type(module), name, property(get_buffer, set_default, delete_default))
             module._buffers[name] = value
             module._non_persistent_buffers_set.add(name)
             break
