@@ -63,6 +63,7 @@ from modelexpress_rl.inference.engines.vllm.install_plan import (
     _InputOwner,
     _InputSlot,
     _is_deferred_attention_layer,
+    _tensor_geometry,
 )
 from modelexpress_rl.inference.plan import (
     EngineCapabilities,
@@ -106,16 +107,6 @@ _MODULE_GETATTR = torch.nn.Module.__getattr__
 _MODULE_GET_SUBMODULE = torch.nn.Module.get_submodule
 _MODULE_SETATTR = torch.nn.Module.__setattr__
 _MODULE_REGISTER_PARAMETER = torch.nn.Module.register_parameter
-
-
-def _tensor_geometry(tensor):
-    return (
-        tuple(tensor.shape),
-        tuple(tensor.stride()),
-        tensor.dtype,
-        tensor.device,
-        tensor.data_ptr(),
-    )
 
 
 def _runtime_tensor_layout(module):
@@ -405,6 +396,7 @@ class _VllmInstaller(EngineInstaller):
         )
         self.source_install_plan = None
         self._tied_input_peak_bytes = 0
+        self._checkpoint_load_plan = None
 
     @cached_property
     def _original_loader(self) -> Callable:
@@ -499,7 +491,36 @@ class _VllmInstaller(EngineInstaller):
             ),
         )
 
+    def validate_installation(self, prepared: PreparedArtifact) -> None:
+        if self._checkpoint_load_plan is None:
+            return
+        self._checkpoint_load_plan.check_healthy()
+        peers = _tensor_parallel_peers()
+        if peers is None:
+            return
+        # Rendezvous after staging, before a shared lock can block another
+        # rank's bootstrap or a peer read can overwrite live weights.
+        checkpoint = isinstance(prepared, PreparedCheckpointArtifact)
+        routes = torch.tensor(
+            [
+                checkpoint and not prepared.is_streamed,
+                checkpoint and prepared.is_streamed,
+                isinstance(prepared, PreparedRuntimeTensors),
+                isinstance(prepared, PreparedEngineTensors),
+                isinstance(prepared, PreparedStreamingTensors),
+            ],
+            dtype=torch.int32,
+            device="cpu",
+        )
+        if not peers.agree(routes).any():
+            raise IncompleteRefit(
+                "tensor-parallel ranks selected different installation paths; "
+                "retry with a common source on all ranks"
+            )
+
     def install(self, prepared: PreparedArtifact) -> dict[str, float]:
+        if self._checkpoint_load_plan is not None:
+            self._checkpoint_load_plan.check_healthy()
         started = time.perf_counter()
         self._tied_input_peak_bytes = 0
         metrics = prepared.metrics
@@ -535,6 +556,9 @@ class _VllmInstaller(EngineInstaller):
                     )
                     if changed is None:
                         self.install_checkpoint(checkpoint.path)
+                        metrics["installation_checkpoint_load_plan"] = float(
+                            self._checkpoint_load_plan is not None
+                        )
                     else:
                         metrics.update(
                             self.install_changed_tensors(checkpoint.path, changed)
@@ -1014,8 +1038,30 @@ class _VllmInstaller(EngineInstaller):
             )
             return metrics
 
+    def configure_checkpoint(self, seed_checkpoint_path: str | Path | None) -> None:
+        if not rl_envs.MX_REFIT_CHECKPOINT_LOAD_PLAN:
+            return
+        from .checkpoint_load_plan import CheckpointLoadPlanInstaller
+
+        if self._is_quantized or self._convert_native_to_hf is not None:
+            raise IncompleteRefit(
+                "checkpoint load plans require an unquantized HF checkpoint "
+                "without a native-to-HF converter"
+            )
+        self._checkpoint_load_plan = CheckpointLoadPlanInstaller(
+            self._model,
+            self._vllm_config,
+            self._model_config,
+            self._device,
+            self._synchronize,
+            seed_checkpoint_path=seed_checkpoint_path,
+        )
+
     def install_checkpoint(self, path: str | Path) -> None:
         """Reload a prepared safetensors checkpoint into the live model."""
+        if self._checkpoint_load_plan is not None:
+            self._checkpoint_load_plan.install(path, peers=_tensor_parallel_peers())
+            return
         try:
             from vllm.model_executor.model_loader.default_loader import (
                 DefaultModelLoader,

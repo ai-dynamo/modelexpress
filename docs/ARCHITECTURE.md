@@ -1539,3 +1539,51 @@ client staging path rather than launching another worker. See the
 ## RL refit CI harness
 
 The RL refit CI harness and its scenario lifecycle are described in the [RL refit architecture](rl/ARCHITECTURE.md#rl-refit-ci-harness).
+
+## Materialized checkpoints through vLLM load plans
+
+The stage process reconstructs the requested version on disk. The engine receives
+a prepared checkpoint through the existing `stage_weight` / `apply_weight` handoff.
+The installation context checks the version and holds the store locks while the
+engine reads the files. Each worker keeps its own plan. GPU pointers never cross
+the stage-process boundary.
+
+When [checkpoint load plans](DEPLOYMENT.md#experimental-vllm-checkpoint-load-plans)
+are enabled, the full-checkpoint branch uses `CheckpointLoadPlanInstaller`.
+In-place deltas retain priority. Streaming, surgical and tensor-transfer routes
+keep their existing installers.
+
+At receiver initialization, MX calls vLLM's `check_plannable` to verify direct
+reload mode and reject EPLB. With load plans enabled, `WeightUpdateSession.apply`
+asks the installer to compare staged artifact types across tensor-parallel ranks
+before entering the method's `installation_context`. This lets a slow rank
+finish bootstrapping the shared cache under an exclusive lock before any rank
+takes a shared installation lock. If one rank chose a generator peer and another
+chose object storage, both fail before the peer read can write live weights.
+
+During a paused full update, each worker performs the following steps.
+
+1. Read the prepared safetensors through vLLM's `DefaultModelLoader`. Check the
+   required names and shapes against the headers at `seed_checkpoint_path`,
+   falling back to `model_config.model` when no seed path is configured. Cache
+   these shapes after the first read. This catches missing parts of a fused
+   parameter on versions that accept partial plans. Require the serving dtype
+   to avoid cloning the entire checkpoint for casting. Tensor-parallel ranks
+   must all pass these checks before any rank calls `start_reload`.
+2. Call `start_reload` to expose the checkpoint layout. Trace vLLM's loader
+   with `plan_loads` on the first update. Reuse the plan only when the ordered
+   source schema and destination layout inside the reload window still match.
+   Comparing only the serving layout would miss changes to destination views.
+3. Call `load_planned` for all source tensors. Native fallback loaders receive
+   private copies because they may mutate inputs. Run `finish_reload` for
+   post-processing and synchronize the device. Check that parameters, buffers
+   and device tensors stored as plain module attributes retain their runtime
+   identities, addresses and geometry because CUDA graphs may reference them.
+4. Agree on the outcome within the tensor-parallel group before recording the
+   new version. If any participating rank reports a reload failure, all retain
+   their sources and block retries. The caller must keep the replica paused
+   and recreate the engine across ranks. This requires all ranks to enter the
+   same path. A lost or hung worker still requires external recovery.
+
+The vLLM adapter still calls stage and apply inside the update. A separate
+stage process alone does not guarantee overlap with inference.

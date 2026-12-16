@@ -1827,3 +1827,56 @@ verified XOR staging and live installation, including through the shared stage
 worker. Checkpoint files are still materialized first. See
 [RL configuration](rl/CONFIGURATION.md) for bounded-memory fallback and the
 required recovery after a failed live install.
+
+### Experimental vLLM checkpoint load plans
+
+Set `VLLM_RELOAD_MODE=direct` before cold start and
+`MX_REFIT_CHECKPOINT_LOAD_PLAN=true` on every receiver. The MX option defaults
+to `false`. This requires vLLM's public direct-reload and load-plan APIs.
+MX calls vLLM's `check_plannable` at receiver initialization to reject an
+incompatible reload mode or EPLB before staging begins.
+
+Set `seed_checkpoint_path` to an immutable local HF safetensors directory
+matching the initial model, especially when starting from a Hub ID or a peer.
+If omitted, MX reads the headers from `model_config.model`, which must then be
+a local directory. Keep the files available through the first full update.
+
+The prepared checkpoint must contain the required seed weights with matching
+shapes. Each source tensor must match the resolved serving dtype (unquantized
+BF16, FP16 or FP32). For example, an FP32 checkpoint served in FP16 under
+`dtype=auto` is rejected before reload because casting can force a full
+checkpoint copy per rank. Secondary weight sources and native-to-HF converters
+are unsupported.
+
+To isolate full-checkpoint installation with child-process staging, use object
+storage as the only refit source and configure the receiver as follows.
+
+```bash
+export VLLM_RELOAD_MODE=direct
+export MX_GENERATOR_SOURCE_ORDER=OBJECT_STORAGE
+export MX_REFIT_STAGE_PROCESS=true
+export MX_REFIT_CHECKPOINT_LOAD_PLAN=true
+export MX_REFIT_INPLACE=false
+export MX_REFIT_FULL_STREAMING=false
+export MX_REFIT_DELTA_SURGICAL=false
+```
+
+When enabled, in-place installation gets the first attempt for eligible deltas.
+An unsupported attempt can fall through to a full checkpoint. A failed live
+write propagates. Streaming and surgical routes use separate installers.
+Full checkpoint installs report `installation_checkpoint_load_plan` as 1 for
+planned installation or 0 for the ordinary loader.
+
+Keep inference paused until installation succeeds on all ranks. Every full
+update reloads all weights and runs vLLM post-processing. The first update also
+builds the plan. All tensor-parallel ranks must apply the same update. With
+load plans enabled, ranks wait for each other after staging and compare their
+installation paths before taking cache locks or writing live weights. If only
+some ranks found a donor, the update fails before transfer. Release the staged
+handles and retry with a common source. Set `MX_GENERATOR_SOURCE_ORDER=OBJECT_STORAGE`
+on every receiver at startup to use object storage consistently.
+
+Ranks also agree on validation before reload and on the result after
+synchronization. A validation failure permits a corrected retry.
+After any reload failure, keep the replica paused and recreate the engine
+across ranks before serving again.
