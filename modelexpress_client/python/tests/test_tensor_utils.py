@@ -708,3 +708,39 @@ class TestClassLevelDefault:
         assert adopt_bare_tensors(module, mock_accelerator_backend_cls(torch_device_type="cpu")) == 1
         assert dict(module.named_buffers())["_derived"] is value
         assert module._derived is value
+
+
+@pytest.mark.parametrize("capture", [True, False])
+def test_class_default_buffer_tracks_module_updates(mock_accelerator_backend_cls, capture):
+    class Base(nn.Module):
+        _derived = None
+
+    class Derived(Base):
+        pass
+
+    module, sibling = Derived(), Derived()
+    backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+    if capture:
+        with capture_tensor_attrs(backend):
+            module._derived = torch.ones(2)
+    else:
+        module._derived = torch.ones(2)
+        assert adopt_bare_tensors(module, backend) == 1
+
+    assert "_derived" not in vars(module)
+    replacement = torch.zeros(2)
+    module._derived = replacement
+    assert module._derived is dict(module.named_buffers())["_derived"] is replacement
+    module.double()
+    assert module._derived.dtype == torch.float64
+    assert module._derived is dict(module.named_buffers())["_derived"]
+    assert "_derived" not in module.state_dict()
+    assert Derived._derived is Base._derived is sibling._derived is None
+
+    module._derived = None
+    assert module._derived is None
+    assert module._buffers["_derived"] is None
+    del module._derived
+    assert module._derived is None
+    sibling._derived = "untouched"
+    assert sibling._derived == "untouched"

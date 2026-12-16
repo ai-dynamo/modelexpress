@@ -55,17 +55,32 @@ def safe_checksum(tensor: torch.Tensor) -> str:
         return f"err:{e}"
 
 
-def _register_bare_buffer(module: nn.Module, name: str, value: torch.Tensor) -> None:
-    """Register value as a non-persistent buffer under name.
+class _ClassDefaultBuffer:
+    """Keep class defaults while reading registered values from module state."""
 
-    A class-level default such as ``_gate = None`` makes register_buffer
-    refuse the name and would shadow a buffer on reads, so the tensor goes
-    into the buffers and the instance itself.
-    """
-    if any(name in vars(cls) for cls in type(module).__mro__):
-        module._buffers[name] = value
-        module._non_persistent_buffers_set.add(name)
-        object.__setattr__(module, name, value)
+    def __init__(self, name: str, default: object) -> None:
+        self.name = name
+        self.default = default
+
+    def __get__(self, instance: nn.Module | None, owner: type) -> object:
+        if instance is not None:
+            buffers = vars(instance).get("_buffers", {})
+            if self.name in buffers:
+                return buffers[self.name]
+        getter = getattr(self.default, "__get__", None)
+        return getter(instance, owner) if getter is not None else self.default
+
+
+def _register_bare_buffer(module: nn.Module, name: str, value: torch.Tensor) -> None:
+    """Register a non-persistent buffer without shadowing it with a class default."""
+    for cls in type(module).__mro__:
+        if name in vars(cls):
+            default = vars(cls)[name]
+            if not isinstance(default, _ClassDefaultBuffer):
+                setattr(type(module), name, _ClassDefaultBuffer(name, default))
+            module._buffers[name] = value
+            module._non_persistent_buffers_set.add(name)
+            break
     else:
         module.register_buffer(name, value, persistent=False)
 
