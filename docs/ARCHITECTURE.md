@@ -1610,5 +1610,26 @@ wrapper needs an engine hook before use with concurrent model loads in one
 process. Failed GPU transfers retain their destination and scratch buffers
 until worker teardown.
 
+The optional compact path in `optimized_metadata.py` fetches rank
+manifests concurrently. Rank zero supplies the ordered checkpoint catalog.
+Each rank lists bindings against sorted catalog ordinals, with parent arena
+bounds. The GPU-only endpoint omits checkpoint bindings entirely. Targets
+agree on the publication digests before binding NIXL agents. These digests
+detect mixed publications. They cannot authenticate checkpoint provenance.
+
+`glm_down.py` packs the two TP8 halves of each TP4 down projection and its
+scale tiles on the frozen source. `glm_gpu_only.py` independently enumerates
+non-expert parameters and scalar inputs on both sides. It packs replicated
+values once and splits row, column and fused gate/up destinations separately.
+A target validates the layout digest, fills its own parameters in bounded
+batches, then regenerates MLA buffers and derived scales through SGLang.
+
+The hybrid target can instead overlap a dedicated expert agent with CPU
+reads, joining both lanes before postprocessing. A separate hybrid mode
+in `glm_sharing.py` checks physical host and GPU membership, divides each
+eligible replicated window among local peers and gathers it in place.
+Ranks vote on the window before exchange. Unaligned windows stay private.
+Both modes preserve the registered CPU representation for native receivers.
+
 There is no source weight all-gather. See the
 experimental cross-topology section in `DEPLOYMENT.md` for scope and validation.

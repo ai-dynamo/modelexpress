@@ -9,6 +9,8 @@ import math
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 import torch
 
@@ -34,7 +36,12 @@ def _parameters(model, *, target):
     )
     from sglang.version import __version__
 
-    if __version__.split("+")[0] != "0.5.22" or model.num_fused_shared_experts:
+    if (
+        __version__.split("+")[0] != "0.5.22"
+        or model.num_fused_shared_experts
+        or type(model).__module__ != "sglang.srt.models.glm4_moe"
+        or type(model).__name__ != "GlmMoeDsaForCausalLM"
+    ):
         raise ValueError("unqualified SGLang expert layout")
     locations = get_global_expert_location_metadata()
     modules = dict(model.named_modules())
@@ -48,6 +55,10 @@ def _parameters(model, *, target):
             or not method.use_flashinfer_trtllm_weight_layout
             or method.load_up_proj_weight_first
             or not layer.moe_runner_config.is_gated
+            or layer.moe_tp_size != (8 if target else 4)
+            or layer.moe_tp_rank != torch.distributed.get_rank()
+            or layer.moe_ep_size != 1
+            or layer.use_presharded_weights
             or layer.num_local_experts != 256
             or layer._expert_storage_rank != 0
             or layer._num_local_routed != 256
@@ -81,7 +92,7 @@ def _parameters(model, *, target):
     return params
 
 
-def publish(model, adapter, identity, sessions):
+def publish(model, adapter, identity, sessions, *, packed_down=False, gpu_only=False):
     rank = adapter.get_worker_rank()
     device = torch.cuda.current_device()
     if (
@@ -94,13 +105,31 @@ def publish(model, adapter, identity, sessions):
     torch.cuda.synchronize()
     params = _parameters(model, target=False)
     manager = NixlTransferManager(f"final-source-{uuid.uuid4().hex}", device)
-    sessions.append((manager, params))
+    registrations = params.copy()
+    extras = {}
+    sessions.append((manager, registrations))
+    if packed_down or gpu_only:
+        torch.cuda.empty_cache()
+        logger.info(
+            "CROSS_TOPOLOGY donor free HBM bytes=%d", torch.cuda.mem_get_info()[0]
+        )
+    if gpu_only:
+        from .glm_gpu_only import pack_source
+
+        registrations["mx_dense"], extras["dense"] = pack_source(model)
+    if packed_down:
+        from .glm_down import pack_down, packed_manifest
+
+        packed = pack_down(params)
+        registrations.update(packed)
+        extras["packed_down"] = packed_manifest(packed)
     manager.initialize()
-    metadata = manager.register_tensors(params, force_per_tensor=True)
+    metadata = manager.register_tensors(registrations, force_per_tensor=True)
     agents = adapter.all_gather_state(manager.agent_name)
     if len(set(agents)) != 4 or agents[rank] != manager.agent_name:
         raise RuntimeError("incomplete frozen donor group")
     return {
+        **extras,
         "layout": _LAYOUT,
         "agents": list(agents),
         "device": device,
@@ -161,14 +190,61 @@ def _split_down(src, out, half, *, scale):
     out.copy_(src.chunk(2, dim=2)[half])
 
 
+def install_gpu_only(adapter, model, stream, quantization):
+    from .glm_gpu_only import DenseWeights
+
+    rank = adapter.get_global_rank()
+    error = None
+    try:
+        if (
+            torch.distributed.get_world_size() != 8
+            or quantization != "modelopt_fp4"
+            or stream.verify_checksums
+            or stream.receive_mode != "batched"
+        ):
+            raise ValueError("gpu_only requires unverified batched GLM NVFP4 TP8")
+        stream.finalized = FinalizedExperts(
+            model,
+            None,
+            stream.gpu_parts,
+            rank,
+            stream.revision,
+            packed_down=stream.packed_down,
+        )
+        stream.dense = DenseWeights(model, stream.gpu_parts, rank)
+    except Exception as exc:  # noqa: BLE001 - All ranks must vote before GPU writes.
+        error = f"{type(exc).__name__}: {exc}"
+    for failure in adapter.all_gather_state(error):
+        if failure is not None:
+            raise RuntimeError(f"GPU-only planning failed: {failure}")
+    peer = stream.finalized.transfer(stream.manager, stream.device)
+    stream.dense.install(stream, peer)
+    stream.complete = True
+
+
 class FinalizedExperts:
-    def __init__(self, model, placement, parts, rank, revision):
+    down = None
+
+    def __init__(self, model, placement, parts, rank, revision, *, packed_down=False):
         if revision != _REVISION:
             raise ValueError("unqualified GLM checkpoint")
         self.agents = _validate_group(parts)
         self.device, self.half = divmod(rank, 2)
         self.part = parts[self.device]
         self.params = _parameters(model, target=True)
+        addresses = {p.untyped_storage().data_ptr() for p in self.params.values()}
+        if len(addresses) != len(self.params) or any(
+            name not in self.params and p.untyped_storage().data_ptr() in addresses
+            for name, p in model.named_parameters(remove_duplicate=False)
+        ):
+            raise ValueError("aliased finalized experts")
+
+        if packed_down:
+            from .glm_down import PackedDown
+
+            self.down = PackedDown(parts, rank, self.params)
+        if placement is None:
+            return
         self.replaced = set(placement.direct)
         self.replaced.update(
             name
@@ -181,16 +257,39 @@ class FinalizedExperts:
             or placement.parents.keys() != expected_parents
         ):
             raise ValueError("incomplete GLM expert coverage")
-        addresses = {p.untyped_storage().data_ptr() for p in self.params.values()}
-        if len(addresses) != len(self.params) or any(
-            name not in self.params and p.untyped_storage().data_ptr() in addresses
-            for name, p in model.named_parameters(remove_duplicate=False)
-        ):
-            raise ValueError("aliased finalized experts")
 
     def install(self, stream, placement):
+        self.transfer(stream.manager, stream.device)
+        self.exclude_inputs(stream, placement)
+
+    @contextmanager
+    def overlap(self, stream):
+        # A separate agent owns the GPU lane. Never post on one agent
+        # concurrently or finalize a model before both lanes have drained.
+        device = torch.cuda.current_device()
+        torch.cuda.synchronize()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(self._read_worker, device)
+            try:
+                yield
+            finally:
+                future.result()
+
+    @torch.inference_mode()
+    def _read_worker(self, device):
+        with (
+            torch.cuda.device(device),
+            torch.cuda.stream(torch.cuda.Stream(device=device)),
+        ):
+            self.worker_manager = NixlTransferManager(
+                f"final-overlap-{uuid.uuid4().hex}", device
+            )
+            self.worker_manager.initialize()
+            self.transfer(self.worker_manager, torch.device("cuda", device))
+            self.worker_manager.shutdown()
+
+    def transfer(self, manager, device):
         start = time.perf_counter()
-        manager = stream.manager
         peer = manager.add_remote_agent(
             base64.b64decode(self.part["metadata"], validate=True)
         )
@@ -199,9 +298,9 @@ class FinalizedExperts:
             raise ValueError("stale NIXL GPU registration")
         # Keep scratch and destinations reachable through the stream on failure.
         self.scratch = {
-            k: torch.empty(v, device=stream.device, dtype=torch.uint8)
+            k: torch.empty(v, device=device, dtype=torch.uint8)
             for k, v in _SHAPES.items()
-            if k.startswith("w2")
+            if self.down is None and k.startswith("w2")
         }
         torch.cuda.synchronize()
         registered = {**self.scratch, **self.params}
@@ -212,7 +311,9 @@ class FinalizedExperts:
             for family in _SHAPES:
                 name = f"{prefix}.{family}"
                 addr, size = self.part["regions"][name]
-                if family in self.scratch:
+                if self.down is not None and family.startswith("w2"):
+                    ranges.append(self.down.read(name))
+                elif family in self.scratch:
                     ranges.append(
                         (addr, self.scratch[family].data_ptr(), size, self.device)
                     )
@@ -233,6 +334,15 @@ class FinalizedExperts:
             torch.cuda.synchronize()
         manager.deregister_tensors(list(registered))
         self.scratch.clear()
+        logger.info(
+            "CROSS_TOPOLOGY finalized GPU experts tensors=%d bytes=%d seconds=%.6f",
+            len(self.params),
+            moved,
+            time.perf_counter() - start,
+        )
+        return peer
+
+    def exclude_inputs(self, stream, placement):
         stream.shapes = {
             k: v for k, v in stream.shapes.items() if k not in self.replaced
         }
@@ -241,12 +351,6 @@ class FinalizedExperts:
         placement.windows.clear()
         for key in self.replaced:
             placement.staged.pop(key, None)
-        logger.info(
-            "CROSS_TOPOLOGY finalized GPU experts tensors=%d bytes=%d seconds=%.6f",
-            len(self.params),
-            moved,
-            time.perf_counter() - start,
-        )
 
     def postprocess(self, adapter, result):
         from sglang.srt.layers.quantization import utils

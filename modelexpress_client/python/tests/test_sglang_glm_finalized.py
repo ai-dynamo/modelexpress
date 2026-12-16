@@ -195,3 +195,95 @@ def test_native_postprocess_restored(monkeypatch, case):
             plan.postprocess(adapter, 42)
     native.assert_called_once()
     assert utils.prepare_static_weights_for_trtllm_fp4_moe is native
+
+
+@pytest.mark.parametrize(
+    "feature",
+    ["optimized_metadata", "overlap_reads", "packed_down", "node_sharing", "gpu_only"],
+)
+def test_suboptions_never_enable_installation(feature):
+    assert not any(ct._features({feature: True}).values())
+    with pytest.raises(TypeError):
+        ct._features({feature: 1})
+
+
+@pytest.mark.parametrize(
+    "opts",
+    [
+        {"gpu_only": True},
+        {"gpu_only": True, "finalized_experts": True},
+        {"node_sharing": True, "optimized_metadata": True},
+        {
+            "node_sharing": True,
+            "optimized_metadata": True,
+            "finalized_experts": True,
+            "prefetch": True,
+        },
+        {
+            "overlap_reads": True,
+            "gpu_only": True,
+            "finalized_experts": True,
+            "optimized_metadata": True,
+        },
+    ],
+)
+def test_conflicting_features(opts):
+    with pytest.raises(ValueError):
+        ct._features(dict(opts, optimized_install=True))
+
+
+@pytest.mark.parametrize("failure", ["worker", "loader", None])
+def test_overlap_joins_before_return(monkeypatch, failure):
+    import threading
+
+    plan = object.__new__(gpu.FinalizedExperts)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    entered = threading.Event()
+    installed = threading.Event()
+    done = threading.Event()
+
+    def worker(device):
+        assert device == 0
+        entered.set()
+        assert installed.wait(timeout=3)
+        done.set()
+        if failure == "worker":
+            raise RuntimeError("worker")
+
+    plan._read_worker = worker
+
+    def run():
+        with plan.overlap(None):
+            assert entered.wait(timeout=3)
+            installed.set()
+            if failure == "loader":
+                raise RuntimeError("loader")
+
+    if failure:
+        with pytest.raises(RuntimeError, match=failure):
+            run()
+    else:
+        run()
+    assert done.is_set()
+
+
+def test_compact_fetch_failure_is_voted(monkeypatch):
+    from modelexpress.engines.sglang import optimized_metadata
+
+    monkeypatch.setattr(
+        optimized_metadata, "fetch", Mock(side_effect=TimeoutError("peer timeout"))
+    )
+    adapter = Mock()
+    adapter.all_gather_state.side_effect = lambda value: [value, (None, "valid")]
+    with pytest.raises(ValueError, match="peer timeout"):
+        ct._receive(
+            adapter,
+            {
+                "source_urls": ["fake"],
+                "optimized_install": True,
+                "optimized_metadata": True,
+            },
+            {},
+        )
+    adapter.all_gather_state.assert_called_once()

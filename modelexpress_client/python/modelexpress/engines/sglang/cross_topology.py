@@ -255,11 +255,16 @@ def _publish(capture, adapter, options, identity):
             for name, (t, offset, full) in shards.items()
         },
     )
-    payload = json.dumps(manifest).encode()
+    responses = {"/manifest": json.dumps(manifest).encode()}
+    if _feature(options, "optimized_metadata"):
+        from . import optimized_metadata
+
+        responses.update(optimized_metadata.publish(manifest, adapter, capture.arenas))
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.path != "/manifest":
+            payload = responses.get(self.path)
+            if payload is None:
                 self.send_error(404)
                 return
             self.send_response(200)
@@ -313,14 +318,7 @@ def receive_settings(options):
     return settings
 
 
-def _receive(adapter, options, identity):
-    settings = receive_settings(options)
-    urls = options.get("source_urls", [])
-    if not urls:
-        raise ValueError("target requires explicit source_urls")
-    manifest_limit = int(options.get("max_manifest_bytes", 8 * 1024**2))
-    if not 0 < manifest_limit <= 256 * 1024**2:
-        raise ValueError("max_manifest_bytes must be between 1 and 256 MiB")
+def _native_metadata(urls, manifest_limit, identity, options, settings):
     manifests = []
     for url in urls:
         with urlopen(url, timeout=15) as response:
@@ -382,6 +380,45 @@ def _receive(adapter, options, identity):
             for m, t in entries
         ]
         validate_domains(shape, domains[name], dtypes[name].itemsize, checked=checked)
+    return manifests, shapes, dtypes, domains
+
+
+def _receive(adapter, options, identity):
+    settings = receive_settings(options)
+    urls = options.get("source_urls", [])
+    if not urls:
+        raise ValueError("target requires explicit source_urls")
+    manifest_limit = int(options.get("max_manifest_bytes", 8 * 1024**2))
+    if not 0 < manifest_limit <= 256 * 1024**2:
+        raise ValueError("max_manifest_bytes must be between 1 and 256 MiB")
+    features = _features(options)
+    compact = features["optimized_metadata"] and not settings["verify_checksums"]
+    gpu_only = compact and features["gpu_only"]
+    if compact:
+        from .optimized_metadata import fetch
+
+        generation = error = None
+        try:
+            manifests, _, shapes, dtypes, domains = fetch(
+                urls,
+                manifest_limit,
+                identity,
+                gpu_only=gpu_only,
+                max_staging_bytes=settings["max_staging_bytes"],
+            )
+            generation = manifests[0]["generation"]
+        except Exception as exc:  # noqa: BLE001 - peers must vote on fetch failures
+            error = f"{type(exc).__name__}: {exc}"
+        states = adapter.all_gather_state((error, generation))
+        for failure, _ in states:
+            if failure is not None:
+                raise ValueError(f"compact publication rejected: {failure}")
+        if any(value != generation for _, value in states):
+            raise ValueError("target ranks saw different source generations")
+    else:
+        manifests, shapes, dtypes, domains = _native_metadata(
+            urls, manifest_limit, identity, options, settings
+        )
     manager = NixlTransferManager(
         f"cross-target-{uuid.uuid4().hex}", adapter.get_device_id()
     )
@@ -397,8 +434,17 @@ def _receive(adapter, options, identity):
             m["rank"]: m["finalized"] for m in manifests if "finalized" in m
         }
         stream.revision = identity["checkpoint_revision"]
+    if compact:
+        stream.generation = generation
+        if features["node_sharing"]:
+            stream.share_adapter = adapter
+    stream.gpu_only = gpu_only
+    stream.packed_down = features["packed_down"]
+    stream.overlap_reads = features["overlap_reads"]
     _sessions.append(stream)
     manager.initialize()
+    if gpu_only:
+        return stream
     agents = {
         m["agent"]: manager.add_remote_agent(
             base64.b64decode(m["metadata"], validate=True)
@@ -461,7 +507,9 @@ class ReceivedWeights:
         self.tiny_views = {}
         self.windows = {}
         self.placement = None
+        self.gpu_only = self.packed_down = self.overlap_reads = False
         self.gpu_parts = {}
+        self.share_adapter = None
         self.finalized = None
         self.arena_names = {}
         self.started = self.complete = False
@@ -660,6 +708,14 @@ class ReceivedWeights:
         return tensor
 
     def __iter__(self):
+        if self.share_adapter is not None:
+            from .glm_sharing import shared_iterator
+
+            yield from shared_iterator(self, self.share_adapter)
+            return
+        yield from self._iterate(self._batches)
+
+    def _iterate(self, batches_factory):
         if self.started:
             raise RuntimeError("checkpoint stream can only be consumed once")
         self.started = True
@@ -667,7 +723,7 @@ class ReceivedWeights:
         if self.receive_mode != "per_tensor":
             self._prepare_arenas()
         self.receive_seconds += time.perf_counter() - started
-        with closing(self._batches()) as batches:
+        with closing(batches_factory()) as batches:
             yield from self._consume(batches)
 
     def _consume(self, batches):
@@ -814,11 +870,48 @@ def checkpoint_quantization(model_config):
     )
 
 
+def _feature(options, key):
+    value = options.get(key, False)
+    if type(value) is not bool:
+        raise TypeError(f"{key} must be a JSON boolean")
+    return value and options.get("optimized_install") is True
+
+
 def _finalized_enabled(options):
-    enabled = options.get("finalized_experts", False)
-    if type(enabled) is not bool:
-        raise TypeError("finalized_experts must be a JSON boolean")
-    return enabled and options.get("optimized_install") is True
+    return _feature(options, "finalized_experts")
+
+
+def _features(options):
+    flags = {
+        key: _feature(options, key)
+        for key in (
+            "finalized_experts",
+            "optimized_metadata",
+            "gpu_only",
+            "packed_down",
+            "overlap_reads",
+            "node_sharing",
+        )
+    }
+    if (
+        any(flags[k] for k in ("packed_down", "gpu_only", "overlap_reads"))
+        and not flags["finalized_experts"]
+    ):
+        raise ValueError("GPU options require finalized_experts")
+    if flags["gpu_only"] and (
+        not flags["optimized_metadata"] or flags["overlap_reads"]
+    ):
+        raise ValueError("gpu_only requires optimized_metadata without hybrid overlap")
+    if flags["node_sharing"] and (
+        not flags["optimized_metadata"]
+        or not flags["finalized_experts"]
+        or flags["overlap_reads"]
+        or flags["gpu_only"]
+        or options.get("prefetch", False)
+        or options.get("receive_mode", "batched") != "batched"
+    ):
+        raise ValueError("node_sharing requires compact batched hybrid without overlap")
+    return flags
 
 
 def _target_policy(adapter, options):
@@ -829,7 +922,7 @@ def _target_policy(adapter, options):
         policy = dict(
             receive_settings(options),
             optimized_install=optimized,
-            finalized_experts=_finalized_enabled(options),
+            **_features(options),
         )
     except (TypeError, ValueError) as exc:
         policy = {"error": str(exc)}
@@ -847,6 +940,12 @@ def _try_selective_install(adapter, model, stream, quantization):
 
     from .expert_rows import plan_expert_rows
     from .selective_install import install, plan_install
+
+    if stream.gpu_only is True:
+        from .glm_finalized import install_gpu_only
+
+        install_gpu_only(adapter, model, stream, quantization)
+        return True
 
     plan = windows = placement = finalized = None
     error = reason = None
@@ -875,7 +974,12 @@ def _try_selective_install(adapter, model, stream, quantization):
                         from .glm_finalized import FinalizedExperts
 
                         finalized = FinalizedExperts(
-                            model, placement, stream.gpu_parts, rank, stream.revision
+                            model,
+                            placement,
+                            stream.gpu_parts,
+                            rank,
+                            stream.revision,
+                            packed_down=stream.packed_down,
                         )
                 except (ImportError, UnsupportedReshard) as exc:
                     logger.info("CROSS_TOPOLOGY keeping native expert copies: %s", exc)
@@ -926,7 +1030,10 @@ def _try_selective_install(adapter, model, stream, quantization):
             )
             if finalized:
                 stream.finalized = finalized
-                finalized.install(stream, placement)
+                if stream.overlap_reads:
+                    finalized.exclude_inputs(stream, placement)
+                else:
+                    finalized.install(stream, placement)
         stream.windows = windows
         logger.info("CROSS_TOPOLOGY selective expert matrices=%d", len(windows))
         return False
@@ -972,8 +1079,9 @@ def load_cross_topology(model, load_config, model_config, device_config, raw_opt
     }
     result = LoadResult(value=model, model=model)
     if options["role"] == "source":
-        frozen = _finalized_enabled(options)
-        if any(value != frozen for value in adapter.all_gather_state(frozen)):
+        features = _features(options)
+        frozen = features["finalized_experts"]
+        if any(value != features for value in adapter.all_gather_state(features)):
             raise ValueError("source expert policies differ across ranks")
         capture = CheckpointCapture(
             adapter.get_worker_rank(),
@@ -987,7 +1095,14 @@ def load_cross_topology(model, load_config, model_config, device_config, raw_opt
         if frozen:
             from .glm_finalized import publish
 
-            publication = publish(result.model, adapter, identity, _sessions)
+            publication = publish(
+                result.model,
+                adapter,
+                identity,
+                _sessions,
+                packed_down=features["packed_down"],
+                gpu_only=features["gpu_only"],
+            )
             identity = dict(identity, finalized=publication)
         _publish(capture, adapter, options, identity)
         if frozen:
@@ -1001,7 +1116,12 @@ def load_cross_topology(model, load_config, model_config, device_config, raw_opt
         if not optimized or not _try_selective_install(
             adapter, result.model, stream, quantization
         ):
-            with closing(iter(stream)) as inputs:
+            overlap = (
+                stream.finalized.overlap(stream)
+                if optimized and stream.overlap_reads is True and stream.finalized
+                else nullcontext()
+            )
+            with overlap, closing(iter(stream)) as inputs:
                 result = adapter.apply_weight_iter(result, inputs)
         if not stream.complete:
             raise RuntimeError("native loader did not consume the complete checkpoint")
@@ -1009,6 +1129,11 @@ def load_cross_topology(model, load_config, model_config, device_config, raw_opt
         stream.manager.shutdown()
         _sessions.remove(stream)
         if _finalized_enabled(options) and stream.finalized:
+            if stream.gpu_only is True:
+                from .adapter import capture_tensor_attrs
+
+                with capture_tensor_attrs(adapter.accelerator_backend):
+                    result = adapter._post_load_weights(result)
             result = stream.finalized.postprocess(adapter, result)
         else:
             result = adapter.after_weight_iter_load(result)

@@ -1929,6 +1929,71 @@ With no GPU publication the previous optimized paths remain available.
 Whole-shard verification forces full native reconstruction. Omit
 `finalized_experts` on both sides for normal serving.
 
+**Optional GLM routes.** All switches below are JSON booleans, default
+to false and require `optimized_install=true`. Keep the same explicit
+checkpoint identity, TP4 source URLs, target topology and memory limits
+as the frozen test above. Set the same policy on every rank of a replica.
+
+| Switch | Where | Effect |
+| --- | --- | --- |
+| `optimized_metadata` | Source and target | Serve or request the compact metadata endpoint. The original endpoint stays available for native loads. |
+| `packed_down` | Source and target | Read pre-split down projections and tile scales. Requires finalized experts and 33.97 GB extra HBM per source rank. |
+| `gpu_only` | Source and target | Pack or request the remaining parameters in VRAM. Requires compact metadata and finalized experts. Reserve another 11.66 GB per source rank. |
+| `overlap_reads` | Hybrid target | Run finalized expert reads on a separate NIXL agent alongside CPU-backed reads. |
+| `node_sharing` | Hybrid target | Share replicated CPU reads over NVLink within each four-GPU host. Requires finalized experts, compact metadata and batched mode. Disable prefetch and overlap. |
+
+For GPU-only weight reads, merge these fields into both configurations.
+The registered CPU checkpoint stays available for other targets. Budget for
+both packed copies **in addition to** the donor model, CPU arenas and workspace.
+
+```json
+{"optimized_install":true,"optimized_metadata":true,"finalized_experts":true,"packed_down":true,"gpu_only":true}
+```
+
+Use 256 MiB batches on the target (`max_batch_bytes=268435456`).
+The pinned GPU-only target expects 300 finalized matrices and scales plus
+1,629 additional parameters per rank. It rejects missing GPU coverage.
+Check for both `finalized GPU experts` and `dense GPU tensors` in the logs.
+No `CROSS_TOPOLOGY_RECEIVED` checkpoint stream should appear. Whole-shard
+verification selects native CPU inputs even when optimization is requested.
+
+To compare hybrid loading on the same donor, omit `gpu_only` on the
+target and enable `batch_scales`. For serial or overlapping private reads,
+also enable `prefetch`. For native loading, omit `optimized_install` on the
+target. The donor must keep its original publication alive in all cases.
+
+**December 16 GLM-5.3 GB200 results.** One TP4 source and one TP8
+target on three four-GPU nodes, EP1, SGLang 0.5.22, NIXL/UCX, CUDA graphs
+off. Target startup runs from launch to health with a ready source. The
+hybrid control and packed GPU-only route are three-run medians from
+alternating warm launches. Other rows are individual diagnostic runs.
+Payload counts requested weight bytes per target rank. The separate
+correctness audits are excluded from timing.
+
+| Target path | GB/rank | MX loading | Target startup |
+| --- | ---: | ---: | ---: |
+| Hybrid finalized experts, batched scales and prefetch | 125.06 | 19.41 s | 68.01 s |
+| Hybrid plus compact metadata | 125.06 | 17.73 s | 66.54 s |
+| Also pack down projections | 108.07 | 16.78 s | 65.52 s |
+| Also overlap GPU and CPU reads | 108.07 | 14.13 s | 62.47 s |
+| GPU-only with normal down projections | 75.35 | 6.82 s | 55.86 s |
+| GPU-only with packed down projections | 58.37 | 5.61 s | 53.86 s |
+
+The packed GPU-only route requested 50.96 GB of expert matrices and scales
+and 7.40 GB of other parameters from GPU memory. No checkpoint weights came
+from CPU memory. Four audits covering packed GPU-only, overlapping hybrid
+and two sharing targets each matched 20,288 native reference hashes.
+All 30 launches matched three prompts including tokens and log probabilities.
+
+On five four-GPU nodes, one TP4 source served two simultaneous TP8 groups.
+With packed hybrid reads and prefetch and overlap disabled, sharing cut
+requested bytes from 108.07 to 65.24 GB/rank. Median first launch to both
+healthy fell from 69.07 to 67.99 s in three pairs, with one slower pair.
+In a separate GPU-only run both targets were healthy within 56.90 s.
+Both reproduced the reference prompts after donor removal and cache flush.
+A native and a GPU-only group also loaded concurrently from the same
+publication. These experiments used a frozen donor with explicit endpoints.
+
 GB200 validation on December 15, 2026 used one frozen TP4 source and one
 TP8 target across three four-GPU nodes, EP1, NIXL/UCX and CUDA graphs off.
 The optimized rows are medians of three alternating warm runs with 256 MiB
