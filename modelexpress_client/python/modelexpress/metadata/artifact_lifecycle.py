@@ -428,31 +428,15 @@ class ArtifactReadiness:
             self._last_signature = signature
             self._stable_since = now
             return False
-        is_ready = now - self._stable_since >= CACHE_SETTLE_SECS
-        self._was_ready |= is_ready
-        return is_ready
+        if now - self._stable_since < CACHE_SETTLE_SECS:
+            return False
+        self._was_ready = True
+        return True
 
     def log_timeout(
         self, log: logging.Logger, rank: int, name: str, elapsed: float, timeout: int
     ) -> None:
-        level = logging.WARNING
-        if not self._engine_ready:
-            reason = "engine did not become ready"
-        elif self._was_ready:
-            reason = "publication did not succeed"
-        else:
-            try:
-                has_cache_files = any(
-                    has_files(root.source_root) for root in self._source_roots
-                )
-            except OSError:
-                reason = "cache files could not be inspected"
-            else:
-                if has_cache_files:
-                    reason = "cache files did not become ready"
-                else:
-                    level = logging.INFO
-                    reason = "no cache files were found"
+        level, reason = self._timeout_reason()
         log.log(
             level,
             "[Worker %s] Skipped artifact publication: name=%s elapsed=%.0fs timeout=%ss (%s)",
@@ -462,6 +446,26 @@ class ArtifactReadiness:
             timeout,
             reason,
         )
+
+    def _timeout_reason(self) -> tuple[int, str]:
+        if not self._engine_ready:
+            return logging.WARNING, "engine did not become ready"
+        if self._was_ready:
+            return logging.WARNING, "publication did not succeed"
+        try:
+            for root in self._source_roots:
+                # Unlike Path.rglob, this walk reports unreadable directories.
+                entries = os.walk(root.source_root, onerror=_raise_cache_walk_error)
+                if any(files for _, _, files in entries):
+                    return logging.WARNING, "cache files did not become ready"
+        except OSError:
+            return logging.WARNING, "cache files could not be inspected"
+        return logging.INFO, "no cache files were found"
+
+
+def _raise_cache_walk_error(error: OSError) -> None:
+    if not isinstance(error, (FileNotFoundError, NotADirectoryError)):
+        raise error
 
 
 def artifact_health_ready(url: str, *, timeout_secs: float = 1.0) -> bool:
