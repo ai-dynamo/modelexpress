@@ -302,9 +302,11 @@ command() { return "$COMPILER_MISSING"; }
 g++() { echo compiler-ready; }
 """
         with tempfile.TemporaryDirectory() as directory:
-            # apt-install.sh runs in its own process, so fake sudo and sleep on PATH instead of shell functions.
+            # apt-install.sh runs in its own process, so fake apt-get, sudo and sleep on PATH instead of
+            # shell functions. Run as root, the script calls apt-get without sudo.
             bin_dir = Path(directory)
-            (bin_dir / "sudo").write_text('#!/usr/bin/env bash\nprintf \'%s\\n\' "$*"\nexit "$APT_STATUS"\n')
+            (bin_dir / "apt-get").write_text('#!/usr/bin/env bash\nprintf \'apt-get %s\\n\' "$*"\nexit "$APT_STATUS"\n')
+            (bin_dir / "sudo").write_text('#!/usr/bin/env bash\nexec "$@"\n')
             (bin_dir / "sleep").write_text("#!/usr/bin/env bash\n")
             for tool in bin_dir.iterdir():
                 tool.chmod(0o755)
