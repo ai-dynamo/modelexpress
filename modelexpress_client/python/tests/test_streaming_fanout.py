@@ -491,6 +491,18 @@ def test_post_cold_start_sleep_and_reload_unlocked(monkeypatch):
     assert loader._ctx.donor_lease is None
     assert loader._last_sleep_level == 2
 
+    # Centralized publication mode (_heartbeat_threads without _worker_servers)
+    # must also allow on_sleep/reload_model to unpublish cleanly without raising
+    # the active-refit RuntimeError.
+    from modelexpress.metadata import publish as publication
+
+    monkeypatch.setitem(publication._heartbeat_threads, 0, MagicMock())
+    monkeypatch.delitem(publication._worker_servers, 0, raising=False)
+    with patch("modelexpress.engines.vllm.loader.unpublish_metadata") as unpub_central:
+        loader.on_sleep(1)
+    unpub_central.assert_called_once()
+    assert loader._last_sleep_level == 1
+
 
 def test_stubbed_stage_meta_parameters_ignored_and_failed_donor_releases_lease(
     monkeypatch,

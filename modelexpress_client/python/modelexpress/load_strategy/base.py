@@ -543,7 +543,12 @@ def unpublish_metadata(ctx: LoadContext) -> None:
     )
 
 
-def drain_tensor_readers(ctx: LoadContext, *, timeout: float) -> None:
+def drain_tensor_readers(
+    ctx: LoadContext,
+    *,
+    timeout: float,
+    allow_central_unpublish: bool = False,
+) -> None:
     """Block new tensor reads and wait for current readers before mutation."""
     from ..metadata.publish import _heartbeat_threads, _worker_servers
 
@@ -553,7 +558,7 @@ def drain_tensor_readers(ctx: LoadContext, *, timeout: float) -> None:
     if worker_server is not None:
         worker_server.drain_tensor_reads(timeout)
         return
-    if _heartbeat_threads.get(worker_key) is not None:
+    if not allow_central_unpublish and _heartbeat_threads.get(worker_key) is not None:
         raise RuntimeError(
             "active refit cannot safely mutate centrally published tensors; "
             "enable MX_P2P_METADATA"

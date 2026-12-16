@@ -651,6 +651,7 @@ class MxModelLoader(BaseModelLoader):
         drain_tensor_readers(
             self._ctx,
             timeout=min(30.0, float(max(1, envs.MX_TRANSFER_TIMEOUT))),
+            allow_central_unpublish=True,
         )
         unpublish_metadata(self._ctx)
         if self._ctx.donor_lease is not None:
