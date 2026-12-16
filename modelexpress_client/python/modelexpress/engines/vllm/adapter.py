@@ -736,6 +736,17 @@ class VllmAdapter(EngineAdapter):
 
         loader = RunaiModelStreamerLoader(load_config)
         revision = getattr(self.model_config, "revision", None)
+        try:
+            loader_params = inspect.signature(loader._get_weights_iterator).parameters
+        except (TypeError, ValueError):
+            loader_params = {}
+
+        # Without the model's borrow rule, vLLM's RunAI loader clones every
+        # CPU-staged tensor, even those the model copies before the next one.
+        borrow = {}
+        can_borrow_weight = getattr(model, "can_borrow_checkpoint_weight", None)
+        if callable(can_borrow_weight) and "can_borrow_weight" in loader_params:
+            borrow["can_borrow_weight"] = can_borrow_weight
 
         is_unused_weight = getattr(model, "is_unused_checkpoint_weight", None)
         rule_source = "vLLM model"
@@ -745,19 +756,13 @@ class VllmAdapter(EngineAdapter):
             is_unused_weight = _legacy_draft_weight_rule(model)
             rule_source = "legacy vLLM MTP compatibility rule"
         if not callable(is_unused_weight):
-            return loader._get_weights_iterator(model_uri, revision)
+            return loader._get_weights_iterator(model_uri, revision, **borrow)
 
         # Once vLLM's RunAI loader accepts the model-owned rule, delegate the
         # entire selection path (including distributed agreement) to it.
-        try:
-            supports_rule = "is_unused_weight" in inspect.signature(
-                loader._get_weights_iterator
-            ).parameters
-        except (TypeError, ValueError):
-            supports_rule = False
-        if supports_rule:
+        if "is_unused_weight" in loader_params:
             return loader._get_weights_iterator(
-                model_uri, revision, is_unused_weight
+                model_uri, revision, is_unused_weight, **borrow
             )
 
         from vllm.model_executor.model_loader.weight_utils import (
