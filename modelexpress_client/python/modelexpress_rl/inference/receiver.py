@@ -48,6 +48,7 @@ from modelexpress_rl.utils import (
     host_memory_budget,
     read_safetensors_header,
     threadpool_map,
+    tied_tensor_names,
 )
 
 if TYPE_CHECKING:
@@ -584,12 +585,17 @@ class _LocalCheckpoint:
         reusable = self._reuse_ready_checkpoint(state=state, version=version)
         if reusable and (
             cached_seed
-            or self.store.chain(self.initial_version)
-            == {
-                "version": self.initial_version,
-                "full_version": self.initial_version,
-                "deltas": [],
-            }
+            or (
+                self.store.chain(self.initial_version)
+                == {
+                    "version": self.initial_version,
+                    "full_version": self.initial_version,
+                    "deltas": [],
+                }
+                # A seed cached without its config.json indexes tied aliases.
+                and tied_tensor_names(self.local_checkpoint)
+                == tied_tensor_names(self.seed_checkpoint_path)
+            )
         ):
             return version
 
@@ -678,7 +684,8 @@ class _LocalCheckpoint:
         """Restore the immutable initial full checkpoint from the launch seed.
 
         Seed files are symlinked, not copied, so they must stay unchanged while
-        the initial version is cached. Seed subdirectories are still copied.
+        the initial version is cached. Seed subdirectories are still copied. A
+        single-file seed also links the config.json beside it.
         """
         state = self.store.state()
         target = self.store.full_path(self.initial_version)
@@ -703,6 +710,10 @@ class _LocalCheckpoint:
         with self.store.replace_directory(target) as temporary:
             if seed.is_file():
                 (temporary / "model.safetensors").symlink_to(seed.resolve())
+                # The trainer ties tensors by the config.json beside the file.
+                config = seed.parent / "config.json"
+                if config.is_file():
+                    (temporary / "config.json").symlink_to(config.resolve())
             elif seed.is_dir():
                 for entry in seed.iterdir():
                     if entry.is_file():

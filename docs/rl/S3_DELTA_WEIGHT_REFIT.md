@@ -576,6 +576,29 @@ and unchanged while that version is cached. Deltas rooted at it verify the
 seed's files, and the first of them applies to a
 [working copy](#working-copies) of the seed.
 
+When the seed's `config.json` sets `tie_word_embeddings`, the seed index omits
+the tied alias `lm_head.weight`. The trainer drops that name from every
+published delta and full checkpoint, so trainers may pass it or leave it out.
+They must still pass the canonical embedding, which carries the shared bytes.
+For a single-file seed, the trainer and the generator both read the
+`config.json` beside the file, and the generator links it into
+`full/<initial_base_version_id>/`. A cached seed whose tied names differ from
+the seed's `config.json` is rebuilt from the seed.
+
+For tied models, full checkpoints published by earlier ModelExpress releases can
+contain `lm_head.weight`. Two cases then fail the exact tensor-set check:
+
+- A generator that cold-starts from such a checkpoint keeps the alias in its
+  baseline, so it rejects the next alias-free full checkpoint.
+- An upgraded generator with a single-file seed and a tied `config.json` omits
+  the alias from its baseline, so it rejects an older full checkpoint that
+  still contains it.
+
+To upgrade such a run, upgrade trainers and generators together, publish a new
+alias-free full checkpoint, and start generators from it before resuming deltas.
+Clearing `refit_checkpoint_dir` alone is not enough if cold start downloads the
+old root again.
+
 The backend sections describe how an omitted seed is resolved: vLLM can
 [reuse a cached full root](#reuse-a-cached-seed), while SGLang's factory resolves
 the launch checkpoint through its model runner.

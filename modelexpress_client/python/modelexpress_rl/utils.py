@@ -135,6 +135,15 @@ def _tied_names(root: Path) -> set[str]:
     return {"lm_head.weight"} if tied else set()
 
 
+def tied_tensor_names(checkpoint: str | Path) -> frozenset[str]:
+    """Return the alias names that a checkpoint's config.json ties to another tensor.
+
+    A single-file checkpoint reads the config.json beside the file.
+    """
+    root = Path(checkpoint)
+    return frozenset(_tied_names(root if root.is_dir() else root.parent))
+
+
 @functools.lru_cache(maxsize=16)
 def _weight_files(index: bytes) -> tuple[str, ...]:
     return tuple(sorted(set(json.loads(index)["weight_map"].values())))
@@ -221,7 +230,7 @@ def read_safetensors_header(data: bytes, source: str) -> tuple[dict, int]:
 
 
 def _index_tensors(
-    paths: list[Path], tied: set[str]
+    paths: list[Path], tied: frozenset[str]
 ) -> tuple[dict[str, tuple[Path, int, int]], dict[str, dict]]:
     """Return byte locations and metadata for every checkpoint tensor.
 
@@ -231,12 +240,11 @@ def _index_tensors(
     """
     parsed = [_parse_header(path) for path in paths]
     entries = tuple(file_entries for _start, file_entries in parsed)
-    tied_names = frozenset(tied)
     with _index_lock:
         cached = _merged_index.get("value")
     same_headers = (
         cached is not None
-        and cached[1] == tied_names
+        and cached[1] == tied
         and len(cached[0]) == len(entries)
         and all(old is new for old, new in zip(cached[0], entries))
     )
@@ -255,7 +263,7 @@ def _index_tensors(
             if not same_headers:
                 metadata[name] = info
     with _index_lock:
-        _merged_index["value"] = (entries, tied_names, list(paths), locations, metadata)
+        _merged_index["value"] = (entries, tied, list(paths), locations, metadata)
     return locations, metadata
 
 
@@ -281,10 +289,8 @@ def index_checkpoint_tensors(
     checkpoint: str | Path,
 ) -> tuple[list[Path], dict[str, tuple[Path, int, int]], dict[str, dict]]:
     """Return safetensors paths, byte locations, and metadata for a checkpoint."""
-    root = Path(checkpoint)
-    paths = _checkpoint_paths(root)
-    tied = _tied_names(root if root.is_dir() else root.parent)
-    locations, metadata = _index_tensors(paths, tied)
+    paths = _checkpoint_paths(Path(checkpoint))
+    locations, metadata = _index_tensors(paths, tied_tensor_names(checkpoint))
     return paths, locations, metadata
 
 
@@ -297,4 +303,5 @@ __all__ = [
     "make_tensor_reader",
     "read_safetensors_header",
     "threadpool_map",
+    "tied_tensor_names",
 ]
