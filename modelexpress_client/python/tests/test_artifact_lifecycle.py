@@ -1215,8 +1215,10 @@ def _publish_context():
 @pytest.mark.parametrize(
     ("engine_ready_at", "cache_state", "level", "reason"),
     [
-        (0, None, logging.INFO, "no cache files were found"),
-        (11, None, logging.INFO, "no cache files were found"),
+        (0, None, logging.INFO, "no cache files were found in a required cache root"),
+        (0, "optional-only", logging.INFO, "no cache files were found in a required cache root"),
+        (0, "missing-primary", logging.INFO, "no cache files were found in a required cache root"),
+        (11, None, logging.INFO, "no cache files were found in a required cache root"),
         (None, None, logging.WARNING, "engine did not become ready"),
         (0, "unreadable", logging.WARNING, "cache files could not be inspected"),
         (0, 9, logging.WARNING, "cache files did not become ready"),
@@ -1238,11 +1240,19 @@ def test_artifact_publish_timeout_names_cache(
     clock = MagicMock(return_value=0)
     monkeypatch.setattr(artifact_lifecycle.time, "monotonic", clock)
     cache_root = tmp_path / "cache"
-    cache_root.mkdir()
+    if cache_state != "missing-primary":
+        cache_root.mkdir()
+    optional_root = tmp_path / "optional"
+    if cache_state in ("optional-only", "missing-primary"):
+        optional_root.mkdir()
+        (optional_root / "autotune").write_text("cache")
     transfer = SimpleNamespace(
         name="triton_cache",
         mx_source_type=p2p_pb2.MX_SOURCE_TYPE_TRITON_CACHE,
-        roots=(ArtifactCacheRoot("primary", cache_root, cache_root),),
+        roots=(
+            ArtifactCacheRoot("primary", cache_root, cache_root),
+            ArtifactCacheRoot("autotune", optional_root, optional_root, optional=True),
+        ),
     )
     scheduled = {}
     publish = MagicMock(side_effect=RuntimeError("publish failed"))

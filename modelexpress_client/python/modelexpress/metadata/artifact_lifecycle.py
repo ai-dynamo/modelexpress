@@ -21,6 +21,7 @@ from getpass import getuser
 from hashlib import sha256
 from importlib.metadata import version as pkg_version
 from pathlib import Path
+from stat import S_ISREG
 from typing import Callable, Iterator, TextIO
 
 import torch
@@ -418,7 +419,10 @@ class ArtifactReadiness:
                 return False
             self._engine_ready = True
 
-        signature = cache_signature(self._source_roots)
+        try:
+            signature = cache_signature(self._source_roots)
+        except OSError:
+            signature = None
         if signature is None:
             self._stable_since = None
             self._last_signature = None
@@ -453,19 +457,12 @@ class ArtifactReadiness:
         if self._was_ready:
             return logging.WARNING, "publication did not succeed"
         try:
-            for root in self._source_roots:
-                # Unlike Path.rglob, this walk reports unreadable directories.
-                entries = os.walk(root.source_root, onerror=_raise_cache_walk_error)
-                if any(files for _, _, files in entries):
-                    return logging.WARNING, "cache files did not become ready"
+            signature = cache_signature(self._source_roots)
         except OSError:
             return logging.WARNING, "cache files could not be inspected"
-        return logging.INFO, "no cache files were found"
-
-
-def _raise_cache_walk_error(error: OSError) -> None:
-    if not isinstance(error, (FileNotFoundError, NotADirectoryError)):
-        raise error
+        if signature is None:
+            return logging.INFO, "no cache files were found in a required cache root"
+        return logging.WARNING, "cache files did not become ready"
 
 
 def artifact_health_ready(url: str, *, timeout_secs: float = 1.0) -> bool:
@@ -543,29 +540,35 @@ def has_files(path: Path) -> bool:
 def cache_signature(
     roots: tuple[ArtifactCacheRoot, ...],
 ) -> tuple[int, int, int] | None:
-    if not all(has_files(root.source_root) for root in roots if not root.optional):
-        return None
-
+    """Summarize files once each required root has data. Propagate scan errors."""
     count = 0
     total_size = 0
     max_mtime_ns = 0
-    try:
-        for root in roots:
-            path = root.source_root
-            if not path.is_dir():
-                continue
-            for child in path.rglob("*"):
-                if not child.is_file():
+    for root in roots:
+        previous_count = count
+        for directory, _, filenames in os.walk(
+            root.source_root, onerror=_raise_cache_walk_error
+        ):
+            for filename in filenames:
+                try:
+                    file_stat = (Path(directory) / filename).stat()
+                except FileNotFoundError:
                     continue
-                stat = child.stat()
+                if not S_ISREG(file_stat.st_mode):
+                    continue
                 count += 1
-                total_size += stat.st_size
-                max_mtime_ns = max(max_mtime_ns, stat.st_mtime_ns)
-    except OSError:
-        return None
+                total_size += file_stat.st_size
+                max_mtime_ns = max(max_mtime_ns, file_stat.st_mtime_ns)
+        if count == previous_count and not root.optional:
+            return None
     if count == 0:
         return None
     return count, total_size, max_mtime_ns
+
+
+def _raise_cache_walk_error(error: OSError) -> None:
+    if not isinstance(error, (FileNotFoundError, NotADirectoryError)):
+        raise error
 
 
 def mark_publish_scheduled(
