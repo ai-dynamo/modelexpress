@@ -227,10 +227,21 @@ def _publish(capture, adapter, options, identity):
         f"cross-source-{uuid.uuid4().hex}", adapter.get_device_id()
     )
     registrations = {str(i): arena for i, arena in enumerate(capture.arenas)}
-    _sessions.append((manager, registrations))
-    manager.initialize()
-    metadata = manager.register_tensors(registrations)
-    members = adapter.all_gather_state((rank, manager.agent_name))
+    session = (manager, registrations)
+    _sessions.append(session)
+    error = None
+    try:
+        manager.initialize()
+        metadata = manager.register_tensors(registrations)
+    except Exception as exc:  # noqa: BLE001 - tell peers to stop before publishing
+        error = f"{type(exc).__name__}: {exc}"
+    states = adapter.all_gather_state((rank, manager.agent_name, error))
+    for _, _, failure in states:
+        if failure is not None:
+            manager.shutdown()
+            _sessions.remove(session)
+            raise ValueError(f"source registration failed: {failure}")
+    members = [(r, agent) for r, agent, _ in states]
     manifest = dict(
         identity,
         publication_id=_publication_id(members, tp),
@@ -408,10 +419,10 @@ def _receive(adapter, options, identity):
         manager, shapes, dtypes, domains, adapter.target_device, **settings
     )
     _sessions.append(stream)
-    manager.initialize()
     agents = {}
     binding_error = None
     try:
+        manager.initialize()
         for manifest in manifests:
             expected = manifest["agent"]
             peer = manager.add_remote_agent(
