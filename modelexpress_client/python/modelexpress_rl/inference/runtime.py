@@ -70,6 +70,7 @@ class BufferedTrainerCapability:
     """Live parameters addressed by the trainer using the rollout rank."""
 
     device_id: int
+    device: Any
     worker_rank: int
     parameters: Callable[[], dict[str, Any]]
     reader_id: str | None = None
@@ -372,6 +373,9 @@ def initialize_generator_runtime(
                                 reader_id=engine.buffered_trainer.reader_id
                                 or str(engine.buffered_trainer.worker_rank),
                                 device_id=engine.buffered_trainer.device_id,
+                                accelerator_backend=accelerator_backend_for(
+                                    engine.buffered_trainer.device
+                                ),
                                 worker_id=worker_id,
                                 tensors=engine.buffered_trainer.parameters,
                                 timeout=rpc_timeout_seconds,

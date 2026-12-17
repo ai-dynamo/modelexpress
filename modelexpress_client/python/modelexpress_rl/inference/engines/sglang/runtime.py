@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import torch
+
 from ....refit.buffered_pull import buffered_reader_id
 from ...plan import PreparedRuntimeTensors
 from ...runtime import BufferedTrainerCapability, EngineRuntime
@@ -29,6 +31,7 @@ def create_trainer_engine_runtime(runner) -> EngineRuntime:
         ),
         buffered_trainer=BufferedTrainerCapability(
             device_id=runner.gpu_id,
+            device=torch.device(runner.device, runner.gpu_id),
             worker_rank=parallel.tp_rank,
             reader_id=buffered_reader_id(engine, parallel.tp_rank, role),
             parameters=lambda: dict(runner.model.named_parameters()),

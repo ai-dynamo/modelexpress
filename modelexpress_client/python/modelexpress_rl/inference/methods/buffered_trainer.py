@@ -93,12 +93,15 @@ class BufferedTrainerNixlUpdateMethod(UpdateMethod):
     handing off to the engine installer for post-load processing.
     """
 
-    def __init__(self, *, reader_id, device_id, worker_id, tensors, timeout):
+    def __init__(
+        self, *, reader_id, device_id, accelerator_backend, worker_id, tensors, timeout
+    ):
         self._reader_id = reader_id
         self._tensors = tensors
         self._timeout = timeout
         self._worker_id = worker_id
         self._device_id = device_id
+        self._backend = accelerator_backend
         self._manager = self._new_manager()
         self._registered: tuple | None = None
         self._source: tuple[str, bytes, str] | None = None
@@ -112,6 +115,7 @@ class BufferedTrainerNixlUpdateMethod(UpdateMethod):
             agent_name=f"mx-buffered-generator-{self._worker_id}-{uuid.uuid4().hex}",
             device_id=self._device_id,
             listen_port=None,
+            accelerator_backend=self._backend,
         )
 
     @property
@@ -165,8 +169,12 @@ class BufferedTrainerNixlUpdateMethod(UpdateMethod):
         )
 
     def _register_destination(self, tensors) -> None:
-        if not tensors or any(not param.is_cuda for param in tensors.values()):
-            raise ValueError("buffered trainer pull requires CUDA weights")
+        if not tensors or any(
+            not self._backend.is_accel_tensor(param) for param in tensors.values()
+        ):
+            raise ValueError(
+                f"buffered trainer pull requires {self._backend.name} weights"
+            )
         overlaps = overlapping_destination_groups(tensors.items())
         if overlaps:
             raise ValueError(f"overlapping rollout weights: {', '.join(overlaps[0])}")
@@ -176,8 +184,11 @@ class BufferedTrainerNixlUpdateMethod(UpdateMethod):
             self._manager.register_tensors(
                 {name: storage_span(t) for name, t in tensors.items()}
             )
+            # XPU pinned memory is SYCL host USM, which ibv_reg_mr rejects.
             header = torch.empty(
-                BUFFERED_HEADER_BYTES, dtype=torch.uint8, pin_memory=True
+                BUFFERED_HEADER_BYTES,
+                dtype=torch.uint8,
+                pin_memory=self._backend.torch_device_type == "cuda",
             )
             self._manager.register_additional_tensors({BUFFERED_HEADER_PREFIX: header})
         except BaseException:

@@ -11,6 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from modelexpress.accelerators.cuda import CudaAcceleratorBackend
 from modelexpress.nixl_transfer import NIXL_DRAM_MEM_TYPE
 from modelexpress_rl import ModelExpressTrainerClient
 from modelexpress_rl.inference.methods import buffered_trainer
@@ -119,7 +120,12 @@ def test_buffered_reader_rechecks_notifications_before_sleeping(monkeypatch):
         buffered_trainer, "NixlTransferManager", lambda **kwargs: rollout
     )
     method = buffered_trainer.BufferedTrainerNixlUpdateMethod(
-        reader_id="0", device_id=0, worker_id="rollout", tensors=dict, timeout=2
+        reader_id="0",
+        device_id=0,
+        accelerator_backend=CudaAcceleratorBackend(),
+        worker_id="rollout",
+        tensors=dict,
+        timeout=2,
     )
     read = SimpleNamespace(agent_name="trainer", version_id="v1")
     notifications = method._bucket_notifications(read, "session")
@@ -242,7 +248,12 @@ def test_registration_rejects_overlapping_writes_but_accepts_interleaved_views(m
 
     def register():
         return buffered_trainer.BufferedTrainerNixlUpdateMethod(
-            reader_id="0", device_id=0, worker_id="rollout", tensors=lambda: tensors, timeout=1
+            reader_id="0",
+            device_id=0,
+            accelerator_backend=CudaAcceleratorBackend(),
+            worker_id="rollout",
+            tensors=lambda: tensors,
+            timeout=1,
         )
 
     with pytest.raises(ValueError, match="overlap.*first.*second"):
@@ -255,6 +266,45 @@ def test_registration_rejects_overlapping_writes_but_accepts_interleaved_views(m
     method.close()
 
 
+def test_register_destination_uses_engine_accelerator(monkeypatch):
+    """XPU rollout weights register through the engine backend without pinned headers."""
+    manager_kwargs = {}
+    manager = Mock()
+
+    def create_manager(**kwargs):
+        manager_kwargs.update(kwargs)
+        return manager
+
+    monkeypatch.setattr(buffered_trainer, "NixlTransferManager", create_manager)
+    backend = SimpleNamespace(
+        name="xpu",
+        torch_device_type="xpu",
+        is_accel_tensor=lambda tensor: tensor.device_type == "xpu",
+    )
+    tensors = {"weight": Mock(device_type="xpu", dtype=torch.bfloat16, shape=(2,))}
+    header = torch.empty(buffered_trainer.BUFFERED_HEADER_BYTES, dtype=torch.uint8)
+    empty = Mock(return_value=header)
+    monkeypatch.setattr(buffered_trainer.torch, "empty", empty)
+
+    def register():
+        return buffered_trainer.BufferedTrainerNixlUpdateMethod(
+            reader_id="0",
+            device_id=0,
+            accelerator_backend=backend,
+            worker_id="rollout",
+            tensors=lambda: tensors,
+            timeout=1,
+        )
+
+    register().close()
+    assert manager_kwargs["accelerator_backend"] is backend
+    assert empty.call_args.kwargs["pin_memory"] is False
+
+    tensors = {"weight": Mock(device_type="cpu", dtype=torch.bfloat16, shape=(2,))}
+    with pytest.raises(ValueError, match="requires xpu weights"):
+        register()
+
+
 def test_register_mixed_destination_dtypes(monkeypatch):
     manager = Mock()
     monkeypatch.setattr(buffered_trainer, "NixlTransferManager", lambda **kwargs: manager)
@@ -265,7 +315,12 @@ def test_register_mixed_destination_dtypes(monkeypatch):
     header = torch.empty(buffered_trainer.BUFFERED_HEADER_BYTES, dtype=torch.uint8)
     monkeypatch.setattr(buffered_trainer.torch, "empty", Mock(return_value=header))
     method = buffered_trainer.BufferedTrainerNixlUpdateMethod(
-        reader_id="0", device_id=0, worker_id="rollout", tensors=lambda: tensors, timeout=1
+        reader_id="0",
+        device_id=0,
+        accelerator_backend=CudaAcceleratorBackend(),
+        worker_id="rollout",
+        tensors=lambda: tensors,
+        timeout=1,
     )
     manager.initialize.assert_called_once_with()
     manager.register_tensors.assert_called_once_with(tensors)
@@ -332,6 +387,7 @@ def test_buffered_pull_copies_new_bytes_after_reusing_the_slot(monkeypatch, fail
     method = buffered_trainer.BufferedTrainerNixlUpdateMethod(
         reader_id="engine:1234/0",
         device_id=0,
+        accelerator_backend=CudaAcceleratorBackend(),
         worker_id="rollout",
         tensors=lambda: targets.copy(),
         timeout=2,
