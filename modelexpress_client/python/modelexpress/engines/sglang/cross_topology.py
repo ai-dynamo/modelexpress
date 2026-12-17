@@ -17,25 +17,26 @@ import math
 import threading
 import time
 import uuid
+from bisect import bisect_right
 from contextlib import closing, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import urlopen
 
 import torch
+
+from modelexpress.load_strategy.context import LoadResult
+from modelexpress.nixl_transfer import NixlTransferManager
 from modelexpress_rl.refit.reshard.slice_plan import Shard, plan_pull
 from modelexpress_rl.refit.reshard.transport.base import ReadDescriptor
 from modelexpress_rl.refit.reshard.transport.nixl import NixlReshardTransport
 from modelexpress_rl.refit.reshard.types import RecordedCopy
-
-from modelexpress.load_strategy.context import LoadResult
-from modelexpress.nixl_transfer import NixlTransferManager
 
 from .adapter import SglangAdapter
 
 logger = logging.getLogger(__name__)
 # Also retain buffers on failed transfers: completion may be unknown.
 _sessions: list[object] = []
-_SCHEMA = "mx.sglang.hf-inputs.v3"
+_SCHEMA = "mx.sglang.hf-inputs.v4"
 _CAPTURE_CHUNK_BYTES = 64 * 1024**2
 
 
@@ -222,6 +223,42 @@ def plan_tensor(name, tensor, shards, window=None, geometry=None):
     ]
 
 
+def _publication_id(members, tp):
+    """Bind the group to one set of per-load NIXL agent UUIDs."""
+    ordered = sorted(members)
+    if [rank for rank, _ in ordered] != list(range(tp)) or len(
+        {agent for _, agent in ordered}
+    ) != tp:
+        raise ValueError("expected one unique source agent per TP rank")
+    return hashlib.sha256(json.dumps(ordered).encode()).hexdigest()
+
+
+def _region_bounds(regions):
+    starts, ends = [], []
+    for addr, size in regions:
+        if (
+            type(addr) is not int
+            or type(size) is not int
+            or addr <= 0
+            or size <= 0
+            or addr + size > 2**64
+            or (ends and addr < ends[-1])
+        ):
+            raise ValueError("invalid registered CPU arena")
+        starts.append(addr)
+        ends.append(addr + size)
+    return starts, ends
+
+
+def _check_binding(bounds, addr, nbytes):
+    starts, ends = bounds
+    if type(addr) is not int or nbytes <= 0:
+        raise ValueError("invalid source shard binding")
+    region = bisect_right(starts, addr) - 1
+    if region < 0 or addr + nbytes > ends[region]:
+        raise ValueError("source shard exceeds registered arena")
+
+
 def _publish(capture, adapter, options, identity):
     rank = adapter.get_worker_rank()
     tp = adapter.build_identity().tensor_parallel_size
@@ -235,8 +272,11 @@ def _publish(capture, adapter, options, identity):
     _sessions.append((manager, registrations))
     manager.initialize()
     metadata = manager.register_tensors(registrations)
+    members = adapter.all_gather_state((rank, manager.agent_name))
     manifest = dict(
         identity,
+        publication_id=_publication_id(members, tp),
+        regions=sorted([a.data_ptr(), a.nbytes] for a in capture.arenas),
         rank=rank,
         tp=tp,
         catalog=list(capture.catalog.items()),
@@ -259,7 +299,7 @@ def _publish(capture, adapter, options, identity):
     if _feature(options, "optimized_metadata"):
         from . import optimized_metadata
 
-        responses.update(optimized_metadata.publish(manifest, adapter, capture.arenas))
+        responses.update(optimized_metadata.publish(manifest, adapter))
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -318,7 +358,13 @@ def receive_settings(options):
     return settings
 
 
-def _native_metadata(urls, manifest_limit, identity, options, settings):
+def _native_metadata(options, identity, settings):
+    urls = options.get("source_urls", [])
+    if not urls:
+        raise ValueError("target requires explicit source_urls")
+    manifest_limit = int(options.get("max_manifest_bytes", 8 * 1024**2))
+    if not 0 < manifest_limit <= 256 * 1024**2:
+        raise ValueError("max_manifest_bytes must be between 1 and 256 MiB")
     manifests = []
     for url in urls:
         with urlopen(url, timeout=15) as response:
@@ -330,9 +376,18 @@ def _native_metadata(urls, manifest_limit, identity, options, settings):
             raise ValueError("source checkpoint, config or group mismatch")
         manifests.append(manifest)
     if {m["rank"] for m in manifests} != set(range(len(manifests))) or any(
-        m["tp"] != len(manifests) for m in manifests
+        type(m["rank"]) is not int
+        or type(m["tp"]) is not int
+        or m["tp"] != len(manifests)
+        for m in manifests
     ):
         raise ValueError("source group must contain each TP rank exactly once")
+    manifests.sort(key=lambda m: m["rank"])
+    publication = _publication_id(
+        [(m["rank"], m["agent"]) for m in manifests], len(manifests)
+    )
+    if any(m.get("publication_id") != publication for m in manifests):
+        raise ValueError("mixed or incomplete source publication")
     # Threaded checkpoint readers may yield files in different orders per rank.
     specs = None
     for manifest in manifests:
@@ -347,7 +402,7 @@ def _native_metadata(urls, manifest_limit, identity, options, settings):
     if set().union(*(m["tensors"] for m in manifests)) != set(specs):
         raise ValueError("source tensor catalog mismatch")
     shapes = {name: tuple(spec["shape"]) for name, spec in specs.items()}
-    if any(any(not isinstance(n, int) or n <= 0 for n in s) for s in shapes.values()):
+    if any(any(type(n) is not int or n <= 0 for n in s) for s in shapes.values()):
         raise ValueError("invalid checkpoint shape")
     dtypes = {name: checkpoint_dtype(spec["dtype"]) for name, spec in specs.items()}
     budget = int(options.get("max_staging_bytes", 2 * 1024**3))
@@ -358,6 +413,7 @@ def _native_metadata(urls, manifest_limit, identity, options, settings):
         raise ValueError("an HF loader input exceeds staging budget")
     if any(m.get("memory_type") != "DRAM" or m["device"] != 0 for m in manifests):
         raise ValueError("source must publish host checkpoint shards")
+    bounds = {m["agent"]: _region_bounds(m["regions"]) for m in manifests}
     domains = {}
     checked = (
         set()
@@ -373,52 +429,51 @@ def _native_metadata(urls, manifest_limit, identity, options, settings):
                 tuple(t["offset"]),
                 tuple(t["local_shape"]),
                 m["agent"],
-                int(t["addr"]),
+                t["addr"],
                 dtypes[name].itemsize,
                 t["digest"],
             )
             for m, t in entries
         ]
         validate_domains(shape, domains[name], dtypes[name].itemsize, checked=checked)
+        for shard in domains[name]:
+            _check_binding(
+                bounds[shard.session], shard.addr, math.prod(shard.shape) * shard.elsize
+            )
     return manifests, shapes, dtypes, domains
 
 
 def _receive(adapter, options, identity):
     settings = receive_settings(options)
-    urls = options.get("source_urls", [])
-    if not urls:
-        raise ValueError("target requires explicit source_urls")
-    manifest_limit = int(options.get("max_manifest_bytes", 8 * 1024**2))
-    if not 0 < manifest_limit <= 256 * 1024**2:
-        raise ValueError("max_manifest_bytes must be between 1 and 256 MiB")
     features = _features(options)
     compact = features["optimized_metadata"] and not settings["verify_checksums"]
     gpu_only = compact and features["gpu_only"]
-    if compact:
-        from .optimized_metadata import fetch
+    error = generation = None
+    try:
+        if compact:
+            from .optimized_metadata import fetch
 
-        generation = error = None
-        try:
             manifests, _, shapes, dtypes, domains = fetch(
-                urls,
-                manifest_limit,
+                options.get("source_urls", []),
+                int(options.get("max_manifest_bytes", 8 * 1024**2)),
                 identity,
                 gpu_only=gpu_only,
                 max_staging_bytes=settings["max_staging_bytes"],
             )
             generation = manifests[0]["generation"]
-        except Exception as exc:  # noqa: BLE001 - peers must vote on fetch failures
-            error = f"{type(exc).__name__}: {exc}"
-        states = adapter.all_gather_state((error, generation))
-        for failure, _ in states:
-            if failure is not None:
-                raise ValueError(f"compact publication rejected: {failure}")
-        if any(value != generation for _, value in states):
-            raise ValueError("target ranks saw different source generations")
-    else:
-        manifests, shapes, dtypes, domains = _native_metadata(
-            urls, manifest_limit, identity, options, settings
-        )
+        else:
+            manifests, shapes, dtypes, domains = _native_metadata(
+                options, identity, settings
+            )
+            generation = manifests[0]["publication_id"]
+    except Exception as exc:  # noqa: BLE001 - all ranks must vote even on local failure
+        error = f"{type(exc).__name__}: {exc}"
+    states = adapter.all_gather_state((error, generation))
+    for failure, _ in states:
+        if failure is not None:
+            raise ValueError(f"source publication rejected: {failure}")
+    if any(value != generation for _, value in states):
+        raise ValueError("target ranks saw different source publications")
     manager = NixlTransferManager(
         f"cross-target-{uuid.uuid4().hex}", adapter.get_device_id()
     )
@@ -445,12 +500,24 @@ def _receive(adapter, options, identity):
     manager.initialize()
     if gpu_only:
         return stream
-    agents = {
-        m["agent"]: manager.add_remote_agent(
-            base64.b64decode(m["metadata"], validate=True)
-        )
-        for m in manifests
-    }
+    agents = {}
+    binding_error = None
+    try:
+        for manifest in manifests:
+            expected = manifest["agent"]
+            peer = manager.add_remote_agent(
+                base64.b64decode(manifest["metadata"], validate=True)
+            )
+            if peer not in (expected, expected.encode()):
+                raise ValueError("stale NIXL CPU registration")
+            agents[expected] = peer
+    except Exception as exc:  # noqa: BLE001 - all ranks must finish binding before reads
+        binding_error = f"{type(exc).__name__}: {exc}"
+    for failure in adapter.all_gather_state(binding_error):
+        if failure is not None:
+            manager.shutdown()
+            _sessions.remove(stream)
+            raise ValueError(f"source binding failed: {failure}")
     stream.transport = NixlReshardTransport(
         manager,
         agents,

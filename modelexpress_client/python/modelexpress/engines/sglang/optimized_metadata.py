@@ -8,7 +8,6 @@ import json
 import logging
 import math
 import time
-from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.request import urlopen
 
@@ -36,7 +35,7 @@ def _partition(shape, rank, tp):
     return (start,) + (0,) * (len(shape) - 1), (stop - start, *shape[1:])
 
 
-def publish(manifest, adapter, arenas):
+def publish(manifest, adapter):
     """Keep the original manifest available. Serve one catalog across all ranks."""
     rank, tp = manifest["rank"], manifest["tp"]
     catalog = manifest["catalog"]
@@ -58,14 +57,16 @@ def publish(manifest, adapter, arenas):
     if len(bindings) != len(tensors):
         raise ValueError("unexpected compact checkpoint shard")
     header = {
-        k: v for k, v in manifest.items() if k not in ("catalog", "tensors", "metadata")
+        k: v
+        for k, v in manifest.items()
+        if k not in ("catalog", "tensors", "metadata", "regions")
     }
     header.update(format=_FORMAT, catalog_hash=_digest(ordered))
     part = dict(
         header,
         metadata=manifest["metadata"],
         bindings=bindings,
-        regions=sorted([a.data_ptr(), a.nbytes] for a in arenas),
+        regions=manifest["regions"],
     )
     if rank == 0:
         part["catalog"] = catalog
@@ -147,25 +148,13 @@ def _fetch_parts(urls, limit, identity, gpu_only):
     return parts
 
 
-def _regions(part):
-    starts, ends = [], []
-    for addr, size in part.pop("regions"):
-        if (
-            type(addr) is not int
-            or type(size) is not int
-            or addr <= 0
-            or size <= 0
-            or addr + size > 2**64
-            or (ends and addr < ends[-1])
-        ):
-            raise ValueError("invalid registered CPU arena")
-        starts.append(addr)
-        ends.append(addr + size)
-    return starts, ends
-
-
 def _decode(parts, budget):
-    from .cross_topology import checkpoint_dtype, validate_domains
+    from .cross_topology import (
+        _check_binding,
+        _region_bounds,
+        checkpoint_dtype,
+        validate_domains,
+    )
 
     catalog = parts[0].pop("catalog")
     specs = dict(catalog)
@@ -185,7 +174,7 @@ def _decode(parts, budget):
         if math.prod(shape) * dtypes[name].itemsize > budget:
             raise ValueError("an HF loader input exceeds staging budget")
     for rank, part in enumerate(parts):
-        starts, ends = _regions(part)
+        bounds = _region_bounds(part.pop("regions"))
         previous = -1
         cache = {}
         for ordinal, addr, digest in part.pop("bindings"):
@@ -201,9 +190,7 @@ def _decode(parts, budget):
                 raise ValueError("unexpected source shard")
             offset, local = layout
             size = dtypes[name].itemsize
-            region = bisect_right(starts, addr) - 1
-            if region < 0 or addr + math.prod(local) * size > ends[region]:
-                raise ValueError("source shard exceeds registered arena")
+            _check_binding(bounds, addr, math.prod(local) * size)
             domains[name].append(
                 Shard(offset, local, part["agent"], addr, size, digest)
             )

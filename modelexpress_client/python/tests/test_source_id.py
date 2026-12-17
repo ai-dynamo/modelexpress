@@ -17,7 +17,7 @@ from modelexpress.metadata.source_id import compute_mx_source_id
 
 def _base_identity() -> p2p_pb2.SourceIdentity:
     return p2p_pb2.SourceIdentity(
-        mx_version="0.8.0",
+        mx_version="0.10.0",
         mx_source_type=p2p_pb2.MX_SOURCE_TYPE_WEIGHTS,
         model_name="deepseek-ai/DeepSeek-V3",
         backend_framework=p2p_pb2.BACKEND_FRAMEWORK_VLLM,
@@ -77,7 +77,7 @@ def test_extra_parameters_preserve_case(first, second):
 def test_lowercase_identity_preserves_existing_source_id():
     identity = _base_identity()
     identity.model_name = "deepseek-ai/deepseek-v3"
-    assert compute_mx_source_id(identity) == "e0d1bc7459cb4cde"
+    assert compute_mx_source_id(identity) == "c94a3741f4eca46e"
 
 
 def test_compatibility_labels_are_case_insensitive():
@@ -102,7 +102,7 @@ def test_different_revision_gives_different_id():
 
 
 def test_empty_artifact_fields_use_case_preserving_id():
-    assert compute_mx_source_id(_base_identity()) == "c4fef23b039e398e"
+    assert compute_mx_source_id(_base_identity()) == "44fe6f6358b199bb"
 
 
 def test_artifact_compatibility_fields_affect_id():
@@ -196,13 +196,13 @@ def test_extra_parameters_sorted():
 # ---------------------------------------------------------------------------
 
 def test_pinned_hash_base_identity():
-    assert compute_mx_source_id(_base_identity()) == "c4fef23b039e398e"
+    assert compute_mx_source_id(_base_identity()) == "44fe6f6358b199bb"
 
 
 def test_pinned_hash_with_revision():
     pinned = _base_identity()
     pinned.revision = "abc123def4567890"
-    assert compute_mx_source_id(pinned) == "e53adec2a591e2d4"
+    assert compute_mx_source_id(pinned) == "6bca49d6ce7e8ccb"
 
 
 def test_case_distinct_extra_parameters_are_order_independent():
@@ -215,7 +215,7 @@ def test_case_distinct_extra_parameters_are_order_independent():
     b.extra_parameters["foo"] = "b"
     b.extra_parameters["Foo"] = "a"
     assert compute_mx_source_id(a) == compute_mx_source_id(b)
-    assert compute_mx_source_id(a) == "c5e4c884a17fb6d7"
+    assert compute_mx_source_id(a) == "a9d1e19622c0fa4f"
 
 
 def test_pinned_hash_with_unicode_identity():
@@ -224,4 +224,4 @@ def test_pinned_hash_with_unicode_identity():
     identity.extra_parameters["标签"] = "Crème 𐐀"
     identity.compile_config_digest = "编译-Ä"
     # Cross-checked with Rust compute_mx_source_id, which emits UTF-8 JSON.
-    assert compute_mx_source_id(identity) == "26b0bb79a5869efe"
+    assert compute_mx_source_id(identity) == "f15bf4b888bcb5bb"

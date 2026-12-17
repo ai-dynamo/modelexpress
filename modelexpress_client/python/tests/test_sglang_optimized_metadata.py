@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+
 from modelexpress.engines.sglang import cross_topology as ct
 from modelexpress.engines.sglang import optimized_metadata as meta
 
@@ -40,6 +41,7 @@ def _publish(monkeypatch, mutate=None):
             device=0,
             memory_type="DRAM",
             metadata="cpu",
+            regions=sorted([a.data_ptr(), a.nbytes] for a in capture.arenas),
             finalized={"metadata": "gpu", "rank": rank},
             tensors={
                 name: {
@@ -62,7 +64,7 @@ def _publish(monkeypatch, mutate=None):
 
         adapter = SimpleNamespace(all_gather_state=gather)
         before = json.dumps(manifest)
-        responses = meta.publish(manifest, adapter, capture.arenas)
+        responses = meta.publish(manifest, adapter)
         assert json.dumps(manifest) == before
         parts.update({f"{rank}{path}": body for path, body in responses.items()})
         return capture
@@ -168,13 +170,14 @@ def test_receive_preserves_native_metadata_policy(monkeypatch, flags):
         meta, "urlopen", lambda *a, **kw: pytest.fail("unexpected compact fetch")
     )
     opts = dict(flags, source_urls=URLS, optimized_metadata=True)
-    with pytest.raises(Legacy):
-        ct._receive(None, opts, IDENTITY)
+    adapter = SimpleNamespace(all_gather_state=lambda state: (state,))
+    with pytest.raises(ValueError, match="Legacy"):
+        ct._receive(adapter, opts, IDENTITY)
 
 
 def test_receive_validates_generation_before_binding(monkeypatch):
     _publish(monkeypatch)
     adapter = SimpleNamespace(all_gather_state=lambda vote: (vote, (None, "other")))
     opts = {"source_urls": URLS, "optimized_install": True, "optimized_metadata": True}
-    with pytest.raises(ValueError, match="generations"):
+    with pytest.raises(ValueError, match="different source publications"):
         ct._receive(adapter, opts, IDENTITY)

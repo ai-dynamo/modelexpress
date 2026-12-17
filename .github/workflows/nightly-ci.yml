@@ -566,7 +566,7 @@ jobs:
       - name: Install build prerequisites
         run: |
           set -euo pipefail
-          sudo apt-get update && sudo apt-get install -y protobuf-compiler pkg-config libssl-dev build-essential
+          bash .github/scripts/apt-install.sh protobuf-compiler pkg-config libssl-dev build-essential
           if ! command -v cargo >/dev/null; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
           fi

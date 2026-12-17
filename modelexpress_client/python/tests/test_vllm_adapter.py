@@ -349,6 +349,181 @@ def test_build_vllm_load_context_uses_node_rank_as_node_rank(monkeypatch):
     assert ctx.node_rank == 1
 
 
+def _build_ray_load_context(
+    monkeypatch,
+    *,
+    global_rank: int,
+    local_rank: int,
+    device_count: int = 4,
+    backend: object = "ray",
+    **parallel_overrides,
+):
+    _stub_metadata_client(monkeypatch)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.platforms",
+        SimpleNamespace(current_platform=SimpleNamespace(device_count=lambda: device_count)),
+    )
+    sys.modules["vllm.distributed"].get_world_group.return_value.local_rank = local_rank
+    vllm_config = _context_config(load_device=f"cuda:{local_rank}")
+    pc = vllm_config.parallel_config
+    pc.distributed_executor_backend = backend
+    pc.node_rank = 0
+    pc.master_addr = "127.0.0.1"
+    pc.data_parallel_master_ip = "127.0.0.1"
+    for key, value in parallel_overrides.items():
+        setattr(pc, key, value)
+    with patch("torch.distributed.is_initialized", return_value=True), patch(
+        "torch.distributed.get_rank", return_value=global_rank
+    ):
+        return build_vllm_load_context(vllm_config, _model_config())
+
+
+@pytest.mark.parametrize(
+    ("global_rank", "local_rank", "expected_node_rank", "expected_head_addr"),
+    [
+        (0, 0, 0, "127.0.0.1"),
+        (3, 3, 0, "127.0.0.1"),
+        (4, 0, 1, None),
+        (7, 3, 1, None),
+        (8, 0, 2, None),
+        (15, 3, 3, None),
+    ],
+)
+def test_build_vllm_load_context_ray_multinode_derives_node_rank_and_head_addr(
+    monkeypatch,
+    global_rank,
+    local_rank,
+    expected_node_rank,
+    expected_head_addr,
+):
+    """Multi-node Ray derives node_rank from rank placement and drops loopback master_addr on non-head nodes."""
+    from modelexpress.engines.vllm.artifacts import _vllm_health_url
+
+    monkeypatch.setenv("LWS_LEADER_ADDRESS", "leader-pod.svc.ns")
+    monkeypatch.delenv("MX_ARTIFACT_READY_URL", raising=False)
+    ctx = _build_ray_load_context(
+        monkeypatch,
+        global_rank=global_rank,
+        local_rank=local_rank,
+        tensor_parallel_size=8,
+        pipeline_parallel_size=2,
+        world_size=16,
+    )
+
+    assert ctx.node_rank == expected_node_rank
+    assert ctx.head_addr == expected_head_addr
+    expected_url = (
+        "http://127.0.0.1:8000/health"
+        if expected_node_rank == 0
+        else "http://leader-pod.svc.ns:8000/health"
+    )
+    assert _vllm_health_url(ctx) == expected_url
+
+
+@pytest.mark.parametrize(
+    ("world_size", "dp_rank", "global_rank", "local_rank", "expected_node_rank", "expected_head_addr"),
+    [
+        pytest.param(8, 0, 0, 0, 0, "127.0.0.1", id="dp0-node0-rank0"),
+        pytest.param(8, 0, 5, 1, 1, "10.0.0.10", id="dp0-node1-cross-node-tp"),
+        pytest.param(8, 1, 8, 0, 2, "10.0.0.10", id="dp1-node2-rank0"),
+        pytest.param(8, 1, 15, 3, 3, "10.0.0.10", id="dp1-node3-cross-node-tp"),
+        pytest.param(4, 0, 2, 2, 0, "127.0.0.1", id="elastic-ep-dp0-node0"),
+        pytest.param(4, 1, 0, 0, 1, "10.0.0.10", id="elastic-ep-dp1-node1-rank0"),
+        pytest.param(4, 1, 3, 3, 1, "10.0.0.10", id="elastic-ep-dp1-node1-rank3"),
+    ],
+)
+def test_build_vllm_load_context_ray_dp_multinode_uses_flat_rank_and_dp_master_ip(
+    monkeypatch,
+    world_size,
+    dp_rank,
+    global_rank,
+    local_rank,
+    expected_node_rank,
+    expected_head_addr,
+):
+    """Multi-node Ray with DP (global-offset or per-DP ranks) gives each (dp_rank, node) slice a unique node_rank."""
+    from modelexpress.engines.vllm.artifacts import _vllm_health_url
+
+    monkeypatch.delenv("LWS_LEADER_ADDRESS", raising=False)
+    monkeypatch.delenv("MX_ARTIFACT_READY_URL", raising=False)
+    ctx = _build_ray_load_context(
+        monkeypatch,
+        global_rank=global_rank,
+        local_rank=local_rank,
+        data_parallel_size=2,
+        data_parallel_rank=dp_rank,
+        data_parallel_master_ip="10.0.0.10",
+        tensor_parallel_size=world_size,
+        pipeline_parallel_size=1,
+        world_size=world_size,
+    )
+
+    assert ctx.node_rank == expected_node_rank
+    assert ctx.head_addr == expected_head_addr
+    expected_url = (
+        "http://127.0.0.1:8000/health"
+        if expected_node_rank == 0
+        else "http://10.0.0.10:8000/health"
+    )
+    assert _vllm_health_url(ctx) == expected_url
+
+
+@pytest.mark.parametrize(
+    ("dp_size", "dp_rank", "world_size", "global_rank", "local_rank"),
+    [
+        pytest.param(1, 0, 4, 2, 2, id="single-node-tp4"),
+        pytest.param(2, 1, 2, 1, 1, id="single-node-dp2-tp2-per-dp-rank"),
+        pytest.param(2, 1, 2, 3, 1, id="single-node-dp2-tp2-global-rank"),
+    ],
+)
+def test_build_vllm_load_context_single_node_ray_keeps_loopback_head_addr(
+    monkeypatch,
+    dp_size,
+    dp_rank,
+    world_size,
+    global_rank,
+    local_rank,
+):
+    """Single-node Ray (including multi-DP on one node) keeps node_rank=0 and loopback head_addr."""
+    from modelexpress.engines.vllm.artifacts import _vllm_health_url
+
+    monkeypatch.setenv("LWS_LEADER_ADDRESS", "other-pod.svc.ns")
+    monkeypatch.delenv("MX_ARTIFACT_READY_URL", raising=False)
+    ctx = _build_ray_load_context(
+        monkeypatch,
+        global_rank=global_rank,
+        local_rank=local_rank,
+        data_parallel_size=dp_size,
+        data_parallel_rank=dp_rank,
+        world_size=world_size,
+    )
+
+    assert ctx.node_rank == 0
+    assert ctx.head_addr == "127.0.0.1"
+    assert _vllm_health_url(ctx) == "http://127.0.0.1:8000/health"
+
+
+def test_build_vllm_load_context_ray_preserves_explicit_master_addr(monkeypatch):
+    """An explicit non-loopback master_addr takes precedence over data_parallel_master_ip."""
+
+    class _CustomRayExecutor:
+        uses_ray = True
+
+    ctx = _build_ray_load_context(
+        monkeypatch,
+        global_rank=4,
+        local_rank=0,
+        backend=_CustomRayExecutor,
+        master_addr="head.internal",
+        data_parallel_master_ip="10.0.0.10",
+        world_size=8,
+    )
+
+    assert ctx.node_rank == 1
+    assert ctx.head_addr == "head.internal"
+
+
 def test_before_rdma_receive_runs_layout_finalizers(monkeypatch):
     events = []
 

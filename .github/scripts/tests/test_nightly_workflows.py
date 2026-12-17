@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -31,6 +32,28 @@ def execute(script, environment):
         )
         values = dict(line.split("=", 1) for line in output.read_text().splitlines()) if output.exists() else {}
         return result, values
+
+
+def gpu_node(pool="gpu-pool", *, gpus=2, rdma=2, mig="all-disabled", ready=True, cordoned=False):
+    return {
+        "metadata": {"labels": {
+            "agentpool": pool,
+            "nvidia.com/gpu.product": "NVIDIA-A100",
+            "nvidia.com/mig.config": mig,
+        }},
+        "spec": {"unschedulable": cordoned},
+        "status": {
+            "conditions": [{"type": "Ready", "status": "True" if ready else "False"}],
+            "allocatable": {"nvidia.com/gpu": str(gpus), "rdma/ib": str(rdma)},
+        },
+    }
+
+
+def discover_pools(nodes, placement, size):
+    return subprocess.run(
+        [sys.executable, str(ROOT / ".github/scripts/inference-gpu-nodes.py"), placement, str(size)],
+        input=json.dumps({"items": nodes}), text=True, capture_output=True,
+    )
 
 
 class NightlyWorkflowTests(unittest.TestCase):
@@ -79,8 +102,6 @@ class NightlyWorkflowTests(unittest.TestCase):
 
     def test_gpu_slots_support_main_runs_and_preserve_pr_assignment(self):
         admission = workflow("modelexpress-inference-gpu-ci.yml")["jobs"]["admission-slots"]
-        self.assertEqual(admission["steps"][0]["env"]["MX_CI_A100B_CONCURRENCY"],
-                         "${{ vars.MX_CI_A100B_CONCURRENCY || '1' }}")
         inference = admission["steps"][0]["run"]
         rl = workflow("modelexpress-rl-ci.yml")["jobs"]
         validate = next(step["run"] for step in rl["validate"]["steps"] if step.get("id") == "inputs")
@@ -95,13 +116,12 @@ class NightlyWorkflowTests(unittest.TestCase):
                 environment = {
                     "GITHUB_EVENT_NAME": event, "GITHUB_REF": ref,
                     "GITHUB_RUN_ID": "1001", "PR_NUMBER": "0",
-                    "MX_CI_GPU_CONCURRENCY": "8", "MX_CI_A100B_CONCURRENCY": "4",
+                    "MX_CI_GPU_CONCURRENCY": "8",
                     "MX_CI_RL_GPU_CONCURRENCY": "4",
                 }
                 result, values = execute(inference, environment)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(values["slots"]), [(seed + i) % 8 for i in range(20)])
-                self.assertEqual(json.loads(values["a100b_slots"]), [(seed + i) % 4 for i in range(6)])
                 result, values = execute(validate, environment)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(values["gpu_slot"], str(seed % 4))
@@ -168,8 +188,63 @@ class NightlyWorkflowTests(unittest.TestCase):
         self.assertIn("gpu-tests-large", jobs["gpu-cleanup"]["needs"])
         self.assertIn("gpu-tests-large", jobs["status-check"]["needs"])
         gpu = workflow("modelexpress-inference-gpu-ci.yml")["jobs"]["test"]
-        self.assertIn("matrix.large && 'modelexpress-gpu-a100a-large-workload'", gpu["concurrency"]["group"])
+        lane = gpu["env"]["MX_CI_GPU_LANE"]
+        self.assertIn("matrix.large && 'large-workload'", lane)
+        self.assertIn(lane.removeprefix("${{ ").removesuffix(" }}"), gpu["concurrency"]["group"])
         self.assertEqual(gpu["concurrency"]["cancel-in-progress"], "false")
+
+    def test_gpu_discovery_requires_two_usable_hosts_in_one_pool(self):
+        for case, nodes in [
+            ("empty inventory", []),
+            ("different pools", [gpu_node("a"), gpu_node("b")]),
+            ("MIG", [gpu_node(), gpu_node(mig="all-1g.10gb")]),
+            ("NotReady", [gpu_node(), gpu_node(ready=False)]),
+            ("cordoned", [gpu_node(), gpu_node(cordoned=True)]),
+            ("insufficient GPUs", [gpu_node(), gpu_node(gpus=1)]),
+            ("insufficient RDMA", [gpu_node(), gpu_node(rdma=1)]),
+        ]:
+            with self.subTest(case=case):
+                result = discover_pools(nodes, "multi-node", 2)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("No eligible GPU pools", result.stderr)
+
+    def test_gpu_discovery_counts_rdma_hosts_per_pool(self):
+        nodes = [
+            gpu_node("a", mig="all-1g.10gb", rdma=1), gpu_node("a"), gpu_node("a"),
+            gpu_node("b"), gpu_node("b"),
+        ]
+        result = discover_pools(nodes, "rdma", 3)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), ["a"])
+
+    def test_gpu_discovery_counts_fleet_gpus_across_pools(self):
+        other = gpu_node("c")
+        other["metadata"]["labels"]["nvidia.com/gpu.product"] = "NVIDIA-H100"
+        nodes = [gpu_node("a", gpus=8, rdma=0), gpu_node("b", gpus=8, rdma=0), other]
+        result = discover_pools(nodes, "fleet", 15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), ["a", "b"])
+
+    def test_gpu_discovery_does_not_count_hosts_with_untolerated_taints(self):
+        for key, effect, eligible in [
+            ("dedicated", "NoSchedule", False),
+            ("dedicated", "NoExecute", False),
+            ("dedicated", "PreferNoSchedule", True),
+            ("nvidia.com/gpu", "NoSchedule", True),
+            ("no-datadog", "NoExecute", True),
+            ("nvidia.com/gpu", "NoExecute", False),
+        ]:
+            with self.subTest(key=key, effect=effect):
+                tainted = gpu_node()
+                tainted["spec"]["taints"] = [{"key": key, "value": "other", "effect": effect}]
+                result = discover_pools([gpu_node(), tainted], "multi-node", 2)
+                if eligible:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout), ["gpu-pool"])
+                else:
+                    self.assertIn("No eligible GPU pools", result.stderr)
+                    self.assertNotEqual(result.returncode, 0)
 
     def test_inference_matrix_has_only_real_cases(self):
         jobs = workflow("modelexpress-inference-gpu-ci.yml")["jobs"]
@@ -180,7 +255,7 @@ class NightlyWorkflowTests(unittest.TestCase):
         match = re.search(r"fromJSON\('((?:''|[^'])*)'\)", include)
         partitions = json.loads(match[1].replace("''", "'"))
         self.assertEqual({key: len(rows) for key, rows in partitions.items()}, {
-            "vllm": 7, "sglang": 3, "sglang-mooncake": 1, "dynamo-vllm": 1, "dynamo-sglang": 1, "large": 7,
+            "vllm": 7, "sglang": 3, "sglang-mooncake": 1, "dynamo-vllm": 1, "dynamo-sglang": 1, "large": 13,
         })
         namespaces = set()
         for framework, cases in partitions.items():
@@ -201,19 +276,62 @@ class NightlyWorkflowTests(unittest.TestCase):
                     self.assertLessEqual(len(grove_label), 63, grove_label)
         large = [case for cases in partitions.values() for case in cases if case.get("large")]
         self.assertEqual(sorted(case["fleet_size"] for case in large if case["kind"] == "fleet"), ["15", "5", "5"])
+        self.assertEqual({case["name"] for case in large if case["placement"] == "multi-node"}, {
+            "P2P TP test (vllm TP=2 multi-node)",
+            "P2P TP test (sglang TP=2 multi-node)",
+            "P2P MLA model test (vllm TP=2)",
+            "P2P MLA model test (sglang TP=2)",
+            "P2P DP=2 test (vllm)",
+            "P2P DP=2 test (sglang)",
+            "P2P EP=2 test (vllm)",
+            "P2P EP=2 test (sglang)",
+        })
+        self.assertEqual({case["name"]: case["placement"] for case in large if case["kind"] == "dynamo"}, {
+            "P2P test with Dynamo (sglang disaggregated)": "rdma",
+            "P2P test with Dynamo (disaggregated)": "rdma",
+        })
         self.assertEqual(
-            {case["name"] for case in large if case["kind"] != "fleet"},
+            {case["name"]: case["placement"] for case in large if case["kind"] == "fleet"},
             {
-                "P2P TP test (vllm TP=2 multi-node)",
-                "P2P TP test (sglang TP=2 multi-node)",
-                "P2P test with Dynamo (sglang disaggregated)",
-                "P2P test with Dynamo (disaggregated)",
+                "P2P Fleet scale test (vLLM, 15 workers)": "fleet",
+                "P2P Rolling-update test (vllm, 5 workers)": "fleet",
+                "P2P Rolling-update test (sglang, 5 workers)": "fleet",
             },
         )
-        # Select the pool's slot array before indexing: slot zero must not
-        # fall through to the A100a array under expression truthiness rules.
-        lane = test["env"]["MX_CI_GPU_LANE"]
-        self.assertIn("a100b_slots) || fromJSON(needs.admission-slots.outputs.slots))[matrix.gpu_slot]", lane)
+        self.assertTrue(all("gpu_slot" not in case for case in large))
+        fleet_step = next(step for step in test["steps"] if step.get("name") == "Run fleet test")
+        fleet_manifest = re.search(r"\|\| '([^']+)'", fleet_step["with"]["manifest"])[1]
+        for cases in partitions.values():
+            for case in cases:
+                path = case.get("manifest", fleet_manifest)
+                placement = case["placement"]
+                pods = []
+                for doc in yaml.load_all((ROOT / path).read_text(), Loader=yaml.BaseLoader):
+                    if doc["kind"] == "DynamoGraphDeployment":
+                        pods.extend(
+                            service["extraPodSpec"] for service in doc["spec"]["services"].values()
+                            if "gpu" in service.get("resources", {}).get("requests", {})
+                        )
+                    elif doc["kind"] in {"Deployment", "Job", "StatefulSet"}:
+                        pods.append(doc["spec"]["template"]["spec"])
+                self.assertTrue(pods, path)
+                for pod in pods:
+                    self.assertEqual(pod["tolerations"], [
+                        {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"},
+                        {"key": "no-datadog", "operator": "Exists", "effect": "NoExecute"},
+                    ], path)
+                    selector = pod.get("nodeSelector", {})
+                    self.assertNotIn("agentpool", selector, path)
+                    affinity = pod["affinity"]
+                    required = "requiredDuringSchedulingIgnoredDuringExecution"
+                    terms = affinity["nodeAffinity"][required]["nodeSelectorTerms"]
+                    self.assertEqual(terms, [{"matchExpressions": [{
+                        "key": "agentpool", "operator": "In", "values": "${MX_CI_ELIGIBLE_GPU_POOLS}",
+                    }]}], path)
+                    if placement == "multi-node":
+                        self.assertEqual(selector["nvidia.com/mig.config"], "all-disabled", path)
+                    if placement != "fleet":
+                        self.assertIn("agentpool", [rule["topologyKey"] for rule in affinity["podAffinity"][required]], path)
 
     def test_sglang_mla_uses_fixed_token_pool_and_strict_vram_parity(self):
         manifest = yaml.load(
@@ -294,26 +412,39 @@ class NightlyWorkflowTests(unittest.TestCase):
     def test_python_toolchain_setup_is_bounded_and_failure_is_not_hidden(self):
         job = workflow("modelexpress-core-ci.yml")["jobs"]["python-test"]
         setup = next(step for step in job["steps"] if step.get("name") == "Install C toolchain")
-        self.assertEqual(setup["timeout-minutes"], "5")
-        self.assertLess(int(setup["timeout-minutes"]), int(job["timeout-minutes"]))
+        self.assertEqual(setup["timeout-minutes"], "15")
+        # The rest of the job took about 6.5 minutes in the Dec 11-15 nightlies.
+        self.assertGreaterEqual(int(job["timeout-minutes"]) - int(setup["timeout-minutes"]), 8)
         stubs = """
 command() { return "$COMPILER_MISSING"; }
-sudo() { printf '%s\n' "$*"; return "$APT_STATUS"; }
 g++() { echo compiler-ready; }
 """
-        for missing, apt_status in [("0", "0"), ("1", "0"), ("1", "23")]:
-            with self.subTest(missing=missing, apt_status=apt_status):
-                result, _ = execute(stubs + setup["run"], {
-                    "COMPILER_MISSING": missing, "APT_STATUS": apt_status,
-                })
-                self.assertEqual(result.returncode, int(apt_status))
-                if missing == "0":
-                    self.assertNotIn("apt-get", result.stdout)
-                elif apt_status == "0":
-                    self.assertIn("--no-install-recommends g++", result.stdout)
-                    self.assertIn("Acquire::http::Timeout=30", result.stdout)
-                else:
-                    self.assertNotIn("compiler-ready", result.stdout)
+        with tempfile.TemporaryDirectory() as directory:
+            # apt-install.sh runs in its own process, so fake apt-get, sudo and sleep on PATH instead of
+            # shell functions. Run as root, the script calls apt-get without sudo.
+            bin_dir = Path(directory)
+            (bin_dir / "apt-get").write_text('#!/usr/bin/env bash\nprintf \'apt-get %s\\n\' "$*"\nexit "$APT_STATUS"\n')
+            (bin_dir / "sudo").write_text('#!/usr/bin/env bash\nexec "$@"\n')
+            (bin_dir / "sleep").write_text("#!/usr/bin/env bash\n")
+            for tool in bin_dir.iterdir():
+                tool.chmod(0o755)
+            for missing, apt_status in [("0", "0"), ("1", "0"), ("1", "23")]:
+                with self.subTest(missing=missing, apt_status=apt_status):
+                    result, _ = execute(stubs + setup["run"], {
+                        "COMPILER_MISSING": missing, "APT_STATUS": apt_status,
+                        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                    })
+                    if missing == "0":
+                        self.assertEqual(result.returncode, 0)
+                        self.assertNotIn("apt-get", result.stdout)
+                    elif apt_status == "0":
+                        self.assertEqual(result.returncode, 0)
+                        self.assertIn("--no-install-recommends g++", result.stdout)
+                        self.assertIn("Acquire::http::Timeout=30", result.stdout)
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertEqual(result.stdout.count("update"), 3)
+                        self.assertNotIn("compiler-ready", result.stdout)
 
     def test_release_qualification_blocks_failed_missing_and_skipped_prerequisites(self):
         jobs = workflow("nightly-ci.yml")["jobs"]
@@ -520,3 +651,18 @@ class StageReleaseRcWorkflowTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AptInstallWorkflowTests(unittest.TestCase):
+    def test_workflows_install_ubuntu_packages_through_the_retry_script(self):
+        # A raw `apt-get install` fails the job when an Ubuntu server answers 404 for a file its index lists.
+        runs = []
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            for name, job in (workflow(path.name).get("jobs") or {}).items():
+                for step in job.get("steps") or []:
+                    if "apt-get" in step.get("run", "") or "apt-install.sh" in step.get("run", ""):
+                        runs.append((f"{path.name}:{name}", step["run"]))
+        self.assertGreaterEqual(len(runs), 11)
+        for where, run in runs:
+            self.assertNotIn("apt-get", run, where)
+            self.assertIn("bash .github/scripts/apt-install.sh", run, where)

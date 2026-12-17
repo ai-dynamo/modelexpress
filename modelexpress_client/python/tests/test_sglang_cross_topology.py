@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+
 from modelexpress.engines.sglang.cross_topology import (
     CheckpointCapture,
     plan_tensor,
@@ -101,6 +102,8 @@ def test_receive_verifies_checksum_and_rejects_corruption(monkeypatch, dtype):
         manifests.append(
             {
                 "schema": "test",
+                "regions": [[shard.data_ptr(), shard.nbytes]],
+                "publication_id": cross._publication_id([(0, "0"), (1, "1")], 2),
                 "catalog": [
                     [
                         "weight",
@@ -112,7 +115,7 @@ def test_receive_verifies_checksum_and_rejects_corruption(monkeypatch, dtype):
                 "agent": str(rank),
                 "device": 0,
                 "memory_type": "DRAM",
-                "metadata": base64.b64encode(b"metadata").decode(),
+                "metadata": base64.b64encode(str(rank).encode()).decode(),
                 "tensors": {
                     "weight": {
                         "shape": [4, 4],
@@ -144,7 +147,10 @@ def test_receive_verifies_checksum_and_rejects_corruption(monkeypatch, dtype):
             pass
 
         def add_remote_agent(self, metadata):
-            return "remote"
+            return metadata
+
+        def shutdown(self):
+            pass
 
     monkeypatch.setattr(cross, "NixlTransferManager", Manager)
     monkeypatch.setattr(
@@ -159,7 +165,10 @@ def test_receive_verifies_checksum_and_rejects_corruption(monkeypatch, dtype):
         lambda *args, **kwargs: InMemoryReferenceTransport(),
     )
     adapter = SimpleNamespace(
-        target_device="cpu", get_device_id=lambda: 0, get_worker_rank=lambda: 0
+        target_device="cpu",
+        get_device_id=lambda: 0,
+        get_worker_rank=lambda: 0,
+        all_gather_state=lambda state: (state,),
     )
     options = {
         "source_urls": ["0", "1"],
@@ -185,6 +194,25 @@ def test_receive_verifies_checksum_and_rejects_corruption(monkeypatch, dtype):
             )
         with pytest.raises(ValueError, match="checkpoint, config or group mismatch"):
             cross._receive(adapter, options, {"schema": "wrong"})
+        adapter.all_gather_state = lambda state: (state, (None, "another run"))
+        with pytest.raises(ValueError, match="different source publications"):
+            cross._receive(adapter, options, {"schema": "test"})
+        adapter.all_gather_state = lambda state: (state, ("peer timed out", None))
+        with pytest.raises(ValueError, match="peer timed out"):
+            cross._receive(adapter, options, {"schema": "test"})
+        adapter.all_gather_state = lambda state: (state,)
+        manifests[1]["metadata"] = manifests[0]["metadata"]
+        before = len(cross._sessions)
+        with pytest.raises(ValueError, match="stale NIXL CPU registration"):
+            cross._receive(adapter, options, {"schema": "test"})
+        assert len(cross._sessions) == before
+        manifests[1]["regions"][0][1] -= 1
+        with pytest.raises(ValueError, match="exceeds registered arena"):
+            cross._receive(adapter, options, {"schema": "test"})
+        manifests[1]["regions"][0][1] += 1
+        manifests[1]["agent"] = "restarted"
+        with pytest.raises(ValueError, match="mixed or incomplete"):
+            cross._receive(adapter, options, {"schema": "test"})
         manifests[1]["rank"] = 0
         with pytest.raises(ValueError, match="each TP rank exactly once"):
             cross._receive(adapter, options, {"schema": "test"})
@@ -698,3 +726,62 @@ def test_batched_input_split_across_descriptor_sets(monkeypatch):
     assert max(stream.transport.batch_sizes) == 2
     assert stream.verified_inputs == len(source)
     assert not registered
+
+
+def test_native_publication_replays_rank_zero_order(monkeypatch):
+    from modelexpress.engines.sglang import cross_topology as cross
+
+    class Manager:
+        def __init__(self, name, device):
+            self.agent_name = f"agent-{device}"
+
+        def initialize(self):
+            pass
+
+        def register_tensors(self, registrations):
+            return self.agent_name.encode()
+
+    monkeypatch.setattr(cross, "NixlTransferManager", Manager)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(cross, "_sessions", [])
+    server_type = cross.ThreadingHTTPServer
+    monkeypatch.setattr(
+        cross,
+        "ThreadingHTTPServer",
+        lambda address, handler: server_type((address[0], 0), handler),
+    )
+    options = {"bind_host": "127.0.0.1", "source_urls": []}
+    identity = {"schema": cross._SCHEMA}
+    weights = [("w", torch.arange(8)), ("b", torch.ones(4))]
+    members = [(0, "agent-0"), (1, "agent-1")]
+    servers = []
+    try:
+        for rank in range(2):
+            capture = CheckpointCapture(rank, 2, "cpu", 1000)
+            list(capture(weights if rank == 0 else reversed(weights)))
+            adapter = SimpleNamespace(
+                get_worker_rank=lambda rank=rank: rank,
+                get_device_id=lambda rank=rank: rank,
+                build_identity=lambda: SimpleNamespace(tensor_parallel_size=2),
+                all_gather_state=lambda state, rank=rank: [
+                    *members[:rank],
+                    state,
+                    *members[rank + 1 :],
+                ],
+            )
+            cross._publish(capture, adapter, options, identity)
+            server = cross._sessions[-1]
+            servers.append(server)
+            options["source_urls"].insert(
+                0, f"http://127.0.0.1:{server.server_port}/manifest"
+            )
+        manifests, shapes, _, domains = cross._native_metadata(
+            options, identity, cross.receive_settings(options)
+        )
+        assert [m["rank"] for m in manifests] == [0, 1]
+        assert list(shapes) == ["w", "b"]
+        assert [s.session for s in domains["w"]] == ["agent-0", "agent-1"]
+    finally:
+        for server in servers:
+            server.shutdown()
+            server.server_close()
