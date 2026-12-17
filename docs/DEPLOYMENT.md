@@ -1831,7 +1831,9 @@ required recovery after a failed live install.
 ### Experimental SGLang cross-topology POC
 
 `MX_SGLANG_CROSS_TOPOLOGY` is an opt-in JSON configuration for HF-input
-TP-to-TP loading. It bypasses the normal strategy chain: the source loads
+TP-to-TP loading. It requires the NIXL transport and the INFERENCE policy.
+Only the main model uses this path. Speculative draft models follow their
+usual loading policy. The source loads
 from disk and the target must receive every weight over NIXL, with no disk
 fallback. Start and health-check the source before starting the target. This
 path does not elect a disk seed, discover sources, or coordinate concurrent
@@ -1850,8 +1852,12 @@ was validated on GB200 with a TP2 source and TP1 target on separate nodes:
 all 296 final tensors and three greedy generations, including log probabilities,
 matched native loading exactly. This does not qualify the full 1.56 TB model.
 All source ranks must consume the same complete HF tensor catalog. Iterator order may differ
-between source ranks; the receiver replays the first source manifest's order. Use only trusted, isolated test networks: the
-explicit source HTTP endpoints expose registration metadata without auth.
+between source ranks. Receivers replay source rank zero's order even if
+the endpoint list is reordered. Deploy both sides together. Manifest v4
+requires a common publication ID and registered CPU arena bounds. Older
+manifests are rejected. Use a fresh group ID for each load on a trusted,
+isolated network because the explicit HTTP endpoints expose registration
+metadata without authentication.
 
 For a TP2 source, set:
 
