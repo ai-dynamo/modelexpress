@@ -1213,20 +1213,21 @@ def _publish_context():
 
 
 @pytest.mark.parametrize(
-    ("engine_ready", "cache_state", "level", "reason"),
+    ("engine_ready_at", "cache_state", "level", "reason"),
     [
-        (True, None, logging.INFO, "no cache files were found"),
-        (False, None, logging.WARNING, "engine did not become ready"),
-        (True, "unreadable", logging.WARNING, "cache files could not be inspected"),
-        (True, 9, logging.WARNING, "cache files did not become ready"),
-        (True, 1, logging.WARNING, "publication did not succeed"),
+        (0, None, logging.INFO, "no cache files were found"),
+        (11, None, logging.INFO, "no cache files were found"),
+        (None, None, logging.WARNING, "engine did not become ready"),
+        (0, "unreadable", logging.WARNING, "cache files could not be inspected"),
+        (0, 9, logging.WARNING, "cache files did not become ready"),
+        (0, 1, logging.WARNING, "publication did not succeed"),
     ],
 )
 def test_artifact_publish_timeout_names_cache(
-    monkeypatch, tmp_path, caplog, engine_ready, cache_state, level, reason
+    monkeypatch, tmp_path, caplog, engine_ready_at, cache_state, level, reason
 ):
     monkeypatch.setenv("MX_ARTIFACT_TRANSFER", "1")
-    monkeypatch.setenv("MX_ARTIFACT_READY_TIMEOUT_SECS", "10")
+    monkeypatch.setenv("MX_ARTIFACT_READY_TIMEOUT_SECS", "12")
     monkeypatch.setattr(
         artifact_lifecycle,
         "_create_artifact_transport",
@@ -1250,7 +1251,7 @@ def test_artifact_publish_timeout_names_cache(
         lambda: [(transfer, _identity())],
         engine_label="vLLM",
         ready_fn_factory=lambda roots: artifact_lifecycle.ArtifactReadiness(
-            roots, lambda: engine_ready
+            roots, lambda: engine_ready_at is not None and clock() >= engine_ready_at
         ),
         artifact_publish_fn=publish,
         scheduled_publishers=scheduled,
@@ -1265,7 +1266,6 @@ def test_artifact_publish_timeout_names_cache(
     clock.return_value = 10
     assert not publisher._try_publish()
     assert not publisher._stop_event.is_set()
-    assert publish.call_count == int(cache_state == 1)
 
     if cache_state == "unreadable":
         cache_subdir = cache_root / "nested"
@@ -1280,13 +1280,14 @@ def test_artifact_publish_timeout_names_cache(
         monkeypatch.setattr(os, "scandir", deny_cache_subdir)
 
     with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
-        clock.return_value = 11
+        clock.return_value = 15
         assert not publisher._try_publish()
 
     assert publisher._stop_event.is_set()
+    assert publish.call_count == int(cache_state == 1)
     record = caplog.records[-1]
     assert record.levelno == level
-    assert f"name=triton_cache elapsed=11s timeout=10s ({reason})" in record.message
+    assert f"name=triton_cache elapsed=15s timeout=12s ({reason})" in record.message
     assert "Giving up on source publish" not in caplog.text
 
 

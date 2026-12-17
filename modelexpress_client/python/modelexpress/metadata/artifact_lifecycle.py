@@ -448,7 +448,7 @@ class ArtifactReadiness:
         )
 
     def _timeout_reason(self) -> tuple[int, str]:
-        if not self._engine_ready:
+        if not self._engine_ready and not self._ready_fn():
             return logging.WARNING, "engine did not become ready"
         if self._was_ready:
             return logging.WARNING, "publication did not succeed"
