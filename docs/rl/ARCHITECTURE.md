@@ -797,7 +797,8 @@ other. This lets each sender stream a model larger than its two buffers.
 **Setup.** For `TRAINER`, the ModelExpress SGLang plugin initializes the
 rank's NIXL agent and registers the loaded GPU weights at engine startup.
 The first refit connects to the trainer. If the weights move, the receiver
-registers their new storage before pulling.
+registers their new storage before pulling. Registration rejects parameters
+that write to the same bytes. Disjoint strided views can share storage.
 
 Each sender calls `trainer.bind_tensors(source)` with a
 `BufferedTensorSource`. The MX trainer client registers the buffers and

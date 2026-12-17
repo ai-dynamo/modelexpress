@@ -29,6 +29,7 @@ from ...refit.buffered_pull import (
     decode_bucket_notification,
     storage_span,
 )
+from ...refit.reshard.geometry import overlapping_destination_groups
 from ...refit.reshard.rendezvous import (
     decode_shard_table,
     decode_stable_manifest,
@@ -166,6 +167,9 @@ class BufferedTrainerNixlUpdateMethod(UpdateMethod):
     def _register_destination(self, tensors) -> None:
         if not tensors or any(not param.is_cuda for param in tensors.values()):
             raise ValueError("buffered trainer pull requires CUDA weights")
+        overlaps = overlapping_destination_groups(tensors.items())
+        if overlaps:
+            raise ValueError(f"overlapping rollout weights: {', '.join(overlaps[0])}")
         layout = self._destination_layout(tensors)
         self._manager.initialize()
         try:

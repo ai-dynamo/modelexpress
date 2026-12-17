@@ -231,6 +231,30 @@ def test_bucket_must_fit_in_registered_slot(offset):
         )
 
 
+def test_registration_rejects_overlapping_writes_but_accepts_interleaved_views(monkeypatch):
+    manager = Mock()
+    monkeypatch.setattr(buffered_trainer, "NixlTransferManager", lambda **kwargs: manager)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", True)
+    weights = torch.zeros(4)
+    tensors = {"first": weights, "second": weights[1:3]}
+    header = torch.empty(buffered_trainer.BUFFERED_HEADER_BYTES, dtype=torch.uint8)
+    monkeypatch.setattr(buffered_trainer.torch, "empty", Mock(return_value=header))
+
+    def register():
+        return buffered_trainer.BufferedTrainerNixlUpdateMethod(
+            reader_id="0", device_id=0, worker_id="rollout", tensors=lambda: tensors, timeout=1
+        )
+
+    with pytest.raises(ValueError, match="overlap.*first.*second"):
+        register()
+    manager.initialize.assert_not_called()
+
+    tensors = {"first": weights[::2], "second": weights[1::2]}
+    method = register()
+    manager.register_tensors.assert_called_once()
+    method.close()
+
+
 def test_register_mixed_destination_dtypes(monkeypatch):
     manager = Mock()
     monkeypatch.setattr(buffered_trainer, "NixlTransferManager", lambda **kwargs: manager)
