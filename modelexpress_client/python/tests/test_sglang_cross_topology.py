@@ -201,8 +201,19 @@ def test_receive_verifies_checksum_and_rejects_corruption(monkeypatch, dtype):
         with pytest.raises(ValueError, match="peer timed out"):
             cross._receive(adapter, options, {"schema": "test"})
         adapter.all_gather_state = lambda state: (state,)
-        manifests[1]["metadata"] = manifests[0]["metadata"]
         before = len(cross._sessions)
+
+        def fail_init(self):
+            raise RuntimeError("NIXL unavailable")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Manager, "initialize", fail_init)
+            with pytest.raises(
+                ValueError, match="source binding failed: .*NIXL unavailable"
+            ):
+                cross._receive(adapter, options, {"schema": "test"})
+            assert len(cross._sessions) == before
+        manifests[1]["metadata"] = manifests[0]["metadata"]
         with pytest.raises(ValueError, match="stale NIXL CPU registration"):
             cross._receive(adapter, options, {"schema": "test"})
         assert len(cross._sessions) == before
@@ -753,7 +764,7 @@ def test_native_publication_replays_rank_zero_order(monkeypatch):
     options = {"bind_host": "127.0.0.1", "source_urls": []}
     identity = {"schema": cross._SCHEMA}
     weights = [("w", torch.arange(8)), ("b", torch.ones(4))]
-    members = [(0, "agent-0"), (1, "agent-1")]
+    members = [(0, "agent-0", None), (1, "agent-1", None)]
     servers = []
     try:
         for rank in range(2):
@@ -785,3 +796,34 @@ def test_native_publication_replays_rank_zero_order(monkeypatch):
         for server in servers:
             server.shutdown()
             server.server_close()
+
+
+@pytest.mark.parametrize("local", [True, False])
+def test_failed_registration_stops_publication(monkeypatch, local):
+    from unittest.mock import Mock
+
+    from modelexpress.engines.sglang import cross_topology as cross
+
+    manager = Mock(agent_name="agent-0")
+    if local:
+        manager.register_tensors.side_effect = RuntimeError("registration unavailable")
+    monkeypatch.setattr(cross, "NixlTransferManager", lambda *args: manager)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(cross, "_sessions", [])
+    adapter = Mock()
+    adapter.get_worker_rank.return_value = 0
+    adapter.build_identity.return_value.tensor_parallel_size = 2
+    other_error = None if local else "registration unavailable"
+    adapter.all_gather_state.side_effect = lambda state: (
+        state,
+        (1, "agent-1", other_error),
+    )
+    capture = CheckpointCapture(0, 2, "cpu", 1000)
+    list(capture([("w", torch.arange(8))]))
+    with pytest.raises(
+        ValueError, match="source registration failed: .*registration unavailable"
+    ):
+        cross._publish(capture, adapter, {}, {})
+    adapter.all_gather_state.assert_called_once()
+    manager.shutdown.assert_called_once()
+    assert not cross._sessions
