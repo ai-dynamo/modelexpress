@@ -56,6 +56,9 @@ from modelexpress_rl.inference.engines.vllm.stream_windows import (
     windowed_weights,
 )
 
+from modelexpress_rl.inference.engines.vllm.checkpoint_load_plan import (
+    checkpoint_loader,
+)
 from modelexpress_rl.inference.engines.vllm.install_plan import (
     EngineInstallPlan,
     SourceInstallPlan,
@@ -1062,15 +1065,6 @@ class _VllmInstaller(EngineInstaller):
         if self._checkpoint_load_plan is not None:
             self._checkpoint_load_plan.install(path, peers=_tensor_parallel_peers())
             return
-        try:
-            from vllm.model_executor.model_loader.default_loader import (
-                DefaultModelLoader,
-            )
-        except (ImportError, AttributeError) as error:
-            raise RuntimeError(
-                "ModelExpress refit requires vLLM's default model loader"
-            ) from error
-
         load_config = copy.copy(self._vllm_config.load_config)
         try:
             load_config.load_format = "safetensors"
@@ -1079,7 +1073,12 @@ class _VllmInstaller(EngineInstaller):
         model_config = copy.copy(self._model_config)
         model_config.model = str(path)
         model_config.revision = None
-        loader = DefaultModelLoader(load_config)
+        try:
+            loader = checkpoint_loader(load_config, path)
+        except (ImportError, AttributeError) as error:
+            raise RuntimeError(
+                "ModelExpress refit requires vLLM's default model loader"
+            ) from error
 
         self._reload(lambda _aliases: loader.load_weights(self._model, model_config))
         # Same synchronize as install_tensors, so a checkpoint refit
@@ -1098,7 +1097,6 @@ class _VllmInstaller(EngineInstaller):
         then exactly a full reload.
         """
         from safetensors import safe_open
-        from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
         from vllm.model_executor.model_loader.reload.layerwise import LAYERWISE_INFO
 
         started = time.perf_counter()
@@ -1144,7 +1142,7 @@ class _VllmInstaller(EngineInstaller):
             model_config = copy.copy(self._model_config)
             model_config.model = str(path)
             model_config.revision = None
-            rest = DefaultModelLoader(load_config).get_all_weights(
+            rest = checkpoint_loader(load_config, path).get_all_weights(
                 model_config, self._model
             )
             self._model.load_weights(

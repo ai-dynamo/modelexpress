@@ -3,6 +3,7 @@
 
 """Checkpoint source ownership and orchestration of public vLLM reload APIs."""
 
+import json
 import sys
 import time
 from datetime import timedelta
@@ -191,6 +192,81 @@ def test_fallback_mutation_does_not_touch_checkpoint_sources(case):
     assert torch.equal(target._model.weight, torch.full((2, 2), 3.0))
     assert "native" in api.events
     assert "load" in api.events
+
+
+def _write_two_shard_checkpoint(root, first, second, tied):
+    root.mkdir()
+    save_file(first, root / "model-00001-of-00002.safetensors")
+    save_file(second, root / "model-00002-of-00002.safetensors")
+    weight_map = {name: "model-00001-of-00002.safetensors" for name in first}
+    weight_map.update({name: "model-00002-of-00002.safetensors" for name in second})
+    (root / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": weight_map})
+    )
+    (root / "config.json").write_text(json.dumps({"tie_word_embeddings": tied}))
+
+
+@pytest.mark.parametrize("tied", [True, False])
+def test_load_plan_skips_a_stale_tied_alias(tmp_path, monkeypatch, tied):
+    api = install_api(monkeypatch)
+    model = torch.nn.Module()
+    model.model = torch.nn.Module()
+    model.model.embed_tokens = torch.nn.Linear(2, 1, bias=False)
+    model.model.norm = torch.nn.Linear(1, 1, bias=False)
+    model.lm_head = torch.nn.Linear(2, 1, bias=False)
+    if tied:
+        model.lm_head.weight = model.model.embed_tokens.weight
+        # The native tied loader accepts lm_head.weight into the shared head.
+        model.fallbacks = ("lm_head.weight",)
+    else:
+        model.fallbacks = ()
+
+    def native(weights):
+        for name, source in weights:
+            model.get_parameter(name).copy_(source)
+
+    model.load_weights = native
+    embedding = torch.tensor([[2.0, 3.0]])
+    head = torch.tensor([[8.0, 9.0]])
+    # A delta advanced the embedding but left the seed's alias bytes behind.
+    stale = torch.tensor([[1.0, 2.0]])
+    _write_two_shard_checkpoint(
+        tmp_path / "seed",
+        {"model.embed_tokens.weight": torch.zeros(1, 2)},
+        {"lm_head.weight": torch.zeros(1, 2), "model.norm.weight": torch.zeros(1, 1)},
+        tied,
+    )
+    # The alias shares its shard with a real tensor, so the shard is read.
+    path = tmp_path / "prepared"
+    _write_two_shard_checkpoint(
+        path,
+        {"model.embed_tokens.weight": embedding},
+        {
+            "lm_head.weight": stale if tied else head,
+            "model.norm.weight": torch.tensor([[5.0]]),
+        },
+        tied,
+    )
+    target = _VllmInstaller(
+        model=model,
+        vllm_config=SimpleNamespace(
+            quant_config=None, load_config=SimpleNamespace(load_format="auto")
+        ),
+        model_config=SimpleNamespace(
+            model=str(tmp_path / "seed"), revision=None, dtype=torch.float32
+        ),
+        device=torch.device("cpu"),
+    )
+    monkeypatch.setattr(target, "_synchronize", api.fence)
+    monkeypatch.setenv("MX_REFIT_CHECKPOINT_LOAD_PLAN", "true")
+    target.configure_checkpoint(None)
+
+    target.install_checkpoint(path)
+
+    assert torch.equal(model.lm_head.weight.detach(), embedding if tied else head)
+    assert torch.equal(model.model.norm.weight.detach(), torch.tensor([[5.0]]))
+    planned = {meta.name for meta in api.schema[-1]}
+    assert ("lm_head.weight" in planned) is not tied
 
 
 def test_loader_names_are_used_for_plan(case):

@@ -585,6 +585,14 @@ For a single-file seed, the trainer and the generator both read the
 `full/<initial_base_version_id>/`. A cached seed whose tied names differ from
 the seed's `config.json` is rebuilt from the seed.
 
+Deltas never write the alias, so a working copy of the seed keeps the seed's
+alias bytes on disk after the embedding changes. When a generator reloads a
+prepared checkpoint, it drops tied aliases from the weights it loads, so the
+stale bytes cannot overwrite a head that the model loader filled from the
+embedding. This covers the SGLang installer and, for vLLM, the full checkpoint
+reload, the checkpoint load plan, and the rest of the checkpoint that a
+surgical install falls back to.
+
 For tied models, full checkpoints published by earlier ModelExpress releases can
 contain `lm_head.weight`. Two cases then fail the exact tensor-set check:
 

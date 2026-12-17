@@ -56,6 +56,9 @@ from modelexpress_rl.inference.source import ObjectStorageSourceResolver
 from modelexpress_rl.s3 import ImmutableS3Conflict, S3Client, _TransferManagerDownloader
 from modelexpress_rl.utils import checksum_factory, compress_delta, compute_delta
 
+from modelexpress_rl.inference.engines.sglang.installer import _SglangInstaller
+from tests.test_refit_sglang_adapter import _install_sglang_modules
+from tests.test_refit_sglang_adapter import _runner as _sglang_runner
 from tests.test_refit_trainer_s3 import _MemoryS3 as _TrainerStorage
 from tests.test_refit_trainer_s3 import _trainer, _write_safetensors, refit_server
 
@@ -4531,3 +4534,99 @@ def test_tied_alias_is_omitted_from_published_full_and_delta_replay(
             receiver.release(prepared)
     finally:
         receiver.close()
+
+
+@pytest.mark.parametrize("tied", [True, False])
+def test_sglang_install_skips_the_stale_tied_alias_of_a_seed_working_copy(
+    monkeypatch, tmp_path, refit_server, tied
+):
+    service, server_url = refit_server
+    config = json.dumps({"tie_word_embeddings": tied})
+    embedding = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    head = embedding.clone() if tied else torch.tensor([[7.0, 8.0], [9.0, 10.0]])
+    weight = torch.tensor([5.0, 6.0])
+    norm = torch.tensor([11.0])
+    # The seed's alias shares its shard with a real tensor, so the shard is read.
+    first = {"model.embed_tokens.weight": embedding, "weight": weight}
+    second = {"lm_head.weight": head, "model.norm.weight": norm}
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    _write_safetensors(seed / "model-00001-of-00002.safetensors", first)
+    _write_safetensors(seed / "model-00002-of-00002.safetensors", second)
+    weight_map = {name: "model-00001-of-00002.safetensors" for name in first}
+    weight_map.update({name: "model-00002-of-00002.safetensors" for name in second})
+    (seed / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": weight_map})
+    )
+    (seed / "config.json").write_text(config)
+    storage = _TrainerStorage()
+    monkeypatch.setattr(
+        canonical_delta_module, "S3Client", lambda **_kwargs: _MemoryS3(storage.objects)
+    )
+    trainer_seed = tmp_path / "trainer-seed"
+    trainer_seed.mkdir()
+    (trainer_seed / "config.json").write_text(config)
+    trainer, _ = _trainer(
+        monkeypatch, trainer_seed, server_url, {**first, **second}, storage=storage
+    )
+    target = service.target
+    target.uid = "version-1"
+    target.object_storage.uri = "s3://weights/tests/v1/model.safetensors.index.json"
+    target.state = refit_pb2.WEIGHT_VERSION_STATE_STAGING
+    target.payload_format = refit_pb2.WEIGHT_PAYLOAD_FORMAT_XOR_DELTA
+    target.base_version_id = "base-a"
+    updated_head = embedding + 1 if tied else head + 1
+    try:
+        trainer.stage_shard(
+            version=WeightVersionRef(target.uid),
+            tensors=[
+                ("model.embed_tokens.weight", embedding + 1),
+                ("lm_head.weight", updated_head),
+                ("weight", weight + 1),
+                ("model.norm.weight", norm + 1),
+            ],
+        ).publish()
+    finally:
+        trainer.close()
+    target.state = refit_pb2.WEIGHT_VERSION_STATE_READY
+    version = _weight_version(target)
+
+    loaded = {}
+
+    class Loader:
+        def _get_weights_iterator(self, source):
+            for shard in sorted(Path(source.model_or_path).glob("*.safetensors")):
+                yield from load_file(shard).items()
+
+        def load_weights_and_postprocess(self, _model, weights, _device):
+            # SGLang's tied last pipeline rank copies the embedding into its
+            # head, then accepts a later lm_head.weight over it.
+            for name, tensor in weights:
+                loaded[name] = tensor
+                if tied and name == "model.embed_tokens.weight":
+                    loaded["head"] = tensor
+                elif name == "lm_head.weight":
+                    loaded["head"] = tensor
+
+    _install_sglang_modules(monkeypatch, Loader())
+    receiver = _tied_receiver(seed, tmp_path / "cache")
+    try:
+        prepared = receiver.prepare(
+            version=version,
+            source=ObjectStorageUpdateSource(
+                storage=version.object_storage, payload_format=version.payload_format
+            ),
+        )
+        on_disk = load_file(
+            prepared.checkpoint.path / "model-00002-of-00002.safetensors"
+        )
+        assert torch.equal(on_disk["lm_head.weight"], head if tied else head + 1)
+        with receiver.installation_context(prepared):
+            _SglangInstaller(_sglang_runner(tmp_path)).install(prepared)
+        receiver.release(prepared)
+    finally:
+        receiver.close()
+
+    assert torch.equal(loaded["head"], updated_head)
+    assert ("lm_head.weight" in loaded) is not tied
+    assert torch.equal(loaded["model.norm.weight"], norm + 1)

@@ -16,12 +16,33 @@ import torch
 
 from modelexpress_rl.refit.reshard.types import IncompleteRefit
 from modelexpress_rl.refit.timing import refit_span
-from modelexpress_rl.utils import index_checkpoint_tensors
+from modelexpress_rl.utils import index_checkpoint_tensors, tied_tensor_names
 
 from .install_plan import _tensor_geometry
 
 if TYPE_CHECKING:
     from .inplace import Peers
+
+
+def checkpoint_loader(load_config, path: str | Path):
+    """Return vLLM's default loader for the prepared checkpoint at ``path``.
+
+    A delta leaves the seed's tied alias bytes stale on disk, so the loader
+    drops the aliases that the checkpoint's config.json ties.
+    """
+    from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+
+    tied = tied_tensor_names(path)
+    if not tied:
+        return DefaultModelLoader(load_config)
+
+    class _TiedAliasFilter(DefaultModelLoader):
+        def get_all_weights(self, model_config, model):
+            for item in super().get_all_weights(model_config, model):
+                if item[0] not in tied:
+                    yield item
+
+    return _TiedAliasFilter(load_config)
 
 
 def _layout(model, device):
@@ -161,9 +182,6 @@ class CheckpointLoadPlanInstaller:
         with set_current_vllm_config(self._vllm_config):
             with _agree(peers, "validation"):
                 from vllm.distributed.weight_transfer.base import ParamMeta
-                from vllm.model_executor.model_loader.default_loader import (
-                    DefaultModelLoader,
-                )
                 from vllm.model_executor.model_loader.reload import (
                     finish_reload,
                     load_planned,
@@ -180,7 +198,7 @@ class CheckpointLoadPlanInstaller:
                 model_config = copy.copy(self._model_config)
                 object.__setattr__(model_config, "model", str(path))
                 object.__setattr__(model_config, "revision", None)
-                loader = DefaultModelLoader(load_config)
+                loader = checkpoint_loader(load_config, path)
                 # Keep source storage, including mmap views, until synchronization.
                 sources = list(loader.get_all_weights(model_config, self._model))
                 schema = self._validate_sources(sources)
