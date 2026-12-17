@@ -145,6 +145,108 @@ def test_apply_weight_iter_rejects_fp8_indexer_weight_without_scale():
     assert len(loads) == 1
 
 
+_INDEXER = "model.layers.0.self_attn.indexer"
+
+
+class _IndexerWkTarget(nn.Module):
+    """A target with a BF16 indexer wk, optionally carrying an FP8 scale parameter."""
+
+    def __init__(self, scale_param: bool):
+        super().__init__()
+        parent = self
+        for part in f"{_INDEXER}.wk".split("."):
+            child = nn.Module()
+            parent.add_module(part, child)
+            parent = child
+        parent.weight = nn.Parameter(
+            torch.zeros(128, 256, dtype=torch.bfloat16), requires_grad=False
+        )
+        if scale_param:
+            parent.weight_scale_inv = nn.Parameter(torch.ones(1, 2), requires_grad=False)
+        self.loads = []
+
+    def load_weights(self, items):
+        self.loads.append(list(items))
+
+
+def _reusing_stream(weights):
+    """Zero each source buffer as soon as the consumer advances past it."""
+    for name, tensor in weights:
+        yield name, tensor
+        tensor.zero_()
+
+
+def _fp8_indexer_wk(scale: torch.Tensor, scale_first: bool):
+    weight = torch.randn(128, 256).to(torch.float8_e4m3fn)
+    weights = [(f"{_INDEXER}.wk.weight", weight), (f"{_INDEXER}.wk.weight_scale_inv", scale)]
+    if scale_first:
+        weights.reverse()
+    weights.insert(1, ("lm_head.weight", torch.ones(2)))
+    return weight.clone(), scale.clone(), weights
+
+
+@pytest.mark.parametrize("scale_kind", ["block", "channel"])
+@pytest.mark.parametrize("scale_first", [False, True])
+def test_apply_weight_iter_dequantizes_fp8_indexer_wk_without_target_scale(scale_kind, scale_first):
+    """A target without a wk scale parameter receives only the BF16 weight."""
+    if scale_kind == "block":
+        scale = torch.tensor([[2.0, 0.5]])
+    else:
+        scale = torch.linspace(0.5, 2.0, 128)
+    weight, scale, weights = _fp8_indexer_wk(scale, scale_first)
+    if scale_kind == "block":
+        expanded = torch.cat([torch.full((128, 128), 2.0), torch.full((128, 128), 0.5)], dim=1)
+    else:
+        expanded = scale[:, None].expand(128, 256)
+    model = _IndexerWkTarget(scale_param=False)
+    result = LoadResult(value=model, model=model)
+    adapter = object.__new__(VllmAdapter)
+
+    assert adapter.apply_weight_iter(result, _reusing_stream(weights)) is result
+
+    assert len(model.loads) == 1
+    loaded = dict(model.loads[0])
+    assert list(loaded) == ["lm_head.weight", f"{_INDEXER}.wk.weight"]
+    assert loaded[f"{_INDEXER}.wk.weight"].dtype == torch.bfloat16
+    torch.testing.assert_close(
+        loaded[f"{_INDEXER}.wk.weight"],
+        (weight.float() * expanded).to(torch.bfloat16),
+    )
+
+
+@pytest.mark.parametrize("scale_first", [False, True])
+def test_apply_weight_iter_pairs_fp8_indexer_wk_with_target_scale(scale_first):
+    """A target with a wk scale parameter keeps the FP8 pass-through and pair replay."""
+    weight, scale, weights = _fp8_indexer_wk(torch.tensor([[2.0, 0.5]]), scale_first)
+    model = _IndexerWkTarget(scale_param=True)
+    result = LoadResult(value=model, model=model)
+    adapter = object.__new__(VllmAdapter)
+
+    assert adapter.apply_weight_iter(result, _reusing_stream(weights)) is result
+
+    assert len(model.loads) == 2
+    assert [name for name, _ in model.loads[0]] == [name for name, _ in weights]
+    replay = dict(model.loads[1])
+    assert set(replay) == {f"{_INDEXER}.wk.weight", f"{_INDEXER}.wk.weight_scale_inv"}
+    assert replay[f"{_INDEXER}.wk.weight"].dtype == torch.float8_e4m3fn
+    torch.testing.assert_close(replay[f"{_INDEXER}.wk.weight"].float(), weight.float())
+    torch.testing.assert_close(replay[f"{_INDEXER}.wk.weight_scale_inv"], scale)
+
+
+def test_apply_weight_iter_rejects_fp8_indexer_wk_without_scale_for_dequant():
+    """A held FP8 weight whose scale never arrives still fails after the load."""
+    model = _IndexerWkTarget(scale_param=False)
+    weight = torch.ones(128, 256).to(torch.float8_e4m3fn)
+    adapter = object.__new__(VllmAdapter)
+
+    with pytest.raises(RuntimeError, match="stream lacks an FP8 indexer wk weight or scale"):
+        adapter.apply_weight_iter(
+            LoadResult(value=model, model=model), iter([(f"{_INDEXER}.wk.weight", weight)])
+        )
+
+    assert model.loads == [[]]
+
+
 def test_worker_rank_uses_torch_distributed_global_rank():
     config = _vllm_config(rank=2, tp_size=4, pp_size=2)
     device = torch.device("cuda", 0)
