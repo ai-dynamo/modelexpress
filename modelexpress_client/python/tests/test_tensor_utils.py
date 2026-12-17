@@ -5,6 +5,7 @@
 
 import types
 
+import pytest
 import torch
 import torch.nn as nn
 
@@ -12,12 +13,13 @@ from modelexpress import tensor_utils
 from modelexpress.accelerators import CudaAcceleratorBackend
 from modelexpress.tensor_utils import (
     _find_hidden_accel_tensors,
+    adopt_bare_tensors,
     adopt_hidden_tensors,
     capture_tensor_attrs,
     collect_module_tensors,
-    host_resident_parameters,
     safe_checksum,
     storage_view,
+    undiscovered_parameters,
 )
 
 
@@ -211,6 +213,27 @@ class TestAdoptHiddenTensors:
         assert any(name.endswith("_0") for name in buf_names)
 
 
+class TestAdoptBareTensors:
+    def test_promotes_bare_backend_tensors_only(self, mock_accelerator_backend_cls):
+        backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+        module = nn.Module()
+        module.child = nn.Module()
+        module.child.W_UV = torch.randn(4)
+        module.param = nn.Parameter(torch.randn(4))
+        module.register_buffer("buf", torch.randn(4))
+        module.kv_cache = torch.randn(4)
+
+        assert adopt_bare_tensors(module, backend) == 1
+        assert set(dict(module.named_buffers())) == {"buf", "child.W_UV"}
+        assert set(dict(module.named_parameters())) == {"param"}
+        assert "kv_cache" not in dict(module.named_buffers())
+
+    def test_cpu_tensors_ignored(self):
+        module = nn.Module()
+        module.W_UV = torch.randn(4)
+        assert adopt_bare_tensors(module) == 0
+
+
 # ---------------------------------------------------------------------------
 # capture_tensor_attrs
 # ---------------------------------------------------------------------------
@@ -336,11 +359,11 @@ class TestStorageView:
 
 
 # ---------------------------------------------------------------------------
-# host_resident_parameters
+# undiscovered_parameters
 # ---------------------------------------------------------------------------
 
 
-class TestHostResidentParameters:
+class TestUndiscoveredParameters:
     def test_lists_non_empty_parameters_outside_accelerator(
         self, mock_accelerator_backend_cls
     ):
@@ -350,13 +373,31 @@ class TestHostResidentParameters:
         model.on_host = nn.Parameter(torch.empty(4))
         model.empty_on_host = nn.Parameter(torch.empty(0))
         model.register_buffer("host_buffer", torch.empty(4))
-        assert host_resident_parameters(model, backend) == ["on_host"]
+        assert undiscovered_parameters(model, backend) == ["on_host"]
 
     def test_empty_when_all_parameters_on_accelerator(
         self, mock_accelerator_backend_cls
     ):
         backend = mock_accelerator_backend_cls(torch_device_type="cpu")
-        assert host_resident_parameters(nn.Linear(4, 4), backend) == []
+        assert undiscovered_parameters(nn.Linear(4, 4), backend) == []
+
+    @pytest.mark.parametrize(
+        ("include_host_parameters", "expected"),
+        [(False, ["on_host", "on_meta"]), (True, ["on_meta"])],
+    )
+    def test_host_parameters_count_as_transferred_only_when_discovered(
+        self, mock_accelerator_backend_cls, include_host_parameters, expected
+    ):
+        backend = mock_accelerator_backend_cls()
+        model = nn.Module()
+        model.on_host = nn.Parameter(torch.empty(4))
+        model.on_meta = nn.Parameter(torch.empty(4, device="meta"))
+        assert (
+            undiscovered_parameters(
+                model, backend, include_host_parameters=include_host_parameters
+            )
+            == expected
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -392,6 +433,54 @@ class TestCollectModuleTensors:
 
         assert set(tensors) == {"a", "b"}
 
+    @pytest.mark.parametrize("include_host_parameters", [False, True])
+    def test_host_parameters_only_when_requested(
+        self, mock_accelerator_backend_cls, include_host_parameters
+    ):
+        backend = mock_accelerator_backend_cls(torch_device_type="meta")
+        model = nn.Module()
+        model.on_accel = nn.Parameter(torch.empty(4, device="meta"))
+        model.on_host = nn.Parameter(torch.zeros(4))
+        model.register_buffer("host_buffer", torch.zeros(4))
+
+        tensors = collect_module_tensors(
+            model, backend, include_host_parameters=include_host_parameters
+        )
+
+        expected = {"on_accel", "on_host"} if include_host_parameters else {"on_accel"}
+        assert set(tensors) == expected
+
+    def test_host_parameter_overlapping_local_host_state_raises(
+        self, mock_accelerator_backend_cls
+    ):
+        backend = mock_accelerator_backend_cls(torch_device_type="meta")
+        model = nn.Module()
+        model.on_host = nn.Parameter(torch.zeros(4))
+
+        with pytest.raises(ValueError, match="overlaps local runtime state"):
+            collect_module_tensors(
+                model,
+                backend,
+                preserve_local=[model.on_host.data],
+                include_host_parameters=True,
+            )
+
+    def test_host_parameter_beside_unrelated_local_host_state_is_collected(
+        self, mock_accelerator_backend_cls
+    ):
+        backend = mock_accelerator_backend_cls(torch_device_type="meta")
+        model = nn.Module()
+        model.on_host = nn.Parameter(torch.zeros(4))
+
+        tensors = collect_module_tensors(
+            model,
+            backend,
+            preserve_local=[torch.zeros(4)],
+            include_host_parameters=True,
+        )
+
+        assert set(tensors) == {"on_host"}
+
     def test_non_contiguous_registered_as_storage(self, mock_accelerator_backend_cls):
         backend = mock_accelerator_backend_cls(torch_device_type="cpu")
         model = nn.Module()
@@ -400,6 +489,114 @@ class TestCollectModuleTensors:
         model.register_buffer("nc_view", view, persistent=False)
         tensors = collect_module_tensors(model, backend)
         assert "nc_view.__storage" in tensors
+
+    # Issue #1093: dedupe by data_ptr alone kept whichever same-address view
+    # was visited first, so a shorter view first dropped the longer one and
+    # its tail was never transferred.
+    @staticmethod
+    def _same_address_views(storage, order):
+        # a.weight is the first half of b.weight: same data_ptr, different length.
+        views = {"a": storage[:2], "b": storage}
+        model = nn.Module()
+        for name in order:
+            model.add_module(name, nn.Linear(1, 1, bias=False))
+            getattr(model, name).weight = nn.Parameter(views[name], requires_grad=False)
+        return model
+
+    @pytest.mark.parametrize("order", [("a", "b"), ("b", "a")])
+    def test_same_address_views_keep_longest_range(
+        self, mock_accelerator_backend_cls, order
+    ):
+        backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+        storage = torch.tensor([1.0, 2.0, 3.0, 4.0])
+
+        tensors = collect_module_tensors(
+            self._same_address_views(storage, order), backend
+        )
+
+        assert {k: (v.data_ptr(), v.nbytes) for k, v in tensors.items()} == {
+            "b.weight": (storage.data_ptr(), storage.nbytes)
+        }
+
+    @pytest.mark.parametrize("order", [("a", "b"), ("b", "a")])
+    def test_same_address_views_fully_received(self, order):
+        """CPU reproduction from #1093: receive_from_source copies every byte."""
+        import ctypes
+
+        from modelexpress.nixl_transfer import NixlTransferManager
+
+        class HostOnly(CudaAcceleratorBackend):
+            def is_accel_tensor(self, tensor):
+                return tensor.device.type == "cpu"
+
+            def set_device(self, device_id):
+                pass
+
+            def synchronize(self, device_id=None):
+                pass
+
+        class MemcpyAgent:  # stands in for NIXL: copies exactly the requested ranges
+            def prep_xfer_dlist(self, xfer_list, **kw):
+                return xfer_list
+
+            def make_prepped_xfer(
+                self, operation, local_xfer_side, remote_xfer_side, *a, **kw
+            ):
+                return list(zip(local_xfer_side, remote_xfer_side))
+
+            def transfer(self, pairs):
+                for (dst, n, _), (src, _, _) in pairs:
+                    ctypes.memmove(dst, src, n)
+
+            def check_xfer_state(self, pairs):
+                return "DONE"
+
+            def release_xfer_handle(self, pairs):
+                pass
+
+        src = torch.tensor([1.0, 2.0, 3.0, 4.0])
+        dst = torch.zeros(4)
+        managers = []
+        for storage in (src, dst):
+            tensors = collect_module_tensors(
+                self._same_address_views(storage, order), HostOnly()
+            )
+            manager = NixlTransferManager("t1093", 0, accelerator_backend=HostOnly())
+            manager._build_tensor_descriptors(tensors)
+            managers.append(manager)
+        receiver = managers[1]
+        receiver._agent = MemcpyAgent()
+
+        nbytes, _, _ = receiver.receive_from_source(
+            b"",
+            managers[0]._tensor_descriptors,
+            remote_agent_name="src",
+            require_exact_match=True,
+        )
+
+        assert nbytes == src.nbytes
+        assert dst.tolist() == [1.0, 2.0, 3.0, 4.0]
+
+    @pytest.mark.parametrize("prefix_first", [True, False])
+    def test_contiguous_prefix_does_not_hide_storage_view(
+        self, mock_accelerator_backend_cls, prefix_first
+    ):
+        """A contiguous prefix at the storage base must not suppress the
+        full-storage view of a non-contiguous tensor sharing that base."""
+        backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+        base = torch.randn(4, 4)
+        entries = [("prefix", base[0]), ("nc_view", base.T)]
+        if not prefix_first:
+            entries.reverse()
+        model = nn.Module()
+        for name, t in entries:
+            model.register_buffer(name, t, persistent=False)
+
+        tensors = collect_module_tensors(model, backend)
+
+        assert {k: (v.data_ptr(), v.nbytes) for k, v in tensors.items()} == {
+            "nc_view.__storage": (base.data_ptr(), base.nbytes)
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -484,3 +681,90 @@ def test_hidden_tensor_exclusion_is_optional_and_recursive(mock_accelerator_back
         graph, set(), backend, exclude=lambda obj: obj is local
     )
     assert [t.data_ptr() for _, t in found] == [quant.data_ptr()]
+
+
+class _ClassDefaultModule(nn.Module):
+    """A module whose post-load tensor has a class-level default."""
+
+    _derived: torch.Tensor | None = None
+
+
+class TestClassLevelDefault:
+    def test_capture_promotes_over_class_default(self, mock_accelerator_backend_cls):
+        backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+        module = _ClassDefaultModule()
+        value = torch.ones(2)
+        with capture_tensor_attrs(backend):
+            module._derived = value
+        assert dict(module.named_buffers())["_derived"] is value
+        assert module._derived is value
+        assert "_derived" not in module.state_dict()
+        assert _ClassDefaultModule()._derived is None
+
+    def test_adopt_bare_tensors_over_class_default(self, mock_accelerator_backend_cls):
+        module = _ClassDefaultModule()
+        value = torch.ones(2)
+        object.__setattr__(module, "_derived", value)
+        assert adopt_bare_tensors(module, mock_accelerator_backend_cls(torch_device_type="cpu")) == 1
+        assert dict(module.named_buffers())["_derived"] is value
+        assert module._derived is value
+
+
+@pytest.mark.parametrize("capture", [True, False])
+def test_class_default_buffer_tracks_module_updates(mock_accelerator_backend_cls, capture):
+    class Base(nn.Module):
+        _derived = None
+
+    class Derived(Base):
+        pass
+
+    module, sibling = Derived(), Derived()
+    backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+    if capture:
+        with capture_tensor_attrs(backend):
+            module._derived = torch.ones(2)
+    else:
+        module._derived = torch.ones(2)
+        assert adopt_bare_tensors(module, backend) == 1
+
+    assert "_derived" not in vars(module)
+    replacement = torch.zeros(2)
+    module._derived = replacement
+    assert module._derived is dict(module.named_buffers())["_derived"] is replacement
+    module.double()
+    assert module._derived.dtype == torch.float64
+    assert module._derived is dict(module.named_buffers())["_derived"]
+    assert "_derived" not in module.state_dict()
+    assert Base._derived is sibling._derived is None
+
+    module._derived = None
+    assert module._derived is None
+    assert module._buffers["_derived"] is None
+    del module._derived
+    assert module._derived is None
+    sibling._derived = "untouched"
+    assert sibling._derived == "untouched"
+
+
+@pytest.mark.parametrize("capture", [True, False])
+def test_class_default_buffer_compiles_unpromoted_sibling(mock_accelerator_backend_cls, capture):
+    class Module(nn.Module):
+        _derived = None
+
+        def forward(self, x):
+            if self._derived is None:
+                return x + 1
+            return x + self._derived
+
+    promoted, sibling = Module(), Module()
+    backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+    if capture:
+        with capture_tensor_attrs(backend):
+            promoted._derived = torch.full((2,), 3.0)
+    else:
+        promoted._derived = torch.full((2,), 3.0)
+        adopt_bare_tensors(promoted, backend)
+    for module in (sibling, promoted, Module()):
+        x = torch.ones(2)
+        compiled = torch.compile(module, backend="eager", fullgraph=True)
+        torch.testing.assert_close(compiled(x), module(x))

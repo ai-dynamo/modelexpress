@@ -53,7 +53,7 @@ jobs:
       MX_TEST_SHA: ${{ inputs.sha }}
       WORKER_IMAGE: ${{ inputs.worker_image }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.harness_sha }}
           persist-credentials: false
@@ -69,7 +69,7 @@ jobs:
         run: bash ci/rl/primerl/cluster.sh collect
       - name: Upload evidence
         if: ${{ always() && inputs.upload_evidence }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@v7
         with:
           name: primerl-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.RESULTS_DIR }}
@@ -91,7 +91,7 @@ jobs:
     runs-on: prod-deploy-tester-v1
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.harness_sha }}
           persist-credentials: false

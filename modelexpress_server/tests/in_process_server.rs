@@ -24,21 +24,30 @@ use tokio::task::JoinHandle;
 
 type ServerResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
+/// Return an ephemeral port that no earlier call in this test binary returned.
+///
+/// The probe socket closes before the server binds the port, so the OS can give
+/// the same port to a later call. Tests in a binary run in parallel, and two
+/// servers on one port fail with `AddrInUse`.
+fn free_port() -> u16 {
+    static RESERVED: std::sync::Mutex<std::collections::BTreeSet<u16>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    for _ in 0..100 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().expect("local addr").port();
+        if RESERVED.lock().expect("reserved ports lock").insert(port) {
+            return port;
+        }
+    }
+    panic!("no unreserved ephemeral port in 100 attempts");
+}
+
 /// Reserve `N` distinct ephemeral ports.
 ///
-/// All `N` sockets are held open until every port has been read, then released
-/// together. Calling a one-port helper twice can hand back the same port -- the
-/// first socket is already closed by then, so the OS is free to reuse it -- and
-/// the two listeners would race for it, failing whichever bound second.
+/// `free_port` never returns a port twice in this binary, so the ports of one
+/// call are distinct, and so are the ports of tests that run in parallel.
 fn free_ports<const N: usize>() -> [u16; N] {
-    let sockets: Vec<std::net::TcpListener> = (0..N)
-        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port"))
-        .collect();
-    let mut ports = [0_u16; N];
-    for (slot, socket) in ports.iter_mut().zip(&sockets) {
-        *slot = socket.local_addr().expect("local addr").port();
-    }
-    ports
+    std::array::from_fn(|_| free_port())
 }
 
 fn start_server(port: u16) -> (oneshot::Sender<()>, JoinHandle<ServerResult>) {

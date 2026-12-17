@@ -5,14 +5,18 @@
 
 from __future__ import annotations
 
+import itertools
 import json
+import hashlib
 import logging
 import mmap
+import os
 import shutil
 import threading
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,12 +33,19 @@ from modelexpress_rl.inference.checkpoint_store import (
     LocalCheckpointStore,
     checkpoint_files_state,
 )
+from modelexpress_rl.inference.staging import (
+    StagedDelta,
+    StagingCollector,
+    write_staging,
+)
 from modelexpress_rl.object_storage import ObjectStorageType
 from modelexpress_rl.object_storage_reader import ObjectStorageReader
 from modelexpress_rl.train import WeightPayloadFormat
 from modelexpress_rl.utils import (
+    Adler32Checksum,
     checksum_factory,
     index_checkpoint_tensors,
+    host_memory_budget,
     read_safetensors_header,
     threadpool_map,
 )
@@ -66,7 +77,9 @@ class ObjectStorageGeneratorConfig:
         if self.storage_type is ObjectStorageType.AZURE:
             for field in ("endpoint_url", "region_name"):
                 if getattr(self, field) is not None:
-                    raise ValueError(f"{field} is not supported for Azure object storage")
+                    raise ValueError(
+                        f"{field} is not supported for Azure object storage"
+                    )
         if not self.initial_base_version_id.strip():
             raise ValueError("initial_base_version_id is required")
         if (
@@ -81,6 +94,15 @@ class ObjectStorageGeneratorConfig:
             and self.refit_checkpoint_max_size_gb <= 0
         ):
             raise ValueError("refit_checkpoint_max_size_gb must be positive")
+
+
+def speculative_version_id(uri: str) -> str:
+    """Return the cache ID of a delta prepared before its version is registered."""
+    return "mx-speculative-" + hashlib.sha256(uri.encode()).hexdigest()[:24]
+
+
+class PreparationSuperseded(RuntimeError):
+    """The cache head changed while background preparation waited."""
 
 
 class ReceiverInstallError(RuntimeError):
@@ -106,6 +128,9 @@ class PreparedCheckpoint:
     # Deltas from the target's full root, oldest first; empty when unknown.
     delta_changes: tuple[DeltaChange, ...] = ()
     streaming: StreamedCheckpoint | None = None
+    staging: Path | None = None
+    staging_base: str | None = None
+    overlay: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -126,6 +151,32 @@ def _source_identity(version: _ObjectStorageVersion) -> dict[str, str]:
 
 
 _Decompressor = Callable[[memoryview], Any]
+
+
+# Delta bytes applied per read and write of the checkpoint file. Tensors larger
+# than _SPREAD_TENSOR_BYTES spread their chunks over the apply workers.
+_APPLY_CHUNK_BYTES = 2 << 20
+_SPREAD_TENSOR_BYTES = 256 << 20
+
+
+def _read_exactly(fd: int, out: memoryview, offset: int) -> None:
+    """Fill a byte view with positional reads, rejecting premature EOF."""
+    done = 0
+    while done < len(out):
+        read = os.preadv(fd, [out[done:]], offset + done)
+        if read <= 0:
+            raise ValueError(f"checkpoint file ended at byte {offset + done}")
+        done += read
+
+
+def _write_all(fd: int, data: memoryview, offset: int) -> None:
+    """Write every byte at a fixed offset, rejecting stalled writes."""
+    done = 0
+    while done < len(data):
+        written = os.pwrite(fd, data[done:], offset + done)
+        if written <= 0:
+            raise OSError("checkpoint write made no progress")
+        done += written
 
 
 def _zstd_stream_reader(data: memoryview) -> Any:
@@ -193,9 +244,7 @@ def _parse_index_manifest(
                 )
         compression_format = metadata.get("compression_format")
         if compression_format not in _DECOMPRESSORS:
-            raise ValueError(
-                f"unsupported compression format {compression_format!r}"
-            )
+            raise ValueError(f"unsupported compression format {compression_format!r}")
     elif "checksum_format" in metadata:
         checksum_factory(metadata["checksum_format"])
     return metadata, weight_map
@@ -461,8 +510,10 @@ class _LocalCheckpoint:
         model_name: str,
         config: ObjectStorageGeneratorConfig,
         reader: ObjectStorageReader,
+        stage_deltas: bool = False,
     ) -> None:
         self.initial_version = config.initial_base_version_id
+        self.stage_deltas = stage_deltas
         self.reader = reader
         self.store = LocalCheckpointStore(
             root=config.refit_checkpoint_dir,
@@ -499,11 +550,6 @@ class _LocalCheckpoint:
                 and self.store.state() is None
             ):
                 return False
-            if cached_seed and not initial_checkpoint.is_dir():
-                raise FileNotFoundError(
-                    f"cached seed checkpoint for {self.initial_version!r} "
-                    f"not found: {initial_checkpoint}"
-                )
             version = self._initialize_checkpoint_state(
                 state=self.store.state(),
                 initial_checkpoint=initial_checkpoint,
@@ -524,12 +570,14 @@ class _LocalCheckpoint:
         initial_checkpoint: Path,
         cached_seed: bool,
     ) -> str:
-        version = self.initial_version
         if (
-            cached_seed
-            and state is not None
-            and state.status is CheckpointState.READY
+            state is not None
+            and state.status is CheckpointState.UPDATING
+            and self._restore_prefetch_head()
         ):
+            state = self.store.state()
+        version = self.initial_version
+        if cached_seed and state is not None and state.status is CheckpointState.READY:
             # A co-located rank may already have reconstructed the desired
             # target. Reuse that verified cache head instead of rewinding it.
             version = state.version
@@ -547,6 +595,14 @@ class _LocalCheckpoint:
 
         self.local_checkpoint = initial_checkpoint
         if cached_seed:
+            # Only a cache without a verified head needs its initial checkpoint.
+            # A cache built by a full checkpoint never had one, and it may have
+            # been evicted.
+            if not initial_checkpoint.is_dir():
+                raise FileNotFoundError(
+                    f"cached seed checkpoint for {self.initial_version!r} "
+                    f"not found: {initial_checkpoint}"
+                )
             self._restore_cached_initial_checkpoint()
         else:
             self.reset_initial_checkpoint()
@@ -599,6 +655,8 @@ class _LocalCheckpoint:
             state = self.store.state()
             if state is None or state.status is CheckpointState.READY:
                 return
+            if self._restore_prefetch_head():
+                return
             self.local_checkpoint = self.store.full_path(self.initial_version)
             self._restore_cached_initial_checkpoint()
             self.store.enforce_capacity(
@@ -637,11 +695,7 @@ class _LocalCheckpoint:
         )
         self.store.write_state(
             status=CheckpointState.UPDATING,
-            version=(
-                state.version
-                if state is not None
-                else self.initial_version
-            ),
+            version=(state.version if state is not None else self.initial_version),
             checkpoint_paths=self.checkpoint_paths,
         )
         # A working copy of the replaced initial checkpoint is stale.
@@ -756,6 +810,9 @@ class _LocalCheckpoint:
     def prepare_chain(
         self,
         versions: tuple[_ObjectStorageVersion, ...],
+        *,
+        expected_head: str | None = None,
+        speculative_uri: str | None = None,
     ) -> PreparedCheckpoint:
         """Prepare an ordered chain into one immutable target checkpoint."""
         if not versions:
@@ -767,10 +824,28 @@ class _LocalCheckpoint:
         with self.store.preparation_locked():
             # Includes another rank's preparation and a background working copy.
             lock_wait = time.perf_counter() - started
-            with self.store.installation_locked(shared=True), self.store.locked(
-                shared=True
+            if self.store.speculation() is not None or self._prefetched_sibling(
+                versions
+            ):
+                with self.store.installation_locked(), self.store.locked():
+                    self._resolve_speculation(versions)
+                    self._restore_prefetched_sibling(versions)
+
+            with (
+                self.store.installation_locked(shared=True),
+                self.store.locked(shared=True),
             ):
                 state, _active_version = self._load_ready_state()
+                if expected_head is not None and (
+                    state.version != target.version_id
+                    and (
+                        state.version != expected_head
+                        or self.store.active_version() != expected_head
+                    )
+                ):
+                    raise PreparationSuperseded(
+                        "cache head changed before background preparation"
+                    )
                 prepared = self._reuse_prepared_target(
                     state=state,
                     target=target,
@@ -780,6 +855,16 @@ class _LocalCheckpoint:
                     return prepared
             with self.store.installation_locked(), self.store.locked():
                 state, active_version = self._load_ready_state()
+                if expected_head is not None and (
+                    state.version != target.version_id
+                    and (
+                        state.version != expected_head
+                        or self.store.active_version() != expected_head
+                    )
+                ):
+                    raise PreparationSuperseded(
+                        "cache head changed before background preparation"
+                    )
                 prepared = self._reuse_prepared_target(
                     state=state,
                     target=target,
@@ -796,7 +881,9 @@ class _LocalCheckpoint:
                     if source is None:
                         break
                     if source != _source_identity(version):
-                        raise ValueError("prepared checkpoint has different source identity")
+                        raise ValueError(
+                            "prepared checkpoint has different source identity"
+                        )
                     versions = versions[position + 1 :]
                     break
                 manifests, index_download_time = self._download_replay_manifests(
@@ -804,13 +891,146 @@ class _LocalCheckpoint:
                     target=target,
                     base_version=state.version,
                 )
-                return self._reconstruct_target(
-                    manifests=manifests,
-                    target=target,
-                    active_version=active_version,
-                    index_download_time=index_download_time,
-                    lock_wait=lock_wait,
-                )
+                recovery = self.store.cache / "prefetch-recovery.json"
+                if expected_head is not None:
+                    self.store._write_json(recovery, state.to_dict())
+                    if speculative_uri is not None:
+                        self.store.write_speculation(
+                            version=target.version_id,
+                            uri=speculative_uri,
+                            base_version=state.version,
+                            base_source=state.source,
+                        )
+                        record = self.store.speculation()
+                        record["base_record"] = state.to_dict()
+                        self.store._write_json(self.store.speculation_path, record)
+                try:
+                    prepared = self._reconstruct_target(
+                        manifests=manifests,
+                        target=target,
+                        active_version=active_version,
+                        index_download_time=index_download_time,
+                        lock_wait=lock_wait,
+                        preserve_head=expected_head is not None,
+                    )
+                    if expected_head is not None:
+                        self.store._write_json(
+                            self.store.cache / "prefetched-base.json",
+                            {
+                                "prepared_version": prepared.target_version,
+                                "base_record": state.to_dict(),
+                            },
+                        )
+                    return prepared
+                finally:
+                    current = self.store.state()
+                    if (
+                        current is not None
+                        and current.status is not CheckpointState.UPDATING
+                    ):
+                        recovery.unlink(missing_ok=True)
+
+    def _prefetched_sibling(self, versions: tuple[_ObjectStorageVersion, ...]) -> bool:
+        """Whether this request diverges from an unactivated prefetched head."""
+        pending = self.store._read_json(self.store.cache / "prefetched-base.json")
+        state = self.store.state()
+        return bool(
+            pending
+            and state
+            and state.version == pending.get("prepared_version")
+            and self.store.active_version() != state.version
+            and state.version not in {v.version_id for v in versions}
+            and versions[0].base_version_id
+            == pending.get("base_record", {}).get("version")
+        )
+
+    def _restore_prefetched_sibling(
+        self, versions: tuple[_ObjectStorageVersion, ...]
+    ) -> None:
+        """Restore the COW base when the engine requests a sibling delta."""
+        if not self._prefetched_sibling(versions):
+            return
+        path = self.store.cache / "prefetched-base.json"
+        record = self.store._read_json(path)["base_record"]
+        self._set_local_checkpoint(
+            self.store.checkpoint_path(record.get("base", record["version"]))
+        )
+        if record["files"] != checkpoint_files_state(self.checkpoint_paths):
+            raise RuntimeError("prefetched sibling recovery checkpoint changed")
+        self.store._write_json(self.store.state_path, record)
+        path.unlink(missing_ok=True)
+
+    def _restore_prefetch_head(self) -> bool:
+        """Restore an interrupted background transaction whose base was never mutated."""
+        path = self.store.cache / "prefetch-recovery.json"
+        record = CheckpointRecord.from_dict(self.store._read_json(path))
+        if record is None:
+            return False
+        files_version = record.to_dict().get("base", record.version)
+        self._set_local_checkpoint(self.store.checkpoint_path(files_version))
+        if record.files != checkpoint_files_state(self.checkpoint_paths):
+            raise RuntimeError("background recovery checkpoint files changed")
+        self.store._write_json(self.store.state_path, record.to_dict())
+        path.unlink(missing_ok=True)
+        self.store.clear_speculation()
+        return True
+
+    def is_prepared(self, *, version_id: str, uri: str) -> bool:
+        """Match an exact durable head or a speculative target by immutable source."""
+        state = self.store.state()
+        if state is None or state.status is CheckpointState.UPDATING:
+            return False
+        if state.version == version_id:
+            return (state.source or {}).get("uri") == uri
+        speculation = self.store.speculation()
+        return (
+            speculation is not None
+            and speculation.get("version") == state.version
+            and speculation.get("uri") == uri
+        )
+
+    def _resolve_speculation(self, versions: tuple[_ObjectStorageVersion, ...]) -> None:
+        """Adopt a matching speculative target or restore its untouched base."""
+        spec = self.store.speculation()
+        state = self.store.state()
+        if spec is None or state is None or state.status is CheckpointState.UPDATING:
+            return
+        if state.version != spec.get("version"):
+            self.store.clear_speculation()
+            return
+        registered = next(
+            (
+                v
+                for v in versions
+                if v.uri == spec["uri"] and v.base_version_id == spec["base_version"]
+            ),
+            None,
+        )
+        if registered is not None:
+            self.store.rename_version(state.version, registered.version_id)
+            pending_path = self.store.cache / "prefetched-base.json"
+            pending = self.store._read_json(pending_path)
+            if pending is not None and pending.get("prepared_version") == state.version:
+                pending["prepared_version"] = registered.version_id
+                self.store._write_json(pending_path, pending)
+            record = state.to_dict()
+            record.update(
+                version=registered.version_id, source=_source_identity(registered)
+            )
+        else:
+            record = dict(spec["base_record"])
+            current = state.to_dict()
+            if current.get("base") is not None:
+                if current["base"] == record["version"]:
+                    record["status"] = "READY"
+                    record.pop("base", None)
+                else:
+                    record.update(status="STAGED", base=current["base"])
+        files_version = record.get("base", record["version"])
+        self._set_local_checkpoint(self.store.checkpoint_path(files_version))
+        record["files"] = checkpoint_files_state(self.checkpoint_paths)
+        self.store._write_json(self.store.state_path, record)
+        self.store.clear_speculation()
 
     def _load_ready_state(self) -> tuple[CheckpointRecord, str]:
         state = self.store.state()
@@ -820,7 +1040,7 @@ class _LocalCheckpoint:
             raise RuntimeError("local checkpoint update is incomplete")
         active_version = _active_version(self.store) or state.version
         state_checkpoint = self.store.checkpoint_path(state.version)
-        if self.local_checkpoint != state_checkpoint:
+        if self.local_checkpoint != state_checkpoint or not self.checkpoint_paths:
             self._set_local_checkpoint(state_checkpoint)
         if state.files != checkpoint_files_state(self.checkpoint_paths):
             raise RuntimeError("local checkpoint files changed outside ModelExpress")
@@ -842,6 +1062,7 @@ class _LocalCheckpoint:
             self._artifact_path(target),
             _source_identity(target),
         )
+        staging, staging_base = self._staged_from(target.version_id)
         return PreparedCheckpoint(
             target_version=target.version_id,
             path=self.local_checkpoint,
@@ -852,6 +1073,8 @@ class _LocalCheckpoint:
                 "perf/mx_receive_delta_apply": 0.0,
             },
             delta_changes=delta_changes,
+            staging=staging,
+            staging_base=staging_base,
         )
 
     def _delta_changes(self, version_id: str) -> tuple[DeltaChange, ...]:
@@ -941,7 +1164,11 @@ class _LocalCheckpoint:
         active_version: str,
         index_download_time: float,
         lock_wait: float,
+        preserve_head: bool = False,
     ) -> PreparedCheckpoint:
+        """Replay lineage while retaining the last completed state for quota recovery."""
+        restore = self.store.state()
+        assert restore is not None
         # READY -> UPDATING is persisted before any derived checkpoint mutates.
         # A crash therefore makes the next initializer rebuild from lineage.
         self.store.write_state(
@@ -962,6 +1189,7 @@ class _LocalCheckpoint:
                         index_data,
                         metadata,
                         weight_map,
+                        **({"preserve_head": True} if preserve_head else {}),
                     )
                 else:
                     downloaded, applied = self._prepare_full(
@@ -969,15 +1197,22 @@ class _LocalCheckpoint:
                         index_data,
                         metadata,
                         weight_map,
+                        restore_version=restore.version,
                     )
                 download_time += downloaded
                 apply_time += applied
+                restore = CheckpointRecord(
+                    status=CheckpointState.READY,
+                    version=version.version_id,
+                    source=_source_identity(version),
+                )
         except CheckpointCacheCapacityError:
-            self._set_local_checkpoint(self.store.checkpoint_path(active_version))
+            self._set_local_checkpoint(self.store.checkpoint_path(restore.version))
             self.store.write_state(
-                status=CheckpointState.READY,
-                version=active_version,
+                status=restore.status,
+                version=restore.version,
                 checkpoint_paths=self.checkpoint_paths,
+                source=restore.source,
             )
             raise
         except Exception as error:
@@ -992,6 +1227,7 @@ class _LocalCheckpoint:
             checkpoint_paths=self.checkpoint_paths,
             source=_source_identity(target),
         )
+        staging, staging_base = self._staged_from(target.version_id)
         return PreparedCheckpoint(
             target_version=target.version_id,
             path=self.local_checkpoint,
@@ -1002,6 +1238,8 @@ class _LocalCheckpoint:
                 "perf/mx_receive_delta_apply": apply_time,
             },
             delta_changes=self._delta_changes(target.version_id),
+            staging=staging,
+            staging_base=staging_base,
         )
 
     def _artifact_path(self, version: _ObjectStorageVersion) -> Path:
@@ -1041,12 +1279,17 @@ class _LocalCheckpoint:
         index_data: bytes,
         metadata: dict[str, Any],
         weight_map: dict[str, str],
+        *,
+        restore_version: str | None = None,
     ) -> tuple[float, float]:
+        """Admit a full checkpoint without evicting the checkpoint needed for recovery."""
         # Cached or not, another full checkpoint leaves the active one's working
         # copy unused.
         active_version = _active_version(self.store)
         if active_version not in {None, version.version_id}:
             self.store.drop_unused_working_copy(active_version)
+        if restore_version not in {None, active_version, version.version_id}:
+            self.store.drop_unused_working_copy(restore_version)
         target = self.store.full_path(version.version_id)
         if target.exists():
             source = self.store.artifact_source(target)
@@ -1055,6 +1298,7 @@ class _LocalCheckpoint:
                     protected_versions=_protected_versions(
                         self.store,
                         version.version_id,
+                        restore_version or version.version_id,
                     ),
                 )
                 self.store.verify_artifact_source(
@@ -1081,7 +1325,9 @@ class _LocalCheckpoint:
             non_weight_source = self.local_checkpoint
         # A working copy of the full checkpoint being replaced is stale.
         self.store.drop_working_copy(version.version_id)
-        protected_versions = _protected_versions(self.store, version.version_id)
+        protected_versions = _protected_versions(
+            self.store, version.version_id, restore_version or version.version_id
+        )
         shard_bytes = _full_shard_bytes(self.reader, weight_map, version.uri)
         metadata_bytes = self._non_weight_files_size(non_weight_source) + len(
             index_data
@@ -1144,7 +1390,10 @@ class _LocalCheckpoint:
         index_data: bytes,
         metadata: dict[str, Any],
         weight_map: dict[str, str],
+        *,
+        preserve_head: bool = False,
     ) -> tuple[float, float]:
+        """Verify and materialize a delta using an eligible working copy when available."""
         assert version.base_version_id is not None
         base_chain = self.store.chain(version.base_version_id)
         if base_chain is None:
@@ -1154,6 +1403,7 @@ class _LocalCheckpoint:
             )
 
         artifact = self.store.delta_path(version.version_id)
+        downloaded = None
         download_started = time.perf_counter()
         if artifact.exists():
             self.store.verify_artifact_source(
@@ -1166,14 +1416,15 @@ class _LocalCheckpoint:
                 version.base_version_id,
                 version.version_id,
             )
-            shards = self._download_deltas(weight_map, version.uri)
+            downloaded = self._download_deltas(weight_map, version.uri)
             self.store.ensure_capacity(
-                len(index_data) + sum(len(data) for data, _names in shards.values()),
+                len(index_data)
+                + sum(len(data) for data, _names in downloaded.values()),
                 protected_versions=protected_versions,
             )
             with self.store.replace_directory(artifact) as temporary:
                 (temporary / Path(version.uri).name).write_bytes(index_data)
-                for filename, (data, _names) in shards.items():
+                for filename, (data, _names) in downloaded.items():
                     (temporary / filename).write_bytes(data)
                 self.store.record_artifact(
                     temporary,
@@ -1186,6 +1437,7 @@ class _LocalCheckpoint:
             "full_version": base_chain["full_version"],
             "deltas": [*base_chain["deltas"], version.version_id],
         }
+        sink = StagingCollector(host_memory_budget()) if self.stage_deltas else None
         target = self.store.materialized_path(version.version_id)
         apply_started = time.perf_counter()
         self.store.verify_artifact(self.store.full_path(chain["full_version"]))
@@ -1196,7 +1448,10 @@ class _LocalCheckpoint:
             base_checkpoint = (
                 self.store.working_copy(version.base_version_id) or base_checkpoint
             )
-        reuse_materialized = base_checkpoint.parent == self.store.materialized_cache
+        reuse_materialized = (
+            base_checkpoint.parent == self.store.materialized_cache
+            and not preserve_head
+        )
         self.store.ensure_capacity(
             0 if reuse_materialized else self.store.path_size_bytes(base_checkpoint),
             protected_versions=_protected_versions(
@@ -1211,7 +1466,9 @@ class _LocalCheckpoint:
             shutil.rmtree(target, ignore_errors=True)
             base_checkpoint.replace(target)
             self._set_local_checkpoint(target)
-            self._apply_delta_artifact(artifact, metadata, weight_map)
+            self._apply_delta_artifact(
+                artifact, metadata, weight_map, shards=downloaded, sink=sink
+            )
         else:
             # A full checkpoint without a working copy is copied once so
             # applying the delta cannot modify the canonical full artifact.
@@ -1220,27 +1477,84 @@ class _LocalCheckpoint:
                 copy_from=base_checkpoint,
             ) as temporary:
                 self._set_local_checkpoint(temporary)
-                self._apply_delta_artifact(artifact, metadata, weight_map)
+                self._apply_delta_artifact(
+                    artifact, metadata, weight_map, shards=downloaded, sink=sink
+                )
 
         self._set_local_checkpoint(target)
         self.store.write_chain(version.version_id, chain)
+        if sink is not None and sink.disabled:
+            shutil.rmtree(
+                self.store.staging_path(version.version_id), ignore_errors=True
+            )
+            logger.warning(
+                "Host staging budget exceeded; installing by checkpoint reload"
+            )
+        elif sink is not None:
+            try:
+                sink.finish()
+                self._write_staging(version, sink)
+            except CheckpointCacheCapacityError:
+                logger.warning(
+                    "No room for optional delta staging; installing by reload"
+                )
         return download_time, time.perf_counter() - apply_started
+
+    def _write_staging(
+        self,
+        version: _ObjectStorageVersion,
+        tensors: dict[str, tuple[int, np.ndarray, np.ndarray]],
+    ) -> None:
+        assert version.base_version_id is not None
+        self.store.ensure_capacity(
+            sum(
+                positions.nbytes + values.nbytes
+                for _n, positions, values in tensors.values()
+            ),
+            protected_versions=_protected_versions(
+                self.store,
+                version.base_version_id,
+                version.version_id,
+            ),
+        )
+        with self.store.replace_directory(
+            self.store.staging_path(version.version_id)
+        ) as temporary:
+            write_staging(
+                temporary, base_version=version.base_version_id, tensors=tensors
+            )
+
+    def _staged_from(self, version_id: str) -> tuple[Path | None, str | None]:
+        """Return the staged delta into a version and its base, if staged."""
+        if not self.stage_deltas:
+            return None, None
+        staging = self.store.staging_path(version_id)
+        base = StagedDelta.base_of(staging)
+        return (staging, base) if base is not None else (None, None)
 
     def _apply_delta_artifact(
         self,
         artifact: Path,
         index_metadata: dict[str, Any],
         weight_map: dict[str, str],
+        *,
+        shards: dict[str, tuple[bytes, list[str]]] | None = None,
+        sink: StagingCollector | None = None,
     ) -> None:
+        """Apply downloaded shard bytes or read the cached artifact when necessary."""
         self.store.verify_artifact(artifact)
-        shards = {
-            filename: (
-                (artifact / filename).read_bytes(),
-                names,
-            )
-            for filename, names in _group_tensors_by_shard(weight_map).items()
-        }
-        self._apply_shards(shards, index_metadata=index_metadata)
+        if shards is None:
+            shards = {
+                filename: (
+                    (artifact / filename).read_bytes(),
+                    names,
+                )
+                for filename, names in _group_tensors_by_shard(weight_map).items()
+            }
+        if sink is None:
+            self._apply_shards(shards, index_metadata=index_metadata)
+        else:
+            self._apply_shards(shards, index_metadata=index_metadata, sink=sink)
 
     def _download_deltas(
         self,
@@ -1299,7 +1613,9 @@ class _LocalCheckpoint:
         shards: dict[str, tuple[bytes, list[str]]],
         *,
         index_metadata: dict[str, Any],
+        sink: StagingCollector | None = None,
     ) -> None:
+        """Apply bounded XOR chunks and verify target checksums in tensor byte order."""
         if not shards:
             return
 
@@ -1338,46 +1654,169 @@ class _LocalCheckpoint:
         if not items:
             return
 
-        maps: dict[Path, tuple[Any, mmap.mmap]] = {}
-        try:
-            for path in {self.locations[name][0] for name, _data, _checksum in items}:
-                file_handle = path.open("r+b")
-                maps[path] = (file_handle, mmap.mmap(file_handle.fileno(), 0))
+        # Take each file's tensors largest first, so a large tensor does not
+        # finish last, and alternate files, since writes to one file serialize.
+        by_file: defaultdict[Path, list] = defaultdict(list)
+        for item in items:
+            by_file[self.locations[item[0]][0]].append(item)
+        for group in by_file.values():
+            group.sort(key=lambda item: -self.locations[item[0]][2])
+        items = [
+            item
+            for row in itertools.zip_longest(*by_file.values())
+            for item in row
+            if item is not None
+        ]
+        checksum_format = index_metadata["checksum_format"]
+        decompress = _DECOMPRESSORS[index_metadata["compression_format"]]
+        chunk_workers = rl_envs.MX_REFIT_DELTA_WORKERS
+        workers = min(chunk_workers, len(items))
+        max_pending = 2 * chunk_workers
+        slots = threading.BoundedSemaphore(max_pending)
+        local = threading.local()
 
-            def apply_one(item) -> None:
-                name, compressed, expected_checksum = item
-                path, file_offset, size = self.locations[name]
-                target = np.frombuffer(
-                    maps[path][1],
-                    dtype=np.uint8,
-                    count=size,
-                    offset=file_offset,
-                )
-                checksum = checksum_factory(index_metadata["checksum_format"])
-                reader = _DECOMPRESSORS[index_metadata["compression_format"]](
-                    compressed
-                )
+        def spread_tensor(size: int) -> bool:
+            return chunk_workers > 1 and size > _SPREAD_TENSOR_BYTES
+
+        def apply_chunk(
+            fd: int, offset: int, block: bytes, position: int, name: str, size: int
+        ) -> tuple[Adler32Checksum, int]:
+            """XOR one decompressed chunk into the file; checksum the target bytes."""
+            delta = np.frombuffer(block, dtype=np.uint8)
+            if getattr(local, "buffer", None) is None:
+                local.buffer = np.empty(_APPLY_CHUNK_BYTES, dtype=np.uint8)
+            target = local.buffer[: delta.size]
+            view = memoryview(target)
+            _read_exactly(fd, view, offset + position)
+            np.bitwise_xor(target, delta, out=target)
+            checksum = checksum_factory(checksum_format)
+            checksum.update(target)
+            _write_all(fd, view, offset + position)
+            if sink is not None:
+                sink.add(name, size, delta, position)
+            return checksum, delta.size
+
+        def apply_mapped(
+            name: str, target: np.ndarray, reader: Any, checksum: Adler32Checksum
+        ) -> int:
+            """Keep small tensors on the native mmap path without copying their base bytes."""
+            try:
                 position = 0
-                extra = b""
+                while position < target.size:
+                    block = reader.read(min(_APPLY_CHUNK_BYTES, target.size - position))
+                    if not block:
+                        break
+                    delta = np.frombuffer(block, dtype=np.uint8)
+                    if sink is not None:
+                        sink.add(name, target.size, delta, position)
+                    end = position + delta.size
+                    region = target[position:end]
+                    try:
+                        np.bitwise_xor(region, delta, out=region)
+                        checksum.update(region)
+                    finally:
+                        del region
+                    position = end
+                return position
+            finally:
+                del target
+
+        files: dict[Path, int] = {}
+        maps: dict[Path, mmap.mmap] = {}
+        with ExitStack() as stack:
+            for name, _data, _checksum in items:
+                path, _, size = self.locations[name]
+                if path not in files:
+                    descriptor = os.open(path, os.O_RDWR)
+                    stack.callback(os.close, descriptor)
+                    files[path] = descriptor
+                if not spread_tensor(size) and path not in maps:
+                    maps[path] = stack.enter_context(mmap.mmap(files[path], 0))
+            chunks = stack.enter_context(
+                ThreadPoolExecutor(
+                    max_workers=chunk_workers,
+                    thread_name_prefix="modelexpress-delta-chunk",
+                )
+            )
+
+            def release_slot(_future: Future) -> None:
+                slots.release()
+
+            def apply_spread(
+                name: str,
+                fd: int,
+                file_offset: int,
+                size: int,
+                reader: Any,
+                checksum: Adler32Checksum,
+            ) -> int:
+                """Share a single chunk budget and combine results in tensor byte order."""
+                pending: deque[Future] = deque()
+                position = 0
+
+                def collect() -> None:
+                    part, length = pending.popleft().result()
+                    checksum.extend(part, length)
+
                 try:
                     while position < size:
-                        block = reader.read(min(2 << 20, size - position))
-                        if not block:
-                            break
-                        delta = np.frombuffer(block, dtype=np.uint8)
-                        end = position + delta.size
-                        region = target[position:end]
+                        if len(pending) == max_pending:
+                            collect()
+                        slots.acquire()
                         try:
-                            np.bitwise_xor(region, delta, out=region)
-                            checksum.update(region)
+                            block = reader.read(
+                                min(_APPLY_CHUNK_BYTES, size - position)
+                            )
+                            if not block:
+                                slots.release()
+                                break
+                            length = len(block)
+                            future = chunks.submit(
+                                apply_chunk,
+                                fd,
+                                file_offset,
+                                block,
+                                position,
+                                name,
+                                size,
+                            )
+                        except BaseException:
+                            slots.release()
+                            raise
+                        del block
+                        future.add_done_callback(release_slot)
+                        pending.append(future)
+                        position += length
+                    while pending:
+                        collect()
+                    return position
+                finally:
+                    for future in pending:
+                        future.cancel()
+                    wait(pending)
+
+            def apply_one(item) -> None:
+                """Apply one tensor and verify its target checksum."""
+                name, compressed, expected_checksum = item
+                path, file_offset, size = self.locations[name]
+                checksum = checksum_factory(checksum_format)
+                reader = decompress(compressed)
+                try:
+                    if spread_tensor(size):
+                        position = apply_spread(
+                            name, files[path], file_offset, size, reader, checksum
+                        )
+                    else:
+                        target = np.frombuffer(
+                            maps[path], dtype=np.uint8, count=size, offset=file_offset
+                        )
+                        try:
+                            position = apply_mapped(name, target, reader, checksum)
                         finally:
-                            del region
-                        position = end
-                    if position == size:
-                        extra = reader.read(1)
+                            del target
+                    extra = reader.read(1) if position == size else b""
                 finally:
                     reader.close()
-                    del target
                 if position != size or extra:
                     raise ValueError(f"canonical delta byte size differs for {name!r}")
                 if checksum.hexdigest() != expected_checksum:
@@ -1387,14 +1826,10 @@ class _LocalCheckpoint:
                 threadpool_map(
                     items,
                     apply_one,
-                    max_workers=min(rl_envs.MX_REFIT_DELTA_WORKERS, len(items)),
+                    max_workers=workers,
                     thread_name_prefix="modelexpress-delta-apply",
                 )
             )
-        finally:
-            for file_handle, mapped in maps.values():
-                mapped.close()
-                file_handle.close()
 
     def _validate_prepared(
         self,

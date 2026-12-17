@@ -73,7 +73,7 @@ jobs:
       runtime: ${{ steps.inputs.outputs.runtime }}
     steps:
       - name: Checkout trusted harness
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'push' && inputs.sha || ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.sha || github.event.repository.default_branch) }}
           persist-credentials: false
@@ -121,12 +121,12 @@ jobs:
       cleanup_image: ${{ steps.images.outputs.cleanup_image }}
     steps:
       - name: Checkout trusted harness
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.validate.outputs.harness_sha }}
           persist-credentials: false
       - name: Checkout approved source
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.validate.outputs.sha }}
           path: candidate
@@ -192,12 +192,12 @@ jobs:
       worker_image: ${{ steps.images.outputs.worker_image }}
     steps:
       - name: Checkout trusted harness
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.validate.outputs.harness_sha }}
           persist-credentials: false
       - name: Checkout approved source
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.validate.outputs.sha }}
           path: candidate
@@ -265,18 +265,18 @@ jobs:
       worker_image: ${{ steps.image.outputs.worker_image }}
     steps:
       - name: Checkout trusted harness
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.validate.outputs.harness_sha }}
           persist-credentials: false
       - name: Checkout approved source
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.validate.outputs.sha }}
           path: candidate
           persist-credentials: false
       - name: Checkout pinned upstream tests
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: PrimeIntellect-ai/prime-rl
           ref: 0790ebb5d856860d916b270bda4884184ce9d786 # v0.10.1.dev140
