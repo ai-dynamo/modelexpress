@@ -3,6 +3,7 @@
 
 """Tests for the vLLM engine adapter."""
 
+import importlib
 import json
 import os
 import sys
@@ -307,7 +308,7 @@ def test_build_vllm_load_context_uses_current_platform_for_bare_cuda(monkeypatch
     """Resolve a bare CUDA device through vLLM's current platform."""
     _stub_vllm_current_device(monkeypatch, current_device=2)
     _stub_metadata_client(monkeypatch)
-    sys.modules["vllm.distributed"].get_world_group.return_value.local_rank = 2
+    _stub_vllm_world_group(monkeypatch, local_rank=2)
     vllm_config = _context_config(load_device=None)
 
     ctx = build_vllm_load_context(vllm_config, _model_config())
@@ -326,7 +327,7 @@ def test_build_vllm_load_context_keeps_explicit_cuda_index(monkeypatch):
     """Preserve an explicitly configured CUDA device index."""
     _stub_vllm_current_device(monkeypatch, current_device=2)
     _stub_metadata_client(monkeypatch)
-    sys.modules["vllm.distributed"].get_world_group.return_value.local_rank = 3
+    _stub_vllm_world_group(monkeypatch, local_rank=3)
     vllm_config = _context_config(load_device="cuda:3")
 
     ctx = build_vllm_load_context(vllm_config, _model_config())
@@ -340,7 +341,7 @@ def test_build_vllm_load_context_keeps_explicit_cuda_index(monkeypatch):
 def test_build_vllm_load_context_uses_node_rank_as_node_rank(monkeypatch):
     """Populate node rank from vLLM's parallel configuration."""
     _stub_metadata_client(monkeypatch)
-    sys.modules["vllm.distributed"].get_world_group.return_value.local_rank = 0
+    _stub_vllm_world_group(monkeypatch, local_rank=0)
     vllm_config = _context_config(load_device="cuda:0")
     vllm_config.parallel_config.node_rank = 1
 
@@ -364,7 +365,7 @@ def _build_ray_load_context(
         "vllm.platforms",
         SimpleNamespace(current_platform=SimpleNamespace(device_count=lambda: device_count)),
     )
-    sys.modules["vllm.distributed"].get_world_group.return_value.local_rank = local_rank
+    _stub_vllm_world_group(monkeypatch, local_rank=local_rank)
     vllm_config = _context_config(load_device=f"cuda:{local_rank}")
     pc = vllm_config.parallel_config
     pc.distributed_executor_backend = backend
@@ -1213,6 +1214,16 @@ def _stub_vllm_process_weights_after_loading(monkeypatch, process_fn) -> None:
     reload_module = ModuleType("vllm.model_executor.model_loader.reload")
     reload_module.finalize_layerwise_processing = lambda *_args: None
     monkeypatch.setitem(sys.modules, reload_module.__name__, reload_module)
+
+
+def _stub_vllm_world_group(monkeypatch, *, local_rank: int) -> None:
+    """Stub vLLM's world group on the loaded module, real or mocked."""
+    distributed = importlib.import_module("vllm.distributed")
+    monkeypatch.setattr(
+        distributed,
+        "get_world_group",
+        lambda: SimpleNamespace(local_rank=local_rank),
+    )
 
 
 def _stub_metadata_client(monkeypatch) -> None:
@@ -2122,7 +2133,7 @@ def test_vllm_context_supplies_artifact_readiness_callback(monkeypatch):
     from modelexpress.engines.vllm import artifacts
 
     _stub_metadata_client(monkeypatch)
-    sys.modules["vllm.distributed"].get_world_group.return_value.local_rank = 0
+    _stub_vllm_world_group(monkeypatch, local_rank=0)
     config = _context_config(load_device="cuda:0")
     config.load_config.model_loader_extra_config = {"modelexpress_artifact_ready_url": "http://127.0.0.1:9007/health"}
     config.parallel_config.master_addr = "head.internal"

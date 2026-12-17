@@ -380,7 +380,10 @@ through installation.
 
 The NIXL receiver's owned agent, registered-buffer allocation scope, and
 completion fences come from the engine device's `AcceleratorBackend`, so CUDA
-and XPU generators share one path.
+and XPU generators share one path. The trainer's NIXL agent is configured with a
+device ordinal only, which cannot tell `cuda:N` from `xpu:N`, so its backend comes
+from the process's active torch accelerator through
+`current_accelerator_backend()`.
 
 `registered_buffer_alloc_scope()` selects the allocation scope for registered
 receive and staging buffers from `AcceleratorBackend.requires_classic_alloc_pool()`,
