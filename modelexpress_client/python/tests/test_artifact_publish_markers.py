@@ -7,6 +7,7 @@ import multiprocessing
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from modelexpress import p2p_pb2
@@ -62,7 +63,7 @@ def _schedule_publish(tmp_dir, rank, results):
         ),
         lambda: [(_transfer(Path(tmp_dir)), _identity())],
         engine_label="test",
-        ready_fn_factory=lambda roots: lambda: True,
+        ready_fn_factory=lambda roots: Mock(return_value=True),
         artifact_publish_fn=lambda transfer, identity: SimpleNamespace(
             identifier=f"source-{rank}"
         ),
