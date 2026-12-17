@@ -17,6 +17,7 @@ import ctypes
 import functools
 import logging
 import math
+import re
 import threading
 import time
 from collections import OrderedDict, deque
@@ -339,6 +340,43 @@ def installed_m2n_build() -> str:
     return ""
 
 
+#: A ``nvidia-nccl-cu12`` / ``nvidia-nccl-cu13`` requirement's lower bound.
+_NCCL_WHEEL_FLOOR = re.compile(
+    r"^nvidia-nccl-cu1\d\b[^;]*?(?<!!)(?:>=|==|~=)\s*(\d+(?:\.\d+)*)", re.IGNORECASE
+)
+
+
+def required_nccl_floor() -> tuple[tuple[int, int, int], str]:
+    """The libnccl floor this process has to meet, and where it came from.
+
+    MIN_NCCL is what the reshard entry points need, but the installed
+    nccl-extensions may declare a newer ``nvidia-nccl-cu1x``. A libnccl the
+    image maps ahead of that wheel can sit between the two and pass a check
+    against MIN_NCCL only, then fail at rendezvous. The floor is the higher
+    of the two; with no distribution or no lower bound it is MIN_NCCL.
+    """
+    from importlib import metadata
+
+    floor, source = MIN_NCCL, "modelexpress_rl MIN_NCCL"
+    try:
+        dist = metadata.distribution("nccl-extensions")
+    except metadata.PackageNotFoundError:
+        return floor, source
+    for requirement in dist.requires or []:
+        match = _NCCL_WHEEL_FLOOR.match(requirement.strip())
+        if match is None:
+            continue
+        parts = [int(part) for part in match.group(1).split(".")[:3]]
+        bound = tuple(parts + [0] * (3 - len(parts)))
+        if bound > floor:
+            floor = bound
+            source = (
+                f"nccl-extensions=={dist.version} requires "
+                f"{requirement.split(';')[0].strip()}"
+            )
+    return floor, source
+
+
 def require_nccl_m2n() -> None:
     """Fail before rendezvous when the optional M2N runtime is unavailable.
 
@@ -358,19 +396,21 @@ def require_nccl_m2n() -> None:
             "the host CUDA toolkit"
         ) from error
     found = loaded_nccl_version()
+    floor, source = required_nccl_floor()
     if found is None:
         logger.debug(
-            "libnccl.so.2 did not resolve through ctypes, so the %s floor is "
-            "unchecked; nccl.m2n imported, so this is a limit of the probe",
-            ".".join(str(part) for part in MIN_NCCL),
+            "libnccl.so.2 did not resolve through ctypes, so the %s floor (%s) "
+            "is unchecked; nccl.m2n imported, so this is a limit of the probe",
+            ".".join(str(part) for part in floor),
+            source,
         )
         return
-    if found < MIN_NCCL:
+    if found < floor:
         raise NcclUnavailableError(
             f"the libnccl this process loads is "
             f"{'.'.join(str(part) for part in found)}, and reshard needs "
-            f"{'.'.join(str(part) for part in MIN_NCCL)}; preload the one "
-            "nccl-extensions installed if the image ships an older library"
+            f"{'.'.join(str(part) for part in floor)} ({source}); preload the "
+            "one nccl-extensions installed if the image ships an older library"
         )
 
 
