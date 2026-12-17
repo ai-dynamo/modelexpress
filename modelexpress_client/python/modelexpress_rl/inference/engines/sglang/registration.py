@@ -3,6 +3,8 @@
 
 """Installed SGLang plugin for ModelExpress RL."""
 
+from importlib import import_module
+
 from modelexpress import envs
 
 from ...plan import WeightSource
@@ -19,25 +21,49 @@ def _initialize_trainer_receiver(_result, runner) -> None:
     runner.weight_updater._modelexpress.generator = get_modelexpress_generator(runner)
 
 
+def _hook_registry(*, required: bool):
+    try:
+        return import_module("sglang.srt.plugins.hook_registry")
+    except ModuleNotFoundError:
+        if required:
+            raise
+        return None
+
+
+def _register_trainer_receiver(hooks) -> None:
+    from sglang.srt.model_executor.model_runner import ModelRunner
+
+    if hasattr(ModelRunner, "init_weight_updater"):
+        hooks.HookRegistry.register(
+            "sglang.srt.model_executor.model_runner.ModelRunner.init_weight_updater",
+            _initialize_trainer_receiver,
+            hook_type=hooks.HookType.AFTER,
+        )
+
+
+def _register_rl_loader(hooks) -> None:
+    from .loader import RLMxModelLoader
+
+    hooks.HookRegistry.register(
+        "modelexpress.engines.sglang.loader.MxModelLoader",
+        RLMxModelLoader,
+        hook_type=hooks.HookType.REPLACE,
+    )
+
+
 def register() -> None:
-    """Initialize trainer receivers independently of the initial weight loader."""
+    """Trainer refit works with any initial loader. Only RL replaces the loader."""
     global _registered
     configure_engine_logging("sglang")
     if _registered:
         return
-    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
-    HookRegistry.register(
-        "sglang.srt.model_executor.model_runner.ModelRunner.init_weight_updater",
-        _initialize_trainer_receiver,
-        hook_type=HookType.AFTER,
-    )
-    if envs.MX_LOAD_STRATEGY_CHAIN == "RL":
-        from .loader import RLMxModelLoader
+    use_rl_loader = envs.MX_LOAD_STRATEGY_CHAIN == "RL"
+    hooks = _hook_registry(required=use_rl_loader)
+    if hooks is None:
+        return
 
-        HookRegistry.register(
-            "modelexpress.engines.sglang.loader.MxModelLoader",
-            RLMxModelLoader,
-            hook_type=HookType.REPLACE,
-        )
+    _register_trainer_receiver(hooks)
+    if use_rl_loader:
+        _register_rl_loader(hooks)
     _registered = True

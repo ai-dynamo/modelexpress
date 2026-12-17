@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -67,6 +69,7 @@ class _HostBuffer(torch.Tensor):
 
 @pytest.fixture
 def buffered_client(monkeypatch):
+    monkeypatch.setenv("MX_TRANSFER_TIMEOUT", "123")
     monkeypatch.setenv("MX_RESHARD_PUBLISH_DIGEST", "0")
     manager = _Manager()
     resources = MagicMock(manager=manager, worker_endpoint="trainer:19001")
@@ -87,6 +90,10 @@ def buffered_client(monkeypatch):
     version = client._stub.GetWeightVersion.return_value.version
     version.trainer_mesh_generation = 1
     version.trainer_mesh_id = "mesh"
+    mesh = client._stub.GetTrainerMesh.return_value.mesh
+    mesh.mesh_id = "mesh"
+    mesh.generation = 1
+    mesh.workers = {"trainer-r0": SimpleNamespace(logical_shard_id="local")}
     resources.manifest_service.publish_metadata.return_value = "trainer:19001"
     resources.manifest_service.endpoint = "trainer:19001"
     try:
@@ -133,6 +140,7 @@ def test_buffered_client_publishes_stable_slots_without_model_tensors(
         with pytest.raises(ValueError, match="not active"):
             client.release_version(version=WeightVersionRef("wrong"))
         client.release_version(version=version)
+    client._stub.GetTrainerMesh.assert_called_once()
     assert len(manager.registrations) == 1
     stub = MagicMock()
     stub.GetTrainerShardMetadata.return_value = SimpleNamespace(
@@ -204,6 +212,7 @@ def test_rebind_reuses_slots_and_requires_fresh_mesh_for_moved_buffers(
     with pytest.raises(RuntimeError, match="new mesh or generation"):
         client.publish_version(version=version)
     client._stub.GetWeightVersion.return_value.version.trainer_mesh_generation = 2
+    client._stub.GetTrainerMesh.return_value.mesh.generation = 2
     client.publish_version(version=version)
     moved.on_finish()
     client.release_version(version=version)
@@ -298,6 +307,107 @@ def test_only_same_slot_can_share_storage(buffered_client, stream, offset):
         client._stub.CreateWeightVersionShard.assert_not_called()
 
 
+def test_buffered_mesh_rejects_replicas_before_subscription(buffered_client, stream):
+    client, _ = buffered_client
+    source = _Source([torch.ones(8, dtype=torch.uint8).as_subclass(_HostBuffer)])
+    binding = client.bind_tensors(source)
+    mesh = client._stub.GetTrainerMesh.return_value.mesh
+    mesh.workers = {"trainer-r0": binding, "trainer-r1": binding}
+    with pytest.raises(ValueError, match="buffered.*replica"):
+        client.publish_version(version=WeightVersionRef("v1"))
+    assert not hasattr(source, "on_bucket")
+    client._stub.CreateWeightVersionShard.assert_not_called()
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_failed_publication_waits_for_running_pack(buffered_client, ambiguous):
+    client, resources = buffered_client
+    resources.manager.receive_notifications = lambda: {}
+    source = _Source([torch.ones(8, dtype=torch.uint8).as_subclass(_HostBuffer)])
+    client.bind_tensors(source)
+    version = WeightVersionRef("v1")
+    subscribed, packing, resume = Event(), Event(), Event()
+
+    def pack(slot):
+        packing.set()
+        assert resume.wait(5)
+        return {"weight": slot}
+
+    def reject(*args, **kwargs):
+        subscribed.set()
+        assert packing.wait(5)
+        error = grpc.RpcError()
+        error.code = lambda: (
+            grpc.StatusCode.UNAVAILABLE if ambiguous else grpc.StatusCode.INVALID_ARGUMENT
+        )
+        raise error
+
+    def publish_and_cleanup():
+        with pytest.raises(grpc.RpcError):
+            client.publish_version(version=version)
+        client.release_version(version=version)
+
+    client._stub.CreateWeightVersionShard.side_effect = reject
+    client._stub.ListWeightVersionShards.return_value.shards = []
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        cleanup = pool.submit(publish_and_cleanup)
+        assert subscribed.wait(5)
+        publication = client._runtime._publication
+        producer = pool.submit(source.on_bucket, source.readers, pack)
+        try:
+            with publication._condition:
+                assert publication._condition.wait_for(lambda: publication._cancelled, 5)
+            assert not cleanup.done()
+        finally:
+            resume.set()
+        cleanup.result(timeout=5)
+        with pytest.raises(RuntimeError, match="cancelled"):
+            producer.result(timeout=5)
+    assert client._runtime._publication is None
+
+
+def test_cancel_wakes_producer_waiting_for_a_busy_slot():
+    readers = frozenset({"0"})
+    publication = BufferedPublication(
+        version_id="v1", slots=1, readers=readers,
+        headers={0: torch.empty(16, dtype=torch.uint8)},
+    )
+    publication.publish(0, b"header", readers=readers)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        waiting = pool.submit(publication.wait_reusable, 0, timeout=5)
+        assert publication.cancel_if_unopened()
+        with pytest.raises(RuntimeError, match="cancelled"):
+            waiting.result(timeout=2)
+
+
+def test_ambiguous_advertisement_requires_confirmed_absence(buffered_client):
+    client, resources = buffered_client
+    resources.manager.receive_notifications = lambda: {}
+    source = _Source([torch.ones(8, dtype=torch.uint8).as_subclass(_HostBuffer)])
+    client.bind_tensors(source)
+    version = WeightVersionRef("v1")
+    error = grpc.RpcError()
+    error.code = lambda: grpc.StatusCode.UNAVAILABLE
+    create = client._stub.CreateWeightVersionShard
+    create.side_effect = error
+    with pytest.raises(grpc.RpcError):
+        client.publish_version(version=version)
+
+    listing = client._stub.ListWeightVersionShards
+    listing.side_effect = error
+    with pytest.raises(grpc.RpcError):
+        client.release_version(version=version)
+    listing.side_effect = None
+    listing.return_value.shards = [create.call_args.args[0].shard]
+    with pytest.raises(RuntimeError, match="finish publication"):
+        client.release_version(version=version)
+    listing.return_value.shards = []
+    client.release_version(version=version)
+    assert client._runtime._publication is None
+    assert not client._runtime.method.published
+    client._stub.DeleteWeightVersionShard.assert_not_called()
+
+
 def test_rejected_advertisement_can_retry_without_leaking_a_stream(buffered_client, stream):
     client, resources = buffered_client
     source = _Source([torch.ones(8, dtype=torch.uint8).as_subclass(_HostBuffer)])
@@ -308,11 +418,12 @@ def test_rejected_advertisement_can_retry_without_leaking_a_stream(buffered_clie
     client._stub.CreateWeightVersionShard.side_effect = [error, None]
     with pytest.raises(grpc.RpcError):
         client.publish_version(version=version)
+    client.release_version(version=version)
     stream.start.assert_not_called()
     assert client._runtime._publication is None
     assert not client._runtime.method.published
     client.publish_version(version=version)
-    stream.start.assert_called_once()
+    stream.start.assert_called_once_with(resources.manager, timeout=123)
     assert len(client._runtime.method.published["v1"]) == 1
     client.release_version(version=version)
 

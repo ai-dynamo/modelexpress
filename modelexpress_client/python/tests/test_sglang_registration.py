@@ -19,7 +19,23 @@ from tests.test_sglang_loader import (
 
 
 @pytest.mark.parametrize("chain", ["INFERENCE", "RL"])
-def test_register_replaces_base_loader_only_for_rl(monkeypatch, chain):
+def test_only_rl_loader_requires_hook_registry(monkeypatch, chain):
+    from modelexpress_rl.inference.engines.sglang import registration
+
+    monkeypatch.setitem(sys.modules, "sglang.srt.plugins.hook_registry", None)
+    monkeypatch.setattr(registration, "_registered", False)
+    monkeypatch.setenv("MX_LOAD_STRATEGY_CHAIN", chain)
+    if chain == "RL":
+        with pytest.raises(ModuleNotFoundError):
+            registration.register()
+    else:
+        registration.register()
+    assert not registration._registered
+
+
+@pytest.mark.parametrize("chain", ["INFERENCE", "RL"])
+@pytest.mark.parametrize("has_updater", [True, False])
+def test_register_replaces_base_loader_only_for_rl(monkeypatch, chain, has_updater):
     from modelexpress_rl.inference.engines.sglang import registration
 
     calls = []
@@ -27,6 +43,11 @@ def test_register_replaces_base_loader_only_for_rl(monkeypatch, chain):
         module = ModuleType(name)
         module.__path__ = []
         monkeypatch.setitem(sys.modules, name, module)
+    runner = ModuleType("sglang.srt.model_executor.model_runner")
+    runner.ModelRunner = SimpleNamespace()
+    if has_updater:
+        runner.ModelRunner.init_weight_updater = Mock()
+    monkeypatch.setitem(sys.modules, runner.__name__, runner)
     hooks = ModuleType("sglang.srt.plugins.hook_registry")
     hooks.HookType = type("HookType", (), {"REPLACE": "replace", "AFTER": "after"})
     hooks.HookRegistry = type(
@@ -41,13 +62,14 @@ def test_register_replaces_base_loader_only_for_rl(monkeypatch, chain):
     monkeypatch.setenv("MX_LOAD_STRATEGY_CHAIN", chain)
     registration.register()
     registration.register()
-    assert calls.pop(0) == (
-        (
-            "sglang.srt.model_executor.model_runner.ModelRunner.init_weight_updater",
-            registration._initialize_trainer_receiver,
-        ),
-        {"hook_type": hooks.HookType.AFTER},
-    )
+    if has_updater:
+        assert calls.pop(0) == (
+            (
+                "sglang.srt.model_executor.model_runner.ModelRunner.init_weight_updater",
+                registration._initialize_trainer_receiver,
+            ),
+            {"hook_type": hooks.HookType.AFTER},
+        )
     if chain == "RL":
         assert calls.pop() == (
             ("modelexpress.engines.sglang.loader.MxModelLoader", RLMxModelLoader),

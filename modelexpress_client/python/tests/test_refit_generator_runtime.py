@@ -419,6 +419,7 @@ def test_runtime_validates_streaming_support_before_allocating_transfers(
 
 
 def test_packed_trainer_runtime_accepts_direct_installation(monkeypatch):
+    monkeypatch.setenv("MX_TRANSFER_TIMEOUT", "123")
     register = Mock()
     monkeypatch.setattr(
         runtime_module.BufferedTrainerNixlUpdateMethod,
@@ -453,6 +454,7 @@ def test_packed_trainer_runtime_accepts_direct_installation(monkeypatch):
     )
     try:
         assert runtime.methods[0].capabilities.artifact_type is PreparedRuntimeTensors
+        assert runtime.methods[0]._timeout == 123
         register.assert_called_once_with({})
         create_transfer.assert_not_called()
     finally:

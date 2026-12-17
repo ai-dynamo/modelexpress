@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from modelexpress import p2p_pb2
+from modelexpress import envs, p2p_pb2
 from modelexpress.accelerators import accelerator_backend_for
 from modelexpress.client import MxClient
 
@@ -374,7 +374,7 @@ def initialize_generator_runtime(
                                 device_id=engine.buffered_trainer.device_id,
                                 worker_id=worker_id,
                                 tensors=engine.buffered_trainer.parameters,
-                                timeout=rpc_timeout_seconds,
+                                timeout=envs.MX_TRANSFER_TIMEOUT,
                             )
                         )
                 if WeightSource.GENERATOR in resolved_source_order:

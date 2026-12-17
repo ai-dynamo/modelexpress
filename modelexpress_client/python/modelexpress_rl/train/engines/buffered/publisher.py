@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from threading import Condition, Thread
 
@@ -64,6 +65,8 @@ class BufferedPublication:
         self._next_sequence = 0
         self._finished = False
         self._completed = False
+        self._cancelled = False
+        self._packing = False
         self._error: Exception | None = None
         self._condition = Condition()
         if set(headers) != set(range(slots)):
@@ -77,11 +80,23 @@ class BufferedPublication:
         self._validate_slot(slot)
         with self._condition:
             if not self._condition.wait_for(
-                lambda: self._error is not None or self._slots[slot] is None,
+                lambda: self._cancelled or self._error is not None or self._slots[slot] is None,
                 timeout=timeout,
             ):
                 raise TimeoutError(f"trainer buffer slot {slot} still has readers")
             self._check_error()
+
+    @contextmanager
+    def _packing_slot(self, slot: int, timeout: float):
+        with self._condition:
+            self.wait_reusable(slot, timeout=timeout)
+            self._packing = True
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._packing = False
+                self._condition.notify_all()
 
     def _pack_bucket(
         self,
@@ -97,38 +112,38 @@ class BufferedPublication:
         if self._finished or not readers or not readers <= self._readers:
             raise ValueError("no open publication for this reader")
         slot = self._next_sequence % len(buffers)
-        self.wait_reusable(slot, timeout=timeout)
-        buffer = buffers[slot]
-        start = buffer.data_ptr()
-        end = start + buffer.nbytes
-        tensors = []
-        checksum = checksum or envs.MX_RESHARD_PUBLISH_DIGEST
-        for name, view in pack(buffer).items():
-            addr = view.data_ptr()
-            if (
-                view.device != buffer.device
-                or not start <= addr <= end - storage_span(view).nbytes
-            ):
-                raise ValueError(f"{name}: expected a view in the current buffer")
-            shape = tuple(view.shape)
-            shard = PublishedShard(
-                agent_name=agent_name,
-                device_id=0,
-                addr=addr,
-                shard_offset=(0,) * view.ndim,
-                shape=shape,
-                memory_type=NIXL_DRAM_MEM_TYPE,
-                stride=None if view.is_contiguous() else view.stride(),
-                digest=bucket_checksum(view) if checksum else None,
-            )
-            tensors.append(
-                PublishedTensor(
-                    name, str(view.dtype), view.element_size(), shape, [shard]
+        with self._packing_slot(slot, timeout):
+            buffer = buffers[slot]
+            start = buffer.data_ptr()
+            end = start + buffer.nbytes
+            tensors = []
+            checksum = checksum or envs.MX_RESHARD_PUBLISH_DIGEST
+            for name, view in pack(buffer).items():
+                addr = view.data_ptr()
+                if (
+                    view.device != buffer.device
+                    or not start <= addr <= end - storage_span(view).nbytes
+                ):
+                    raise ValueError(f"{name}: expected a view in the current buffer")
+                shape = tuple(view.shape)
+                shard = PublishedShard(
+                    agent_name=agent_name,
+                    device_id=0,
+                    addr=addr,
+                    shard_offset=(0,) * view.ndim,
+                    shape=shape,
+                    memory_type=NIXL_DRAM_MEM_TYPE,
+                    stride=None if view.is_contiguous() else view.stride(),
+                    digest=bucket_checksum(view) if checksum else None,
                 )
-            )
-        if not tensors:
-            raise ValueError("cannot publish an empty bucket")
-        self.publish(slot, encode_shard_table(tensors), readers=readers)
+                tensors.append(
+                    PublishedTensor(
+                        name, str(view.dtype), view.element_size(), shape, [shard]
+                    )
+                )
+            if not tensors:
+                raise ValueError("cannot publish an empty bucket")
+            self.publish(slot, encode_shard_table(tensors), readers=readers)
 
     def publish(self, slot: int, manifest: bytes, *, readers: frozenset[str]) -> None:
         self._validate_slot(slot)
@@ -154,6 +169,17 @@ class BufferedPublication:
             self._finished = True
             self._condition.notify_all()
 
+    def cancel_if_unopened(self) -> bool:
+        """Fence late opens before releasing an unadvertised version's slots."""
+        with self._condition:
+            if self._sessions:
+                return False
+            self._cancelled = True
+            self._condition.notify_all()
+            # A synchronous pack may still be writing a slot outside the lock.
+            self._condition.wait_for(lambda: not self._packing)
+            return True
+
     def wait_drained(self, *, timeout: float) -> None:
         with self._condition:
             if not self._finished:
@@ -167,6 +193,8 @@ class BufferedPublication:
             self._check_error()
 
     def _check_error(self) -> None:
+        if self._cancelled:
+            raise RuntimeError("trainer publication cancelled")
         if self._error is not None:
             raise RuntimeError(
                 "trainer bucket notification stream failed"
@@ -181,9 +209,10 @@ class BufferedPublication:
         try:
             while True:
                 progressed = False
-                notifications = manager.receive_notifications()
                 with self._condition:
-                    for agent_name, messages in notifications.items():
+                    if self._cancelled:
+                        return
+                    for agent_name, messages in manager.receive_notifications().items():
                         for raw in messages:
                             message = decode_bucket_notification(raw)
                             if message is not None and message[0] == self.version_id:

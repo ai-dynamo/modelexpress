@@ -52,6 +52,7 @@ class _BufferedTrainer(TrainerRuntime):
         self._readers: frozenset[str] = frozenset()
         self._headers: dict[int, torch.Tensor] = {}
         self._publication: BufferedPublication | None = None
+        self._publish_uncertain = False
 
     def bind_tensors(self, tensors: BufferedTensorSource) -> TrainerTensorsMetadata:
         """Register the source's slots and one reusable metadata header per slot."""
@@ -94,20 +95,24 @@ class _BufferedTrainer(TrainerRuntime):
             headers=self._headers,
         )
 
+        self._publish_uncertain = False
         try:
             self._stage_and_publish(
                 version=version, before_advertise=lambda: self._subscribe(publication)
             )
         except grpc.RpcError as error:
-            if self._publication is publication and error.code() in (
+            if self._publication is not publication:
+                raise
+            if error.code() in (
                 grpc.StatusCode.INVALID_ARGUMENT,
                 grpc.StatusCode.NOT_FOUND,
                 grpc.StatusCode.FAILED_PRECONDITION,
                 grpc.StatusCode.PERMISSION_DENIED,
                 grpc.StatusCode.UNAUTHENTICATED,
             ):
-                self._full_tensor().discard_local_version(version)
-                self._publication = None
+                self._discard_unopened(version)
+            else:
+                self._publish_uncertain = True
             raise
         finally:
             # An ambiguous RPC outcome can still grant readers access.
@@ -136,11 +141,25 @@ class _BufferedTrainer(TrainerRuntime):
             self._publication = None
             raise
 
+    def _discard_unopened(self, version: WeightVersionRef) -> bool:
+        assert self._publication is not None
+        if not self._publication.cancel_if_unopened():
+            return False
+        self._full_tensor().discard_local_version(version)
+        self._publication = None
+        return True
+
     def release(self, *, version: WeightVersionRef) -> None:
         if self._publication is None:
-            raise RuntimeError("no buffered trainer version is active")
+            return
         if self._publication.version_id != version.version_id:
             raise ValueError("buffered trainer version is not active")
+        if (
+            self._publish_uncertain
+            and not self._full_tensor().has_remote_shard(version)
+            and self._discard_unopened(version)
+        ):
+            return
         self._publication.wait_drained(timeout=self._timeout)
         super().release(version=version)
         self._publication = None

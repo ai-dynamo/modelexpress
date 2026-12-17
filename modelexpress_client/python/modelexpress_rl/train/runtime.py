@@ -190,7 +190,7 @@ class TrainerRuntime:
                 return _BufferedTrainer(
                     resources=resources,
                     full_tensor_factory=create_full_tensor,
-                    timeout=rpc_timeout_seconds,
+                    timeout=envs.MX_TRANSFER_TIMEOUT,
                 )
             return cls(
                 method=None,

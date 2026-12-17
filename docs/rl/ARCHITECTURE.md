@@ -804,6 +804,9 @@ Each sender calls `trainer.bind_tensors(source)` with a
 `BufferedTensorSource`. The MX trainer client registers the buffers and
 returns the sender's shard metadata. Miles collects the bindings across
 trainer ranks and uses the MX control client to create a trainer mesh.
+Before the first publication in each mesh generation, buffered senders
+reject replicated logical shards. A generator selects just one replica,
+leaving the others waiting for acknowledgements.
 
 Miles reuses the mesh across training steps. If buffers or reader assignments
 change, senders rebind after releasing the previous version. MX reuses
@@ -818,7 +821,10 @@ The mesh creation key tracks the binding generation independently of the step.
    with the mesh ID. Each sender calls `trainer.publish_version(version=version.ref)`.
    MX activates the publication before subscribing so the source can send
    its first bucket immediately. If subscription fails, MX clears the local
-   version and its checksums without advertising the slots.
+   version and its checksums without advertising the slots. If publication
+   is rejected, MX cancels queued packs and waits for the active pack before
+   reusing slots. After an ambiguous RPC failure, release does this only
+   when the shard is absent and no reader opened a session.
 2. Rank zero pauses generation and starts the SGLang pulls in the background.
    For each parameter group, Miles calls `on_bucket(readers, pack)`. MX waits
    for a free slot, calls `pack(slot)` on the producer thread, and tells the

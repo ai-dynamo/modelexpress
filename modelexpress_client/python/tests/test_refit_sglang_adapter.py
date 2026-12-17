@@ -308,6 +308,8 @@ def test_trainer_nixl_factory_reuses_client_without_staging(tmp_path, monkeypatc
     runner.server_args.modelexpress_config = {
         "model_name": "model",
         "weight_source": "TRAINER",
+        "registration_ttl_seconds": 90,
+        "max_transfer_attempts": 5,
     }
     initialize = Mock()
     monkeypatch.setattr(ModelExpressGeneratorClient, "initialize", initialize)
@@ -317,6 +319,8 @@ def test_trainer_nixl_factory_reuses_client_without_staging(tmp_path, monkeypatc
     initialize.assert_called_once()
     config = initialize.call_args.args[0]
     assert config.engine_context.weight_source is WeightSource.TRAINER
+    assert config.registration_ttl_seconds == 90
+    assert config.max_transfer_attempts == 5
     assert config.staging_buffer_bytes is None
     create_runtime = Mock()
     monkeypatch.setattr(sglang_runtime, "create_trainer_engine_runtime", create_runtime)

@@ -52,7 +52,9 @@ def get_modelexpress_generator(model_runner: Any) -> ModelExpressGeneratorClient
                 engine_context=engine_context,
                 model_name=config.get("model_name"),
                 server_url=config.get("server_url", config.get("url")),
+                registration_ttl_seconds=config.get("registration_ttl_seconds"),
                 lease_ttl_seconds=config.get("lease_ttl_seconds"),
+                max_transfer_attempts=config.get("max_transfer_attempts", 3),
                 rpc_timeout_seconds=config.get("rpc_timeout_seconds", 30.0),
                 source_order=(WeightSource.TRAINER,),
             )

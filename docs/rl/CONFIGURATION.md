@@ -120,6 +120,14 @@ new labels cause a startup phase disagreement.
 
 ### SGLang trainer refit
 
+The `TRAINER` path requires CUDA rollout weights and an SGLang build with
+the hook registry and `ModelRunner.init_weight_updater`. XPU rollout ranks
+are unsupported.
+
+Set `MX_TRANSFER_TIMEOUT` (default 900 seconds) on trainer and rollout workers
+to bound each wait for a bucket, including the first pack, and for reader
+acknowledgements. `rpc_timeout_seconds` applies to control-plane calls.
+
 #### Launch with Miles
 
 Set `MX_SERVER_ADDRESS` on trainer and rollout workers. Set `MX_WORKER_HOST`
