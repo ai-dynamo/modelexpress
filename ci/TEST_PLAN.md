@@ -230,6 +230,15 @@ tested revision, and cleans its owned namespace before releasing admission.
 Fallback cleanup starts after that lane fails or is cancelled, without waiting
 for the other lanes. Vime now retains full trainer/rollout logs and namespace
 diagnostics; its ten-update and payload-format assertions remain unchanged.
+
+Each RL job prints an **RL performance summary** in the Actions log and job
+summary, even when artifact uploads are disabled. Generator-only reports valid
+cold-load and refit timings by role. Vime and PrimeRL report completed updates
+and mean receiver stage and install times when logged. PrimeRL also shows mean
+step throughput, peak trainer memory, first and last reward, and mean mismatch
+KL over the last three steps. Failed workloads can show partial measurements.
+These summaries do not gate the tests.
+
 The cleanup image installs the lockfile-selected boto3 with a 60-second pip
 network timeout and up to three installation attempts, each capped at five
 minutes; exhausted retries still fail the build. One

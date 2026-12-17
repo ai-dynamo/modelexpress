@@ -67,10 +67,18 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: bash ci/rl/vime/cluster.sh setup
       - name: Run Vime delta-refit assertions
+        id: workload
         run: bash ci/rl/vime/cluster.sh run
       - name: Collect evidence
         if: always()
         run: bash ci/rl/vime/cluster.sh collect
+      - name: RL performance summary
+        if: always()
+        continue-on-error: true
+        env:
+          TEST_SHA: ${{ inputs.sha }}
+          WORKLOAD_RESULT: ${{ steps.workload.outcome }}
+        run: python3 ci/rl/summary.py vime | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Upload evidence
         if: ${{ always() && inputs.upload_evidence }}
         uses: actions/upload-artifact@v7
@@ -79,11 +87,6 @@ jobs:
           path: ${{ env.RESULTS_DIR }}
           if-no-files-found: warn
           retention-days: 14
-      - name: Record tested revision
-        if: always()
-        env:
-          TEST_SHA: ${{ inputs.sha }}
-        run: echo "RL Vime refit CI of $TEST_SHA" >> "$GITHUB_STEP_SUMMARY"
       - name: Cleanup owned workload
         if: always()
         run: bash ci/rl/vime/cluster.sh cleanup

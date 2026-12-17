@@ -126,3 +126,69 @@ if [[ " $* " == *" get pods -n "* ]]; then echo pod/worker; else echo fixture; f
     assert int((tmp_path / "calls").read_text()) == calls
     if expected == 0:
         assert (output / "events.txt").read_text().strip() == "fixture"
+
+
+def run_summary(tmp_path, lane, result="success"):
+    steps = workflow(f"modelexpress-rl-{lane}-gpu-ci.yml")["jobs"]["test"]["steps"]
+    step = next(s for s in steps if s.get("name") == "RL performance summary")
+    assert step["if"] == "always()"
+    summary = tmp_path / "summary.md"
+    output = subprocess.check_output(
+        ["bash", "-eo", "pipefail", "-c", step["run"]], cwd=ROOT, text=True,
+        env={**os.environ, "RESULTS_DIR": str(tmp_path), "TEST_SHA": "b" * 40,
+             "WORKLOAD_RESULT": result, "GITHUB_STEP_SUMMARY": str(summary)},
+    )
+    assert output == summary.read_text()
+    assert "b" * 40 in output and result in output
+    return output
+
+
+def test_generator_summary_uses_one_slowest_rank(tmp_path):
+    (tmp_path / "report.json").write_text("""{
+        "measurement_status": "VALID",
+        "latency_summary": {"s3": {
+            "model_load_seconds": 10, "refit_rpc_seconds": 4,
+            "per_rank": {
+                "0": {"stage_seconds": 1.5, "install_seconds": 0.5, "total_seconds": 2},
+                "1": {"stage_seconds": 1, "install_seconds": 2, "total_seconds": 3}
+            }
+        }}
+    }""")
+    output = run_summary(tmp_path, "generator-only")
+    assert "3.000 s (stage 1.000 s, install 2.000 s)" in output
+    assert "10.000 s" in output and "4.000 s" in output
+
+
+def test_vime_summary_keeps_partial_timings_without_replaying_logs(tmp_path):
+    (tmp_path / "vllm.log").write_text(
+        "ModelExpress weight update finished version=v1\n" * 2
+        + "ModelExpress receiver metric perf/mx_receive_stage_weight_time=1e-3\n"
+        + "ModelExpress receiver metric perf/mx_receive_stage_weight_time=0.005\n"
+        + "::error::untrusted log text\n"
+    )
+    output = run_summary(tmp_path, "vime", "failure")
+    assert "Completed weight updates | 1" in output
+    assert "3.00 ms (2 samples)" in output
+    assert "untrusted" not in output
+
+
+def test_primerl_summary_reads_latest_copied_attempt(tmp_path):
+    logs = tmp_path / "run/outputs/reverse-text-modelexpress/logs"
+    (logs / "attempt_9").mkdir(parents=True)
+    attempt = logs / "attempt_10"
+    attempt.mkdir()
+    (attempt / "trainer.log").write_text("".join(
+        f"SUCCESS Step {i} | Mismatch KL {kl:.4f} | Throughput {100*i} tokens/s | Peak Mem. {i}.5 GiB\n"
+        for i, kl in enumerate([0.2, 0.001, 0.002, 0.003], 1)
+    ))
+    (attempt / "orchestrator.log").write_text(
+        "SUCCESS Step 1 | Reward 0.1000\nSUCCESS Step 4 | Reward 0.7000\n"
+    )
+    output = run_summary(tmp_path, "primerl")
+    assert "250 tokens/s" in output and "4.5 GiB" in output
+    assert "0.1000 → 0.7000" in output and "0.00200" in output
+
+
+@pytest.mark.parametrize("lane", ["generator-only", "vime", "primerl"])
+def test_missing_evidence_still_shows_workload_result(tmp_path, lane):
+    assert "Unavailable" in run_summary(tmp_path, lane, "skipped")

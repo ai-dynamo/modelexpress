@@ -88,6 +88,7 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: python3 ci/bench/scripts/ci.py setup
       - name: Verify refitted GPU weights and measure cold-load and refit latency
+        id: workload
         timeout-minutes: 45
         run: python3 ci/bench/scripts/ci.py run
       - name: Collect evidence
@@ -96,6 +97,13 @@ jobs:
           if [ ! -f "$RESULTS_DIR/report.json" ]; then
             python3 ci/bench/scripts/ci.py collect
           fi
+      - name: RL performance summary
+        if: always()
+        continue-on-error: true
+        env:
+          TEST_SHA: ${{ inputs.sha }}
+          WORKLOAD_RESULT: ${{ steps.workload.outcome }}
+        run: python3 ci/rl/summary.py generator-only | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Upload evidence
         if: ${{ always() && inputs.upload_evidence }}
         uses: actions/upload-artifact@v7
@@ -104,12 +112,6 @@ jobs:
           path: ${{ env.RESULTS_DIR }}
           if-no-files-found: warn
           retention-days: 14
-      - name: Record tested revision
-        if: always()
-        env:
-          TEST_SHA: ${{ inputs.sha }}
-        run: echo "RL generator-only refit CI of $TEST_SHA" >> "$GITHUB_STEP_SUMMARY"
-
       - name: Cleanup owned workload
         if: always()
         run: python3 ci/bench/scripts/ci.py cleanup
