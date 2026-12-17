@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 from bisect import bisect_right
-from contextlib import closing, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import urlopen
 
@@ -68,36 +68,52 @@ class CheckpointCapture:
         self._arena_used = 0
         self.bytes = 0
         self.complete = False
+        self.failure = None
 
     def __call__(self, weights):
         for name, tensor in weights:
-            if name in self.catalog:
-                raise ValueError(f"duplicate checkpoint tensor: {name}")
-            if tensor.layout != torch.strided or tensor.numel() == 0:
-                raise ValueError(f"unsupported checkpoint tensor: {name}")
-            shape = tuple(tensor.shape)
-            self.catalog[name] = {
-                "shape": list(shape),
-                "dtype": str(tensor.dtype).removeprefix("torch."),
-            }
-            offset = [0] * tensor.ndim
-            if tensor.ndim:
-                start = shape[0] * self.rank // self.tp
-                end = shape[0] * (self.rank + 1) // self.tp
-                offset[0] = start
-                view = tensor[start:end]
-            else:
-                view = tensor if self.rank == 0 else None
-            if view is not None and view.numel():
-                self.bytes += view.numel() * view.element_size()
-                if self.bytes > self.max_bytes:
-                    raise ValueError("captured source shards exceed staging budget")
-                # Copy before the native loader can mutate the original input.
-                retained = self._allocate(view.shape, view.dtype)
-                retained.copy_(view.detach())
-                self.shards[name] = (retained, tuple(offset), shape)
+            self._capture(name, tensor)
             yield name, tensor
         self.complete = True
+
+    def during_load(self, weights):
+        # Keep supplying native inputs after a staging failure so peers can
+        # finish any engine collectives before voting down the publication.
+        for name, tensor in weights:
+            if self.failure is None:
+                try:
+                    self._capture(name, tensor)
+                except Exception as exc:  # noqa: BLE001 - report after native load
+                    self.failure = f"{type(exc).__name__}: {exc}"
+            yield name, tensor
+        self.complete = self.failure is None
+
+    def _capture(self, name, tensor):
+        if name in self.catalog:
+            raise ValueError(f"duplicate checkpoint tensor: {name}")
+        if tensor.layout != torch.strided or tensor.numel() == 0:
+            raise ValueError(f"unsupported checkpoint tensor: {name}")
+        shape = tuple(tensor.shape)
+        self.catalog[name] = {
+            "shape": list(shape),
+            "dtype": str(tensor.dtype).removeprefix("torch."),
+        }
+        offset = [0] * tensor.ndim
+        if tensor.ndim:
+            start = shape[0] * self.rank // self.tp
+            end = shape[0] * (self.rank + 1) // self.tp
+            offset[0] = start
+            view = tensor[start:end]
+        else:
+            view = tensor if self.rank == 0 else None
+        if view is not None and view.numel():
+            self.bytes += view.numel() * view.element_size()
+            if self.bytes > self.max_bytes:
+                raise ValueError("captured source shards exceed staging budget")
+            # Copy before the native loader can mutate the original input.
+            retained = self._allocate(view.shape, view.dtype)
+            retained.copy_(view.detach())
+            self.shards[name] = (retained, tuple(offset), shape)
 
     def _allocate(self, shape, dtype):
         nbytes = math.prod(shape) * torch.empty((), dtype=dtype).element_size()
@@ -259,58 +275,23 @@ def _check_binding(bounds, addr, nbytes):
         raise ValueError("source shard exceeds registered arena")
 
 
+@contextmanager
+def _rank_phase(adapter, stage):
+    """All ranks must finish a local phase before any can advance."""
+    error = None
+    try:
+        yield
+    except Exception as exc:  # noqa: BLE001 - report local failures to peers
+        error = f"{type(exc).__name__}: {exc}"
+    for rank, failure in enumerate(adapter.all_gather_state(error)):
+        if failure is not None:
+            raise ValueError(f"{stage} failed: rank {rank}: {failure}")
+
+
 def _publish(capture, adapter, options, identity):
     rank = adapter.get_worker_rank()
     tp = adapter.build_identity().tensor_parallel_size
     shards = capture.shards
-    tensors = {name: item[0] for name, item in shards.items()}
-    torch.cuda.synchronize()
-    manager = NixlTransferManager(
-        f"cross-source-{uuid.uuid4().hex}", adapter.get_device_id()
-    )
-    registrations = {str(i): arena for i, arena in enumerate(capture.arenas)}
-    session = (manager, registrations)
-    _sessions.append(session)
-    error = None
-    try:
-        manager.initialize()
-        metadata = manager.register_tensors(registrations)
-    except Exception as exc:  # noqa: BLE001 - tell peers to stop before publishing
-        error = f"{type(exc).__name__}: {exc}"
-    states = adapter.all_gather_state((rank, manager.agent_name, error))
-    for _, _, failure in states:
-        if failure is not None:
-            manager.shutdown()
-            _sessions.remove(session)
-            raise ValueError(f"source registration failed: {failure}")
-    members = [(r, agent) for r, agent, _ in states]
-    manifest = dict(
-        identity,
-        publication_id=_publication_id(members, tp),
-        regions=sorted([a.data_ptr(), a.nbytes] for a in capture.arenas),
-        rank=rank,
-        tp=tp,
-        catalog=list(capture.catalog.items()),
-        agent=manager.agent_name,
-        device=0,
-        memory_type="DRAM",
-        metadata=base64.b64encode(metadata).decode(),
-        tensors={
-            name: {
-                "shape": list(full),
-                "offset": list(offset),
-                "local_shape": list(t.shape),
-                "addr": t.data_ptr(),
-                "digest": tensor_digest(t),
-            }
-            for name, (t, offset, full) in shards.items()
-        },
-    )
-    responses = {"/manifest": json.dumps(manifest).encode()}
-    if _feature(options, "optimized_metadata"):
-        from . import optimized_metadata
-
-        responses.update(optimized_metadata.publish(manifest, adapter))
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -327,18 +308,71 @@ def _publish(capture, adapter, options, identity):
         def log_message(self, format, *args):
             pass
 
-    server = ThreadingHTTPServer(
-        (options.get("bind_host", "0.0.0.0"), int(options.get("port", 19000)) + rank),
-        Handler,
-    )
-    _sessions.append(server)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    with ExitStack() as cleanup:
+        error = agent = None
+        try:
+            torch.cuda.synchronize()
+            manager = NixlTransferManager(
+                f"cross-source-{uuid.uuid4().hex}", adapter.get_device_id()
+            )
+            cleanup.callback(manager.shutdown)
+            agent = manager.agent_name
+            registrations = {str(i): arena for i, arena in enumerate(capture.arenas)}
+            manager.initialize()
+            metadata = manager.register_tensors(registrations)
+            server = ThreadingHTTPServer(
+                (
+                    options.get("bind_host", "0.0.0.0"),
+                    int(options.get("port", 19000)) + rank,
+                ),
+                Handler,
+            )
+            cleanup.callback(server.server_close)
+        except Exception as exc:  # noqa: BLE001 - vote before serving any manifest
+            error = f"{type(exc).__name__}: {exc}"
+        states = adapter.all_gather_state((rank, agent, error))
+        for _, _, failure in states:
+            if failure is not None:
+                raise ValueError(f"source registration failed: {failure}")
+        members = [(r, agent) for r, agent, _ in states]
+        with _rank_phase(adapter, "source manifest"):
+            manifest = dict(
+                identity,
+                publication_id=_publication_id(members, tp),
+                regions=sorted([a.data_ptr(), a.nbytes] for a in capture.arenas),
+                rank=rank,
+                tp=tp,
+                catalog=list(capture.catalog.items()),
+                agent=manager.agent_name,
+                device=0,
+                memory_type="DRAM",
+                metadata=base64.b64encode(metadata).decode(),
+                tensors={
+                    name: {
+                        "shape": list(full),
+                        "offset": list(offset),
+                        "local_shape": list(t.shape),
+                        "addr": t.data_ptr(),
+                        "digest": tensor_digest(t),
+                    }
+                    for name, (t, offset, full) in shards.items()
+                },
+            )
+            responses = {"/manifest": json.dumps(manifest).encode()}
+        if _feature(options, "optimized_metadata"):
+            from . import optimized_metadata
+
+            responses.update(optimized_metadata.publish(manifest, adapter))
+
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        _sessions.extend(((manager, registrations), server))
+        cleanup.pop_all()
     logger.info(
         "CROSS_TOPOLOGY_SOURCE rank=%d tp=%d tensors=%d bytes=%d",
         rank,
         tp,
-        len(tensors),
-        sum(t.numel() * t.element_size() for t in tensors.values()),
+        len(shards),
+        sum(t.nbytes for t, _, _ in shards.values()),
     )
 
 
@@ -369,20 +403,24 @@ def receive_settings(options):
     return settings
 
 
+def _read_manifest(url, options):
+    limit = int(options.get("max_manifest_bytes", 8 * 1024**2))
+    if not 0 < limit <= 256 * 1024**2:
+        raise ValueError("max_manifest_bytes must be between 1 and 256 MiB")
+    with urlopen(url, timeout=15) as response:
+        payload = response.read(limit + 1)
+    if len(payload) > limit:
+        raise ValueError("source manifest too large")
+    return json.loads(payload)
+
+
 def _native_metadata(options, identity, settings):
     urls = options.get("source_urls", [])
     if not urls:
         raise ValueError("target requires explicit source_urls")
-    manifest_limit = int(options.get("max_manifest_bytes", 8 * 1024**2))
-    if not 0 < manifest_limit <= 256 * 1024**2:
-        raise ValueError("max_manifest_bytes must be between 1 and 256 MiB")
     manifests = []
     for url in urls:
-        with urlopen(url, timeout=15) as response:
-            payload = response.read(manifest_limit + 1)
-        if len(payload) > manifest_limit:
-            raise ValueError("source manifest too large")
-        manifest = json.loads(payload)
+        manifest = _read_manifest(url, options)
         if any(manifest.get(k) != v for k, v in identity.items()):
             raise ValueError("source checkpoint, config or group mismatch")
         manifests.append(manifest)
@@ -455,12 +493,12 @@ def _native_metadata(options, identity, settings):
 
 
 def _receive(adapter, options, identity):
-    settings = receive_settings(options)
-    features = _features(options)
-    compact = features["optimized_metadata"] and not settings["verify_checksums"]
-    gpu_only = compact and features["gpu_only"]
     error = generation = None
     try:
+        settings = receive_settings(options)
+        features = _features(options)
+        compact = features["optimized_metadata"] and not settings["verify_checksums"]
+        gpu_only = compact and features["gpu_only"]
         if compact:
             from .optimized_metadata import fetch
 
@@ -485,59 +523,53 @@ def _receive(adapter, options, identity):
             raise ValueError(f"source publication rejected: {failure}")
     if any(value != generation for _, value in states):
         raise ValueError("target ranks saw different source publications")
-    manager = NixlTransferManager(
-        f"cross-target-{uuid.uuid4().hex}", adapter.get_device_id()
-    )
-    stream = ReceivedWeights(
-        manager, shapes, dtypes, domains, adapter.target_device, **settings
-    )
-    if (
-        _finalized_enabled(options)
-        and not settings["verify_checksums"]
-        and identity.get("checkpoint_revision")
-    ):
-        stream.gpu_parts = {
-            m["rank"]: m["finalized"] for m in manifests if "finalized" in m
-        }
-        stream.revision = identity["checkpoint_revision"]
-    if compact:
-        stream.generation = generation
-        if features["node_sharing"]:
-            stream.share_adapter = adapter
-    stream.gpu_only = gpu_only
-    stream.packed_down = features["packed_down"]
-    stream.overlap_reads = features["overlap_reads"]
-    _sessions.append(stream)
-    cpu_manifests = () if gpu_only else manifests
-    agents = {}
-    binding_error = None
-    try:
-        manager.initialize()
-        for manifest in cpu_manifests:
-            expected = manifest["agent"]
-            peer = manager.add_remote_agent(
-                base64.b64decode(manifest["metadata"], validate=True)
+    with ExitStack() as cleanup:
+        with _rank_phase(adapter, "source binding"):
+            manager = NixlTransferManager(
+                f"cross-target-{uuid.uuid4().hex}", adapter.get_device_id()
             )
-            if peer not in (expected, expected.encode()):
-                raise ValueError("stale NIXL CPU registration")
-            agents[expected] = peer
-    except Exception as exc:  # noqa: BLE001 - all ranks must finish binding before reads
-        binding_error = f"{type(exc).__name__}: {exc}"
-    for failure in adapter.all_gather_state(binding_error):
-        if failure is not None:
-            manager.shutdown()
-            _sessions.remove(stream)
-            raise ValueError(f"source binding failed: {failure}")
-    if gpu_only:
-        return stream
-    stream.transport = NixlReshardTransport(
-        manager,
-        agents,
-        {m["agent"]: m["device"] for m in manifests},
-        session_to_memory={m["agent"]: m["memory_type"] for m in manifests},
-        local_mem_type="VRAM",
-        timeout_seconds=60,
-    )
+            cleanup.callback(manager.shutdown)
+            stream = ReceivedWeights(
+                manager, shapes, dtypes, domains, adapter.target_device, **settings
+            )
+            if (
+                _finalized_enabled(options)
+                and not settings["verify_checksums"]
+                and identity.get("checkpoint_revision")
+            ):
+                stream.gpu_parts = {
+                    m["rank"]: m["finalized"] for m in manifests if "finalized" in m
+                }
+                stream.revision = identity["checkpoint_revision"]
+            if compact:
+                stream.generation = generation
+                if features["node_sharing"]:
+                    stream.share_adapter = adapter
+            stream.gpu_only = gpu_only
+            stream.packed_down = features["packed_down"]
+            stream.overlap_reads = features["overlap_reads"]
+            cpu_manifests = () if gpu_only else manifests
+            agents = {}
+            manager.initialize()
+            for manifest in cpu_manifests:
+                expected = manifest["agent"]
+                peer = manager.add_remote_agent(
+                    base64.b64decode(manifest["metadata"], validate=True)
+                )
+                if peer not in (expected, expected.encode()):
+                    raise ValueError("stale NIXL CPU registration")
+                agents[expected] = peer
+            if not gpu_only:
+                stream.transport = NixlReshardTransport(
+                    manager,
+                    agents,
+                    {m["agent"]: m["device"] for m in manifests},
+                    session_to_memory={m["agent"]: m["memory_type"] for m in manifests},
+                    local_mem_type="VRAM",
+                    timeout_seconds=60,
+                )
+        _sessions.append(stream)
+        cleanup.pop_all()
     return stream
 
 
@@ -1158,68 +1190,78 @@ def load_cross_topology(model, load_config, model_config, device_config, raw_opt
     }
     result = LoadResult(value=model, model=model)
     if options["role"] == "source":
-        features = _features(options)
+        with _rank_phase(adapter, "source policy"):
+            features = _features(options)
         frozen = features["finalized_experts"]
         if any(value != features for value in adapter.all_gather_state(features)):
             raise ValueError("source expert policies differ across ranks")
-        capture = CheckpointCapture(
-            adapter.get_worker_rank(),
-            native_identity.tensor_parallel_size,
-            "cpu",
-            int(options.get("max_staging_bytes", 2 * 1024**3)),
-            pin_memory=True,
-        )
-        result = adapter.load_via_native(result, weight_iter_transform=capture)
+        with _rank_phase(adapter, "source capture"):
+            capture = CheckpointCapture(
+                adapter.get_worker_rank(),
+                native_identity.tensor_parallel_size,
+                "cpu",
+                int(options.get("max_staging_bytes", 2 * 1024**3)),
+                pin_memory=True,
+            )
+            result = adapter.load_via_native(
+                result, weight_iter_transform=capture.during_load
+            )
+            if capture.failure:
+                raise RuntimeError(capture.failure)
         capture.validate_group(adapter)
         if frozen:
             from .glm_finalized import publish
 
-            publication = publish(
+            with publish(
                 result.model,
                 adapter,
                 identity,
                 _sessions,
                 packed_down=features["packed_down"],
                 gpu_only=features["gpu_only"],
-            )
-            identity = dict(identity, finalized=publication)
-        _publish(capture, adapter, options, identity)
-        if frozen:
+            ) as publication:
+                _publish(
+                    capture, adapter, options, dict(identity, finalized=publication)
+                )
             # The experimental donor owns the live storage until process exit.
             # Never hand it back to an engine capable of refit or offload.
             logger.info("CROSS_TOPOLOGY frozen GPU donor ready")
             threading.Event().wait()
+        else:
+            _publish(capture, adapter, options, identity)
     else:
         optimized = _target_policy(adapter, options)
         stream = _receive(adapter, options, identity)
-        if not optimized or not _try_selective_install(
-            adapter, result.model, stream, quantization
-        ):
-            overlap = (
-                stream.finalized.overlap(stream)
-                if optimized and stream.overlap_reads is True and stream.finalized
-                else nullcontext()
-            )
-            with overlap, closing(iter(stream)) as inputs:
-                result = adapter.apply_weight_iter(result, inputs)
-        if not stream.complete:
-            raise RuntimeError("native loader did not consume the complete checkpoint")
-        torch.cuda.synchronize()
-        stream.manager.shutdown()
-        _sessions.remove(stream)
-        if _finalized_enabled(options) and stream.finalized:
-            if stream.gpu_only is True:
-                from .adapter import capture_tensor_attrs
+        # Retain the session on an uncertain read, including direct GPU writes.
+        with _rank_phase(adapter, "target receive"):
+            if not optimized or not _try_selective_install(
+                adapter, result.model, stream, quantization
+            ):
+                overlap = (
+                    stream.finalized.overlap(stream)
+                    if optimized and stream.overlap_reads is True and stream.finalized
+                    else nullcontext()
+                )
+                with overlap, closing(iter(stream)) as inputs:
+                    result = adapter.apply_weight_iter(result, inputs)
+            if not stream.complete:
+                raise RuntimeError(
+                    "native loader did not consume the complete checkpoint"
+                )
+            torch.cuda.synchronize()
+            stream.manager.shutdown()
+            _sessions.remove(stream)
+        with _rank_phase(adapter, "target postprocessing"):
+            if _finalized_enabled(options) and stream.finalized:
+                if stream.gpu_only is True:
+                    from .adapter import capture_tensor_attrs
 
-                with capture_tensor_attrs(adapter.accelerator_backend):
-                    result = adapter._post_load_weights(result)
-            result = stream.finalized.postprocess(adapter, result)
-        else:
-            result = adapter.after_weight_iter_load(result)
-        torch.cuda.synchronize()
-        states = adapter.all_gather_state("installed")
-        if any(state != "installed" for state in states):
-            raise RuntimeError("incomplete target installation")
+                    with capture_tensor_attrs(adapter.accelerator_backend):
+                        result = adapter._post_load_weights(result)
+                result = stream.finalized.postprocess(adapter, result)
+            else:
+                result = adapter.after_weight_iter_load(result)
+            torch.cuda.synchronize()
         logger.info(
             "CROSS_TOPOLOGY_INSTALLED rank=%d tp=%d",
             adapter.get_worker_rank(),

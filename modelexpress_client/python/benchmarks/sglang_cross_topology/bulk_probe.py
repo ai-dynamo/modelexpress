@@ -3,7 +3,7 @@
 """Measure repeated validated DRAM-to-VRAM reads from a captured source.
 
 Run with torchrun on the same target placement as the engine test. Configuration
-is the target MX_SGLANG_CROSS_TOPOLOGY JSON; output is one JSON per global rank.
+is the target MX_P2P_CROSS_TOPOLOGY JSON; output is one JSON per global rank.
 No model installation is performed. Timed reads include submission/completion,
 not registration, planning, checksums, or control barriers.
 """
@@ -16,11 +16,10 @@ import time
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.request import urlopen
 
 import torch
 import torch.distributed as dist
-from modelexpress.engines.sglang import cross_topology as ct
+from modelexpress.cross_topology import transfer as ct
 
 
 def verify(tensor, domains):
@@ -42,6 +41,12 @@ def counters():
     return values
 
 
+def all_gather_state(state):
+    states = [None] * dist.get_world_size()
+    dist.all_gather_object(states, state)
+    return states
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", required=True)
@@ -53,27 +58,33 @@ def main():
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
     dist.init_process_group("gloo", timeout=timedelta(minutes=10))
-    options = json.loads(os.environ["MX_SGLANG_CROSS_TOPOLOGY"])
-    with urlopen(options["source_urls"][0], timeout=30) as response:
-        manifest = json.loads(response.read(int(options["max_manifest_bytes"]) + 1))
-    identity = {
-        k: manifest[k]
-        for k in (
-            "schema",
-            "config_digest",
-            "checkpoint_revision",
-            "group_id",
-            "model_dtype",
-            "quantization",
-        )
-    }
-    for key in ("checkpoint_revision", "group_id"):
-        if identity[key] != options[key]:
-            raise ValueError(f"unexpected source {key}")
-    del manifest
+    options = json.loads(os.environ["MX_P2P_CROSS_TOPOLOGY"])
     adapter = SimpleNamespace(
-        get_device_id=lambda: local_rank, target_device=torch.device("cuda", local_rank)
+        get_device_id=lambda: local_rank,
+        get_target_device=lambda: torch.device("cuda", local_rank),
+        all_gather_state=all_gather_state,
     )
+    with ct._rank_phase(adapter, "probe manifest"):
+        reads = ct.CheckpointReads()
+        try:
+            manifest = ct._read_manifest(options["source_endpoints"][0], options, reads)
+        finally:
+            reads.close()
+        identity = {
+            k: manifest[k]
+            for k in (
+                "schema",
+                "config_digest",
+                "checkpoint_revision",
+                "group_id",
+                "model_dtype",
+                "quantization",
+            )
+        }
+        for key in ("checkpoint_revision", "group_id"):
+            if identity[key] != options[key]:
+                raise ValueError(f"unexpected source {key}")
+        del manifest
     started = time.perf_counter()
     stream = ct._receive(adapter, options, identity)
     result = {
@@ -131,8 +142,7 @@ def main():
     verify(tensor, stream.domains[name])
     result["checksum_before_after"] = True
     stream.manager.deregister_tensors([name])
-    stream.manager.shutdown()
-    ct._sessions.remove(stream)
+    stream.release()
     dist.destroy_process_group()
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)

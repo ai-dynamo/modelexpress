@@ -185,11 +185,7 @@ class MxModelLoader:
         with selection_metrics.time_load("sglang", model_id, model_role):
             # A speculative draft shares the worker's environment, but has its
             # own weights, identity and loader. Never bind it to the main model.
-            if not is_draft and envs.MX_SGLANG_CROSS_TOPOLOGY:
-                if transport != "nixl" or envs.MX_LOAD_STRATEGY_CHAIN != "INFERENCE":
-                    raise ValueError(
-                        "SGLang cross-topology loading requires NIXL and INFERENCE"
-                    )
+            if not is_draft and envs.MX_P2P_CROSS_TOPOLOGY:
                 from .cross_topology import load_cross_topology
 
                 return load_cross_topology(
@@ -197,7 +193,7 @@ class MxModelLoader:
                     self.load_config,
                     model_config,
                     device_config,
-                    envs.MX_SGLANG_CROSS_TOPOLOGY,
+                    envs.MX_P2P_CROSS_TOPOLOGY,
                 )
             if transport == "nixl":
                 return self._load_model_via_nixl(

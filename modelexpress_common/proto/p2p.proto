@@ -387,6 +387,11 @@ message PrepareTensorReadRequest {
   // Exact worker process selected through discovery. Unlike immutable artifact
   // chunks, live tensor addresses become stale when the worker process changes.
   optional string worker_id = 2;
+
+  // Cross-topology readers request a versioned checkpoint representation.
+  // Omit both fields for the normal rank-matched tensor descriptor path.
+  string checkpoint_format = 3;
+  uint64 max_checkpoint_bytes = 4;
 }
 
 message PrepareTensorReadResponse {
@@ -398,6 +403,10 @@ message PrepareTensorReadResponse {
   // Tensor addresses and NIXL endpoint captured under this lease. Artifact
   // prepare returns the analogous single-chunk transfer descriptor instead.
   GetTensorManifestResponse manifest = 2;
+
+  // Immutable shard catalog, domains and NIXL bindings in the requested format.
+  // These leases require explicit release. Expiry cannot prove RDMA completion.
+  bytes checkpoint_manifest = 3;
 }
 
 message ReleaseTensorReadRequest {

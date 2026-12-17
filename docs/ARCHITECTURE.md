@@ -1542,9 +1542,21 @@ The RL refit CI harness and its scenario lifecycle are described in the [RL refi
 
 ### Experimental canonical-input cross-topology loading
 
-SGLang's opt-in `MX_SGLANG_CROSS_TOPOLOGY` path is independent of same-layout
+SGLang's opt-in `MX_P2P_CROSS_TOPOLOGY` path is independent of same-layout
 P2P and the vLLM cold-start election. The POC uses explicitly configured source
-endpoints. `engines/sglang/cross_topology.py` captures original HF inputs during
+endpoints. The SGLang entry point checks role, checkpoint identity and
+settings across ranks before any worker chooses a role. The engine adapter
+supplies a native iterator hook. The shared `modelexpress/cross_topology/`
+package owns capture, domain planning, publication and batched reads.
+Only SGLang enables the hook today.
+
+`WorkerGrpcServer.PrepareTensorRead` returns the requested checkpoint
+manifest under an explicit read lease. Each reader releases the lease after
+its transport shuts down. The publishing model owns the server and pinned
+registrations. Unloading drains readers first. Failed reads with unknown
+completion keep their buffers until process exit.
+
+The adapter captures original HF inputs during
 native disk loading and distributes retained pinned CPU copies across source TP ranks.
 Its catalog comes from the iterator, without model-specific parameter names
 or reverse-fusion rules. It reuses `modelexpress_rl.refit.reshard` domain
@@ -1559,7 +1571,9 @@ for pinning the checkpoint revision and the intended source group.
 Targets batch domain reads into long-lived registered GPU arenas. Tiny inputs
 retain unique slots; general inputs are copied out of reusable staging into
 independent storage before native loading, preserving aliases retained by the
-runtime. The existing reshard transport groups each bounded descriptor set by
+runtime. Before reusing an arena, wait on CUDA events from its copy streams.
+A completed target drops staging references before engine postprocessing.
+The existing reshard transport groups each bounded descriptor set by
 source peer and waits for the set together. Failed reads retain all potentially
 live arenas. The staging cap covers aggregate receive arenas, not native model
 storage or independently owned handoff tensors. SGLang consumes GPU inputs inline
@@ -1567,8 +1581,7 @@ instead of queuing CPU MoE inputs for later GPU copies.
 
 Payload SHA-256 validation is optional (`verify_checksums`, default false);
 metadata identity/coverage and successful transfer/install checks remain mandatory.
-Source manifests still publish digests. The original per-tensor path is retained
-for A/B testing through `receive_mode`.
+Source manifests still publish digests.
 
 By default the native SGLang loader owns sharding and placement. The optional
 `optimized_install` target path traces the dense BF16 Qwen3 loader on meta

@@ -1,0 +1,107 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Set the image, PVC, RDMA resource name and a unique group ID for this run.
+# /models/qwen contains Qwen3-0.6B at the revision below. /models/config
+# contains only its config and tokenizer. Both folders are read-only.
+# Apply the service and both pods. The target waits for the source health check.
+apiVersion: v1
+kind: Service
+metadata:
+  name: mx-tp2
+spec:
+  selector: {app: mx-tp2}
+  ports:
+    - {name: health, port: 30000}
+    - {name: rank0, port: 19000}
+    - {name: rank1, port: 19001}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: mx-tp2
+  labels: {app: mx-tp2}
+spec:
+  restartPolicy: Never
+  containers:
+    - name: sglang
+      image: <your-registry>/sglang-modelexpress:latest
+      securityContext:
+        capabilities: {add: [IPC_LOCK]}
+      command: [python3, -m, sglang.launch_server]
+      args:
+        - --model-path
+        - /models/qwen
+        - --host
+        - "0.0.0.0"
+        - --tp-size
+        - "2"
+        - --dtype
+        - bfloat16
+        - --load-format
+        - remote_instance
+        - --remote-instance-weight-loader-backend
+        - modelexpress
+        - --modelexpress-config
+        - '{"transport":"nixl"}'
+      env:
+        - name: MX_P2P_CROSS_TOPOLOGY
+          value: >-
+            {"role":"source","checkpoint_revision":"c1899de289a04d12100db370d81485cdf75e47ca","group_id":"unique-test-run"}
+      resources:
+        limits: {nvidia.com/gpu: "2", rdma/ib: "2"}
+      volumeMounts:
+        - {name: models, mountPath: /models, readOnly: true}
+        - {name: shm, mountPath: /dev/shm}
+  volumes:
+    - name: models
+      persistentVolumeClaim: {claimName: model-cache, readOnly: true}
+    - name: shm
+      emptyDir: {medium: Memory, sizeLimit: 4Gi}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: mx-tp4
+  labels: {app: mx-tp4}
+spec:
+  restartPolicy: Never
+  initContainers:
+    - name: wait-for-source
+      image: busybox:1.37
+      command: ["sh", "-c", "until wget -q -O /dev/null http://mx-tp2:30000/health; do sleep 5; done"]
+  containers:
+    - name: sglang
+      image: <your-registry>/sglang-modelexpress:latest
+      securityContext:
+        capabilities: {add: [IPC_LOCK]}
+      command: [python3, -m, sglang.launch_server]
+      args:
+        - --model-path
+        - /models/config
+        - --host
+        - "0.0.0.0"
+        - --tp-size
+        - "4"
+        - --dtype
+        - bfloat16
+        - --load-format
+        - remote_instance
+        - --remote-instance-weight-loader-backend
+        - modelexpress
+        - --modelexpress-config
+        - '{"transport":"nixl"}'
+      env:
+        - name: MX_P2P_CROSS_TOPOLOGY
+          value: >-
+            {"role":"target","checkpoint_revision":"c1899de289a04d12100db370d81485cdf75e47ca","group_id":"unique-test-run","source_endpoints":["mx-tp2:19000","mx-tp2:19001"]}
+      resources:
+        limits: {nvidia.com/gpu: "4", rdma/ib: "4"}
+      volumeMounts:
+        - {name: models, mountPath: /models, readOnly: true}
+        - {name: shm, mountPath: /dev/shm}
+  volumes:
+    - name: models
+      persistentVolumeClaim: {claimName: model-cache, readOnly: true}
+    - name: shm
+      emptyDir: {medium: Memory, sizeLimit: 4Gi}
