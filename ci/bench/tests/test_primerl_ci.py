@@ -124,7 +124,7 @@ def test_rl_status_gates_only_selected_workloads(comment, failed, status):
     ("\r\n", "[ckpt] # checkpoints", '[deployment]\ntype = "other"\nnum_train_gpus = 4\nextra = true\n'),
 ])
 def test_primerl_preflight_pins_checkpoint_and_preserves_upstream_recipe(tmp_path, monkeypatch, gpus, newline, ckpt, deployment):
-    path = tmp_path / "configs/ci/integration/reverse-text/start.toml"
+    path = tmp_path / "tests/integration/configs/reverse-text/start.toml"
     path.parent.mkdir(parents=True)
     original = (f'max_steps = 15\n{ckpt}\n[model]\nname = "PrimeIntellect/Qwen3-0.6B-Reverse-Text-SFT"\n'
                 '[orchestrator.renderer]\nname = "prime-qwen3"\n' + deployment)
@@ -165,7 +165,13 @@ def test_primerl_preflight_pins_checkpoint_and_preserves_upstream_recipe(tmp_pat
             "revision": "c97a910849ec6aa962add3dc253a0817d61c0210",
             "local_dir": resolved["model"]["name"],
         })]
-        assert (output.parent / "runtime.json").exists()
+        import json
+
+        runtime = json.loads((output.parent / "runtime.json").read_text())
+        workflow = yaml.safe_load((ROOT / ".github/workflows/modelexpress-rl-ci.yml").read_text())
+        steps = workflow["jobs"]["build-primerl"]["steps"]
+        upstream = next(s["with"] for s in steps if s.get("with", {}).get("path") == "prime-rl")
+        assert runtime["primerl_sha"] == upstream["ref"]
 
 
 @pytest.mark.parametrize("lane", ["generator-only", "vime", "primerl"])
@@ -185,7 +191,7 @@ def test_primerl_reuses_candidate_server_image():
     assert '--build-arg "SERVER_IMAGE=${{ needs.build-generator-only.outputs.server_image }}"' in step["run"]
     dockerfile = (CASE / "Dockerfile").read_text()
     assert "FROM ${SERVER_IMAGE} AS server" in dockerfile
-    assert "COPY --from=server /app/modelexpress-server " in dockerfile
+    assert "COPY --from=server /app/modelexpress-server /app/.venv/bin/modelexpress-server" in dockerfile
     assert "cargo build" not in dockerfile
 
 
