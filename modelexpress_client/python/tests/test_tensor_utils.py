@@ -681,3 +681,90 @@ def test_hidden_tensor_exclusion_is_optional_and_recursive(mock_accelerator_back
         graph, set(), backend, exclude=lambda obj: obj is local
     )
     assert [t.data_ptr() for _, t in found] == [quant.data_ptr()]
+
+
+class _ClassDefaultModule(nn.Module):
+    """A module whose post-load tensor has a class-level default."""
+
+    _derived: torch.Tensor | None = None
+
+
+class TestClassLevelDefault:
+    def test_capture_promotes_over_class_default(self, mock_accelerator_backend_cls):
+        backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+        module = _ClassDefaultModule()
+        value = torch.ones(2)
+        with capture_tensor_attrs(backend):
+            module._derived = value
+        assert dict(module.named_buffers())["_derived"] is value
+        assert module._derived is value
+        assert "_derived" not in module.state_dict()
+        assert _ClassDefaultModule()._derived is None
+
+    def test_adopt_bare_tensors_over_class_default(self, mock_accelerator_backend_cls):
+        module = _ClassDefaultModule()
+        value = torch.ones(2)
+        object.__setattr__(module, "_derived", value)
+        assert adopt_bare_tensors(module, mock_accelerator_backend_cls(torch_device_type="cpu")) == 1
+        assert dict(module.named_buffers())["_derived"] is value
+        assert module._derived is value
+
+
+@pytest.mark.parametrize("capture", [True, False])
+def test_class_default_buffer_tracks_module_updates(mock_accelerator_backend_cls, capture):
+    class Base(nn.Module):
+        _derived = None
+
+    class Derived(Base):
+        pass
+
+    module, sibling = Derived(), Derived()
+    backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+    if capture:
+        with capture_tensor_attrs(backend):
+            module._derived = torch.ones(2)
+    else:
+        module._derived = torch.ones(2)
+        assert adopt_bare_tensors(module, backend) == 1
+
+    assert "_derived" not in vars(module)
+    replacement = torch.zeros(2)
+    module._derived = replacement
+    assert module._derived is dict(module.named_buffers())["_derived"] is replacement
+    module.double()
+    assert module._derived.dtype == torch.float64
+    assert module._derived is dict(module.named_buffers())["_derived"]
+    assert "_derived" not in module.state_dict()
+    assert Base._derived is sibling._derived is None
+
+    module._derived = None
+    assert module._derived is None
+    assert module._buffers["_derived"] is None
+    del module._derived
+    assert module._derived is None
+    sibling._derived = "untouched"
+    assert sibling._derived == "untouched"
+
+
+@pytest.mark.parametrize("capture", [True, False])
+def test_class_default_buffer_compiles_unpromoted_sibling(mock_accelerator_backend_cls, capture):
+    class Module(nn.Module):
+        _derived = None
+
+        def forward(self, x):
+            if self._derived is None:
+                return x + 1
+            return x + self._derived
+
+    promoted, sibling = Module(), Module()
+    backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+    if capture:
+        with capture_tensor_attrs(backend):
+            promoted._derived = torch.full((2,), 3.0)
+    else:
+        promoted._derived = torch.full((2,), 3.0)
+        adopt_bare_tensors(promoted, backend)
+    for module in (sibling, promoted, Module()):
+        x = torch.ones(2)
+        compiled = torch.compile(module, backend="eager", fullgraph=True)
+        torch.testing.assert_close(compiled(x), module(x))
