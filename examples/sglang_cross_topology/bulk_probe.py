@@ -16,7 +16,6 @@ import time
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.request import urlopen
 
 import torch
 import torch.distributed as dist
@@ -42,6 +41,12 @@ def counters():
     return values
 
 
+def all_gather_state(state):
+    states = [None] * dist.get_world_size()
+    dist.all_gather_object(states, state)
+    return states
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", required=True)
@@ -54,26 +59,28 @@ def main():
     torch.cuda.set_device(local_rank)
     dist.init_process_group("gloo", timeout=timedelta(minutes=10))
     options = json.loads(os.environ["MX_SGLANG_CROSS_TOPOLOGY"])
-    with urlopen(options["source_urls"][0], timeout=30) as response:
-        manifest = json.loads(response.read(int(options["max_manifest_bytes"]) + 1))
-    identity = {
-        k: manifest[k]
-        for k in (
-            "schema",
-            "config_digest",
-            "checkpoint_revision",
-            "group_id",
-            "model_dtype",
-            "quantization",
-        )
-    }
-    for key in ("checkpoint_revision", "group_id"):
-        if identity[key] != options[key]:
-            raise ValueError(f"unexpected source {key}")
-    del manifest
     adapter = SimpleNamespace(
-        get_device_id=lambda: local_rank, target_device=torch.device("cuda", local_rank)
+        get_device_id=lambda: local_rank,
+        target_device=torch.device("cuda", local_rank),
+        all_gather_state=all_gather_state,
     )
+    with ct._rank_phase(adapter, "probe manifest"):
+        manifest = ct._read_manifest(options["source_urls"][0], options)
+        identity = {
+            k: manifest[k]
+            for k in (
+                "schema",
+                "config_digest",
+                "checkpoint_revision",
+                "group_id",
+                "model_dtype",
+                "quantization",
+            )
+        }
+        for key in ("checkpoint_revision", "group_id"):
+            if identity[key] != options[key]:
+                raise ValueError(f"unexpected source {key}")
+        del manifest
     started = time.perf_counter()
     stream = ct._receive(adapter, options, identity)
     result = {

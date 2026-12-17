@@ -12,7 +12,7 @@ import runpy
 from contextlib import nullcontext
 from pathlib import Path
 
-from modelexpress.engines.sglang.adapter import SglangAdapter
+from modelexpress.engines.sglang.adapter import SglangAdapter, is_sglang_draft_model
 from modelexpress.engines.sglang.cross_topology import tensor_digest
 from modelexpress.engines.sglang.loader import MxModelLoader
 from modelexpress.load_strategy.context import LoadResult
@@ -26,8 +26,9 @@ def audited_load(self, *, model, model_config, device_config):
 
     settings = json.loads(Path("/tmp/mx-test-settings.json").read_text())
     adapter = SglangAdapter(self.load_config, model_config, device_config)
+    draft = is_sglang_draft_model(model_config)
     profile = None
-    if settings.get("profile_loading"):
+    if not draft and settings.get("profile_loading"):
         from loading_profile import LoadingProfile
 
         profile = LoadingProfile()
@@ -42,6 +43,8 @@ def audited_load(self, *, model, model_config, device_config):
                 device_config=device_config,
             )
         torch.cuda.synchronize()
+    if draft:
+        return result
     if profile:
         output = Path(settings["output"])
         output.mkdir(parents=True, exist_ok=True)

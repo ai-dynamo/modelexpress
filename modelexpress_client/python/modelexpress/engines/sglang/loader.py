@@ -190,6 +190,11 @@ class MxModelLoader:
                     raise ValueError(
                         "SGLang cross-topology loading requires NIXL and INFERENCE"
                     )
+                if envs.MX_ARTIFACT_TRANSFER:
+                    raise ValueError(
+                        "MX_ARTIFACT_TRANSFER=1 is incompatible with "
+                        "MX_SGLANG_CROSS_TOPOLOGY"
+                    )
                 from .cross_topology import load_cross_topology
 
                 return load_cross_topology(

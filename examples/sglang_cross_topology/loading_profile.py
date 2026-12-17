@@ -64,11 +64,15 @@ class LoadingProfile:
     def iterate(self, iterator):
         try:
             while True:
+                self.bucket = "stream"
                 with self.span("stream_next"):
                     try:
                         item = next(iterator)
                     except StopIteration:
                         return
+                tensor = item[1]
+                self.bucket = size_bucket(tensor.numel() * tensor.element_size())
+                del tensor
                 with self.span("native_install"):
                     yield item
                 del item
