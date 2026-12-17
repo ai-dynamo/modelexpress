@@ -88,6 +88,7 @@ class PublisherThread:
         heartbeat_after_publish: bool = True,
         retry_publish_on_failure: bool = True,
         source_load_provider: Callable[[], float | None] | None = None,
+        hold_initializing_until_ready: bool = False,
     ):
         if mx_source_id is None and publish_fn is None:
             raise ValueError("PublisherThread requires mx_source_id or publish_fn")
@@ -128,9 +129,12 @@ class PublisherThread:
             if interval_secs is not None
             else envs.MX_HEARTBEAT_INTERVAL_SECS
         )
+        self._hold_initializing = hold_initializing_until_ready
+        self._promoted_to_ready = not hold_initializing_until_ready
         self._stop_event = threading.Event()
         self._status_lock = threading.Lock()
-        self._started = False
+        self._started = bool(hold_initializing_until_ready and mx_source_id is not None)
+        self._ready_logged = False
         self._thread: threading.Thread | None = None
 
     @property
@@ -173,6 +177,29 @@ class PublisherThread:
             self._thread.join(timeout=self._interval + 5)
         self._mark_stale()
         self._cleanup()
+
+    def promote_to_ready(
+        self,
+        *,
+        ready_fn: Callable[[], bool] | None = None,
+        publish_fn: Callable[[], str] | None = None,
+    ) -> None:
+        """Transition a streaming INITIALIZING publisher to readiness-gated READY."""
+        with self._status_lock:
+            if publish_fn is not None:
+                self._publish_fn = publish_fn
+            self._ready_fn = ready_fn
+            self._promoted_to_ready = True
+            self._publish_started_at = None
+            self._publish_given_up = False
+        if not self._stop_event.is_set():
+            try:
+                self._tick()
+            except Exception:
+                logger.debug(
+                    f"[Worker {self._worker_rank}] Immediate post-promotion tick failed; background loop will retry",
+                    exc_info=True,
+                )
 
     def _mark_stale(self) -> None:
         """Best-effort UpdateStatus(STALE). Swallows all errors."""
@@ -349,7 +376,9 @@ class PublisherThread:
         if self._publish_timed_out(elapsed):
             return False
 
-        if self._ready_fn is not None:
+        if self._ready_fn is not None and not (
+            self._hold_initializing and not self._promoted_to_ready
+        ):
             try:
                 if not self._ready_fn():
                     return False
@@ -414,25 +443,50 @@ class PublisherThread:
         with self._status_lock:
             if self._stop_event.is_set():
                 return
-            if not self._update_status(p2p_pb2.SOURCE_STATUS_READY):
+            target_status = p2p_pb2.SOURCE_STATUS_READY
+            if self._hold_initializing:
+                if not self._promoted_to_ready:
+                    target_status = p2p_pb2.SOURCE_STATUS_INITIALIZING
+                elif self._ready_fn is not None:
+                    elapsed = self._publish_elapsed()
+                    if self._publish_timed_out(elapsed):
+                        return
+                    try:
+                        is_ready = bool(self._ready_fn())
+                    except Exception as exc:
+                        logger.warning(
+                            f"[Worker {self._worker_rank}] Source readiness check "
+                            f"failed ({elapsed:.0f}s elapsed, "
+                            f"timeout={self._publish_timeout}s), will retry: {exc}"
+                        )
+                        is_ready = False
+                    if not is_ready:
+                        target_status = p2p_pb2.SOURCE_STATUS_INITIALIZING
+                    else:
+                        self._hold_initializing = False
+                else:
+                    self._hold_initializing = False
+
+            if not self._update_status(target_status):
                 # The server answered but said no - it probably lost this
                 # worker's registration. (Errors reaching the server raise
                 # instead and are handled in _run.)
                 self._on_heartbeat_rejected()
                 return
             self._heartbeat_rejections = 0
+            self._started = True
             if self._unhealthy:
                 # Recovered: allow a future failure to demote us again.
                 self._unhealthy = False
                 logger.info(
                     f"[Worker {self._worker_rank}] NIXL agent healthy again, "
-                    f"status -> READY"
+                    f"status -> {'READY' if target_status == p2p_pb2.SOURCE_STATUS_READY else 'INITIALIZING'}"
                 )
-            if not self._started:
+            if target_status == p2p_pb2.SOURCE_STATUS_READY and not self._ready_logged:
                 logger.info(
                     f"[Worker {self._worker_rank}] Status -> READY"
                 )
-                self._started = True
+                self._ready_logged = True
 
     def _run(self) -> None:
         while not self._stop_event.is_set():
@@ -443,6 +497,13 @@ class PublisherThread:
                     f"[Worker {self._worker_rank}] Publisher tick failed"
                 )
             interval = self._interval
-            if self._mx_source_id is None and self._ready_fn is not None:
+            if (
+                (self._mx_source_id is None and self._ready_fn is not None)
+                or (
+                    self._hold_initializing
+                    and self._promoted_to_ready
+                    and self._ready_fn is not None
+                )
+            ):
                 interval = min(interval, READY_POLL_SECS)
             self._stop_event.wait(timeout=interval)

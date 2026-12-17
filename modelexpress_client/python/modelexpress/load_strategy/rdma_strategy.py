@@ -33,6 +33,7 @@ from ..topology import (
     warn_if_no_domain_match,
 )
 from ..transfer_safety import check_transfer_allowed
+from ..tensor_utils import undiscovered_parameters
 from ..types import TensorDescriptor
 from .base import (
     LoadContext,
@@ -253,6 +254,14 @@ class RdmaStrategy(LoadStrategy):
         the model, the adapter first replaces the model with a fresh instance.
         """
         result = _as_load_result(result)
+        if (
+            getattr(ctx, "cold_start_streaming", False) is True
+            and not ctx.is_reload
+            and not _is_shared_draft_pass(ctx)
+        ):
+            streamed = self._try_load_streaming_follower(result, ctx)
+            if streamed is not None:
+                return streamed
         if _is_shared_draft_pass(ctx) and ctx.shared_nixl_manager is None:
             logger.info(
                 f"[Worker {ctx.global_rank}] Speculative draft pass has no "
@@ -408,6 +417,203 @@ class RdmaStrategy(LoadStrategy):
             "No RDMA source succeeded",
             mutated=False,
         )
+
+    def _try_load_streaming_follower(
+        self,
+        result: LoadResult,
+        ctx: LoadContext,
+    ) -> LoadResult | None:
+        """Prepare target layout upfront, join the two-tier streaming relay tree,
+        pull progressive chunks via NIXL RDMA READ, and relay to downstream peers.
+
+        Returns None only if an already-READY legacy source does not implement
+        TensorStreamService (falling back seamlessly to whole-model RDMA).
+        """
+        from ..metadata.publish import (
+            _get_worker_host,
+            _is_p2p_metadata_enabled,
+            promote_streaming_publication_to_ready,
+            start_streaming_publication,
+        )
+        from ..streaming_fanout import pull_and_relay_stream_chunks
+        from .base import (
+            _init_nixl_manager,
+            _metadata_publication_configured,
+            unpublish_metadata,
+        )
+
+        if not _is_p2p_metadata_enabled(ctx.mx_client):
+            return None
+
+        policy = configured_policy_label()
+        transfer_start = time.perf_counter()
+        grpc_server = None
+        relay_hub = None
+        mx_source_id: str | None = None
+        local_host = ""
+
+        try:
+            with selection_metrics.time_source_attempt_phase(policy, "prepare"):
+                result = ctx.adapter.prepare_rdma_target(result)
+                result = ctx.adapter.before_rdma_receive(result)
+
+            ignored_fn = getattr(ctx.adapter, "ignored_undiscovered_parameters", None)
+            raw_ignored = ignored_fn(result.model) if callable(ignored_fn) else ()
+            ignored = (
+                raw_ignored
+                if isinstance(raw_ignored, (set, frozenset))
+                else frozenset()
+            )
+            skipped = [
+                name
+                for name in undiscovered_parameters(
+                    result.model,
+                    ctx.accelerator_backend,
+                    include_host_parameters=ctx.adapter.discovers_host_parameters(),
+                )
+                if name not in ignored
+            ]
+            if skipped:
+                raise RuntimeError(
+                    f"{len(skipped)} parameters are in memory that discovery "
+                    f"does not collect from (first: {skipped[0]})"
+                )
+
+            ctx.tensors = ctx.adapter.discover_tensors(result)
+            if ctx.nixl_manager is None:
+                listen_port = envs.MX_METADATA_PORT + ctx.port_offset + ctx.device_id
+                ctx.nixl_manager = _init_nixl_manager(
+                    ctx.global_rank,
+                    ctx.device_id,
+                    "auto",
+                    listen_port,
+                    ctx.accelerator_backend,
+                )
+            if ctx.vmm_arena is not None:
+                ctx.nixl_manager.register_arena(ctx.vmm_arena, ctx.tensors)
+            else:
+                ctx.nixl_manager.register_tensors(ctx.tensors)
+
+            can_relay = (
+                getattr(ctx, "serve_p2p_source", True) is not False
+                and _metadata_publication_configured(ctx)
+                and getattr(result, "publishable", True)
+            )
+            if can_relay:
+                grpc_server, relay_hub, mx_source_id, local_host = (
+                    start_streaming_publication(
+                        mx_client=ctx.mx_client,
+                        nixl_manager=ctx.nixl_manager,
+                        worker_rank=ctx.worker_rank,
+                        device_id=ctx.device_id,
+                        identity=ctx.identity,
+                        worker_id=ctx.worker_id,
+                        accelerator=ctx.accelerator_backend.name,
+                        publication_namespace=ctx.publication_namespace,
+                        port_offset=ctx.port_offset,
+                        is_stream_root=False,
+                    )
+                )
+            else:
+                try:
+                    local_host = _get_worker_host()
+                except Exception:
+                    local_host = ""
+
+            timeout_s = max(
+                _transfer_timeout_seconds(),
+                float(envs.MX_P2P_COLD_START_WAIT_TIMEOUT_SECS),
+            )
+            pull_and_relay_stream_chunks(
+                ctx,
+                nixl_manager=ctx.nixl_manager,
+                local_tensors=ctx.tensors,
+                relay_hub=relay_hub,
+                local_host=local_host,
+                timeout_s=timeout_s,
+            )
+
+            with selection_metrics.time_source_attempt_phase(policy, "finalize"):
+                result = ctx.adapter.after_rdma_receive(result)
+
+            if grpc_server is not None and mx_source_id is not None:
+                promote_streaming_publication_to_ready(
+                    mx_client=ctx.mx_client,
+                    nixl_manager=ctx.nixl_manager,
+                    tensors=ctx.tensors,
+                    worker_rank=ctx.worker_rank,
+                    device_id=ctx.device_id,
+                    identity=ctx.identity,
+                    worker_id=ctx.worker_id,
+                    mx_source_id=mx_source_id,
+                    grpc_server=grpc_server,
+                    accelerator=ctx.accelerator_backend.name,
+                    ready_fn=ctx.source_ready_fn,
+                    publication_namespace=ctx.publication_namespace,
+                    accelerator_backend=ctx.accelerator_backend,
+                )
+                ctx.already_published_by_stream = True
+
+            selection_metrics.observe_transfer_seconds(
+                policy, "success", time.perf_counter() - transfer_start
+            )
+            selection_metrics.record_attempt(policy, "success")
+            return result
+        except NotImplementedError as legacy_exc:
+            logger.info(
+                "[Worker %d] Upstream peer uses legacy non-streaming P2P (%s); "
+                "reinitializing for whole-model RDMA",
+                ctx.global_rank,
+                legacy_exc,
+            )
+            if relay_hub is not None:
+                relay_hub.abort("falling back to legacy whole-model RDMA")
+            if grpc_server is not None:
+                try:
+                    unpublish_metadata(ctx)
+                except Exception:
+                    logger.debug(
+                        "Failed to unpublish legacy-fallback streaming follower",
+                        exc_info=True,
+                    )
+            try:
+                self.rollback(ctx)
+                reinitialized = ctx.adapter.reinit_for_retry(result)
+                if reinitialized is not result:
+                    vars(result).update(vars(reinitialized))
+            except Exception as recovery_err:
+                raise StrategyRecoveryError(
+                    f"Failed to recover target after legacy P2P fallback: {recovery_err}"
+                ) from recovery_err
+            return None
+        except StrategyRecoveryError:
+            raise
+        except Exception as exc:
+            logger.exception(
+                "[Worker %d] Streaming tree RDMA follower failed: %s",
+                ctx.global_rank,
+                exc,
+            )
+            if relay_hub is not None:
+                relay_hub.abort(str(exc))
+            if grpc_server is not None:
+                try:
+                    unpublish_metadata(ctx)
+                except Exception:
+                    logger.debug(
+                        "Failed to unpublish aborted streaming follower", exc_info=True
+                    )
+            try:
+                self.rollback(ctx)
+            except Exception as cleanup_err:
+                raise StrategyRecoveryError(
+                    f"Failed to clean up target after streaming RDMA failure: {cleanup_err}"
+                ) from cleanup_err
+            selection_metrics.observe_transfer_seconds(
+                policy, "fallback", time.perf_counter() - transfer_start
+            )
+            selection_metrics.record_attempt(policy, "transfer_fallback")
+            raise StrategyFailed(str(exc), mutated=True) from exc
 
     def _find_source_instances(
         self,

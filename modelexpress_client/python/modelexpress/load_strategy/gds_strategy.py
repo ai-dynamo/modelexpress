@@ -28,6 +28,17 @@ class GdsStrategy(WeightsIteratorLoadStrategy):
                 f"{ctx.accelerator_backend.name}, skipping"
             )
             return False
+        if (
+            getattr(ctx, "cold_start_streaming", False) is True
+            and getattr(ctx, "skip_rdma", False) is True
+            and ctx.adapter is not None
+            and ctx.adapter.can_stream_cold_start_donor(ctx)
+        ):
+            logger.info(
+                f"[Worker {ctx.global_rank}] Progressive cold-start donor streaming active, "
+                "skipping whole-model GDS"
+            )
+            return False
         from ..gds_transfer import is_gds_available
         available = is_gds_available()
         if not available:

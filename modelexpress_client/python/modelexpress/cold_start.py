@@ -45,6 +45,116 @@ def _ready(ctx, ranks, timeout=30):
     return set(range(ranks)).issubset(found)
 
 
+def _streaming_available(ctx, ranks, timeout=10):
+    """True when every rank already has an INITIALIZING or READY streaming source
+    that the stream parent selector can actually attach to."""
+    if not envs.MX_P2P_STREAM_COLD_START:
+        return False
+    from .streaming_fanout import TensorStreamClient, _call_with_optional_timeout
+
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        return False
+    try:
+        resp = _call_with_optional_timeout(
+            ctx.mx_client.list_sources,
+            identity=ctx.identity,
+            timeout=rem,
+        )
+    except Exception:
+        return False
+    instances = getattr(resp, "instances", None) or ()
+    target_accel = ctx.accelerator_backend.name
+    by_rank = {r: [] for r in range(ranks)}
+    for instance in instances:
+        r = getattr(instance, "worker_rank", -1)
+        if r not in by_rank:
+            continue
+        if getattr(instance, "worker_id", "") == getattr(ctx, "worker_id", ""):
+            continue
+        if not accelerators_compatible(
+            target_accel,
+            instance.accelerator,
+            mx_source_type=ctx.identity.mx_source_type,
+            quantization=ctx.identity.quantization,
+            dtype=ctx.identity.dtype,
+        ):
+            continue
+        by_rank[r].append(instance)
+
+    if any(not by_rank[r] for r in range(ranks)):
+        return False
+
+    for r in range(ranks):
+        rank_usable = False
+        for inst in by_rank[r]:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return False
+            try:
+                meta_resp = _call_with_optional_timeout(
+                    ctx.mx_client.get_metadata,
+                    mx_source_id=inst.mx_source_id,
+                    worker_id=inst.worker_id,
+                    timeout=min(5.0, rem),
+                )
+            except Exception:
+                continue
+            if not getattr(meta_resp, "found", False):
+                continue
+            w = meta_resp.worker
+            if (
+                w.status == p2p_pb2.SOURCE_STATUS_STALE
+                or not w.worker_grpc_endpoint
+                or not accelerators_compatible(
+                    target_accel,
+                    w.accelerator,
+                    mx_source_type=ctx.identity.mx_source_type,
+                    quantization=ctx.identity.quantization,
+                    dtype=ctx.identity.dtype,
+                    defer_unknown=False,
+                )
+            ):
+                continue
+            if w.status in (
+                p2p_pb2.SOURCE_STATUS_UNKNOWN,
+                p2p_pb2.SOURCE_STATUS_INITIALIZING,
+            ):
+                # Non-streaming workers never publish pre-READY metadata with a
+                # worker_grpc_endpoint (and Redis GetMetadata keeps the initial
+                # WorkerRecord status at UNKNOWN while UpdateStatus updates the
+                # summary field); avoid blocking election on a live worker RPC
+                # while the donor's main thread is reading large shard tensors.
+                rank_usable = True
+                break
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return False
+            client = TensorStreamClient(w.worker_grpc_endpoint)
+            try:
+                ping = client.ping(
+                    mx_source_id=inst.mx_source_id,
+                    worker_id=inst.worker_id,
+                    timeout=min(2.0, rem),
+                )
+            except Exception:
+                continue
+            finally:
+                client.close()
+            if (
+                ping.get("ok")
+                and ping.get("accepting", True)
+                and not ping.get("aborted")
+                and ping.get("root_attached", True)
+            ):
+                rank_usable = True
+                break
+        if not rank_usable:
+            return False
+    return True
+
+
 class DonorLease:
     def __init__(self, ctx, token, ranks, acquired_at):
         self.ctx, self.token, self.ranks = ctx, token, ranks
@@ -221,6 +331,9 @@ def coordinate(ctx, expected):
                         acquired = False
                         decision = ("donor", "")
                     break
+                if _streaming_available(ctx, ranks, timeout=min(10, remaining())):
+                    decision = ("follower", "streaming")
+                    break
                 time.sleep(min(POLL_INTERVAL, remaining()))
         except Exception as exc:
             if token is not None:
@@ -236,6 +349,9 @@ def coordinate(ctx, expected):
                     exc,
                 )
             decision = ("fallback", "")
-    role, _ = ctx.adapter.broadcast_state(decision)
+    role, mode = ctx.adapter.broadcast_state(decision)
     ctx.skip_rdma = role in ("donor", "fallback")
-    logger.info("MX cold start: %s", role)
+    ctx.cold_start_streaming = bool(
+        envs.MX_P2P_STREAM_COLD_START and (role == "donor" or mode == "streaming")
+    )
+    logger.info("MX cold start: %s%s", role, f" ({mode})" if mode else "")

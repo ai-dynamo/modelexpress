@@ -392,3 +392,222 @@ def _get_worker_host() -> str:
             "Set MX_WORKER_HOST or configure DNS."
         )
     return fqdn
+
+
+def start_streaming_publication(
+    *,
+    mx_client: MxClient,
+    nixl_manager: "NixlTransferManager",
+    worker_rank: int,
+    device_id: int,
+    identity: "p2p_pb2.SourceIdentity",
+    worker_id: str,
+    accelerator: str = "cuda",
+    publication_namespace: str = "",
+    port_offset: int = 0,
+    max_children: int | None = None,
+    is_stream_root: bool = True,
+) -> tuple["WorkerGrpcServer", Any, str, str]:
+    """Start a WorkerGrpcServer with TensorStreamHub and publish INITIALIZING metadata."""
+    from ..nic_metrics import make_source_load_provider
+    from ..streaming_fanout import TensorStreamHub
+    from ..topology import local_topology, wait_for_domain
+    from .worker_server import WorkerGrpcServer
+
+    if nixl_manager._listen_port is None:
+        raise RuntimeError(
+            "Streaming cold start requires a NIXL listen port on nixl_manager"
+        )
+    host = _get_worker_host()
+    base_port = envs.MX_WORKER_GRPC_PORT
+    worker_grpc_port = base_port + port_offset + device_id
+    metadata_endpoint = f"{host}:{nixl_manager._listen_port}"
+
+    hub = TensorStreamHub(
+        worker_id=worker_id,
+        local_host=host,
+        agent_name=nixl_manager.agent_name,
+        metadata_endpoint=metadata_endpoint,
+        max_children=max_children,
+        is_root=is_stream_root,
+    )
+    grpc_server = WorkerGrpcServer(
+        tensor_protos=[],
+        mx_source_id=None,
+        port=worker_grpc_port,
+        metadata_endpoint=metadata_endpoint,
+        agent_name=nixl_manager.agent_name,
+        worker_rank=worker_rank,
+        accelerator=accelerator,
+        worker_id=worker_id,
+        stream_hub=hub,
+    )
+    actual_port = grpc_server.start()
+    device_key = publication_key(device_id, publication_namespace)
+    _worker_servers[device_key] = grpc_server
+    _central_manifests.pop(device_key, None)
+
+    transfer_domain = (envs.MX_P2P_TOPOLOGY_DOMAIN or "").strip()
+    node_topology = (
+        wait_for_domain(transfer_domain) if transfer_domain else local_topology()
+    )
+    worker = p2p_pb2.WorkerMetadata(
+        worker_rank=worker_rank,
+        status=p2p_pb2.SOURCE_STATUS_INITIALIZING,
+        metadata_endpoint=metadata_endpoint,
+        agent_name=nixl_manager.agent_name,
+        worker_grpc_endpoint=f"{host}:{actual_port}",
+        accelerator=accelerator,
+        topology=node_topology,
+    )
+    try:
+        mx_source_id = _publish_metadata_to_server(
+            mx_client=mx_client,
+            identity=identity,
+            worker=worker,
+            worker_id=worker_id,
+            worker_rank=worker_rank,
+        )
+        # Synchronously stamp INITIALIZING status before any GIL-heavy shard I/O
+        # begins so waiting cold-start followers discover this source immediately.
+        mx_client.update_status(
+            mx_source_id=mx_source_id,
+            worker_id=worker_id,
+            worker_rank=worker_rank,
+            status=p2p_pb2.SOURCE_STATUS_INITIALIZING,
+        )
+    except BaseException:
+        if _worker_servers.get(device_key) is grpc_server:
+            _worker_servers.pop(device_key, None)
+        grpc_server.stop()
+        raise
+
+    grpc_server.set_mx_source_id(mx_source_id)
+    worker_key = publication_key(worker_rank, publication_namespace)
+
+    def init_publish_fn() -> str:
+        sid = _publish_metadata_to_server(
+            mx_client=mx_client,
+            identity=identity,
+            worker=worker,
+            worker_id=worker_id,
+            worker_rank=worker_rank,
+        )
+        grpc_server.set_mx_source_id(sid)
+        return sid
+
+    def cleanup_fn() -> None:
+        if _worker_servers.get(device_key) is grpc_server:
+            _worker_servers.pop(device_key, None)
+        grpc_server.stop()
+
+    old_pub = _heartbeat_threads.pop(worker_key, None)
+    if old_pub is not None:
+        old_pub.stop()
+    publisher = PublisherThread(
+        mx_client=mx_client,
+        mx_source_id=mx_source_id,
+        worker_id=worker_id,
+        worker_rank=worker_rank,
+        nixl_manager=nixl_manager,
+        publish_fn=init_publish_fn,
+        cleanup_fn=cleanup_fn,
+        source_load_provider=make_source_load_provider(device_id),
+        hold_initializing_until_ready=True,
+    )
+    publisher.start()
+    _heartbeat_threads[worker_key] = publisher
+    logger.info(
+        "[Worker %d] Published INITIALIZING streaming endpoint %s:%d "
+        "(mx_source_id=%s, fanout=%d, root=%s)",
+        worker_rank,
+        host,
+        actual_port,
+        mx_source_id,
+        hub.max_children,
+        is_stream_root,
+    )
+    return grpc_server, hub, mx_source_id, host
+
+
+def promote_streaming_publication_to_ready(
+    *,
+    mx_client: MxClient,
+    nixl_manager: "NixlTransferManager",
+    tensors: dict[str, torch.Tensor],
+    worker_rank: int,
+    device_id: int,
+    identity: "p2p_pb2.SourceIdentity",
+    worker_id: str,
+    mx_source_id: str,
+    grpc_server: "WorkerGrpcServer",
+    accelerator: str = "cuda",
+    ready_fn: Callable[[], bool] | None = None,
+    publication_namespace: str = "",
+    accelerator_backend: AcceleratorBackend | None = None,
+) -> None:
+    """Populate full GetTensorManifest descriptors and start READY heartbeats."""
+    from ..nic_metrics import make_source_load_provider
+    from ..topology import local_topology, wait_for_domain
+
+    tensor_protos = build_tensor_protos(
+        tensors,
+        device_id,
+        worker_rank,
+        accelerator_backend=accelerator_backend or nixl_manager.accelerator_backend,
+    )
+    grpc_server.replace_tensors(tensor_protos)
+    device_key = publication_key(device_id, publication_namespace)
+    worker_key = publication_key(worker_rank, publication_namespace)
+    host = _get_worker_host()
+    actual_port = grpc_server.port or (envs.MX_WORKER_GRPC_PORT + device_id)
+    transfer_domain = (envs.MX_P2P_TOPOLOGY_DOMAIN or "").strip()
+    node_topology = (
+        wait_for_domain(transfer_domain) if transfer_domain else local_topology()
+    )
+    worker = p2p_pb2.WorkerMetadata(
+        worker_rank=worker_rank,
+        metadata_endpoint=f"{host}:{nixl_manager._listen_port}",
+        agent_name=nixl_manager.agent_name,
+        worker_grpc_endpoint=f"{host}:{actual_port}",
+        accelerator=accelerator,
+        topology=node_topology,
+    )
+
+    def publish_fn() -> str:
+        sid = _publish_metadata_to_server(
+            mx_client=mx_client,
+            identity=identity,
+            worker=worker,
+            worker_id=worker_id,
+            worker_rank=worker_rank,
+        )
+        grpc_server.set_mx_source_id(sid)
+        return sid
+
+    def cleanup_fn() -> None:
+        if _worker_servers.get(device_key) is grpc_server:
+            _worker_servers.pop(device_key, None)
+        grpc_server.stop()
+
+    existing = _heartbeat_threads.get(worker_key)
+    if existing is not None:
+        existing.promote_to_ready(ready_fn=ready_fn, publish_fn=publish_fn)
+        return
+
+    publisher = PublisherThread(
+        mx_client=mx_client,
+        mx_source_id=mx_source_id,
+        worker_id=worker_id,
+        worker_rank=worker_rank,
+        nixl_manager=nixl_manager,
+        publish_fn=publish_fn,
+        ready_fn=ready_fn,
+        cleanup_fn=cleanup_fn,
+        source_load_provider=make_source_load_provider(device_id),
+        hold_initializing_until_ready=(ready_fn is not None),
+    )
+    if ready_fn is not None:
+        publisher.promote_to_ready(ready_fn=ready_fn, publish_fn=publish_fn)
+    publisher.start()
+    _heartbeat_threads[worker_key] = publisher

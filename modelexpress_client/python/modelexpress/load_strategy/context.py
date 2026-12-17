@@ -106,6 +106,10 @@ class LoadContext:
     p2p_enabled: bool = True
     # Replica-wide cold-start fallback skips peer reads but still publishes.
     skip_rdma: bool = False
+    # Progressive streaming cold-start mode (donor streams chunks; followers form a relay tree).
+    cold_start_streaming: bool = False
+    # True once a streaming strategy has already promoted its INITIALIZING endpoint to READY.
+    already_published_by_stream: bool = False
     # False still lets this load receive weights over P2P but keeps it from
     # being advertised as a source: publish_metadata() becomes a no-op.
     serve_p2p_source: bool = True

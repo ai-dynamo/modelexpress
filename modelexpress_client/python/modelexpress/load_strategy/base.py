@@ -510,6 +510,8 @@ def publish_source_if_supported(result: LoadResult, ctx: LoadContext) -> None:
     """Best-effort source publication after a successful load."""
     if result.model_for_publish is None:
         return
+    if getattr(ctx, "already_published_by_stream", False) is True:
+        return
     publish_metadata(ctx)
 
 
