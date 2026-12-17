@@ -123,9 +123,11 @@ class NightlyWorkflowTests(unittest.TestCase):
                 self.assertEqual(json.loads(values["slots"]), [(seed + i) % 8 for i in range(20)])
                 result, values = execute(validate, environment)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(values["gpu_slot"], str(seed % 4))
-                self.assertEqual(values["vime_gpu_slot"], str((seed + 1) % 4))
-                self.assertEqual(values["primerl_gpu_slot"], str((seed + 2) % 4))
+                self.assertEqual(json.loads(values["slots"]), [str((seed + i) % 4) for i in range(3)])
+                environment["MX_CI_RL_GPU_CONCURRENCY"] = "1"
+                result, values = execute(validate, environment)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(values["slots"]), ["0", "0", "0"])
 
     def test_inference_tests_wait_only_for_their_worker_image(self):
         jobs = workflow("modelexpress-inference-ci.yml")["jobs"]

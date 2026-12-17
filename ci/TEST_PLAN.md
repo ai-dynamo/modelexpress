@@ -160,6 +160,9 @@ revision. PrimeRL launches the candidate server and its bundled Valkey from
 `/app/.venv/bin`. The client install uses `--no-deps` to preserve the upstream
 Torch/vLLM/NIXL dependency set. Dependency syncing
 is disabled at runtime so PrimeRL cannot restore its older MX dependency pin.
+The image pins verifiers 0.5.0 and renderers 0.3.0 because the bundled
+verifiers lacks `episode_restore_point`. The build imports the environment
+worker pool to check this dependency before GPU admission.
 The Prime hosted monitor uses `PRIME_RUNS_MODE=disabled` and W&B runs offline,
 so CI needs no telemetry credentials. Local metrics and training logs remain
 enabled for the upstream assertions.
@@ -239,6 +242,18 @@ and mean receiver stage and install times when logged. PrimeRL also shows mean
 step throughput, peak trainer memory, first and last reward, and mean mismatch
 KL over the last three steps. Failed workloads can show partial measurements.
 These summaries do not gate the tests.
+
+PrimeRL uses two 1 GiB receiver buffers for streaming. The CI image applies
+`ci/rl/primerl/metrics.patch` to the pinned runtime to record publication,
+watcher and receiver measurements. Steps 6–15 supply ten samples after warmup.
+Trainer blocked time uses PrimeRL's `time/broadcast_weights`. Inference update
+uses the watcher's receive timer. Both report median and nearest-rank P95
+(the maximum of ten). Publication and apply records join by version ID.
+The table reports median publication, streaming apply and wire time. Wire
+overlaps apply. Extra inference memory is the median PyTorch peak allocation
+above the baseline before the first stage. The separate per-role GPU peaks
+use device UUIDs and 500 ms `nvidia-smi` samples over the whole test.
+Incomplete windows show **Unavailable** for the affected metrics.
 
 The cleanup image installs the lockfile-selected boto3 with a 60-second pip
 network timeout and up to three installation attempts, each capped at five
@@ -420,7 +435,7 @@ RL GPU jobs default to 4 repository-wide slots per Kubernetes context,
 configured independently with `MX_CI_RL_GPU_CONCURRENCY` (1–16). Refit
 runs choose PR number modulo the configured limit; Vime uses PR number plus one,
 and PrimeRL uses PR number plus two, modulo that limit. All assignments come
-from the parent validation job. This bounds concurrency across PRs without a
+from one `slots` array in the parent validation job. This bounds concurrency across PRs without a
 reservation ledger. One-job mode serializes all three workloads. Normal
 namespace deletion finishes before releasing a slot. Independent cleanup remains
 outside the queues. All RL GPU jobs have a two-hour budget including admission,

@@ -14,12 +14,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends procps \
 RUN --mount=type=bind,source=modelexpress_client/python,target=/opt/mx-client,rw \
     uv pip install --python /app/.venv/bin/python --no-deps --reinstall /opt/mx-client
 RUN uv pip install --python /app/.venv/bin/python 'pytest==8.4.1' 'toml==0.10.2'
+# v0.12.1's bundled verifiers lacks episode_restore_point (PrimeRL #4979).
+RUN uv pip install --python /app/.venv/bin/python --no-deps --reinstall 'verifiers==0.5.0' 'renderers==0.3.0'
 COPY --from=server /app/modelexpress-server /app/.venv/bin/modelexpress-server
 RUN test -x /app/.venv/bin/valkey-server && /app/.venv/bin/modelexpress-server --help >/dev/null
 COPY --from=prime-rl /tests /app/tests
 COPY ci/rl/primerl/run.sh ci/rl/primerl/prepare.py /opt/mx-ci/
 ENV UV_NO_SYNC=1 WANDB_MODE=offline PRIME_RUNS_MODE=disabled
 WORKDIR /app
+RUN --mount=type=bind,source=ci/rl/primerl/metrics.patch,target=/tmp/metrics.patch \
+    git apply /tmp/metrics.patch && python -c 'import prime_rl.components.env_worker_pool'
 RUN python -c 'import modelexpress_rl; import prime_rl.transports.weights.modelexpress; import prime_rl.inference.vllm.worker.modelexpress'
 RUN python -c 'import os, prime_runs; assert os.environ[prime_runs.MODE_ENV] == "disabled"'
 ENTRYPOINT []

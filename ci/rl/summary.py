@@ -4,10 +4,11 @@
 """Print selected RL measurements for the Actions log and job summary."""
 
 import json
+import math
 import os
 from pathlib import Path
 import re
-from statistics import mean
+from statistics import mean, median
 import sys
 
 
@@ -46,8 +47,55 @@ def receiver(log):
             yield f"{label} mean", f"{mean(map(float, samples)) * 1000:.2f} ms ({len(samples)} samples)"
 
 
+def records(path):
+    for line in log_text(path).splitlines():
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict):
+            yield row
+
+
+def refit_metrics(run, output):
+    trainer = {r["step"]: r["time/broadcast_weights"]
+               for r in records(output / "monitors/file/metrics.jsonl") if "time/broadcast_weights" in r}
+    watcher = {r["step"]: r["inference_update_s"] for r in records(run / "mx-watcher.jsonl")}
+    published = {r["step"]: r for r in records(run / "mx-publication.jsonl")}
+    applied = {r["uid"]: r for r in records(run / "mx-apply.jsonl")}
+    steps = range(6, 16)
+    updates = [applied.get(published.get(i, {}).get("uid"), {}) for i in steps]
+    yield "Refit window", f"Steps 6–15 ({sum(bool(row) for row in updates)}/10 matched installs)"
+    for label, values in [
+        ("Trainer blocked", [trainer.get(i) for i in steps]),
+        ("Inference update", [watcher.get(i) for i in steps]),
+        ("Streaming apply", [row.get("streaming_apply_s") for row in updates]),
+        ("Wire time (overlaps apply)", [row.get("wire_s") for row in updates]),
+        ("Publication", [published.get(i, {}).get("publish_s") for i in steps]),
+        ("Extra inference GPU memory", [row.get("extra_allocated_bytes") for row in updates]),
+    ]:
+        valid = all(isinstance(v, (int, float)) and math.isfinite(v) and v >= 0 for v in values)
+        if label == "Extra inference GPU memory":
+            yield label + ", median", f"{median(values) / 2**30:.3f} GiB" if valid else "Unavailable"
+            continue
+        yield label + ", median", f"{median(values):.3f} s" if valid else "Unavailable"
+        if label in ("Trainer blocked", "Inference update"):
+            # Nearest-rank P95 of ten measurements is the maximum.
+            yield label + ", P95", f"{max(values):.3f} s" if valid else "Unavailable"
+
+    peaks = {}
+    for uuid, mib in re.findall(r"^GPU-([\da-fA-F-]+),\s*(\d+)$", log_text(run / "gpu.csv"), re.M):
+        peaks[uuid] = max(peaks.get(uuid, 0), int(mib))
+    for role, rows in [("trainer", published), ("inference", applied)]:
+        devices = {str(row.get("gpu")).removeprefix("GPU-") for row in rows.values()}
+        peak = peaks.get(devices.pop()) if len(devices) == 1 else None
+        yield f"Sampled {role} GPU peak", f"{peak / 1024:.2f} GiB" if peak is not None else "Unavailable"
+
+
 def primerl(root):
-    logs = root / "run/outputs/reverse-text-modelexpress/logs"
+    output = root / "run/outputs/reverse-text-modelexpress"
+    yield from refit_metrics(root / "run", output)
+    logs = output / "logs"
     # kubectl cp skips the latest symlink.
     attempt = max(
         (p for p in logs.glob("attempt_*") if p.name[8:].isdigit()),

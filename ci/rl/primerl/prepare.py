@@ -21,6 +21,7 @@ assert config["model"]["name"] == model
 assert config["max_steps"] == 15
 config["ckpt"]["output_dir"] = "/checkpoints/reverse-text-modelexpress"
 config["model"]["name"] = snapshot
+config["weight_broadcast"].update(type="modelexpress", staging_buffer_bytes=1 << 30, staging_buffers_count=2)
 config.setdefault("deployment", {}).update(
     type="single_node", num_train_gpus=1, num_infer_gpus=1,
 )
@@ -31,6 +32,8 @@ evidence = Path(os.environ["PYTEST_OUTPUT_DIR"]).parent
     "primerl_sha": "d293fd0813c97d46ad3e4fe00655fa0c9b349eca",
     "mx_sha": os.environ["MX_TEST_SHA"],
     "model": model, "model_revision": revision,
-    "versions": {name: importlib.metadata.version(name) for name in ("modelexpress", "torch", "vllm", "nixl")},
+    "versions": {name: importlib.metadata.version(name) for name in (
+        "modelexpress", "torch", "vllm", "nixl", "verifiers", "renderers"
+    )},
 }, indent=2))
 (evidence / "start.toml").write_text(path.read_text())

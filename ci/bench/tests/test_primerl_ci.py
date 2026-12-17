@@ -74,7 +74,7 @@ def test_primerl_is_required_uses_rl_admission_and_cleans_on_failure():
     assert rl["jobs"]["build-primerl"]["runs-on"] == "prod-modelexpress-builder-amd-v1"
     selected = rl["jobs"]["test-primerl"]
     assert "issue_comment" in selected["if"]
-    assert selected["with"]["gpu_slot"] == "${{ needs.validate.outputs.primerl_gpu_slot }}"
+    assert selected["with"]["gpu_slot"] == "${{ fromJSON(needs.validate.outputs.slots)[2] }}"
     assert selected["with"]["worker_image"] == "${{ needs.build-primerl.outputs.worker_image }}"
     workflow = yaml.safe_load((ROOT / ".github/workflows/modelexpress-rl-primerl-gpu-ci.yml").read_text())
     assert "build" not in workflow["jobs"]
@@ -126,7 +126,7 @@ def test_rl_status_gates_only_selected_workloads(comment, failed, status):
 def test_primerl_preflight_pins_checkpoint_and_preserves_upstream_recipe(tmp_path, monkeypatch, gpus, newline, ckpt, deployment):
     path = tmp_path / "tests/integration/configs/reverse-text/start.toml"
     path.parent.mkdir(parents=True)
-    original = (f'max_steps = 15\n{ckpt}\n[model]\nname = "PrimeIntellect/Qwen3-0.6B-Reverse-Text-SFT"\n'
+    original = (f'max_steps = 15\n[weight_broadcast]\ntype = "filesystem"\n{ckpt}\n[model]\nname = "PrimeIntellect/Qwen3-0.6B-Reverse-Text-SFT"\n'
                 '[orchestrator.renderer]\nname = "prime-qwen3"\n' + deployment)
     path.write_bytes(original.replace("\n", newline).encode())
     output = tmp_path / "evidence/outputs"
@@ -152,6 +152,9 @@ def test_primerl_preflight_pins_checkpoint_and_preserves_upstream_recipe(tmp_pat
         runpy.run_path(str(CASE / "prepare.py"))
         resolved = tomllib.loads(path.read_text())
         assert resolved["max_steps"] == 15
+        assert resolved["weight_broadcast"] == {
+            "type": "modelexpress", "staging_buffer_bytes": 1 << 30, "staging_buffers_count": 2,
+        }
         assert resolved["orchestrator"]["renderer"]["name"] == "prime-qwen3"
         manifest = yaml.safe_load((CASE / "workload.yaml").read_text())
         mounts = manifest["items"][0]["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]

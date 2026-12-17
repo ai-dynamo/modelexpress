@@ -65,10 +65,8 @@ jobs:
       harness_sha: ${{ steps.inputs.outputs.harness_sha }}
       sha: ${{ steps.inputs.outputs.sha }}
       scenario: ${{ steps.inputs.outputs.scenario }}
-      gpu_slot: ${{ steps.inputs.outputs.gpu_slot }}
+      slots: ${{ steps.inputs.outputs.slots }}
       gpu_limit: ${{ steps.inputs.outputs.gpu_limit }}
-      vime_gpu_slot: ${{ steps.inputs.outputs.vime_gpu_slot }}
-      primerl_gpu_slot: ${{ steps.inputs.outputs.primerl_gpu_slot }}
       model: ${{ steps.inputs.outputs.model }}
       runtime: ${{ steps.inputs.outputs.runtime }}
     steps:
@@ -98,15 +96,13 @@ jobs:
           python3 ci/bench/scripts/comment_gate.py --workflow-call
           echo "harness_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           python3 - <<'PYTHON' >> "$GITHUB_OUTPUT"
-          import os
+          import json, os
           count = int(os.environ["MX_CI_RL_GPU_CONCURRENCY"])
           if not 1 <= count <= 16:
               raise SystemExit("MX_CI_RL_GPU_CONCURRENCY must be between 1 and 16")
           number = int(os.environ["PR_NUMBER"]) or int(os.environ["GITHUB_RUN_ID"] if os.environ["GITHUB_EVENT_NAME"] in {"schedule", "workflow_dispatch"} else os.environ["GITHUB_REF"].rsplit("/", 1)[1])
           print(f"gpu_limit={count}")
-          print(f"gpu_slot={number % count}")
-          print(f"vime_gpu_slot={(number + 1) % count}")
-          print(f"primerl_gpu_slot={(number + 2) % count}")
+          print("slots=" + json.dumps([str((number + i) % count) for i in range(3)]))
           PYTHON
 
   build-generator-only:
@@ -172,7 +168,7 @@ jobs:
     with:
       upload_evidence: ${{ github.event_name == 'issue_comment' || inputs.upload_evidence }}
       gpu_limit: ${{ needs.validate.outputs.gpu_limit }}
-      gpu_slot: ${{ needs.validate.outputs.gpu_slot }}
+      gpu_slot: ${{ fromJSON(needs.validate.outputs.slots)[0] }}
       model: ${{ needs.validate.outputs.model }}
       scenario: ${{ needs.validate.outputs.scenario }}
       sha: ${{ needs.validate.outputs.sha }}
@@ -252,7 +248,7 @@ jobs:
       worker_image: ${{ needs.build-vime.outputs.worker_image }}
       trainer_image: ${{ needs.build-vime.outputs.trainer_image }}
       gpu_limit: ${{ needs.validate.outputs.gpu_limit }}
-      gpu_slot: ${{ needs.validate.outputs.vime_gpu_slot }}
+      gpu_slot: ${{ fromJSON(needs.validate.outputs.slots)[1] }}
       upload_evidence: ${{ inputs.upload_evidence }}
 
   build-primerl:
@@ -312,7 +308,7 @@ jobs:
       harness_sha: ${{ needs.validate.outputs.harness_sha }}
       worker_image: ${{ needs.build-primerl.outputs.worker_image }}
       gpu_limit: ${{ needs.validate.outputs.gpu_limit }}
-      gpu_slot: ${{ needs.validate.outputs.primerl_gpu_slot }}
+      gpu_slot: ${{ fromJSON(needs.validate.outputs.slots)[2] }}
       upload_evidence: ${{ inputs.upload_evidence }}
 
   status-check:

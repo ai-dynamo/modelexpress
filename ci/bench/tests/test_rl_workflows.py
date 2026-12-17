@@ -3,6 +3,7 @@
 
 """Shared lifecycle contracts for every RL GPU E2E lane."""
 
+import json
 from pathlib import Path
 import os
 import subprocess
@@ -187,6 +188,45 @@ def test_primerl_summary_reads_latest_copied_attempt(tmp_path):
     output = run_summary(tmp_path, "primerl")
     assert "250 tokens/s" in output and "4.5 GiB" in output
     assert "0.1000 → 0.7000" in output and "0.00200" in output
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_primerl_refit_window_and_device_identity(tmp_path, missing):
+    run = tmp_path / "run"
+    monitor = run / "outputs/reverse-text-modelexpress/monitors/file"
+    monitor.mkdir(parents=True)
+
+    def write(path, rows):
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    steps = range(1, 16)
+    write(monitor / "metrics.jsonl", [
+        {"step": i, "time/broadcast_weights": i if i >= 6 else 500} for i in steps
+    ])
+    write(run / "mx-watcher.jsonl", [dict(step=i, inference_update_s=i / 2) for i in steps])
+    write(run / "mx-publication.jsonl", [
+        dict(step=i, uid=f"v{i}", gpu="abc", publish_s=i / 10) for i in steps
+    ])
+    write(run / "mx-apply.jsonl", [
+        dict(uid=f"v{i}", gpu="GPU-def", wire_s=i / 100, streaming_apply_s=i / 10,
+             extra_allocated_bytes=2**31) for i in reversed(steps) if not (missing and i == 7)
+    ])
+    (run / "gpu.csv").write_text("GPU-def, 1024\nGPU-abc, 3072\nGPU-def, 2048\n")
+    output = run_summary(tmp_path, "primerl")
+    assert "Trainer blocked, median | 10.500 s" in output
+    assert "Trainer blocked, P95 | 15.000 s" in output
+    assert "Inference update, median | 5.250 s" in output
+    assert "Inference update, P95 | 7.500 s" in output
+    assert "Publication, median | 1.050 s" in output
+    assert "Sampled trainer GPU peak | 3.00 GiB" in output
+    assert "Sampled inference GPU peak | 2.00 GiB" in output
+    if missing:
+        assert "9/10 matched installs" in output
+        assert "Streaming apply, median | Unavailable" in output
+    else:
+        assert "Streaming apply, median | 1.050 s" in output
+        assert "Wire time (overlaps apply), median | 0.105 s" in output
+        assert "Extra inference GPU memory, median | 2.000 GiB" in output
 
 
 @pytest.mark.parametrize("lane", ["generator-only", "vime", "primerl"])
