@@ -320,12 +320,15 @@ def test_buffered_mesh_rejects_replicas_before_subscription(buffered_client, str
 
 
 @pytest.mark.parametrize("ambiguous", [False, True])
-def test_failed_publication_waits_for_running_pack(buffered_client, ambiguous):
+@pytest.mark.parametrize("times_out", [False, True])
+def test_failed_publication_waits_for_running_pack(buffered_client, ambiguous, times_out):
     client, resources = buffered_client
     resources.manager.receive_notifications = lambda: {}
     source = _Source([torch.ones(8, dtype=torch.uint8).as_subclass(_HostBuffer)])
     client.bind_tensors(source)
     version = WeightVersionRef("v1")
+    if times_out:
+        client._runtime._timeout = 0.05
     subscribed, packing, resume = Event(), Event(), Event()
 
     def pack(slot):
@@ -343,6 +346,9 @@ def test_failed_publication_waits_for_running_pack(buffered_client, ambiguous):
         raise error
 
     def publish_and_cleanup():
+        if times_out and not ambiguous:
+            client.publish_version(version=version)
+            return
         with pytest.raises(grpc.RpcError):
             client.publish_version(version=version)
         client.release_version(version=version)
@@ -357,12 +363,24 @@ def test_failed_publication_waits_for_running_pack(buffered_client, ambiguous):
         try:
             with publication._condition:
                 assert publication._condition.wait_for(lambda: publication._cancelled, 5)
-            assert not cleanup.done()
+            if times_out:
+                with pytest.raises(TimeoutError, match="pack") as exc:
+                    cleanup.result(timeout=2)
+                if not ambiguous:
+                    assert isinstance(exc.value.__context__, grpc.RpcError)
+                assert client._runtime._publication is publication
+                with pytest.raises(RuntimeError, match="before rebinding"):
+                    client.bind_tensors(source)
+            else:
+                assert not cleanup.done()
         finally:
             resume.set()
-        cleanup.result(timeout=5)
         with pytest.raises(RuntimeError, match="cancelled"):
             producer.result(timeout=5)
+        if times_out:
+            client.release_version(version=version)
+        else:
+            cleanup.result(timeout=5)
     assert client._runtime._publication is None
 
 
@@ -375,7 +393,7 @@ def test_cancel_wakes_producer_waiting_for_a_busy_slot():
     publication.publish(0, b"header", readers=readers)
     with ThreadPoolExecutor(max_workers=1) as pool:
         waiting = pool.submit(publication.wait_reusable, 0, timeout=5)
-        assert publication.cancel_if_unopened()
+        assert publication.cancel_if_unopened(timeout=0)
         with pytest.raises(RuntimeError, match="cancelled"):
             waiting.result(timeout=2)
 

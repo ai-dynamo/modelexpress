@@ -151,7 +151,7 @@ def test_idle_stream_survives_late_open_and_slow_packing():
         assert _next_notification(reader) == ["v1", "s", "ready", 0, sequence, 6]
         reader.send_notification("trainer", bucket_notification("v1", "s", "ack", "0", sequence))
         publication.wait_reusable(0, timeout=2)
-        assert not publication.cancel_if_unopened()
+        assert not publication.cancel_if_unopened(timeout=0)
         time.sleep(0.2)
     publication.finish()
     assert _next_notification(reader) == ["v1", "s", "end"]

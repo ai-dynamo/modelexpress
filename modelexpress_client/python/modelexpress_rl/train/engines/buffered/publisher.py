@@ -169,7 +169,7 @@ class BufferedPublication:
             self._finished = True
             self._condition.notify_all()
 
-    def cancel_if_unopened(self) -> bool:
+    def cancel_if_unopened(self, *, timeout: float) -> bool:
         """Fence late opens before releasing an unadvertised version's slots."""
         with self._condition:
             if self._sessions:
@@ -177,7 +177,8 @@ class BufferedPublication:
             self._cancelled = True
             self._condition.notify_all()
             # A synchronous pack may still be writing a slot outside the lock.
-            self._condition.wait_for(lambda: not self._packing)
+            if not self._condition.wait_for(lambda: not self._packing, timeout=timeout):
+                raise TimeoutError("trainer pack still writing a cancelled publication")
             return True
 
     def wait_drained(self, *, timeout: float) -> None:

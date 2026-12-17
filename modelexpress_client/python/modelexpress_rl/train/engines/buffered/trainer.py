@@ -116,7 +116,7 @@ class _BufferedTrainer(TrainerRuntime):
             raise
         finally:
             # An ambiguous RPC outcome can still grant readers access.
-            if self._publication is publication:
+            if self._publication is publication and not publication._cancelled:
                 publication.start(self._manager, timeout=self._timeout)
 
     def _subscribe(self, publication: BufferedPublication) -> None:
@@ -143,7 +143,7 @@ class _BufferedTrainer(TrainerRuntime):
 
     def _discard_unopened(self, version: WeightVersionRef) -> bool:
         assert self._publication is not None
-        if not self._publication.cancel_if_unopened():
+        if not self._publication.cancel_if_unopened(timeout=self._timeout):
             return False
         self._full_tensor().discard_local_version(version)
         self._publication = None
@@ -154,12 +154,13 @@ class _BufferedTrainer(TrainerRuntime):
             return
         if self._publication.version_id != version.version_id:
             raise ValueError("buffered trainer version is not active")
-        if (
-            self._publish_uncertain
-            and not self._full_tensor().has_remote_shard(version)
-            and self._discard_unopened(version)
+        # A timed-out cancellation already fenced readers. Retry the pack wait
+        # before discarding the local version and allowing slot reuse.
+        if self._publication._cancelled or (
+            self._publish_uncertain and not self._full_tensor().has_remote_shard(version)
         ):
-            return
+            if self._discard_unopened(version):
+                return
         self._publication.wait_drained(timeout=self._timeout)
         super().release(version=version)
         self._publication = None

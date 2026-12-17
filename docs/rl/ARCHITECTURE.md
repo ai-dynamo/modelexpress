@@ -824,7 +824,10 @@ The mesh creation key tracks the binding generation independently of the step.
    version and its checksums without advertising the slots. If publication
    is rejected, MX cancels queued packs and waits for the active pack before
    reusing slots. After an ambiguous RPC failure, release does this only
-   when the shard is absent and no reader opened a session.
+   when the shard is absent and no reader opened a session. In either case,
+   if the active pack exceeds the RPC timeout during cancellation, MX raises
+   `TimeoutError` and keeps the slots reserved. Retry `release_version()`
+   after the pack exits.
 2. Rank zero pauses generation and starts the SGLang pulls in the background.
    For each parameter group, Miles calls `on_bucket(readers, pack)`. MX waits
    for a free slot, calls `pack(slot)` on the producer thread, and tells the
