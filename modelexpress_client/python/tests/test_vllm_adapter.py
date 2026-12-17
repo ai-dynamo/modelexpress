@@ -930,14 +930,15 @@ def test_before_rdma_receive_defers_target_local_finalizers(
 
     assert model.model.hc_attn_fn_broadcast is None
     assert "finalize_mhc_broadcast_weights" not in vars(model.model)
+    transferred = ["model.hc_attn_fn", "model.hc_attn_scale"]
     tensors = adapter.discover_tensors(result)
-    assert sorted(tensors) == ["model.hc_attn_fn"]
+    assert sorted(tensors) == transferred
 
     tensors["model.hc_attn_fn"].fill_(7)
     adapter.after_rdma_receive(result)
 
     assert model.model.hc_attn_fn_broadcast.tolist() == [14.0]
-    assert sorted(adapter.discover_tensors(result)) == ["model.hc_attn_fn"]
+    assert sorted(adapter.discover_tensors(result)) == transferred
 
 
 def test_before_rdma_receive_restores_deferred_finalizers_on_failure(monkeypatch):
@@ -1219,6 +1220,7 @@ class _MhcBroadcastTopLevelModel(torch.nn.Module):
 
     def process_weights_after_loading(self) -> None:
         self.model.finalize_mhc_broadcast_weights()
+        self.model.hc_attn_scale = self.model.hc_attn_fn.detach().abs().amax().reshape(1)
 
 
 class _MhcBroadcastModel(torch.nn.Module):
