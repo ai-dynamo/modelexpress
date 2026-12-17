@@ -314,6 +314,7 @@ def initialize_generator_runtime(
         if WeightSource.OBJECT_STORAGE in resolved_source_order:
             if object_storage is None:
                 raise ValueError("object storage source requires configuration")
+            engine.installer.configure_checkpoint(object_storage.seed_checkpoint_path)
             canonical_method = CanonicalDeltaUpdateMethod(
                 model_name=engine.model_name,
                 config=object_storage,

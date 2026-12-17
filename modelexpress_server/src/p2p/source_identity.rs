@@ -147,7 +147,7 @@ mod tests {
 
     fn base_identity() -> SourceIdentity {
         SourceIdentity {
-            mx_version: "0.8.0".to_string(),
+            mx_version: "0.10.0".to_string(),
             mx_source_type: 0, // Weights (default)
             model_name: "deepseek-ai/DeepSeek-V3".to_string(),
             backend_framework: 1, // vllm
@@ -237,7 +237,7 @@ mod tests {
         identity.model_name = "deepseek-ai/deepseek-v3".to_string();
         assert_eq!(
             compute_mx_source_id(&identity).expect("source id"),
-            "e0d1bc7459cb4cde"
+            "c94a3741f4eca46e"
         );
     }
 
@@ -288,7 +288,7 @@ mod tests {
     fn test_empty_artifact_fields_use_case_preserving_id() {
         assert_eq!(
             compute_mx_source_id(&base_identity()).expect("source id"),
-            "c4fef23b039e398e"
+            "44fe6f6358b199bb"
         );
     }
 
@@ -383,7 +383,7 @@ mod tests {
     fn test_python_cross_check_base_identity() {
         assert_eq!(
             compute_mx_source_id(&base_identity()).expect("source id"),
-            "c4fef23b039e398e"
+            "44fe6f6358b199bb"
         );
     }
 
@@ -393,7 +393,7 @@ mod tests {
         pinned.revision = "abc123def4567890".to_string();
         assert_eq!(
             compute_mx_source_id(&pinned).expect("source id"),
-            "e53adec2a591e2d4"
+            "6bca49d6ce7e8ccb"
         );
     }
 
@@ -407,7 +407,7 @@ mod tests {
         identity.compile_config_digest = "编译-Ä".to_string();
         assert_eq!(
             compute_mx_source_id(&identity).expect("source id"),
-            "26b0bb79a5869efe"
+            "f15bf4b888bcb5bb"
         );
     }
 
@@ -422,7 +422,7 @@ mod tests {
             .insert("foo".to_string(), "b".to_string());
         assert_eq!(
             compute_mx_source_id(&id).expect("source id"),
-            "c5e4c884a17fb6d7"
+            "a9d1e19622c0fa4f"
         );
     }
 

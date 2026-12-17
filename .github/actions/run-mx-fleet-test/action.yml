@@ -23,10 +23,9 @@ description: |
 
   Differences from run-mx-dynamo-test:
     - No Dynamo operator or DGD — raw Deployment scaled via kubectl scale.
-    - No anti-affinity — workers pack onto a100a MIG slices on shared nodes.
-    - NIXL uses TCP transport (NIXL_UCX_TLS=tcp in manifest) because MIG
-      slices GPU but not RDMA: each node has one IB NIC, so requesting
-      rdma/ib: 1 per pod would cap schedulable replicas to the node count.
+    - Fleet-scale and rolling-update workers can share any eligible host.
+    - NIXL uses TCP with CUDA staging so replicas can share a host without
+      requesting an InfiniBand device per pod.
 
 inputs:
   kubeconfig_base64:

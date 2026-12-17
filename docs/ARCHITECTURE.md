@@ -1112,7 +1112,7 @@ This is more thorough than `named_parameters()` alone, which only finds paramete
 
 Two mechanisms promote tensors that `named_parameters()`/`named_buffers()` would otherwise miss, both gated on `is_accel_tensor()`:
 
-- `capture_tensor_attrs()` wraps `process_weights_after_loading()` and intercepts bare accelerator tensors assigned directly as module attributes, registering each as a non-persistent buffer.
+- `capture_tensor_attrs()` wraps `process_weights_after_loading()` and intercepts bare accelerator tensors assigned directly as module attributes, registering each as a non-persistent buffer. For class-level defaults (such as GLM indexer tensors initialized to `None`), a property reads the current registered buffer and retains the original default for untouched instances. This avoids stale references after reassignment or dtype/device conversion and supports compiled reads on unpromoted instances. Class-level introspection sees the property rather than the original default.
 - `adopt_hidden_tensors()` recursively scans each module's non-Module attributes for accelerator tensors stashed on plain Python objects (e.g. `FusedMoEQuantConfig.a1_gscale`, FlashInfer workspace buffers) and registers them as non-persistent buffers so they appear in the manifest. Without this, the target's quant method objects retain values computed from dummy weights, causing incorrect inference despite all registered tensor bytes matching.
 
 ### VMM Arena (CUDAPluggableAllocator hook)
@@ -1478,18 +1478,27 @@ and SGLang. Aggregated and disaggregated serving each exercise worker scaling
 and parity. Standalone SGLang also has cross-node TP2, native DP2, GLM-4.7-Flash EP2,
 and Qwen3.5 EAGLE/MTP lanes. The MTP lane pins the same immutable checkpoint
 revision for the main and draft models and requires both transfers to use RDMA.
+
+Inference GPU CI discovers eligible pools from [AKS node labels and resources](DEPLOYMENT.md#inference-ci-vcluster)
+on PR and nightly runs. RDMA workers use required pod affinity to share one
+InfiniBand domain and hostname anti-affinity to exercise cross-host traffic.
+Cross-node TP2, MLA TP2, DP2, and EP2 also require MIG disabled. Each of those
+jobs needs two full GPUs and two RDMA devices on each of two hosts. The fleet-scale and
+rolling-update workloads share an admission lane and can use hosts across IB
+domains. They transfer weights over TCP.
+
 The SGLang MTP lane disables radix caching because the pinned runtime does not
 support its default Mamba cache strategy with speculative decoding. Dynamo
 image overlays install as root into the engine environment, then restore the
 `dynamo` runtime user. Standalone vLLM Qwen lanes cap concurrent sequences and
 CUDA-graph capture sizes at 16 to keep warmup batches within the small fixed
-cache budget while retaining compilation and cache-reuse checks. The standalone
-vLLM base and MTP lanes set GPU memory utilization to 0.85 so the default
-90% startup reservation does not reject a nearly full 10 GB GPU slice. These
-configured lanes require GPU CI qualification. Readiness polling accepts a
-successful health probe without requiring an immediate duplicate probe. Dynamo
-scenario names are bounded so the combined namespace/deployment Grove label
-fits Kubernetes' 63-character limit.
+cache budget while retaining compilation and cache-reuse checks. The vLLM
+RDMA, fleet, and rolling-update jobs that can use MIG slices have a 70% startup reservation
+and a fixed 1 GiB KV cache to leave headroom on the 10 GB slices. These configured lanes require
+GPU CI qualification. Readiness polling accepts a successful health probe
+without requiring an immediate duplicate probe. Dynamo scenario names are
+bounded so the combined namespace/deployment Grove label fits Kubernetes'
+63-character limit.
 
 After Dynamo scales, worker containers have a separate bounded 900-second
 startup wait before the transfer/startup deadline begins. Scheduling and image
@@ -1558,3 +1567,51 @@ for A/B testing through `receive_mode`.
 This path does not perform a source all-gather or trace a target LazyTensor.
 The native SGLang loader owns final sharding and parameter placement. See the
 experimental cross-topology section in `DEPLOYMENT.md` for scope and validation.
+
+## Materialized checkpoints through vLLM load plans
+
+The stage process reconstructs the requested version on disk. The engine receives
+a prepared checkpoint through the existing `stage_weight` / `apply_weight` handoff.
+The installation context checks the version and holds the store locks while the
+engine reads the files. Each worker keeps its own plan. GPU pointers never cross
+the stage-process boundary.
+
+When [checkpoint load plans](DEPLOYMENT.md#experimental-vllm-checkpoint-load-plans)
+are enabled, the full-checkpoint branch uses `CheckpointLoadPlanInstaller`.
+In-place deltas retain priority. Streaming, surgical and tensor-transfer routes
+keep their existing installers.
+
+At receiver initialization, MX calls vLLM's `check_plannable` to verify direct
+reload mode and reject EPLB. With load plans enabled, `WeightUpdateSession.apply`
+asks the installer to compare staged artifact types across tensor-parallel ranks
+before entering the method's `installation_context`. This lets a slow rank
+finish bootstrapping the shared cache under an exclusive lock before any rank
+takes a shared installation lock. If one rank chose a generator peer and another
+chose object storage, both fail before the peer read can write live weights.
+
+During a paused full update, each worker performs the following steps.
+
+1. Read the prepared safetensors through vLLM's `DefaultModelLoader`. Check the
+   required names and shapes against the headers at `seed_checkpoint_path`,
+   falling back to `model_config.model` when no seed path is configured. Cache
+   these shapes after the first read. This catches missing parts of a fused
+   parameter on versions that accept partial plans. Require the serving dtype
+   to avoid cloning the entire checkpoint for casting. Tensor-parallel ranks
+   must all pass these checks before any rank calls `start_reload`.
+2. Call `start_reload` to expose the checkpoint layout. Trace vLLM's loader
+   with `plan_loads` on the first update. Reuse the plan only when the ordered
+   source schema and destination layout inside the reload window still match.
+   Comparing only the serving layout would miss changes to destination views.
+3. Call `load_planned` for all source tensors. Native fallback loaders receive
+   private copies because they may mutate inputs. Run `finish_reload` for
+   post-processing and synchronize the device. Check that parameters, buffers
+   and device tensors stored as plain module attributes retain their runtime
+   identities, addresses and geometry because CUDA graphs may reference them.
+4. Agree on the outcome within the tensor-parallel group before recording the
+   new version. If any participating rank reports a reload failure, all retain
+   their sources and block retries. The caller must keep the replica paused
+   and recreate the engine across ranks. This requires all ranks to enter the
+   same path. A lost or hung worker still requires external recovery.
+
+The vLLM adapter still calls stage and apply inside the update. A separate
+stage process alone does not guarantee overlap with inference.
