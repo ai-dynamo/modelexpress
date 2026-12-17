@@ -641,6 +641,9 @@ class MxModelLoader(BaseModelLoader):
 
         if self._ctx.nixl_manager is None:
             register_tensors(None, self._ctx, reuse_discovered=True)
+            if self._ctx.nixl_manager is not None:
+                _nixl_managers[self._ctx.device_id] = self._ctx.nixl_manager
+                _enable_thread_local_cudagraph_capture()
         publish_metadata(self._ctx)
 
     def _stop_serving(self) -> None:
@@ -651,14 +654,17 @@ class MxModelLoader(BaseModelLoader):
         drain_tensor_readers(
             self._ctx,
             timeout=min(30.0, float(max(1, envs.MX_TRANSFER_TIMEOUT))),
-            allow_central_unpublish=True,
+            allow_central_unpublish=not envs.MX_P2P_COLD_START,
         )
         unpublish_metadata(self._ctx)
         if self._ctx.donor_lease is not None:
             self._ctx.donor_lease.stop()
             self._ctx.donor_lease = None
         if self._ctx.nixl_manager is not None:
-            self._ctx.nixl_manager.shutdown()
+            mgr = self._ctx.nixl_manager
+            mgr.shutdown()
+            if _nixl_managers.get(self._ctx.device_id) is mgr:
+                _nixl_managers.pop(self._ctx.device_id, None)
             self._ctx.nixl_manager = None
 
     @property

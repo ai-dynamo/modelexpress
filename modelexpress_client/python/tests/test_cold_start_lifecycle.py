@@ -49,7 +49,11 @@ def test_post_cold_start_sleep_and_reload_unlocked(monkeypatch):
             loader.on_sleep(2)
     assert loader._last_sleep_level is None
 
-    # Clean drain releases donor_lease + NIXL manager and records sleep level.
+    # Clean drain releases donor_lease + NIXL manager, removes the active entry
+    # from _nixl_managers, and records sleep level.
+    from modelexpress.engines.vllm import loader as loader_mod
+
+    monkeypatch.setitem(loader_mod._nixl_managers, 0, fake_nixl)
     with (
         patch("modelexpress.engines.vllm.loader.drain_tensor_readers"),
         patch("modelexpress.engines.vllm.loader.unpublish_metadata") as unpub,
@@ -58,18 +62,37 @@ def test_post_cold_start_sleep_and_reload_unlocked(monkeypatch):
     unpub.assert_called_once()
     fake_lease.stop.assert_called_once()
     fake_nixl.shutdown.assert_called_once()
+    assert 0 not in loader_mod._nixl_managers
     assert loader._ctx.donor_lease is None
     assert loader._last_sleep_level == 2
 
-    # Centralized publication mode (_heartbeat_threads without _worker_servers)
-    # must also allow on_sleep/reload_model to unpublish cleanly without raising
-    # the active-refit RuntimeError.
+    # Under MX_P2P_COLD_START=1, centralized publication (_heartbeat_threads
+    # without _worker_servers) fails closed so a cold-start source cannot tear
+    # down NIXL memory under an unfenced reader; with MX_P2P_COLD_START=0,
+    # standard centralized sleep unpublishes cleanly.
     monkeypatch.setitem(publication._heartbeat_threads, 0, MagicMock())
     monkeypatch.delitem(publication._worker_servers, 0, raising=False)
+    with pytest.raises(RuntimeError, match="enable MX_P2P_METADATA"):
+        loader.on_sleep(1)
+
+    monkeypatch.setenv("MX_P2P_COLD_START", "0")
     with patch("modelexpress.engines.vllm.loader.unpublish_metadata") as unpub_central:
         loader.on_sleep(1)
     unpub_central.assert_called_once()
     assert loader._last_sleep_level == 1
+
+    # Waking level-1 sleep re-registers the recreated NIXL manager in _nixl_managers.
+    woken_mgr = MagicMock()
+    monkeypatch.setattr(
+        loader_mod,
+        "register_tensors",
+        lambda _res, ctx, reuse_discovered=False: setattr(ctx, "nixl_manager", woken_mgr),
+    )
+    with patch("modelexpress.engines.vllm.loader.publish_metadata") as pub_wake:
+        loader.on_wake_up(["weights"])
+    pub_wake.assert_called_once()
+    assert loader_mod._nixl_managers.get(0) is woken_mgr
+    loader_mod._nixl_managers.pop(0, None)
 
 
 def test_vllm_adapter_ignores_stage_missing_layer_meta_params():
