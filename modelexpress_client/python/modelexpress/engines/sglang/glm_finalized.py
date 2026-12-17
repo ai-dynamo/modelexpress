@@ -212,13 +212,15 @@ def install_gpu_only(adapter, model, stream, quantization):
             packed_down=stream.packed_down,
         )
         stream.dense = DenseWeights(model, stream.gpu_parts, rank)
+        peer = stream.finalized.bind_peer(stream.manager)
+        stream.dense.prepare(stream, peer)
     except Exception as exc:  # noqa: BLE001 - All ranks must vote before GPU writes.
         error = f"{type(exc).__name__}: {exc}"
     for failure in adapter.all_gather_state(error):
         if failure is not None:
             raise RuntimeError(f"GPU-only planning failed: {failure}")
-    peer = stream.finalized.transfer(stream.manager, stream.device)
-    stream.dense.install(stream, peer)
+    stream.finalized.transfer(stream.manager, stream.device, peer=peer)
+    stream.dense.install(stream)
     stream.complete = True
 
 
@@ -288,14 +290,19 @@ class FinalizedExperts:
             self.transfer(self.worker_manager, torch.device("cuda", device))
             self.worker_manager.shutdown()
 
-    def transfer(self, manager, device):
-        start = time.perf_counter()
+    def bind_peer(self, manager):
         peer = manager.add_remote_agent(
             base64.b64decode(self.part["metadata"], validate=True)
         )
         expected = self.agents[self.device]
         if peer not in (expected, expected.encode()):
             raise ValueError("stale NIXL GPU registration")
+        return peer
+
+    def transfer(self, manager, device, *, peer=None):
+        start = time.perf_counter()
+        if peer is None:
+            peer = self.bind_peer(manager)
         # Keep scratch and destinations reachable through the stream on failure.
         self.scratch = {
             k: torch.empty(v, device=device, dtype=torch.uint8)
@@ -340,7 +347,6 @@ class FinalizedExperts:
             moved,
             time.perf_counter() - start,
         )
-        return peer
 
     def exclude_inputs(self, stream, placement):
         stream.shapes = {

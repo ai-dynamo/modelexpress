@@ -88,7 +88,8 @@ def snapshot(monkeypatch):
 def test_gpu_slices(snapshot, half):
     plan, stream, target, x, *_ = snapshot
     plan.half = half
-    moved = plan.install(stream, "agent")
+    plan.prepare(stream, "agent")
+    moved = plan.install(stream)
     assert moved == 32 + 32 + 32 + 64 + 4 + 16
     assert torch.equal(target["model.embed_tokens.weight"], x[4 * half : 4 * half + 4])
     assert torch.equal(
@@ -117,7 +118,8 @@ def test_failed_transfer(snapshot, case):
     if case == "budget":
         stream.max_staging_bytes = 32
     with pytest.raises((ValueError, TimeoutError, RuntimeError)):
-        plan.install(stream, "wrong" if case == "stale" else "agent")
+        plan.prepare(stream, "wrong" if case == "stale" else "agent")
+        plan.install(stream)
     stream.manager.deregister_tensors.assert_not_called()
     if case in ("partial", "timeout"):
         assert plan.scratch is not None
@@ -162,3 +164,41 @@ def test_metadata_rejects_same_size_wrong_split():
 def test_empty_parameter():
     with pytest.raises(ValueError, match="empty GLM parameter"):
         gpu._layout(_model({"model.norm.weight": torch.empty(0)}), source=True)
+
+
+@pytest.mark.parametrize("failure", ["local_budget", "local_binding", "peer", None])
+def test_gpu_only_vote_precedes_any_weight_writes(snapshot, monkeypatch, failure):
+    from modelexpress.engines.sglang import glm_finalized as finalized
+
+    dense, stream, *_ = snapshot
+    stream.verify_checksums = False
+    stream.receive_mode = "batched"
+    stream.gpu_parts = {}
+    stream.revision = "unit"
+    stream.packed_down = True
+    if failure == "local_budget":
+        stream.max_staging_bytes = 32
+    experts = Mock()
+    experts.bind_peer.return_value = "stale" if failure == "local_binding" else "agent"
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 8)
+    monkeypatch.setattr(finalized, "FinalizedExperts", Mock(return_value=experts))
+    monkeypatch.setattr(gpu, "DenseWeights", Mock(return_value=dense))
+    adapter = Mock()
+
+    def gather(local):
+        experts.transfer.assert_not_called()
+        stream.manager.post_read_batch.assert_not_called()
+        assert (local is not None) == (failure in ("local_budget", "local_binding"))
+        return (local, "peer failure" if failure == "peer" else None)
+
+    adapter.all_gather_state.side_effect = gather
+    if failure:
+        with pytest.raises(RuntimeError, match="GPU-only planning failed"):
+            finalized.install_gpu_only(adapter, None, stream, "modelopt_fp4")
+        experts.transfer.assert_not_called()
+        stream.manager.post_read_batch.assert_not_called()
+    else:
+        finalized.install_gpu_only(adapter, None, stream, "modelopt_fp4")
+        experts.transfer.assert_called_once_with(stream.manager, "cpu", peer="agent")
+        assert stream.complete
+    adapter.all_gather_state.assert_called_once()

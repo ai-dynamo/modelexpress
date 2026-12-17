@@ -1636,8 +1636,10 @@ detect mixed publications. They cannot authenticate checkpoint provenance.
 scale tiles on the frozen source. `glm_gpu_only.py` independently enumerates
 non-expert parameters and scalar inputs on both sides. It packs replicated
 values once and splits row, column and fused gate/up destinations separately.
-A target validates the layout digest, fills its own parameters in bounded
-batches, then regenerates MLA buffers and derived scales through SGLang.
+Before any GPU-only writes, all target ranks must agree that their layout
+digests and live NIXL peers match and that their largest dense parameter
+fits the staging budget. Each rank then fills its parameters in bounded
+batches and regenerates MLA buffers and derived scales through SGLang.
 
 The hybrid target can instead overlap a dedicated expert agent with CPU
 reads, joining both lanes before postprocessing. A separate hybrid mode

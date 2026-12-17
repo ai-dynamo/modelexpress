@@ -196,27 +196,33 @@ class DenseWeights:
         self.addr = headers[self.device]["addr"]
         self.agent = parts[self.device]["agents"][self.device]
 
+    def prepare(self, stream, peer):
+        """Validate the dense path before any rank starts writing expert weights."""
+        if peer not in (self.agent, self.agent.encode()):
+            raise ValueError("stale dense GPU peer")
+        largest = max(item[3] for item in self.entries.values())
+        cap = min(stream.max_staging_bytes, max(largest, stream.max_batch_bytes))
+        if largest > cap:
+            raise ValueError("dense GLM parameter exceeds staging budget")
+        self.capacity = cap
+        self.peer = peer
+
     @torch.no_grad()
-    def install(self, stream, peer):
+    def install(self, stream):
         from modelexpress_rl.refit.reshard.transport.base import ReadDescriptor
         from modelexpress_rl.refit.reshard.transport.nixl import NixlReshardTransport
 
-        if peer not in (self.agent, self.agent.encode()):
-            raise ValueError("stale dense GPU peer")
         started = time.perf_counter()
         manager = stream.manager
         transport = NixlReshardTransport(
             manager,
-            {self.agent: peer},
+            {self.agent: self.peer},
             {self.agent: self.device},
             mem_type="VRAM",
             local_mem_type="VRAM",
             timeout_seconds=60,
         )
-        largest = max(item[3] for item in self.entries.values())
-        cap = min(stream.max_staging_bytes, max(largest, stream.max_batch_bytes))
-        if largest > cap:
-            raise ValueError("dense GLM parameter exceeds staging budget")
+        cap = self.capacity
         self.scratch = torch.empty(cap, device=stream.device, dtype=torch.uint8)
         torch.cuda.synchronize()
         manager.register_additional_tensors({"mx-dense-window": self.scratch})
