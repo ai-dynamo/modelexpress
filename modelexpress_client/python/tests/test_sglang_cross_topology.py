@@ -749,6 +749,9 @@ def test_native_publication_replays_rank_zero_order(monkeypatch):
         def initialize(self):
             pass
 
+        def shutdown(self):
+            pass
+
         def register_tensors(self, registrations):
             return self.agent_name.encode()
 
@@ -774,11 +777,15 @@ def test_native_publication_replays_rank_zero_order(monkeypatch):
                 get_worker_rank=lambda rank=rank: rank,
                 get_device_id=lambda rank=rank: rank,
                 build_identity=lambda: SimpleNamespace(tensor_parallel_size=2),
-                all_gather_state=lambda state, rank=rank: [
-                    *members[:rank],
-                    state,
-                    *members[rank + 1 :],
-                ],
+                all_gather_state=lambda state, rank=rank: (
+                    [None, None]
+                    if state is None
+                    else [
+                        *members[:rank],
+                        state,
+                        *members[rank + 1 :],
+                    ]
+                ),
             )
             cross._publish(capture, adapter, options, identity)
             server = cross._sessions[-1]
@@ -823,7 +830,24 @@ def test_failed_registration_stops_publication(monkeypatch, local):
     with pytest.raises(
         ValueError, match="source registration failed: .*registration unavailable"
     ):
-        cross._publish(capture, adapter, {}, {})
+        cross._publish(capture, adapter, {"bind_host": "127.0.0.1", "port": 0}, {})
     adapter.all_gather_state.assert_called_once()
     manager.shutdown.assert_called_once()
     assert not cross._sessions
+
+
+def test_manifest_reader_limits(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from modelexpress.engines.sglang import cross_topology as cross
+
+    response = MagicMock()
+    response.__enter__.return_value = response
+    response.read.return_value = b"{}"
+    monkeypatch.setattr(cross, "urlopen", lambda *args, **kwargs: response)
+    assert cross._read_manifest("url", {}) == {}
+    response.read.assert_called_once_with(8 * 1024**2 + 1)
+    with pytest.raises(ValueError, match="too large"):
+        cross._read_manifest("url", {"max_manifest_bytes": 1})
+    with pytest.raises(ValueError, match="max_manifest_bytes"):
+        cross._read_manifest("url", {"max_manifest_bytes": 0})

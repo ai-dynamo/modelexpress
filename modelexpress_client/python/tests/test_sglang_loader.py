@@ -885,6 +885,27 @@ def test_sglang_retry_reuses_root_for_native_fallback(monkeypatch):
     assert torch.all(initial_model.weight == 7)
 
 
+def test_cross_topology_rejects_artifact_transfer_for_main_only(monkeypatch):
+    monkeypatch.setenv("MX_SGLANG_CROSS_TOPOLOGY", '{"role":"target"}')
+    monkeypatch.setenv("MX_ARTIFACT_TRANSFER", "1")
+    loader = MxModelLoader(_load_config(modelexpress_transport="nixl"))
+    with patch.object(loader, "_load_model_via_nixl") as regular:
+        loader.load_model(
+            model=nn.Linear(2, 2),
+            model_config=_model_config(is_draft_model=True),
+            device_config=_device_config(),
+        )
+        regular.assert_called_once()
+        with pytest.raises(
+            ValueError, match="MX_ARTIFACT_TRANSFER=1.*MX_SGLANG_CROSS_TOPOLOGY"
+        ):
+            loader.load_model(
+                model=nn.Linear(2, 2),
+                model_config=_model_config(),
+                device_config=_device_config(),
+            )
+
+
 def test_cross_topology_only_handles_main_model(monkeypatch):
     monkeypatch.setenv("MX_SGLANG_CROSS_TOPOLOGY", '{"role":"target"}')
     loader = MxModelLoader(_load_config(modelexpress_transport="nixl"))

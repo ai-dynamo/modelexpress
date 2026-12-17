@@ -38,6 +38,8 @@ def verify_source(checkpoint, urls):
 
 
 def compare_weights(baseline, target, tp):
+    if tp <= 0:
+        raise ValueError("tp must be positive")
     total = 0
     expected = {f"rank-{rank}.json" for rank in range(tp)}
     for folder in (baseline, target):

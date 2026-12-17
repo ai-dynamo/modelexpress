@@ -1832,6 +1832,8 @@ required recovery after a failed live install.
 
 `MX_SGLANG_CROSS_TOPOLOGY` is an opt-in JSON configuration for HF-input
 TP-to-TP loading. It requires the NIXL transport and the INFERENCE policy.
+Leave `MX_ARTIFACT_TRANSFER` off. The cross-topology loader bypasses the
+artifact lifecycle and rejects `MX_ARTIFACT_TRANSFER=1`.
 Only the main model uses this path. Speculative draft models follow their
 usual loading policy. The source loads
 from disk and the target must receive every weight over NIXL, with no disk
