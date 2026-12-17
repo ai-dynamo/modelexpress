@@ -1550,6 +1550,12 @@ Its catalog comes from the iterator, without model-specific parameter names
 or reverse-fusion rules. It reuses `modelexpress_rl.refit.reshard` domain
 planning and NIXL DRAM-to-VRAM reads to reconstruct contiguous loader inputs.
 
+The source ranks derive a publication ID from the ordered list of fresh NIXL
+agent names. Targets check the member set, CPU arena bounds and registration
+names, then agree across ranks before any weight reads. This detects a mixture
+of restarts even when a group ID is reused. The operator is still responsible
+for pinning the checkpoint revision and the intended source group.
+
 Targets batch domain reads into long-lived registered GPU arenas. Tiny inputs
 retain unique slots; general inputs are copied out of reusable staging into
 independent storage before native loading, preserving aliases retained by the
