@@ -15,6 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from contextlib import contextmanager
+from dataclasses import dataclass
 from fcntl import LOCK_EX, LOCK_NB, LOCK_UN, flock
 from functools import partial
 from getpass import getuser
@@ -419,10 +420,7 @@ class ArtifactReadiness:
                 return False
             self._engine_ready = True
 
-        try:
-            signature = cache_signature(self._source_roots)
-        except OSError:
-            signature = None
+        signature = _scan_cache(self._source_roots).signature
         if signature is None:
             self._stable_since = None
             self._last_signature = None
@@ -456,12 +454,13 @@ class ArtifactReadiness:
             return logging.WARNING, "engine did not become ready"
         if self._was_ready:
             return logging.WARNING, "publication did not succeed"
-        try:
-            signature = cache_signature(self._source_roots)
-        except OSError:
+        scan = _scan_cache(self._source_roots)
+        if scan.had_error:
             return logging.WARNING, "cache files could not be inspected"
-        if signature is None:
-            return logging.INFO, "no cache files were found in a required cache root"
+        if scan.empty_required_root is not None:
+            return logging.INFO, f"required cache root has no files: {scan.empty_required_root}"
+        if scan.signature is None:
+            return logging.INFO, "no cache files were found"
         return logging.WARNING, "cache files did not become ready"
 
 
@@ -537,22 +536,33 @@ def has_files(path: Path) -> bool:
     return any(child.is_file() for child in path.rglob("*"))
 
 
-def cache_signature(
-    roots: tuple[ArtifactCacheRoot, ...],
-) -> tuple[int, int, int] | None:
-    """Summarize files once each required root has data. Propagate scan errors."""
+@dataclass(frozen=True)
+class _CacheScan:
+    signature: tuple[int, int, int] | None = None
+    empty_required_root: Path | None = None
+    had_error: bool = False
+
+
+def _scan_cache(roots: tuple[ArtifactCacheRoot, ...]) -> _CacheScan:
+    """Summarize readable files and retain scan errors for timeout reporting."""
     count = 0
     total_size = 0
     max_mtime_ns = 0
+    had_error = False
+
+    def record_error(error: OSError) -> None:
+        nonlocal had_error
+        if not isinstance(error, (FileNotFoundError, NotADirectoryError)):
+            had_error = True
+
     for root in roots:
         previous_count = count
-        for directory, _, filenames in os.walk(
-            root.source_root, onerror=_raise_cache_walk_error
-        ):
+        for directory, _, filenames in os.walk(root.source_root, onerror=record_error):
             for filename in filenames:
                 try:
                     file_stat = (Path(directory) / filename).stat()
-                except FileNotFoundError:
+                except OSError as error:
+                    record_error(error)
                     continue
                 if not S_ISREG(file_stat.st_mode):
                     continue
@@ -560,15 +570,9 @@ def cache_signature(
                 total_size += file_stat.st_size
                 max_mtime_ns = max(max_mtime_ns, file_stat.st_mtime_ns)
         if count == previous_count and not root.optional:
-            return None
-    if count == 0:
-        return None
-    return count, total_size, max_mtime_ns
-
-
-def _raise_cache_walk_error(error: OSError) -> None:
-    if not isinstance(error, (FileNotFoundError, NotADirectoryError)):
-        raise error
+            return _CacheScan(empty_required_root=root.source_root, had_error=had_error)
+    signature = (count, total_size, max_mtime_ns) if count else None
+    return _CacheScan(signature=signature, had_error=had_error)
 
 
 def mark_publish_scheduled(

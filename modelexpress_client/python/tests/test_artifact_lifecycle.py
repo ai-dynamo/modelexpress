@@ -1215,10 +1215,10 @@ def _publish_context():
 @pytest.mark.parametrize(
     ("engine_ready_at", "cache_state", "level", "reason"),
     [
-        (0, None, logging.INFO, "no cache files were found in a required cache root"),
-        (0, "optional-only", logging.INFO, "no cache files were found in a required cache root"),
-        (0, "missing-primary", logging.INFO, "no cache files were found in a required cache root"),
-        (11, None, logging.INFO, "no cache files were found in a required cache root"),
+        (0, None, logging.INFO, "required cache root has no files"),
+        (0, "optional-only", logging.INFO, "required cache root has no files"),
+        (0, "missing-primary", logging.INFO, "required cache root has no files"),
+        (11, None, logging.INFO, "required cache root has no files"),
         (None, None, logging.WARNING, "engine did not become ready"),
         (0, "unreadable", logging.WARNING, "cache files could not be inspected"),
         (0, 9, logging.WARNING, "cache files did not become ready"),
@@ -1297,8 +1297,42 @@ def test_artifact_publish_timeout_names_cache(
     assert publish.call_count == int(cache_state == 1)
     record = caplog.records[-1]
     assert record.levelno == level
+    if level == logging.INFO:
+        reason = f"{reason}: {cache_root}"
     assert f"name=triton_cache elapsed=15s timeout=12s ({reason})" in record.message
     assert "Giving up on source publish" not in caplog.text
+
+
+def test_cache_ready_with_unreadable_optional_subdirectory(monkeypatch, tmp_path):
+    primary = tmp_path / "primary"
+    optional = tmp_path / "autotune"
+    blocked = optional / "blocked"
+    primary.mkdir()
+    blocked.mkdir(parents=True)
+    (primary / "kernel").write_text("cache")
+    (optional / "settings").write_text("cache")
+
+    scandir = os.scandir
+
+    def deny_subdirectory(path):
+        if os.fspath(path) == str(blocked):
+            raise PermissionError("cache subdirectory is not readable")
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", deny_subdirectory)
+    clock = MagicMock(return_value=0)
+    monkeypatch.setattr(artifact_lifecycle.time, "monotonic", clock)
+    readiness = artifact_lifecycle.ArtifactReadiness(
+        (
+            ArtifactCacheRoot("primary", primary, primary),
+            ArtifactCacheRoot("autotune", optional, optional, optional=True),
+        ),
+        lambda: True,
+    )
+
+    assert not readiness()
+    clock.return_value = artifact_lifecycle.CACHE_SETTLE_SECS
+    assert readiness()
 
 
 def test_nixl_publish_retries_unknown_domain_without_preparing_cache(monkeypatch, tmp_path):
