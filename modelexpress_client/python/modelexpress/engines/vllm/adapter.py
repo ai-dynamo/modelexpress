@@ -27,7 +27,12 @@ from ...load_strategy.context import LoadContext, LoadResult
 from ...metadata.artifact_lifecycle import _is_loopback
 from ...metadata.client_factory import create_metadata_client
 from ...rank_utils import get_global_rank
-from ...tensor_utils import adopt_hidden_tensors, capture_tensor_attrs, collect_module_tensors
+from ...tensor_utils import (
+    adopt_hidden_tensors,
+    capture_tensor_attrs,
+    collect_module_tensors,
+    symmetric_memory_pointer_tables,
+)
 from .host_quantization import refresh_host_quantization_state
 from .source_identity import build_source_identity
 
@@ -583,6 +588,7 @@ class VllmAdapter(EngineAdapter):
             self.accelerator_backend,
             exclude=exclude,
         )
+        local_tensors += symmetric_memory_pointer_tables(result.model)
         tensors = collect_module_tensors(
             result.model,
             self.accelerator_backend,
