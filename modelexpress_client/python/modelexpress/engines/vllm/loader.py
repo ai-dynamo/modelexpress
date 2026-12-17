@@ -83,41 +83,6 @@ _loader_registry: dict[int, MxModelLoader] = {}
 _draft_publication_gates: dict[int, DraftPublicationGate] = {}
 # Set once the sleep-hook guard has explained itself in this process.
 _sleep_hook_guard_warned = False
-_cudagraph_thread_local_patched = False
-
-
-def _enable_thread_local_cudagraph_capture() -> None:
-    """Switch default ``CUDAGraph.capture_begin`` mode from ``global`` to
-    ``thread_local`` while a NIXL P2P background thread is active in this
-    process so UCX ``cuda_copy`` stream synchronizations on listener threads
-    do not abort main-thread CUDA graph capture."""
-    global _cudagraph_thread_local_patched
-    if _cudagraph_thread_local_patched:
-        return
-    cuda_mod = getattr(torch, "cuda", None)
-    graph_cls = getattr(cuda_mod, "CUDAGraph", None)
-    orig_begin = getattr(graph_cls, "capture_begin", None)
-    if not isinstance(graph_cls, type) or not callable(orig_begin):
-        return
-
-    def _capture_begin(
-        self, pool=None, capture_error_mode: str = "global", *args, **kwargs
-    ):
-        if capture_error_mode == "global" and _nixl_managers:
-            capture_error_mode = "thread_local"
-        return orig_begin(
-            self,
-            pool=pool,
-            capture_error_mode=capture_error_mode,
-            *args,
-            **kwargs,
-        )
-
-    try:
-        graph_cls.capture_begin = _capture_begin  # type: ignore[method-assign]
-        _cudagraph_thread_local_patched = True
-    except TypeError:
-        pass
 
 
 def _sleep_hook_gap(load_format) -> str | None:
@@ -286,10 +251,6 @@ class MxModelLoader(BaseModelLoader):
         # Set by on_sleep(), consulted by on_wake_up(): wake_up(tags) doesn't
         # carry the preceding sleep's level, so this loader remembers it.
         self._last_sleep_level: int | None = None
-        # True only while an initial MX_P2P_COLD_START load is actively running.
-        # Once cold-start load_model completes, sleep/wake and reload_model are
-        # permitted and release any held donor lease + drain readers cleanly.
-        self._cold_start_in_progress: bool = False
 
     def load_model(
         self,
@@ -340,10 +301,8 @@ class MxModelLoader(BaseModelLoader):
             raise ValueError(
                 "MxModelLoader.reload_model does not support is_checkpoint_format=False"
             )
-        if self._cold_start_in_progress:
-            raise RuntimeError(
-                "MX cold start cannot reload while initial cold start is in progress"
-            )
+        if envs.MX_P2P_COLD_START:
+            raise RuntimeError("MX cold start does not support model reload")
         if self._last_sleep_level is None:
             self._stop_serving()
         return self._load_or_reload_model(
@@ -450,11 +409,6 @@ class MxModelLoader(BaseModelLoader):
             f"(model={ctx.identity.model_name}, p2p_enabled={ctx.p2p_enabled}, "
             f"p2p_role={ctx.p2p_role})"
         )
-        entered_cold_start = bool(
-            envs.MX_P2P_COLD_START and not ctx.is_reload and not is_speculative_draft
-        )
-        if entered_cold_start:
-            self._cold_start_in_progress = True
         try:
             model = self._load_model(
                 vllm_config, model_config, prefix, ctx, is_speculative_draft, model
@@ -466,8 +420,6 @@ class MxModelLoader(BaseModelLoader):
                 main_ctx.donor_lease.stop()
             raise
         finally:
-            if entered_cold_start:
-                self._cold_start_in_progress = False
             if draft_gate is not None:
                 draft_gate.release()
             main_gate_pending = _draft_publication_gates.get(ctx.device_id)
@@ -528,7 +480,6 @@ class MxModelLoader(BaseModelLoader):
 
                     if (
                         envs.MX_P2P_COLD_START
-                        and not ctx.is_reload
                         and ctx.p2p_role == "main"
                         and ctx.serve_p2p_source
                     ):
@@ -552,7 +503,6 @@ class MxModelLoader(BaseModelLoader):
                         _tensor_registry[ctx.device_id] = ctx.tensors
                         if ctx.nixl_manager is not None:
                             _nixl_managers[ctx.device_id] = ctx.nixl_manager
-                            _enable_thread_local_cudagraph_capture()
                         else:
                             _nixl_managers.pop(ctx.device_id, None)
 
@@ -612,12 +562,10 @@ class MxModelLoader(BaseModelLoader):
         virtual addresses, so a peer's RDMA read against either would hit
         invalid memory.
         """
-        if self._cold_start_in_progress:
-            raise RuntimeError(
-                "MX cold start cannot sleep while initial cold start is in progress"
-            )
-        self._stop_serving()
+        if envs.MX_P2P_COLD_START:
+            raise RuntimeError("MX cold start does not support sleep/wake")
         self._last_sleep_level = level
+        self._stop_serving()
 
     def on_wake_up(self, tags: list[str] | None) -> None:
         """Resume P2P source-serving once vLLM's wake_up() has restored
@@ -648,11 +596,6 @@ class MxModelLoader(BaseModelLoader):
         if self._ctx is None:
             return
 
-        drain_tensor_readers(
-            self._ctx,
-            timeout=min(30.0, float(max(1, envs.MX_TRANSFER_TIMEOUT))),
-            allow_central_unpublish=True,
-        )
         unpublish_metadata(self._ctx)
         if self._ctx.donor_lease is not None:
             self._ctx.donor_lease.stop()

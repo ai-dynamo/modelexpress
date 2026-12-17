@@ -569,26 +569,6 @@ class VllmAdapter(EngineAdapter):
     def discovers_host_parameters(self) -> bool:
         return True
 
-    def ignored_undiscovered_parameters(
-        self, model: torch.nn.Module
-    ) -> frozenset[str]:
-        """Ignore direct ``meta`` parameters on modules where vLLM's
-        ``no_init_weights`` stubbed out a modality tower or stage with
-        ``StageMissingLayer`` (e.g. ``--language-model-only`` or ``PP > 1``)."""
-        ignored: set[str] = set()
-        for mod_name, mod in model.named_modules():
-            has_stubbed_stage = any(
-                child is not None and type(child).__name__ == "StageMissingLayer"
-                for child in mod._modules.values()
-            )
-            if not has_stubbed_stage:
-                continue
-            for p_name, param in mod._parameters.items():
-                if param is not None and param.device.type == "meta":
-                    qual = f"{mod_name}.{p_name}" if mod_name else p_name
-                    ignored.add(qual)
-        return frozenset(ignored)
-
     def discover_tensors(self, result: LoadResult) -> dict[str, torch.Tensor]:
         """Collect transferable tensors while preserving process-local state."""
         if result.model is None:

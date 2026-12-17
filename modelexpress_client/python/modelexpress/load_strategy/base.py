@@ -331,22 +331,11 @@ def register_tensors(
             # A peer would keep dummy values for parameters discovery skips.
             # Raise instead of returning so the handler below also releases a
             # manager that artifact install already created.
-            ignored_fn = getattr(ctx.adapter, "ignored_undiscovered_parameters", None)
-            raw_ignored = ignored_fn(result.model) if callable(ignored_fn) else ()
-            ignored = (
-                raw_ignored
-                if isinstance(raw_ignored, (set, frozenset))
-                else frozenset()
+            skipped = undiscovered_parameters(
+                result.model,
+                ctx.accelerator_backend,
+                include_host_parameters=ctx.adapter.discovers_host_parameters(),
             )
-            skipped = [
-                name
-                for name in undiscovered_parameters(
-                    result.model,
-                    ctx.accelerator_backend,
-                    include_host_parameters=ctx.adapter.discovers_host_parameters(),
-                )
-                if name not in ignored
-            ]
             if skipped:
                 raise RuntimeError(
                     f"{len(skipped)} parameters are in memory that discovery "
@@ -446,8 +435,6 @@ def register_tensors(
             f"[Worker {ctx.global_rank}] NIXL registration failed, "
             f"worker will continue without P2P serving: {e}"
         )
-        if ctx.donor_lease is not None and not ctx.shares_main_publication:
-            ctx.donor_lease.stop()
 
 
 def publish_metadata(ctx: LoadContext) -> None:
@@ -543,12 +530,7 @@ def unpublish_metadata(ctx: LoadContext) -> None:
     )
 
 
-def drain_tensor_readers(
-    ctx: LoadContext,
-    *,
-    timeout: float,
-    allow_central_unpublish: bool = False,
-) -> None:
+def drain_tensor_readers(ctx: LoadContext, *, timeout: float) -> None:
     """Block new tensor reads and wait for current readers before mutation."""
     from ..metadata.publish import _heartbeat_threads, _worker_servers
 
@@ -558,7 +540,7 @@ def drain_tensor_readers(
     if worker_server is not None:
         worker_server.drain_tensor_reads(timeout)
         return
-    if not allow_central_unpublish and _heartbeat_threads.get(worker_key) is not None:
+    if _heartbeat_threads.get(worker_key) is not None:
         raise RuntimeError(
             "active refit cannot safely mutate centrally published tensors; "
             "enable MX_P2P_METADATA"
