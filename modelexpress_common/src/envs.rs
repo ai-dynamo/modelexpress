@@ -111,6 +111,12 @@ pub const DEFAULT_NGC_API_BASE: &str = "https://api.ngc.nvidia.com";
 pub const DEFAULT_NGC_AUTHN_BASE: &str = "https://authn.nvidia.com";
 
 // ── Redis / metadata backend (server) ───────────────────────────────────────
+/// Enable the experimental cross-topology fan-out service.
+pub const MX_CROSSTOP: &str = "MX_CROSSTOP";
+/// Optional preferred cold reader width for checkpoint fan-out.
+pub const MX_CROSSTOP_PREFERRED_TP: &str = "MX_CROSSTOP_PREFERRED_TP";
+/// Maximum simultaneous checkpoint pulls from one publisher.
+pub const MX_CROSSTOP_MAX_TRANSFERS_PER_SOURCE: &str = "MX_CROSSTOP_MAX_TRANSFERS_PER_SOURCE";
 /// Selects the metadata backend implementation (`redis`, `kubernetes`, `memory`).
 pub const MX_METADATA_BACKEND: &str = "MX_METADATA_BACKEND";
 /// Full Redis connection URL (preferred) for the redis metadata backend.
@@ -278,6 +284,38 @@ pub fn ngc_api_key() -> Option<String> {
 /// Root directory for the NGC CLI config from [`NGC_CLI_HOME`].
 pub fn ngc_cli_home() -> Option<PathBuf> {
     env::var(NGC_CLI_HOME).ok().map(PathBuf::from)
+}
+
+/// Strict opt-in. An invalid deployment flag must not silently disable admission.
+pub fn cross_topology() -> Result<bool, String> {
+    match env::var(MX_CROSSTOP).as_deref() {
+        Ok("1") => Ok(true),
+        Ok("0") | Err(env::VarError::NotPresent) => Ok(false),
+        _ => Err("MX_CROSSTOP must be 0 or 1".into()),
+    }
+}
+
+/// Prefer this TP size only when electing a checkpoint storage reader.
+pub fn cross_topology_preferred_tp() -> Result<Option<u32>, String> {
+    optional_positive_u32(MX_CROSSTOP_PREFERRED_TP)
+}
+
+/// Bound concurrent pulling replicas per checkpoint publisher.
+pub fn cross_topology_max_transfers_per_source() -> Result<u32, String> {
+    Ok(optional_positive_u32(MX_CROSSTOP_MAX_TRANSFERS_PER_SOURCE)?.unwrap_or(1))
+}
+
+fn optional_positive_u32(key: &str) -> Result<Option<u32>, String> {
+    match env::var(key) {
+        Err(env::VarError::NotPresent) => Ok(None),
+        Ok(value) => value
+            .parse::<u32>()
+            .ok()
+            .filter(|value| *value > 0)
+            .map(Some)
+            .ok_or_else(|| format!("{key} must be a positive integer")),
+        Err(err) => Err(format!("{key}: {err}")),
+    }
 }
 
 /// Raw value of [`MX_METADATA_BACKEND`] (empty string when unset).
