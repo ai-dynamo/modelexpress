@@ -181,3 +181,108 @@ def test_receive_validates_generation_before_binding(monkeypatch):
     opts = {"source_urls": URLS, "optimized_install": True, "optimized_metadata": True}
     with pytest.raises(ValueError, match="different source publications"):
         ct._receive(adapter, opts, IDENTITY)
+
+
+def test_cache_budget_keeps_host_arenas():
+    arenas = [torch.arange(n, dtype=torch.uint8) for n in (16, 32, 8)]
+    registrations = {str(i): a for i, a in enumerate(arenas)}
+    regions = ct._cache_arenas(arenas, registrations, 24, "cpu")
+    assert len(regions) == 2
+    assert "cache-1" not in registrations
+    for (host, mirror, size), i in zip(regions, (0, 2)):
+        assert host == registrations[str(i)].data_ptr()
+        cached = registrations[f"cache-{i}"]
+        assert mirror == cached.data_ptr() != host
+        assert size == cached.nbytes and torch.equal(cached, arenas[i])
+
+
+@pytest.mark.parametrize("value", [-1, 1.2, True, "64"])
+def test_cache_policy(value):
+    with pytest.raises(TypeError, match="gpu_cache_bytes"):
+        ct._features({"optimized_install": True, "gpu_cache_bytes": value})
+
+
+def test_cache_requires_compact_opt_in():
+    options = {"gpu_cache_bytes": 1024}
+    assert ct._features(options)["gpu_cache_bytes"] == 0
+    options["optimized_install"] = True
+    with pytest.raises(ValueError, match="compact"):
+        ct._features(options)
+    options["optimized_metadata"] = True
+    assert ct._features(options)["gpu_cache_bytes"] == 1024
+    with pytest.raises(ValueError, match="finalized"):
+        ct._features(dict(options, finalized_experts=True))
+
+
+@pytest.mark.parametrize(
+    "case", ["device", "unregistered", "size", "duplicate", "address"]
+)
+def test_cache_rejects_bad_ranges(monkeypatch, case):
+    def mutate(part):
+        host, size = part["regions"][0]
+        region = [host, 8192, size]
+        cache = part["gpu_cache"] = {"device": 0, "regions": [region]}
+        if case == "device":
+            cache["device"] = -1
+        elif case == "unregistered":
+            region[0] += 1
+        elif case == "size":
+            region[2] -= 1
+        elif case == "duplicate":
+            cache["regions"].append(region)
+        else:
+            region[1] = 0
+
+    _publish(monkeypatch, mutate)
+    with pytest.raises(ValueError, match="cache|arena"):
+        meta.fetch(URLS, 8192, IDENTITY)
+
+
+def test_cached_and_host_shards_share_one_transport(monkeypatch):
+    import ctypes
+    from unittest.mock import Mock
+
+    # Stand in for a device allocation with a distinct, readable CPU buffer.
+    mirror = torch.empty(1024, dtype=torch.uint8)
+
+    def mutate(part):
+        part["metadata"] = "YWJj"
+        if part["rank"] == 0:
+            host, size = part["regions"][0]
+            ctypes.memmove(mirror.data_ptr(), host, size)
+            part["gpu_cache"] = {
+                "device": 3,
+                "regions": [[host, mirror.data_ptr(), size]],
+            }
+
+    _, captures = _publish(monkeypatch, mutate)
+    manager = Mock()
+    manager.add_remote_agent.side_effect = ["mx-0", "mx-1"]
+    manager.await_read_batches.return_value = (40, 2, 0)
+    monkeypatch.setattr(ct, "NixlTransferManager", lambda *args: manager)
+    monkeypatch.setattr(ct, "_sessions", [])
+    adapter = SimpleNamespace(
+        all_gather_state=lambda state: (state,),
+        get_device_id=lambda: 0,
+        target_device="cpu",
+    )
+    opts = {"source_urls": URLS, "optimized_install": True, "optimized_metadata": True}
+    stream = ct._receive(adapter, opts, IDENTITY)
+    dest = torch.empty((5, 4), dtype=torch.float16)
+    stream._read_views([("w", dest)])
+    calls = [c.kwargs for c in manager.post_read_batch.call_args_list]
+    assert [
+        (c["remote_agent_name"], c["mem_type"], c["ranges"][0][-1]) for c in calls
+    ] == [("mx-0", "VRAM", 3), ("mx-1", "DRAM", 0)]
+    for c in calls:
+        assert c["local_mem_type"] == "VRAM"
+        for src, dst, nbytes, _ in c["ranges"]:
+            ctypes.memmove(dst, src, nbytes)
+    assert torch.equal(dest, torch.arange(20, dtype=torch.float16).reshape(5, 4))
+    scalar = stream.domains["s"][0]
+    assert (
+        scalar.addr
+        == mirror.data_ptr()
+        + captures[0].shards["s"][0].data_ptr()
+        - captures[0].arenas[0].data_ptr()
+    )

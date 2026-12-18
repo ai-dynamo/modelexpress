@@ -260,7 +260,7 @@ def _region_bounds(regions):
             or addr + size > 2**64
             or (ends and addr < ends[-1])
         ):
-            raise ValueError("invalid registered CPU arena")
+            raise ValueError("invalid registered checkpoint arena")
         starts.append(addr)
         ends.append(addr + size)
     return starts, ends
@@ -273,6 +273,7 @@ def _check_binding(bounds, addr, nbytes):
     region = bisect_right(starts, addr) - 1
     if region < 0 or addr + nbytes > ends[region]:
         raise ValueError("source shard exceeds registered arena")
+    return starts[region]
 
 
 @contextmanager
@@ -286,6 +287,19 @@ def _rank_phase(adapter, stage):
     for rank, failure in enumerate(adapter.all_gather_state(error)):
         if failure is not None:
             raise ValueError(f"{stage} failed: rank {rank}: {failure}")
+
+
+def _cache_arenas(arenas, registrations, budget, device):
+    """Mirror whole immutable arenas. Keep the CPU publication intact."""
+    regions = []
+    for index, arena in enumerate(arenas):
+        if arena.nbytes > budget:
+            continue
+        mirror = arena.to(device=device, copy=True, non_blocking=True)
+        registrations[f"cache-{index}"] = mirror
+        regions.append([arena.data_ptr(), mirror.data_ptr(), arena.nbytes])
+        budget -= arena.nbytes
+    return regions
 
 
 def _publish(capture, adapter, options, identity):
@@ -318,6 +332,17 @@ def _publish(capture, adapter, options, identity):
             cleanup.callback(manager.shutdown)
             agent = manager.agent_name
             registrations = {str(i): arena for i, arena in enumerate(capture.arenas)}
+            budget = _features(options)["gpu_cache_bytes"]
+            cache = []
+            if budget:
+                device = torch.device("cuda", adapter.get_device_id())
+                cache = _cache_arenas(capture.arenas, registrations, budget, device)
+                torch.cuda.synchronize(device)
+                logger.info(
+                    "CROSS_TOPOLOGY cached_bytes=%d rank=%d",
+                    sum(region[2] for region in cache),
+                    rank,
+                )
             manager.initialize()
             metadata = manager.register_tensors(registrations)
             server = ThreadingHTTPServer(
@@ -362,6 +387,11 @@ def _publish(capture, adapter, options, identity):
         if _feature(options, "optimized_metadata"):
             from . import optimized_metadata
 
+            if cache:
+                manifest["gpu_cache"] = {
+                    "device": adapter.get_device_id(),
+                    "regions": cache,
+                }
             responses.update(optimized_metadata.publish(manifest, adapter))
 
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -500,7 +530,7 @@ def _receive(adapter, options, identity):
         compact = features["optimized_metadata"] and not settings["verify_checksums"]
         gpu_only = compact and features["gpu_only"]
         if compact:
-            from .optimized_metadata import fetch
+            from .optimized_metadata import cache_session, fetch
 
             manifests, _, shapes, dtypes, domains = fetch(
                 options.get("source_urls", []),
@@ -549,7 +579,7 @@ def _receive(adapter, options, identity):
             stream.packed_down = features["packed_down"]
             stream.overlap_reads = features["overlap_reads"]
             cpu_manifests = () if gpu_only else manifests
-            agents = {}
+            agents, devices, memory = {}, {}, {}
             manager.initialize()
             for manifest in cpu_manifests:
                 expected = manifest["agent"]
@@ -559,12 +589,19 @@ def _receive(adapter, options, identity):
                 if peer not in (expected, expected.encode()):
                     raise ValueError("stale NIXL CPU registration")
                 agents[expected] = peer
+                devices[expected] = manifest["device"]
+                memory[expected] = manifest["memory_type"]
+                if compact and "gpu_cache" in manifest:
+                    session = cache_session(expected)
+                    agents[session] = peer
+                    devices[session] = manifest["gpu_cache"]["device"]
+                    memory[session] = "VRAM"
             if not gpu_only:
                 stream.transport = NixlReshardTransport(
                     manager,
                     agents,
-                    {m["agent"]: m["device"] for m in manifests},
-                    session_to_memory={m["agent"]: m["memory_type"] for m in manifests},
+                    devices,
+                    session_to_memory=memory,
                     local_mem_type="VRAM",
                     timeout_seconds=60,
                 )
@@ -617,6 +654,7 @@ class ReceivedWeights:
         self.arenas = {}
         self.tiny_views = {}
         self.windows = {}
+        self.geometry = None
         self.placement = None
         self.gpu_only = self.packed_down = self.overlap_reads = False
         self.gpu_parts = {}
@@ -720,7 +758,7 @@ class ReceivedWeights:
                 tensor,
                 self.domains[name],
                 self.windows.get(name),
-                self.placement.geometry if self.placement else None,
+                self.geometry,
             ):
                 descriptors.append(descriptor)
                 if len(descriptors) == self.max_batch_descriptors:
@@ -782,7 +820,11 @@ class ReceivedWeights:
         capacity = min(arena.numel(), self.max_batch_bytes)
         # Leave tiny slots untouched. Both byte offsets must support every dtype.
         stride = min(arena.numel() // 2, capacity) // 16 * 16
-        overlap = self.prefetch and self.placement is not None and stride > 0
+        overlap = (
+            self.prefetch
+            and (self.placement is not None or bool(self.windows))
+            and stride > 0
+        )
         layouts = self._layouts(stride if overlap else capacity)
         current = next(layouts, None)
         base = 0
@@ -1022,6 +1064,16 @@ def _features(options):
         or options.get("receive_mode", "batched") != "batched"
     ):
         raise ValueError("node_sharing requires compact batched hybrid without overlap")
+    cache = options.get("gpu_cache_bytes", 0)
+    if type(cache) is not int or cache < 0:
+        raise TypeError("gpu_cache_bytes must be a nonnegative integer")
+    if options.get("optimized_install") is not True:
+        cache = 0
+    if cache and (not flags["optimized_metadata"] or flags["finalized_experts"]):
+        raise ValueError(
+            "gpu_cache_bytes requires compact metadata without finalized_experts"
+        )
+    flags["gpu_cache_bytes"] = cache
     return flags
 
 
@@ -1145,6 +1197,7 @@ def _try_selective_install(adapter, model, stream, quantization):
                     finalized.exclude_inputs(stream, placement)
                 else:
                     finalized.install(stream, placement)
+        stream.geometry = {}
         stream.windows = windows
         logger.info("CROSS_TOPOLOGY selective expert matrices=%d", len(windows))
         return False

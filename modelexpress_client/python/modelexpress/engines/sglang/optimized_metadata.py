@@ -148,6 +148,31 @@ def _fetch_parts(urls, limit, identity, gpu_only):
     return parts
 
 
+def cache_session(agent):
+    """Separate memory types for batched reads from a single NIXL peer."""
+    return agent + "/vram"
+
+
+def _cache_regions(part, host_regions):
+    from .cross_topology import _region_bounds
+
+    if "gpu_cache" not in part:
+        return {}
+    cache = part["gpu_cache"]
+    if type(cache["device"]) is not int or cache["device"] < 0 or not cache["regions"]:
+        raise ValueError("invalid checkpoint cache device")
+    hosts = dict(host_regions)
+    mirrors = {}
+    gpu_regions = []
+    for host, gpu, size in cache["regions"]:
+        if type(host) is not int or hosts.get(host) != size or host in mirrors:
+            raise ValueError("invalid checkpoint cache mapping")
+        mirrors[host] = gpu
+        gpu_regions.append((gpu, size))
+    _region_bounds(sorted(gpu_regions))
+    return mirrors
+
+
 def _decode(parts, budget):
     from .cross_topology import (
         _check_binding,
@@ -174,7 +199,11 @@ def _decode(parts, budget):
         if math.prod(shape) * dtypes[name].itemsize > budget:
             raise ValueError("an HF loader input exceeds staging budget")
     for rank, part in enumerate(parts):
-        bounds = _region_bounds(part.pop("regions"))
+        regions = part.pop("regions")
+        bounds = _region_bounds(regions)
+        mirrors = _cache_regions(part, regions)
+        if mirrors and any(p["agent"] == cache_session(part["agent"]) for p in parts):
+            raise ValueError("checkpoint cache session collision")
         previous = -1
         cache = {}
         for ordinal, addr, digest in part.pop("bindings"):
@@ -190,10 +219,12 @@ def _decode(parts, budget):
                 raise ValueError("unexpected source shard")
             offset, local = layout
             size = dtypes[name].itemsize
-            _check_binding(bounds, addr, math.prod(local) * size)
-            domains[name].append(
-                Shard(offset, local, part["agent"], addr, size, digest)
-            )
+            base = _check_binding(bounds, addr, math.prod(local) * size)
+            session = part["agent"]
+            if base in mirrors:
+                addr = mirrors[base] + (addr - base)
+                session = cache_session(session)
+            domains[name].append(Shard(offset, local, session, addr, size, digest))
     checked = set()
     for name, shape in shapes.items():
         validate_domains(shape, domains[name], dtypes[name].itemsize, checked=checked)

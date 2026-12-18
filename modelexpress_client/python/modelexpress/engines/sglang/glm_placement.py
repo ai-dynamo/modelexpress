@@ -5,6 +5,7 @@
 from dataclasses import dataclass, field
 
 import torch
+
 from modelexpress_rl.refit.reshard.types import UnsupportedReshard
 
 from .expert_rows import RowWindow
@@ -16,7 +17,6 @@ class ExpertPlacement:
     direct: dict = field(default_factory=dict)
     staged: dict = field(default_factory=dict)
     windows: dict = field(default_factory=dict)
-    geometry: dict = field(default_factory=dict)
     scales: set = field(default_factory=set)
     scale_batches: dict = field(default_factory=dict)
 

@@ -1615,11 +1615,23 @@ destination parameter. Gate and up weight scales use distinct slots. Both
 input scales write the same pair of slots, so the last checkpoint entry wins.
 If any scalar lacks a stable slot, all scalar callbacks stay native.
 
-With target `prefetch` enabled, GLM placement can post one batch while
+Selective expert loads share a per-installation cache of slice plans.
+The cache holds relative offsets for a shape, stride, dtype and shard
+layout. Each read binds the current source session and destination address.
+
+With target `prefetch` enabled, GLM and Kimi can post one batch while
 SGLang installs the preceding batch. Two aligned windows share the receive
 arena. A large input uses the arena alone. The read deadline includes time
 spent installing the previous batch. Early exit drains the pending read and
 keeps the session and registrations alive if installation is incomplete.
+
+An optional `gpu_cache_bytes` source budget mirrors immutable checkpoint
+arenas in VRAM. MX registers both memory types under the same NIXL agent
+and includes the mapping in the compact publication digest. Receivers
+validate the original host range, translate offsets only for complete
+mirrored arenas and group reads by memory type and remote device.
+The native endpoint retains CPU addresses. This route requires no access
+to live model parameters and preserves the target loader's packing rules.
 
 For the experimental GLM TP4 to TP8 GPU route, `glm_finalized.py` checks
 the pinned layout and a common vector of GPU agent identities. The dedicated

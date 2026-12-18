@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+
 from modelexpress.engines.sglang import cross_topology as cross
 from modelexpress.engines.sglang import selective_install as selective
 from modelexpress_rl.refit.reshard.slice_plan import Shard
@@ -336,3 +337,33 @@ def test_loader_must_consume_selected_rows(monkeypatch):
     with pytest.raises(RuntimeError, match="skipped selected rows"):
         list(stream)
     assert not stream.complete
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_kimi_prefetch_reuses_geometry_across_experts(monkeypatch, rank):
+    stream, prepare, _, _, src, name = _packed_expert(monkeypatch, kimi=True, rank=rank)
+    matrices = {name: src}
+    for expert in range(1, 4):
+        key = name.replace("experts.0.", f"experts.{expert}.")
+        matrix = matrices[key] = src + expert
+        stream.shapes[key] = tuple(matrix.shape)
+        stream.dtypes[key] = matrix.dtype
+        stream.domains[key] = [
+            Shard((i, 0), (4, 4), f"{expert}-{i}", matrix[i].data_ptr(), 1)
+            for i in (0, 4, 8)
+        ]
+    stream.prefetch = True
+    stream.max_batch_bytes = 64
+    transport = stream.transport
+    transport.post_reads = Mock(side_effect=lambda batch: batch)
+    transport.await_reads = Mock(
+        side_effect=lambda batch, **kwargs: transport.read(batch)
+    )
+    prepare()
+    assert stream.placement is None
+    for key, weight in stream:
+        local = weight.narrow(0, rank * 6, 6)
+        assert torch.equal(local, matrices[key].chunk(2)[rank])
+    assert stream.complete and stream.prefetched_batches == 3
+    assert len(stream.geometry) == 1
+    assert transport.bytes_moved == 4 * 24

@@ -1933,16 +1933,41 @@ The target chooses an installation path based on the runtime model.
   On this path, `batch_scales` groups scalar writes by parameter after a
   scratch check of the native layout. The log reports the number of replaced
   callbacks under `batched_scales`. Missing tiny slots keep the native callbacks.
-  To overlap transfers with installation, set both `optimized_install` and
-  `prefetch` to true. This splits the existing receive arena into two windows.
-  Oversized inputs transfer synchronously. `prefetched_batches` reports batches
-  posted ahead of consumption. Serial reads and native fallback report zero.
+
+For both GLM and Kimi, set `optimized_install` and `prefetch` to true on
+the target to overlap batched reads with installation. Two windows share
+the existing receive arena. Oversized inputs transfer synchronously.
+`prefetched_batches` counts batches posted ahead of consumption. Serial
+reads and native fallback report zero.
 
 Unsupported models or layouts detected during planning and
 `verify_checksums: true` select full native loading for the entire group.
 A failed read or unexpected expert slice after planning aborts loading.
 Look for `CROSS_TOPOLOGY GLM direct=`, `CROSS_TOPOLOGY direct install`, `CROSS_TOPOLOGY selective expert matrices`
 or `CROSS_TOPOLOGY native fallback` in each rank's log.
+
+**GPU checkpoint cache (experimental).** For any supported checkpoint
+format, the source can keep a bounded copy of raw checkpoint data on
+the GPU. The CPU copy remains available for native loads. Unlike finalized
+experts, cached inputs retain their checkpoint layout, so SGLang still
+applies the model's normal quantization and packing on each target.
+
+For example, add these options to the source JSON to reserve up to 8 GiB
+of extra GPU memory per source rank.
+
+```json
+{"optimized_install":true,"optimized_metadata":true,"gpu_cache_bytes":8589934592}
+```
+
+On the target, set `optimized_install` and `optimized_metadata` to true.
+Each read uses VRAM when its whole source arena fits the cache and DRAM
+otherwise. The source fills arenas in capture order, skipping any that
+exceed the remaining budget. The default budget is zero. Allow room for
+the serving engine and KV cache. A failed allocation or registration
+aborts publication. Check `CROSS_TOPOLOGY cached_bytes` on each source
+rank. The cache lasts for this publication only. Full checksum verification
+uses the original CPU manifest. Keep `finalized_experts` disabled with
+this option.
 
 **Frozen GLM expert donor (experimental).** Use a dedicated TP4 source on
 one GB200 node and a TP8 target on two more, with EP1 and SGLang 0.5.22
