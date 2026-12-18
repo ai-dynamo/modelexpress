@@ -33,6 +33,8 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
+import warnings
+from pathlib import Path
 
 from kube_utils import completion_response, kubectl, port_forward
 from inference_parity import artifact_dir, compare, profile, read_responses
@@ -189,17 +191,95 @@ def _discovered_worker_ids(port: int) -> set[int]:
     }
 
 
+# A new frontend pod can start on a node that must pull its image first. Nightlies took 98 s and 112 s for that.
+FRONTEND_REPLACEMENT_TIMEOUT_SECONDS = 600
+
+
+def _frontend_pods(namespace: str, dgd_name: str) -> dict[str, dict[str, bool]]:
+    """Map the UID of each frontend pod to whether it is Ready and whether it is being deleted."""
+    # The ModelExpress service also has `componentType: frontend`, so select the Frontend service by name.
+    selector = (
+        f"nvidia.com/dynamo-graph-deployment-name={dgd_name},"
+        f"nvidia.com/dynamo-component-type=frontend,"
+        f"nvidia.com/dynamo-component=Frontend"
+    )
+    pods = json.loads(kubectl("get", "pods", "-l", selector, "-o", "json", namespace=namespace).stdout)
+    return {
+        pod["metadata"]["uid"]: {
+            "ready": any(
+                condition.get("type") == "Ready" and condition.get("status") == "True"
+                for condition in pod.get("status", {}).get("conditions", [])
+            ),
+            "deleting": "deletionTimestamp" in pod["metadata"],
+        }
+        for pod in pods["items"]
+    }
+
+
+def _wait_for_ready_frontend(namespace: str, dgd_name: str) -> None:
+    """Wait until a frontend pod is Ready and not being deleted."""
+    deadline = time.monotonic() + FRONTEND_REPLACEMENT_TIMEOUT_SECONDS
+    while not any(
+        state["ready"] and not state["deleting"] for state in _frontend_pods(namespace, dgd_name).values()
+    ):
+        assert time.monotonic() < deadline, (
+            f"No frontend pod became Ready within {FRONTEND_REPLACEMENT_TIMEOUT_SECONDS} s"
+        )
+        time.sleep(5)
+
+
+def _profile_through_frontend(
+    url: str, model: str, directory: Path, *, port: int, namespace: str, dgd_name: str, worker_id: int,
+) -> dict:
+    """Run `profile`, and run it once more if the frontend pod was replaced during the run.
+
+    The cluster can delete the frontend pod in the middle of a run, for example
+    when it removes the pod's node. The port-forward then refuses every request,
+    and AIPerf fails. A frontend that crashes in place keeps its pod, and the
+    test still fails.
+    """
+    original = _frontend_pods(namespace, dgd_name)
+    try:
+        return profile(url, model, directory, worker_id=worker_id)
+    except AssertionError:
+        current = _frontend_pods(namespace, dgd_name)
+        if all(uid in current and not current[uid]["deleting"] for uid in original):
+            raise
+    warnings.warn(f"The frontend pod was replaced during AIPerf. Running {directory.name} once more.")
+    directory.rename(directory.with_name(f"{directory.name}-frontend-replaced"))
+    # The new pod can exist already when AIPerf starts, so accept any Ready pod that is not being deleted.
+    _wait_for_ready_frontend(namespace, dgd_name)
+    # The port-forward restarts every 2 s until it reaches the new pod. The new
+    # frontend answers 404 or 503 until it finds the model, and 400 until it finds the worker.
+    for attempt in range(12):
+        try:
+            _wait_for_worker_route(port, model)
+            _wait_for_worker_route(port, model, worker_id)
+            break
+        except (ConnectionError, urllib.error.URLError) as error:
+            if isinstance(error, urllib.error.HTTPError) or attempt == 11:
+                raise
+            time.sleep(5)
+    return profile(url, model, directory, worker_id=worker_id)
+
+
 def test_frontend_inference(
     namespace: str, model: str, dgd_name: str, capture_source_baseline: bool,
 ) -> None:
     """Capture the source before scale-up, then explicitly route to each target."""
     directory = artifact_dir(namespace)
     frontend_svc = f"{dgd_name}-frontend"
+    # The cluster can replace the frontend pod between tests. The port-forward gives up after 60 s,
+    # and a new pod can need longer to pull its image.
+    _wait_for_ready_frontend(namespace, dgd_name)
     with port_forward(namespace, f"svc/{frontend_svc}", local_port=18000, remote_port=FRONTEND_PORT) as port:
         url = f"http://localhost:{port}"
         if capture_source_baseline:
             source_id = _wait_for_worker_route(port, model)
-            profile(url, model, directory / "source", worker_id=source_id)
+            _profile_through_frontend(
+                url, model, directory / "source",
+                port=port, namespace=namespace, dgd_name=dgd_name, worker_id=source_id,
+            )
             initial_ids = _discovered_worker_ids(port)
             assert source_id in initial_ids, "Serving source missing from frontend discovery"
             (directory / "source-worker.json").write_text(json.dumps(source_id) + "\n")
@@ -220,5 +300,8 @@ def test_frontend_inference(
         (directory / "serving-workers.json").write_text(json.dumps(sorted(serving_ids)) + "\n")
         for target_id in sorted(serving_ids - initial_ids):
             _wait_for_worker_route(port, model, target_id)
-            target = profile(url, model, directory / f"target-{target_id}", worker_id=target_id)
+            target = _profile_through_frontend(
+                url, model, directory / f"target-{target_id}",
+                port=port, namespace=namespace, dgd_name=dgd_name, worker_id=target_id,
+            )
             compare(source, target, directory / f"comparison-{target_id}.json")
