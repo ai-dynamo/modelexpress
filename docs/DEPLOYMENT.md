@@ -1904,10 +1904,10 @@ Target options in the same JSON control verification and receive batching:
 | Option | Default | Meaning |
 |---|---|---|
 | `verify_checksums` | `false` | Strict JSON boolean; verify each reconstructed source shard before native consumption. Enable for correctness qualification. |
-| `optimized_install` | `false` | Enable selective installation on targets. Also required on sources publishing finalized GLM weights. |
+| `optimized_install` | `false` | Enable selective installation on targets. Also required on sources publishing finalized GLM or Kimi experts. |
 | `batch_scales` | `false` | Target-only JSON boolean. Gather GLM scalar scales from the tiny arena on the optimized fused path. |
-| `finalized_experts` | `false` | Experimental frozen GLM GPU donor and TP8 receiver. Requires `optimized_install` on each participating side. See restrictions below. |
-| `prefetch` | `false` | Target-only JSON boolean. Overlap one read with install on the optimized GLM fused path. |
+| `finalized_experts` | `false` | Transfer finalized experts from a frozen GLM or Kimi donor. Requires `optimized_install` on each participating side. See restrictions below. |
+| `prefetch` | `false` | Target-only JSON boolean. Overlap one read with installation on supported GLM and Kimi paths. |
 | `max_staging_bytes` | `2147483648` | Aggregate target receive-arena capacity, including alignment. |
 | `max_batch_bytes` | `67108864` | Target size for general batches; a larger individual input is allowed if it fits the staging budget. |
 | `max_batch_descriptors` | `4096` | Maximum descriptor ranges per read set, from 1 to 65536. |
@@ -1919,7 +1919,7 @@ The target chooses an installation path based on the runtime model.
 - **Dense BF16 Qwen3** traces the loader and reads directly into registered GPU
   parameters. This path uses `max_batch_descriptors` for submission.
 - **GLM-5.3 ModelOpt NVFP4 and Kimi-K3.1-Pro compressed-tensors MXFP4** use
-  `receive_mode: "batched"`, TP greater than one and EP1. Each target reads
+  TP greater than one and EP1. Each target reads
   only its contiguous rows of routed expert gate and up matrices (Kimi
   `w1` and `w3` when present). SGLang normally places those rows and receives
   scales and down projections in full.
@@ -1968,6 +1968,23 @@ aborts publication. Check `CROSS_TOPOLOGY cached_bytes` on each source
 rank. The cache lasts for this publication only. Full checksum verification
 uses the original CPU manifest. Keep `finalized_experts` disabled with
 this option.
+
+**Frozen Kimi expert donor (experimental).** We tested TP1 to TP2 with EP1
+on GB200 using four layers of Kimi-K3.1-Pro MXFP4, SGLang
+`0.0.0.dev1+ge79de62d2.d20261104` and FlashInfer 0.7.2. Use a dedicated
+source that can stay frozen until all reads finish. Keep the checkpoint
+in CPU memory for the native loader. Add these fields to both configurations.
+
+```json
+{"optimized_install":true,"finalized_experts":true,"optimized_metadata":true,"packed_down":true}
+```
+
+Set `prefetch` on the target. Keep `gpu_only` off. SGLang installs the
+remaining weights from the CPU checkpoint. With 896 experts per MoE layer,
+the four-layer test used an extra 15.72 GB of donor GPU memory to pack
+down projections. To avoid this allocation, omit `packed_down` on both
+sides. The target then stages one layer of down projections at a time.
+Check for `finalized GPU experts tensors=27` on each rank for this fixture.
 
 **Frozen GLM expert donor (experimental).** Use a dedicated TP4 source on
 one GB200 node and a TP8 target on two more, with EP1 and SGLang 0.5.22
@@ -2036,7 +2053,7 @@ resolves graph sizes before it calls the weight loader, so these two options
 need the launcher. The example audit launcher also calls the helper.
 Running the ordinary SGLang entry point leaves its graph and cache policy unchanged.
 
-Set these fields in the existing `MX_SGLANG_CROSS_TOPOLOGY` target JSON.
+Set these fields in the existing `MX_P2P_CROSS_TOPOLOGY` target JSON.
 Both options default off and require `"optimized_install": true`. Sources,
 native targets and whole-shard verification skip both.
 
