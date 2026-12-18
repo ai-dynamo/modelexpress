@@ -1668,7 +1668,7 @@ wrapper needs an engine hook before use with concurrent model loads in one
 process. Failed GPU transfers retain their destination and scratch buffers
 until worker teardown.
 
-The optional compact path in `optimized_metadata.py` fetches rank
+The optional compact path in `cross_topology/optimized_metadata.py` fetches rank
 manifests concurrently. Rank zero supplies the ordered checkpoint catalog.
 Each rank lists bindings against sorted catalog ordinals, with parent arena
 bounds. The GPU-only endpoint omits checkpoint bindings entirely. Targets

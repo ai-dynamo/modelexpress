@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from modelexpress.engines.sglang import cross_topology as cross
+from modelexpress.cross_topology import transfer as cross
 from modelexpress.engines.sglang import glm_placement as glm
 from modelexpress_rl.refit.reshard.slice_plan import Shard
 from modelexpress_rl.refit.reshard.transport.base import InMemoryReferenceTransport
@@ -89,7 +89,6 @@ def fixture(monkeypatch, rank=0, flip=False):
         {k: tuple(t.shape) for k, t in inputs.items()},
         {k: t.dtype for k, t in inputs.items()},
         domains,
-        receive_mode="batched",
         max_batch_bytes=96,
         max_staging_bytes=512,
     )
@@ -242,7 +241,6 @@ def _staging_stream(monkeypatch):
             k: [Shard((0,), tuple(t.shape), "s", t.data_ptr(), 4)]
             for k, t in inputs.items()
         },
-        receive_mode="batched",
         max_batch_bytes=65,
         max_staging_bytes=69,
         prefetch=True,

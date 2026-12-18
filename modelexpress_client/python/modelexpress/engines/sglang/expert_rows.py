@@ -34,7 +34,7 @@ def plan_expert_rows(model, stream, quantization, rank, tp):
     pattern = _PATTERNS.get(
         (type(model).__module__, type(model).__name__, quantization)
     )
-    if pattern is None or stream.receive_mode != "batched" or tp <= 1:
+    if pattern is None or tp <= 1:
         raise UnsupportedReshard("unsupported MoE loader or topology")
     modules = dict(model.named_modules())
     windows = {}

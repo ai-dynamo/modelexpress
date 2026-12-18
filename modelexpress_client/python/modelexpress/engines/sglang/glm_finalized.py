@@ -105,7 +105,6 @@ def install_gpu_only(adapter, model, stream, quantization):
             torch.distributed.get_world_size() != 8
             or quantization != "modelopt_fp4"
             or stream.verify_checksums
-            or stream.receive_mode != "batched"
         ):
             raise ValueError("gpu_only requires unverified batched GLM NVFP4 TP8")
         stream.finalized = FinalizedExperts(

@@ -9,10 +9,13 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 import torch.distributed as dist
-from modelexpress.engines.sglang import cross_topology as ct
+from modelexpress.cross_topology import transfer as ct
 from modelexpress.engines.sglang import glm_sharing as sharing
 from modelexpress.engines.sglang.glm_placement import ExpertPlacement
-from modelexpress_rl.refit.reshard.transport.base import InMemoryReferenceTransport
+from modelexpress_rl.refit.reshard.transport.base import (
+    InMemoryReferenceTransport,
+    ReadDescriptor,
+)
 
 
 def test_sharing_requires_serial_optimized_hybrid():
@@ -28,7 +31,6 @@ def test_sharing_requires_serial_optimized_hybrid():
         {"prefetch": True},
         {"overlap_reads": True},
         {"gpu_only": True},
-        {"receive_mode": "tiny"},
         {"finalized_experts": False},
         {"optimized_metadata": False},
     ):
@@ -73,15 +75,15 @@ def test_reject_inconsistent_node_membership(case):
 
 def test_clip_to_single_owner():
     reads = [
-        ct.ReadDescriptor("a", 200, 1000, 17),
-        ct.ReadDescriptor("b", 400, 1017, 47),
+        ReadDescriptor("a", 200, 1000, 17),
+        ReadDescriptor("b", 400, 1017, 47),
     ]
     assert list(sharing._owned_reads(reads, 1016, 1032)) == [
-        ct.ReadDescriptor("a", 216, 1016, 1),
-        ct.ReadDescriptor("b", 400, 1017, 15),
+        ReadDescriptor("a", 216, 1016, 1),
+        ReadDescriptor("b", 400, 1017, 15),
     ]
     assert list(sharing._owned_reads(reads, 1032, 1048)) == [
-        ct.ReadDescriptor("b", 415, 1032, 16)
+        ReadDescriptor("b", 415, 1032, 16)
     ]
 
 
@@ -114,12 +116,14 @@ def _stream(adapter):
         {k: tuple(t.shape) for k, t in tensors.items()},
         {k: t.dtype for k, t in tensors.items()},
         domains,
-        receive_mode="batched",
         max_batch_bytes=80,
         max_batch_descriptors=1,
         max_staging_bytes=128,
     )
     stream.transport = InMemoryReferenceTransport()
+    from modelexpress.engines.sglang.glm_sharing import shared_iterator
+
+    stream.shared_iterator = shared_iterator
     stream.share_adapter = adapter
     stream.finalized = object()
     stream.generation = "fresh"
@@ -135,7 +139,7 @@ def test_missing_owner_read(monkeypatch):
     stream._descriptor_batches = Mock(
         return_value=[
             [
-                ct.ReadDescriptor(
+                ReadDescriptor(
                     "a", first.data_ptr(), stream.arenas["receive"].data_ptr(), 4
                 )
             ]

@@ -172,7 +172,6 @@ def test_gpu_only_vote_precedes_any_weight_writes(snapshot, monkeypatch, failure
 
     dense, stream, *_ = snapshot
     stream.verify_checksums = False
-    stream.receive_mode = "batched"
     stream.gpu_parts = {}
     stream.revision = "unit"
     stream.packed_down = True

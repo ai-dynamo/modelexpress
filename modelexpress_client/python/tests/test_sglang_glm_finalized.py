@@ -10,7 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from modelexpress.engines.sglang import cross_topology as ct
+from modelexpress.cross_topology import transfer as ct
 from modelexpress.engines.sglang import finalized
 from modelexpress.engines.sglang import glm_finalized as gpu
 from modelexpress.engines.sglang.glm_placement import ExpertPlacement
@@ -33,9 +33,9 @@ def test_rank_disagreement():
         dict(p, finalized_experts=False),
     ]
     with pytest.raises(ValueError, match="receive settings"):
-        ct._target_policy(
-            adapter, {"optimized_install": True, "finalized_experts": True}
-        )
+        from modelexpress.engines.sglang.cross_topology import _target_policy
+
+        _target_policy(adapter, {"optimized_install": True, "finalized_experts": True})
 
 
 def publications():
@@ -270,7 +270,7 @@ def test_overlap_joins_before_return(monkeypatch, failure):
 
 
 def test_compact_fetch_failure_is_voted(monkeypatch):
-    from modelexpress.engines.sglang import optimized_metadata
+    from modelexpress.cross_topology import optimized_metadata
 
     monkeypatch.setattr(
         optimized_metadata, "fetch", Mock(side_effect=TimeoutError("peer timeout"))
@@ -281,7 +281,7 @@ def test_compact_fetch_failure_is_voted(monkeypatch):
         ct._receive(
             adapter,
             {
-                "source_urls": ["fake"],
+                "source_endpoints": ["fake"],
                 "optimized_install": True,
                 "optimized_metadata": True,
             },

@@ -29,7 +29,6 @@ def _membership(adapter, stream):
         or not stream.placement
         or stream.placement.direct
         or stream.windows
-        or stream.receive_mode != "batched"
         or stream.prefetch
         or stream.verify_checksums
         or stream.gpu_only

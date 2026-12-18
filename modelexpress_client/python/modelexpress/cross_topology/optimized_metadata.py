@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Optimized metadata for the SGLang checkpoint capture's fixed row partition."""
+"""Optimized metadata for the checkpoint capture's fixed row partition."""
 
 import hashlib
 import json
@@ -9,12 +9,11 @@ import logging
 import math
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from urllib.request import urlopen
 
 from modelexpress_rl.refit.reshard.slice_plan import Shard
 
 logger = logging.getLogger(__name__)
-_FORMAT = "mx.sglang.row-shards.v1"
+_FORMAT = "mx.row-shards.v1"
 
 
 def _encode(value):
@@ -75,20 +74,24 @@ def publish(manifest, adapter):
     if len(hashes) != tp:
         raise ValueError("incomplete compact source group")
     part["generation"] = [h[0] for h in hashes]
-    responses = {"/manifest/compact": _encode(part)}
+    responses = {"compact-v1": _encode(part)}
     if "finalized" in header:
         header["generation"] = [h[1] for h in hashes]
-        responses["/manifest/gpu"] = _encode(header)
+        responses["gpu-v1"] = _encode(header)
     return responses
 
 
-def _read(url, limit, identity, gpu_only, deadline):
+def _read(endpoint, limit, identity, gpu_only, deadline, reads):
     started = time.monotonic()
     if started >= deadline:
         raise TimeoutError("metadata deadline elapsed")
-    path = "/gpu" if gpu_only else "/compact"
-    with urlopen(url.rstrip("/") + path, timeout=deadline - started) as response:
-        data = response.read(limit + 1)
+    data = reads.read(
+        endpoint,
+        identity["group_id"],
+        limit,
+        "gpu-v1" if gpu_only else "compact-v1",
+        timeout=deadline - started,
+    )
     if len(data) > limit:
         raise ValueError("source manifest too large")
     received = time.monotonic()
@@ -124,18 +127,19 @@ def _read(url, limit, identity, gpu_only, deadline):
     return part
 
 
-def _fetch_parts(urls, limit, identity, gpu_only):
-    if not urls or not 0 < limit <= 256 * 1024**2:
-        raise ValueError("invalid source URLs or manifest size limit")
+def _fetch_parts(endpoints, limit, identity, gpu_only, reads):
+    if not endpoints or not 0 < limit <= 256 * 1024**2:
+        raise ValueError("invalid source endpoints or manifest size limit")
     deadline = time.monotonic() + 15
-    pool = ThreadPoolExecutor(max_workers=min(4, len(urls)))
+    pool = ThreadPoolExecutor(max_workers=min(4, len(endpoints)))
     try:
         futures = [
-            pool.submit(_read, url, limit, identity, gpu_only, deadline) for url in urls
+            pool.submit(_read, url, limit, identity, gpu_only, deadline, reads)
+            for url in endpoints
         ]
         parts = [f.result() for f in as_completed(futures, timeout=15)]
     finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+        pool.shutdown(wait=True, cancel_futures=True)
     parts.sort(key=lambda p: p["rank"])
     if any(
         p["rank"] != i
@@ -154,7 +158,7 @@ def cache_session(agent):
 
 
 def _cache_regions(part, host_regions):
-    from .cross_topology import _region_bounds
+    from .transfer import _region_bounds
 
     if "gpu_cache" not in part:
         return {}
@@ -174,7 +178,7 @@ def _cache_regions(part, host_regions):
 
 
 def _decode(parts, budget):
-    from .cross_topology import (
+    from .transfer import (
         _check_binding,
         _region_bounds,
         checkpoint_dtype,
@@ -232,11 +236,17 @@ def _decode(parts, budget):
 
 
 def fetch(
-    urls, manifest_limit, identity, *, gpu_only=False, max_staging_bytes=2 * 1024**3
+    endpoints,
+    manifest_limit,
+    identity,
+    *,
+    reads,
+    gpu_only=False,
+    max_staging_bytes=2 * 1024**3,
 ):
     """Fetch one publication and validate registration extents before binding."""
     started = time.monotonic()
-    parts = _fetch_parts(urls, manifest_limit, identity, gpu_only)
+    parts = _fetch_parts(endpoints, manifest_limit, identity, gpu_only, reads)
     fetched = time.monotonic()
     result = ({}, {}, {}, {}) if gpu_only else _decode(parts, max_staging_bytes)
     logger.info(

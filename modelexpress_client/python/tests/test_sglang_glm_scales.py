@@ -93,7 +93,7 @@ def test_stream_gathers_all_scales_or_keeps_all_callbacks(
 ):
     from unittest.mock import Mock
 
-    from modelexpress.engines.sglang.cross_topology import ReceivedWeights
+    from modelexpress.cross_topology.transfer import ReceivedWeights
     from modelexpress_rl.refit.reshard.slice_plan import Shard
     from modelexpress_rl.refit.reshard.transport.base import InMemoryReferenceTransport
 
@@ -110,7 +110,6 @@ def test_stream_gathers_all_scales_or_keeps_all_callbacks(
         catalog.shapes,
         catalog.dtypes,
         {k: [Shard((), (), "s", v.data_ptr(), 4)] for k, v in views.items()},
-        receive_mode="batched",
         max_staging_bytes=budget,
         batch_scales=True,
         prefetch=True,

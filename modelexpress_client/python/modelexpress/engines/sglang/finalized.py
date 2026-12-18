@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 @contextmanager
 def publish(model, adapter, identity, sessions, *, packed_down=False, gpu_only=False):
     """Keep GPU registration provisional until the CPU manifest is serving."""
-    from .cross_topology import _rank_phase
+    from modelexpress.cross_topology.transfer import _rank_phase
 
     with ExitStack() as cleanup:
         with _rank_phase(adapter, "frozen donor registration"):

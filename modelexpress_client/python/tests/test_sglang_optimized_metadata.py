@@ -3,7 +3,6 @@
 
 """CPU coverage for compact SGLang checkpoint publications."""
 
-import io
 import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
@@ -11,12 +10,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-
-from modelexpress.engines.sglang import cross_topology as ct
-from modelexpress.engines.sglang import optimized_metadata as meta
+from modelexpress.cross_topology import optimized_metadata as meta
+from modelexpress.cross_topology import transfer as ct
 
 IDENTITY = {"group_id": "unit", "checkpoint_revision": "abc", "config_digest": "config"}
-URLS = ["0/manifest", "1/manifest"]
+ENDPOINTS = ["0", "1"]
 
 
 def _publish(monkeypatch, mutate=None):
@@ -72,19 +70,21 @@ def _publish(monkeypatch, mutate=None):
     with ThreadPoolExecutor(2) as pool:
         captures = list(pool.map(rank_task, range(2)))
 
-    def get(url, timeout):
+    def get(self, endpoint, group, limit, representation, timeout):
         assert 0 < timeout <= 15
         barrier.wait()
-        return io.BytesIO(parts[url])
+        return parts[endpoint + representation]
 
-    monkeypatch.setattr(meta, "urlopen", get)
+    monkeypatch.setattr(ct.CheckpointReads, "read", get)
     return parts, captures
 
 
 def test_fetch_preserves_source_order_and_verifiable_domains(monkeypatch):
     parts, captures = _publish(monkeypatch)
-    assert "catalog" not in json.loads(parts["1/manifest/compact"])
-    manifests, specs, shapes, dtypes, domains = meta.fetch(URLS[::-1], 8192, IDENTITY)
+    assert "catalog" not in json.loads(parts["1compact-v1"])
+    manifests, specs, shapes, dtypes, domains = meta.fetch(
+        ENDPOINTS[::-1], 8192, IDENTITY, reads=ct.CheckpointReads()
+    )
     assert list(specs) == ["w", "bias", "s"]
     assert shapes == {"w": (5, 4), "bias": (1,), "s": ()}
     assert dtypes["w"] == torch.float16
@@ -104,11 +104,13 @@ def test_fetch_preserves_source_order_and_verifiable_domains(monkeypatch):
 
 def test_gpu_only_skips_cpu_catalog(monkeypatch):
     parts, _ = _publish(monkeypatch)
-    manifests, *decoded = meta.fetch(URLS, 8192, IDENTITY, gpu_only=True)
+    manifests, *decoded = meta.fetch(
+        ENDPOINTS, 8192, IDENTITY, reads=ct.CheckpointReads(), gpu_only=True
+    )
     assert not any(decoded)
     assert all(m["finalized"]["metadata"] == "gpu" for m in manifests)
     for rank in range(2):
-        header = json.loads(parts[f"{rank}/manifest/gpu"])
+        header = json.loads(parts[f"{rank}gpu-v1"])
         assert not header.keys() & {"tensors", "catalog", "bindings", "metadata"}
 
 
@@ -117,21 +119,22 @@ def test_gpu_only_skips_cpu_catalog(monkeypatch):
 )
 def test_rejects_bad_publication(monkeypatch, case):
     parts, _ = _publish(monkeypatch)
-    key = "1/manifest/compact"
+    key = "1compact-v1"
     bad = json.loads(parts[key])
     if case == "mixed":
         bad["generation"][0] = "old"
     if case == "stale":
         bad["agent"] = "restarted"
     if case == "duplicate":
-        bad = json.loads(parts["0/manifest/compact"])
+        bad = json.loads(parts["0compact-v1"])
     parts[key] = json.dumps(bad).encode()
     identity = IDENTITY if case != "identity" else dict(IDENTITY, group_id="other")
     with pytest.raises(ValueError):
         meta.fetch(
-            URLS,
+            ENDPOINTS,
             16 if case == "limit" else 8192,
             identity,
+            reads=ct.CheckpointReads(),
             max_staging_bytes=39 if case == "budget" else 40,
         )
 
@@ -147,7 +150,7 @@ def test_rejects_inconsistent_source_state(monkeypatch, case):
 
     _publish(monkeypatch, mutate)
     with pytest.raises(ValueError, match="arena|publication"):
-        meta.fetch(URLS, 8192, IDENTITY)
+        meta.fetch(ENDPOINTS, 8192, IDENTITY, reads=ct.CheckpointReads())
 
 
 @pytest.mark.parametrize(
@@ -165,11 +168,11 @@ def test_receive_preserves_native_metadata_policy(monkeypatch, flags):
     def legacy(*args, **kwargs):
         raise Legacy
 
-    monkeypatch.setattr(ct, "urlopen", legacy)
+    monkeypatch.setattr(ct, "_read_manifest", legacy)
     monkeypatch.setattr(
-        meta, "urlopen", lambda *a, **kw: pytest.fail("unexpected compact fetch")
+        meta, "fetch", lambda *a, **kw: pytest.fail("unexpected compact fetch")
     )
-    opts = dict(flags, source_urls=URLS, optimized_metadata=True)
+    opts = dict(flags, source_endpoints=ENDPOINTS, optimized_metadata=True)
     adapter = SimpleNamespace(all_gather_state=lambda state: (state,))
     with pytest.raises(ValueError, match="Legacy"):
         ct._receive(adapter, opts, IDENTITY)
@@ -178,7 +181,11 @@ def test_receive_preserves_native_metadata_policy(monkeypatch, flags):
 def test_receive_validates_generation_before_binding(monkeypatch):
     _publish(monkeypatch)
     adapter = SimpleNamespace(all_gather_state=lambda vote: (vote, (None, "other")))
-    opts = {"source_urls": URLS, "optimized_install": True, "optimized_metadata": True}
+    opts = {
+        "source_endpoints": ENDPOINTS,
+        "optimized_install": True,
+        "optimized_metadata": True,
+    }
     with pytest.raises(ValueError, match="different source publications"):
         ct._receive(adapter, opts, IDENTITY)
 
@@ -235,7 +242,7 @@ def test_cache_rejects_bad_ranges(monkeypatch, case):
 
     _publish(monkeypatch, mutate)
     with pytest.raises(ValueError, match="cache|arena"):
-        meta.fetch(URLS, 8192, IDENTITY)
+        meta.fetch(ENDPOINTS, 8192, IDENTITY, reads=ct.CheckpointReads())
 
 
 def test_cached_and_host_shards_share_one_transport(monkeypatch):
@@ -260,13 +267,16 @@ def test_cached_and_host_shards_share_one_transport(monkeypatch):
     manager.add_remote_agent.side_effect = ["mx-0", "mx-1"]
     manager.await_read_batches.return_value = (40, 2, 0)
     monkeypatch.setattr(ct, "NixlTransferManager", lambda *args: manager)
-    monkeypatch.setattr(ct, "_sessions", [])
     adapter = SimpleNamespace(
         all_gather_state=lambda state: (state,),
         get_device_id=lambda: 0,
-        target_device="cpu",
+        get_target_device=lambda: "cpu",
     )
-    opts = {"source_urls": URLS, "optimized_install": True, "optimized_metadata": True}
+    opts = {
+        "source_endpoints": ENDPOINTS,
+        "optimized_install": True,
+        "optimized_metadata": True,
+    }
     stream = ct._receive(adapter, opts, IDENTITY)
     dest = torch.empty((5, 4), dtype=torch.float16)
     stream._read_views([("w", dest)])
@@ -286,3 +296,42 @@ def test_cached_and_host_shards_share_one_transport(monkeypatch):
         + captures[0].shards["s"][0].data_ptr()
         - captures[0].arenas[0].data_ptr()
     )
+
+
+@pytest.mark.parametrize("gpu_only", [False, True])
+def test_compact_fetch_keeps_worker_leases_until_transfer_finishes(
+    monkeypatch, gpu_only
+):
+    from contextlib import ExitStack
+
+    from modelexpress.metadata.worker_server import WorkerGrpcServer
+
+    with monkeypatch.context() as patch:
+        parts, captures = _publish(patch)
+    with ExitStack() as cleanup:
+        workers = []
+        endpoints = []
+        for rank in range(len(captures)):
+            worker = WorkerGrpcServer(
+                [],
+                IDENTITY["group_id"],
+                bind_host="127.0.0.1",
+                checkpoint_manifests={
+                    fmt: parts[f"{rank}{fmt}"] for fmt in ("compact-v1", "gpu-v1")
+                },
+            )
+            cleanup.callback(worker.stop)
+            endpoints.append(f"127.0.0.1:{worker.start()}")
+            workers.append(worker)
+        reads = ct.CheckpointReads()
+        cleanup.callback(reads.close)
+        manifests, *_ = meta.fetch(
+            endpoints, 8192, IDENTITY, gpu_only=gpu_only, reads=reads
+        )
+        assert [m["rank"] for m in manifests] == [0, 1]
+        for worker in workers:
+            with pytest.raises(TimeoutError):
+                worker.drain_tensor_reads(0)
+        reads.close()
+        for worker in workers:
+            worker.drain_tensor_reads(0)

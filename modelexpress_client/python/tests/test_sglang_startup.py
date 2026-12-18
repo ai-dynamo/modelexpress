@@ -12,7 +12,7 @@ from modelexpress.engines.sglang.startup import prepare_launch, seal_tuning_snap
 
 def launch(monkeypatch, args=None, **options):
     config = {"role": "target", "optimized_install": True, **options}
-    monkeypatch.setenv("MX_SGLANG_CROSS_TOPOLOGY", json.dumps(config))
+    monkeypatch.setenv("MX_P2P_CROSS_TOPOLOGY", json.dumps(config))
     return prepare_launch(["--tp", "8"] if args is None else args)
 
 
@@ -53,7 +53,7 @@ def test_no_startup_override(monkeypatch, tmp_path, snapshot, options):
 
 def test_default_passthrough(monkeypatch):
     for value in ("", "{}", '{"role":"target","reduced_prefill_graphs":true}'):
-        monkeypatch.setenv("MX_SGLANG_CROSS_TOPOLOGY", value)
+        monkeypatch.setenv("MX_P2P_CROSS_TOPOLOGY", value)
         assert prepare_launch(["--tp", "8"]) == ["--tp", "8"]
     assert launch(monkeypatch) == ["--tp", "8"]
     with pytest.raises(TypeError, match="boolean"):

@@ -110,7 +110,7 @@ def _restore_tuning_snapshot(snapshot: dict, args: list[str]) -> None:
 
 def prepare_launch(args: list[str]) -> list[str]:
     """Apply explicit target options before SGLang resolves graph settings."""
-    options = json.loads(envs.MX_SGLANG_CROSS_TOPOLOGY or "{}")
+    options = json.loads(envs.MX_P2P_CROSS_TOPOLOGY or "{}")
     if (
         options.get("role") != "target"
         or options.get("optimized_install") is not True

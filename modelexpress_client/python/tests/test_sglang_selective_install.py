@@ -7,7 +7,6 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-
 from modelexpress.engines.sglang import cross_topology as cross
 from modelexpress.engines.sglang import selective_install as selective
 from modelexpress_rl.refit.reshard.slice_plan import Shard
@@ -66,7 +65,7 @@ def inputs(monkeypatch):
         ]
         for n, t in src.items()
     }
-    stream = cross.ReceivedWeights(
+    stream = cross.transfer.ReceivedWeights(
         Mock(),
         {n: t.shape for n, t in src.items()},
         {n: t.dtype for n, t in src.items()},
@@ -142,7 +141,7 @@ def test_native_route_for_default_and_fallback(monkeypatch, options):
         complete=True, verify_checksums=options.get("verify_checksums", False)
     )
     stream.__iter__ = Mock(return_value=(item for item in ()))
-    monkeypatch.setattr(cross, "_receive", lambda *args: stream)
+    monkeypatch.setattr(cross.transfer, "_receive", lambda *args: stream)
     if not options.get("optimized_install"):
         monkeypatch.setattr(
             cross,
@@ -153,15 +152,11 @@ def test_native_route_for_default_and_fallback(monkeypatch, options):
         selective, "plan_install", lambda *args: pytest.fail("unexpected trace")
     )
     settings = dict(options, role="target", checkpoint_revision="abc", group_id="run")
-    cross._sessions.append(stream)
-    try:
-        assert (
-            cross.load_cross_topology(model, None, config, None, json.dumps(settings))
-            is model
-        )
-    finally:
-        if stream in cross._sessions:
-            cross._sessions.remove(stream)
+    stream.release.side_effect = stream.manager.shutdown
+    assert (
+        cross.load_cross_topology(model, None, config, None, json.dumps(settings))
+        is model
+    )
     adapter.apply_weight_iter.assert_called_once()
     adapter.after_weight_iter_load.assert_called_once()
     stream.manager.shutdown.assert_called_once()
@@ -260,12 +255,11 @@ def _packed_expert(monkeypatch, kimi=False, rank=0):
     domains = {
         name: [Shard((i, 0), (4, 4), str(i), src[i].data_ptr(), 1) for i in (0, 4, 8)]
     }
-    stream = cross.ReceivedWeights(
+    stream = cross.transfer.ReceivedWeights(
         Mock(),
         {name: tuple(src.shape)},
         {name: src.dtype},
         domains,
-        receive_mode="batched",
         max_staging_bytes=64,
     )
     stream.transport = InMemoryReferenceTransport()
@@ -303,7 +297,7 @@ def test_packed_expert_selective_read(monkeypatch, kimi, rank, inference):
 
 
 @pytest.mark.parametrize(
-    "reason", ["ep", "checksums", "presharded", "mode", "peer", "dtype", "uneven"]
+    "reason", ["ep", "checksums", "presharded", "peer", "dtype", "uneven"]
 )
 def test_expert_fallback_preserves_full_inputs(monkeypatch, reason):
     stream, prepare, adapter, experts, _, name = _packed_expert(monkeypatch)
@@ -313,8 +307,6 @@ def test_expert_fallback_preserves_full_inputs(monkeypatch, reason):
         stream.verify_checksums = True
     elif reason == "presharded":
         experts.use_presharded_weights = True
-    elif reason == "mode":
-        stream.receive_mode = "per_tensor"
     elif reason == "peer":
         adapter.all_gather_state.side_effect = lambda state: [
             state,
