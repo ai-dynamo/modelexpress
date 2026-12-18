@@ -1830,7 +1830,13 @@ required recovery after a failed live install.
 
 ### Experimental SGLang cross-topology POC
 
-`MX_SGLANG_CROSS_TOPOLOGY` is an opt-in JSON configuration for HF-input
+For a minimal TP2 to TP4 deployment, see the [source and target pods](../examples/p2p_transfer_k8s/client/sglang/sglang-cross-topology.yaml).
+Use the same client revision on both sides. The shared configuration key is
+currently enabled only in SGLang. Replace the experimental
+`MX_SGLANG_CROSS_TOPOLOGY` setting with `MX_P2P_CROSS_TOPOLOGY`, remove
+`receive_mode` and use `source_endpoints` with gRPC host:port pairs.
+
+`MX_P2P_CROSS_TOPOLOGY` is an opt-in JSON configuration for HF-input
 TP-to-TP loading. It requires the NIXL transport and the INFERENCE policy.
 Leave `MX_ARTIFACT_TRANSFER` off. The cross-topology loader bypasses the
 artifact lifecycle and rejects `MX_ARTIFACT_TRANSFER=1`.
@@ -1858,19 +1864,19 @@ between source ranks. Receivers replay source rank zero's order even if
 the endpoint list is reordered. Deploy both sides together. Manifest v4
 requires a common publication ID and registered CPU arena bounds. Older
 manifests are rejected. Use a fresh group ID for each load on a trusted,
-isolated network because the explicit HTTP endpoints expose registration
+isolated network because the worker gRPC endpoints expose registration
 metadata without authentication.
 
 For a TP2 source, set:
 
 ```sh
-export MX_SGLANG_CROSS_TOPOLOGY='{"role":"source","checkpoint_revision":"c1899de289a04d12100db370d81485cdf75e47ca","group_id":"unique-test-run","port":19000}'
+export MX_P2P_CROSS_TOPOLOGY='{"role":"source","checkpoint_revision":"c1899de289a04d12100db370d81485cdf75e47ca","group_id":"unique-test-run","port":19000}'
 ```
 
 For a TP4 target, use the same checkpoint revision and unique run ID:
 
 ```sh
-export MX_SGLANG_CROSS_TOPOLOGY='{"role":"target","checkpoint_revision":"c1899de289a04d12100db370d81485cdf75e47ca","group_id":"unique-test-run","source_urls":["http://SOURCE_IP:19000/manifest","http://SOURCE_IP:19001/manifest"],"max_staging_bytes":2147483648}'
+export MX_P2P_CROSS_TOPOLOGY='{"role":"target","checkpoint_revision":"c1899de289a04d12100db370d81485cdf75e47ca","group_id":"unique-test-run","source_endpoints":["SOURCE_IP:19000","SOURCE_IP:19001"],"max_staging_bytes":2147483648}'
 ```
 
 Both use SGLang's `--load-format remote_instance
@@ -1879,7 +1885,7 @@ Both use SGLang's `--load-format remote_instance
 `--dtype bfloat16`. Point the source at the pinned Qwen3-0.6B checkpoint and the
 target at a directory containing its configuration/tokenizer but no weight
 files. The revision field is an operator assertion: it must match the actual
-checkpoint supplied. Each source rank serves `/manifest` on `port + rank`;
+checkpoint supplied. Each source rank serves the MX worker gRPC API on `port + rank`;
 `bind_host` defaults to `0.0.0.0`. Do not expose these endpoints publicly.
 
 During native disk loading, the POC captures each HF tensor before SGLang
@@ -1898,8 +1904,7 @@ Target options in the same JSON control verification and receive batching:
 | Option | Default | Meaning |
 |---|---|---|
 | `verify_checksums` | `false` | Strict JSON boolean; verify each reconstructed source shard before native consumption. Enable for correctness qualification. |
-| `receive_mode` | `batched` | `batched` uses persistent tiny-input and reusable general GPU arenas; `tiny` only batches tiny inputs; `per_tensor` retains the original registration path for comparison. |
-| `max_staging_bytes` | `2147483648` | Aggregate target receive-arena capacity, including alignment, or the live input plus tiny arena in `tiny` mode. |
+| `max_staging_bytes` | `2147483648` | Aggregate target receive-arena capacity, including alignment. |
 | `max_batch_bytes` | `67108864` | Target size for general batches; a larger individual input is allowed if it fits the staging budget. |
 | `max_batch_descriptors` | `4096` | Maximum descriptor ranges per read set, from 1 to 65536. |
 
@@ -1929,13 +1934,14 @@ Source capture packs an extra checkpoint copy into pinned CPU chunks, distribute
 across the source group. Its `max_staging_bytes` caps the total captured bytes per
 source rank (also 2 GiB by default). Size host RAM explicitly before increasing
 it; this includes chunk padding. NIXL registers the chunks rather than every
-individual scale or weight. It does not eliminate normal disk reads. Source registrations remain alive
-until process exit. Failed transfers retain pending inputs and registrations;
-restart the failed worker rather than attempting an in-process retry.
-`max_manifest_bytes` caps each target HTTP metadata response (default 8 MiB;
+individual scale or weight. It does not eliminate normal disk reads. The model owns the source server and registrations.
+Before unloading a source, call `modelexpress.cross_topology.close_source(model)`.
+It drains readers before releasing pinned memory. A timeout blocks reload.
+Restart the affected workers after a failed transfer with uncertain completion.
+`max_manifest_bytes` caps each checkpoint manifest returned over gRPC (default 8 MiB;
 configurable up to 256 MiB for large catalogs). This is separate from tensor staging.
 
-For correctness runs, `examples/sglang_cross_topology/launch.py` accepts normal
+For correctness runs, `modelexpress_client/python/benchmarks/sglang_cross_topology/launch.py` accepts normal
 SGLang server arguments and writes final per-rank parameter digests. Its local
 `/tmp/mx-test-settings.json` specifies `mode` (`baseline`, `source`, or `target`)
 and an `output` directory. `baseline` forces native disk loading. Compare TP4
@@ -1959,8 +1965,8 @@ for native disk; transfer plus checksum verification took 1.38–1.41 s per
 rank. These are single-run observations with CUDA graphs disabled, not a
 repeatable performance benchmark. Source publication/preparation is separate.
 
-Use `examples/sglang_cross_topology/verify.py source --checkpoint
-/path/to/model.safetensors --source-urls URL0 URL1` for independent source
+Use `modelexpress_client/python/benchmarks/sglang_cross_topology/verify.py source --checkpoint
+/path/to/model.safetensors --group-id unique-test-run --source-endpoints SOURCE_IP:19000 SOURCE_IP:19001` for independent source
 checks, and `verify.py compare --baseline BASELINE_DIR --target TARGET_DIR
 --tp 4` for exact final-weight comparisons.
 
@@ -2031,8 +2037,8 @@ stages; inclusive times overlap. These are host wall timings on the loading
 thread. Completion latency includes software polling and is not pure wire time.
 Input counts and phase timings are also grouped by input size.
 
-`examples/sglang_cross_topology/bulk_probe.py` runs under `torchrun` on the same
-target placement using `MX_SGLANG_CROSS_TOPOLOGY` target options. Pass `--output`
+`modelexpress_client/python/benchmarks/sglang_cross_topology/bulk_probe.py` runs under `torchrun` on the same
+target placement using `MX_P2P_CROSS_TOPOLOGY` target options. Pass `--output`
 for a result directory and optionally `--repeats` (default 20). It reads the
 largest captured HF input repeatedly with registration and planning outside the
 timed loop, first with one reader and then all ranks. Checksums run before and

@@ -163,6 +163,11 @@ class EngineAdapter:
         ...
 
     @gated_capability
+    def load_with_checkpoint_capture(self, result: LoadResult, transform) -> LoadResult:
+        """Pass the engine's original HF iterator through transform before loading."""
+        ...
+
+    @gated_capability
     def reinit_for_retry(self, result: LoadResult) -> LoadResult:
         """Restore a possibly-mutated model to freshly initialized state.
 

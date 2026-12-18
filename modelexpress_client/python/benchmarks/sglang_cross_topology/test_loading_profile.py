@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import pytest
+import torch
 from loading_profile import LoadingProfile, size_bucket
 
 
@@ -22,12 +23,12 @@ def test_iterator_attributes_consumer_and_resume_separately():
 
     def inputs():
         now[0] += 2
-        yield "tensor"
+        yield "tensor", torch.ones(1)
         now[0] += 3
 
     with p.span("total"):
         for item in p.iterate(inputs()):
-            assert item == "tensor"
+            assert item[0] == "tensor"
             now[0] += 7
     rows = {x["stage"]: x for x in p.payload()["stages"]}
     assert rows["stream_next"]["exclusive_seconds"] == 5
@@ -41,7 +42,7 @@ def test_iterator_close_restores_state_and_closes_underlying_generator():
 
     def inputs():
         try:
-            yield 1
+            yield "tensor", torch.ones(1)
         finally:
             closed.append(True)
 

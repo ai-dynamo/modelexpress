@@ -300,6 +300,9 @@ class SglangAdapter(EngineAdapter):
         with capture_tensor_attrs(self.accelerator_backend):
             return self._process_weights_after_loading(result)
 
+    def load_with_checkpoint_capture(self, result: LoadResult, transform) -> LoadResult:
+        return self.load_via_native(result, weight_iter_transform=transform)
+
     def load_via_native(self, result: LoadResult, *, weight_iter_transform=None) -> LoadResult:
         if result.model is None:
             raise RuntimeError("SGLang native loading requires result.model")

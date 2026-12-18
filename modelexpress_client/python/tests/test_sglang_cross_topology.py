@@ -5,9 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-
-from modelexpress.engines.sglang.cross_topology import (
-    CheckpointCapture,
+from modelexpress.cross_topology.capture import CheckpointCapture
+from modelexpress.cross_topology.planner import (
     plan_tensor,
     validate_domains,
 )
@@ -90,10 +89,9 @@ def test_invalid_coverage_rejected(domains, error):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.int64])
 def test_receive_verifies_checksum_and_rejects_corruption(monkeypatch, dtype):
     import base64
-    import io
     import json
 
-    from modelexpress.engines.sglang import cross_topology as cross
+    from modelexpress.cross_topology import transfer as cross
 
     source = torch.arange(16).to(dtype).reshape(4, 4)
     shards = [source[:2].clone(), source[2:].clone()]
@@ -128,9 +126,9 @@ def test_receive_verifies_checksum_and_rejects_corruption(monkeypatch, dtype):
             }
         )
     monkeypatch.setattr(
-        cross,
-        "urlopen",
-        lambda url, timeout: io.BytesIO(json.dumps(manifests[int(url)]).encode()),
+        cross.CheckpointReads,
+        "read",
+        lambda self, endpoint, *args: json.dumps(manifests[int(endpoint)]).encode(),
     )
 
     class Manager:
@@ -165,17 +163,17 @@ def test_receive_verifies_checksum_and_rejects_corruption(monkeypatch, dtype):
         lambda *args, **kwargs: InMemoryReferenceTransport(),
     )
     adapter = SimpleNamespace(
-        target_device="cpu",
+        get_target_device=lambda: "cpu",
         get_device_id=lambda: 0,
         get_worker_rank=lambda: 0,
         all_gather_state=lambda state: (state,),
     )
     options = {
-        "source_urls": ["0", "1"],
+        "source_endpoints": ["0", "1"],
+        "group_id": "test",
         "verify_checksums": True,
-        "receive_mode": "per_tensor",
     }
-    original_sessions = len(cross._sessions)
+    original_sessions = len(cross._failed_reads)
     try:
         stream = cross._receive(adapter, options, {"schema": "test"})
         buffers = dict(stream)
@@ -201,7 +199,7 @@ def test_receive_verifies_checksum_and_rejects_corruption(monkeypatch, dtype):
         with pytest.raises(ValueError, match="peer timed out"):
             cross._receive(adapter, options, {"schema": "test"})
         adapter.all_gather_state = lambda state: (state,)
-        before = len(cross._sessions)
+        before = len(cross._failed_reads)
 
         def fail_init(self):
             raise RuntimeError("NIXL unavailable")
@@ -212,11 +210,11 @@ def test_receive_verifies_checksum_and_rejects_corruption(monkeypatch, dtype):
                 ValueError, match="source binding failed: .*NIXL unavailable"
             ):
                 cross._receive(adapter, options, {"schema": "test"})
-            assert len(cross._sessions) == before
+            assert len(cross._failed_reads) == before
         manifests[1]["metadata"] = manifests[0]["metadata"]
         with pytest.raises(ValueError, match="stale NIXL CPU registration"):
             cross._receive(adapter, options, {"schema": "test"})
-        assert len(cross._sessions) == before
+        assert len(cross._failed_reads) == before
         manifests[1]["regions"][0][1] -= 1
         with pytest.raises(ValueError, match="exceeds registered arena"):
             cross._receive(adapter, options, {"schema": "test"})
@@ -228,11 +226,11 @@ def test_receive_verifies_checksum_and_rejects_corruption(monkeypatch, dtype):
         with pytest.raises(ValueError, match="each TP rank exactly once"):
             cross._receive(adapter, options, {"schema": "test"})
     finally:
-        del cross._sessions[original_sessions:]
+        del cross._failed_reads[original_sessions:]
 
 
 def test_scalar_digest_preserves_dtype():
-    from modelexpress.engines.sglang.cross_topology import tensor_digest
+    from modelexpress.cross_topology.capture import tensor_digest
 
     assert tensor_digest(torch.tensor(2.0)) == tensor_digest(torch.tensor([2.0]))
     assert tensor_digest(torch.tensor(2.0)) != tensor_digest(torch.tensor(2))
@@ -299,7 +297,7 @@ def test_source_catalog_agreement_allows_threaded_iterator_order():
 
 
 def test_stream_preserves_retained_views_and_bounds_registration(monkeypatch):
-    from modelexpress.engines.sglang import cross_topology as cross
+    from modelexpress.cross_topology import transfer as cross
 
     source = {f"weight{i}": torch.full((8,), float(i)) for i in range(3)}
     domains = {
@@ -329,14 +327,15 @@ def test_stream_preserves_retained_views_and_bounds_registration(monkeypatch):
         {k: v.shape for k, v in source.items()},
         {k: v.dtype for k, v in source.items()},
         domains,
+        max_staging_bytes=32,
     )
     stream.transport = InMemoryReferenceTransport()
     views = {}
     for name, tensor in stream:
-        assert not registered
+        assert registered
         views[name] = tensor[2:]  # Native MoE loaders may keep aliases for later.
-    assert stream.complete and stream.pending is None
-    assert len(fences) == 3
+    assert stream.complete and not registered
+    assert not fences
     assert stream.peak_registered_bytes == 32
     assert stream.transport.bytes_moved == 96
     for name, view in views.items():
@@ -345,8 +344,8 @@ def test_stream_preserves_retained_views_and_bounds_registration(monkeypatch):
         list(stream)
 
 
-def test_failed_read_keeps_pending_registered_input(monkeypatch):
-    from modelexpress.engines.sglang import cross_topology as cross
+def test_failed_read_keeps_registered_arena(monkeypatch):
+    from modelexpress.cross_topology import transfer as cross
 
     registered = {}
     manager = SimpleNamespace(register_additional_tensors=registered.update)
@@ -369,13 +368,12 @@ def test_failed_read_keeps_pending_registered_input(monkeypatch):
     with pytest.raises(TimeoutError, match="completion unknown"):
         list(stream)
     assert not stream.complete
-    assert registered["x"] is stream.pending
+    assert list(registered.values()) == list(stream.arenas.values())
 
 
 def test_capture_packs_registrations_and_counts_padding(monkeypatch):
-    from modelexpress.engines.sglang import cross_topology as cross
 
-    monkeypatch.setattr(cross, "_CAPTURE_CHUNK_BYTES", 512)
+    monkeypatch.setattr("modelexpress.cross_topology.capture._CAPTURE_CHUNK_BYTES", 512)
     capture = CheckpointCapture(0, 1, "cpu", 1024)
     weights = [(f"scale{i}", torch.tensor(float(i))) for i in range(4)]
     list(capture(weights))
@@ -428,7 +426,7 @@ def test_only_explicit_serialized_nvfp4_is_enabled(engine, checkpoint, accepted)
 
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.float8_e4m3fn])
 def test_packed_weights_and_scales_keep_exact_bytes(dtype):
-    from modelexpress.engines.sglang.cross_topology import tensor_digest
+    from modelexpress.cross_topology.capture import tensor_digest
 
     original = (torch.arange(35) * 7).reshape(5, 7).to(dtype)
     captures = [CheckpointCapture(rank, 2, "cpu", 2048) for rank in range(2)]
@@ -539,17 +537,17 @@ def test_conflicting_multimodal_quantization_fails_closed():
 
 @pytest.mark.parametrize("value", ["false", "true", 0, 1, None, []])
 def test_checksum_option_requires_boolean(value):
-    from modelexpress.engines.sglang.cross_topology import receive_settings
+    from modelexpress.cross_topology.transfer import receive_settings
 
     with pytest.raises(TypeError, match="JSON boolean"):
         receive_settings({"verify_checksums": value})
 
 
 def test_receive_settings_defaults_and_limits():
-    from modelexpress.engines.sglang.cross_topology import receive_settings
+    from modelexpress.cross_topology.transfer import receive_settings
 
     assert receive_settings({})["verify_checksums"] is False
-    assert receive_settings({})["receive_mode"] == "batched"
+    assert "receive_mode" not in receive_settings({})
     for option in ("max_staging_bytes", "max_batch_bytes", "max_batch_descriptors"):
         for value in (0, -1, True, "64"):
             with pytest.raises(ValueError, match="positive integer"):
@@ -560,8 +558,8 @@ def test_receive_settings_defaults_and_limits():
         receive_settings({"receive_mode": "unknown"})
 
 
-def arena_stream(monkeypatch, *, mode="batched", verify=True, budget=128):
-    from modelexpress.engines.sglang import cross_topology as cross
+def arena_stream(monkeypatch, *, verify=True, budget=128):
+    from modelexpress.cross_topology import transfer as cross
 
     source = {
         "tiny": torch.tensor(3.0),
@@ -623,7 +621,6 @@ def arena_stream(monkeypatch, *, mode="batched", verify=True, budget=128):
         {n: t.dtype for n, t in source.items()},
         domains,
         verify_checksums=verify,
-        receive_mode=mode,
         max_staging_bytes=budget,
         max_batch_bytes=64,
         max_batch_descriptors=2,
@@ -632,14 +629,11 @@ def arena_stream(monkeypatch, *, mode="batched", verify=True, budget=128):
     return stream, source, registered, calls
 
 
-@pytest.mark.parametrize("mode", ["per_tensor", "tiny", "batched"])
 @pytest.mark.parametrize("verify", [False, True])
-def test_arena_reconstruction_and_retained_inputs(monkeypatch, mode, verify):
-    from modelexpress.engines.sglang import cross_topology as cross
+def test_arena_reconstruction_and_retained_inputs(monkeypatch, verify):
+    from modelexpress.cross_topology import transfer as cross
 
-    stream, source, registered, calls = arena_stream(
-        monkeypatch, mode=mode, verify=verify
-    )
+    stream, source, registered, calls = arena_stream(monkeypatch, verify=verify)
     if not verify:
 
         def unexpected_digest(tensor):
@@ -659,9 +653,8 @@ def test_arena_reconstruction_and_retained_inputs(monkeypatch, mode, verify):
     assert stream.transport.bytes_moved == sum(
         t.numel() * t.element_size() for t in source.values()
     )
-    if mode == "batched":
-        assert len(calls) == 1
-        assert stream.read_batches < len(source)
+    assert len(calls) == 1
+    assert stream.read_batches < len(source)
     assert stream.peak_registered_bytes <= stream.max_staging_bytes
 
 
@@ -716,7 +709,7 @@ def test_arena_early_iterator_close_keeps_storage(monkeypatch):
 
 
 def test_batched_input_split_across_descriptor_sets(monkeypatch):
-    from modelexpress.engines.sglang import cross_topology as cross
+    from modelexpress.cross_topology import transfer as cross
 
     stream, source, registered, _ = arena_stream(monkeypatch)
     original = source["first"]
@@ -740,7 +733,7 @@ def test_batched_input_split_across_descriptor_sets(monkeypatch):
 
 
 def test_native_publication_replays_rank_zero_order(monkeypatch):
-    from modelexpress.engines.sglang import cross_topology as cross
+    from modelexpress.cross_topology import transfer as cross
 
     class Manager:
         def __init__(self, name, device):
@@ -757,15 +750,15 @@ def test_native_publication_replays_rank_zero_order(monkeypatch):
 
     monkeypatch.setattr(cross, "NixlTransferManager", Manager)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
-    monkeypatch.setattr(cross, "_sessions", [])
-    server_type = cross.ThreadingHTTPServer
-    monkeypatch.setattr(
-        cross,
-        "ThreadingHTTPServer",
-        lambda address, handler: server_type((address[0], 0), handler),
-    )
-    options = {"bind_host": "127.0.0.1", "source_urls": []}
-    identity = {"schema": cross._SCHEMA}
+    monkeypatch.setattr(cross, "_failed_reads", [])
+    options = {
+        "bind_host": "127.0.0.1",
+        "port": 0,
+        "source_endpoints": [],
+        "group_id": "test",
+    }
+    identity = {"schema": cross._SCHEMA, "group_id": "test"}
+    reads = cross.CheckpointReads()
     weights = [("w", torch.arange(8)), ("b", torch.ones(4))]
     members = [(0, "agent-0", None), (1, "agent-1", None)]
     servers = []
@@ -787,36 +780,33 @@ def test_native_publication_replays_rank_zero_order(monkeypatch):
                     ]
                 ),
             )
-            cross._publish(capture, adapter, options, identity)
-            server = cross._sessions[-1]
-            servers.append(server)
-            options["source_urls"].insert(
-                0, f"http://127.0.0.1:{server.server_port}/manifest"
-            )
+            session = cross._publish(capture, adapter, options, identity)
+            servers.append(session)
+            options["source_endpoints"].insert(0, f"127.0.0.1:{session.server.port}")
         manifests, shapes, _, domains = cross._native_metadata(
-            options, identity, cross.receive_settings(options)
+            options, identity, cross.receive_settings(options), reads
         )
         assert [m["rank"] for m in manifests] == [0, 1]
         assert list(shapes) == ["w", "b"]
         assert [s.session for s in domains["w"]] == ["agent-0", "agent-1"]
     finally:
-        for server in servers:
-            server.shutdown()
-            server.server_close()
+        reads.close()
+        for session in servers:
+            session.close()
 
 
 @pytest.mark.parametrize("local", [True, False])
 def test_failed_registration_stops_publication(monkeypatch, local):
     from unittest.mock import Mock
 
-    from modelexpress.engines.sglang import cross_topology as cross
+    from modelexpress.cross_topology import transfer as cross
 
     manager = Mock(agent_name="agent-0")
     if local:
         manager.register_tensors.side_effect = RuntimeError("registration unavailable")
     monkeypatch.setattr(cross, "NixlTransferManager", lambda *args: manager)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
-    monkeypatch.setattr(cross, "_sessions", [])
+    monkeypatch.setattr(cross, "_failed_reads", [])
     adapter = Mock()
     adapter.get_worker_rank.return_value = 0
     adapter.build_identity.return_value.tensor_parallel_size = 2
@@ -833,21 +823,79 @@ def test_failed_registration_stops_publication(monkeypatch, local):
         cross._publish(capture, adapter, {"bind_host": "127.0.0.1", "port": 0}, {})
     adapter.all_gather_state.assert_called_once()
     manager.shutdown.assert_called_once()
-    assert not cross._sessions
+    assert not cross._failed_reads
 
 
-def test_manifest_reader_limits(monkeypatch):
-    from unittest.mock import MagicMock
+def test_checkpoint_read_holds_source_until_explicit_release(monkeypatch):
+    from unittest.mock import Mock
 
-    from modelexpress.engines.sglang import cross_topology as cross
+    import grpc
+    from modelexpress.cross_topology.session import (
+        CheckpointReads,
+        SourceSession,
+        close_source,
+    )
+    from modelexpress.metadata.worker_server import WorkerGrpcServer
 
-    response = MagicMock()
-    response.__enter__.return_value = response
-    response.read.return_value = b"{}"
-    monkeypatch.setattr(cross, "urlopen", lambda *args, **kwargs: response)
-    assert cross._read_manifest("url", {}) == {}
-    response.read.assert_called_once_with(8 * 1024**2 + 1)
-    with pytest.raises(ValueError, match="too large"):
-        cross._read_manifest("url", {"max_manifest_bytes": 1})
-    with pytest.raises(ValueError, match="max_manifest_bytes"):
-        cross._read_manifest("url", {"max_manifest_bytes": 0})
+    server = WorkerGrpcServer(
+        [], "group", checkpoint_manifests={"hf-v4": b"{}"}, bind_host="127.0.0.1"
+    )
+    endpoint = f"127.0.0.1:{server.start()}"
+    model = torch.nn.Module()
+    manager = Mock()
+    registrations = {"a": torch.ones(1)}
+    session = SourceSession(server, manager, registrations, "generation")
+    session.attach(model)
+    reads = CheckpointReads()
+    try:
+        with pytest.raises(ValueError, match="max_manifest_bytes"):
+            reads.read(endpoint, "group", 0)
+        with pytest.raises(grpc.RpcError) as error:
+            reads.read(endpoint, "group", 1)
+        assert error.value.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
+        with pytest.raises(grpc.RpcError) as error:
+            reads.read(endpoint, "wrong", 100)
+        assert error.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+        assert reads.read(endpoint, "group", 2) == b"{}"
+        with pytest.raises(TimeoutError):
+            close_source(model, timeout=0)
+        manager.shutdown.assert_not_called()
+        assert registrations
+    finally:
+        reads.close()
+        close_source(model, timeout=1)
+    close_source(model)
+    manager.shutdown.assert_called_once()
+    assert not registrations and server.port is None
+
+
+def test_model_unload_stops_idle_source():
+    import gc
+    from unittest.mock import Mock
+
+    from modelexpress.cross_topology.session import SourceSession
+
+    model = torch.nn.Module()
+    server, manager = Mock(), Mock()
+    session = SourceSession(server, manager, {"a": torch.ones(1)}, "g")
+    session.attach(model)
+    del model
+    gc.collect()
+    server.stop.assert_called_once()
+    manager.shutdown.assert_called_once()
+    assert not session.registrations
+
+
+def test_batch_waits_for_each_copy_stream_once(monkeypatch):
+    from unittest.mock import Mock
+
+    stream, _, _, _ = arena_stream(monkeypatch)
+    cuda_stream = Mock()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: cuda_stream)
+    for _ in range(3):
+        stream._copy_owned(Mock(is_cuda=True))
+    cuda_stream.record_event.assert_not_called()
+    stream._wait_for_copies()
+    stream._wait_for_copies()
+    cuda_stream.record_event.assert_called_once()
+    cuda_stream.record_event.return_value.synchronize.assert_called_once()

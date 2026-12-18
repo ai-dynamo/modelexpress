@@ -106,7 +106,8 @@ class LoadingProfile:
     def instrument(self):
         import torch
         from modelexpress import nixl_transfer
-        from modelexpress.engines.sglang import cross_topology as ct
+        from modelexpress.cross_topology import capture
+        from modelexpress.cross_topology import transfer as ct
         from modelexpress.engines.sglang.adapter import SglangAdapter
 
         manager = nixl_transfer.NixlTransferManager
@@ -117,7 +118,7 @@ class LoadingProfile:
         original_reads = ct.ReceivedWeights._read_views
         original_sync = torch.cuda.synchronize
         original_cpu = torch.Tensor.cpu
-        original_hashlib = ct.hashlib
+        original_hashlib = capture.hashlib
         profile = self
 
         def allocate(shape, dtype, device):
@@ -193,7 +194,7 @@ class LoadingProfile:
         ]
         with ExitStack() as patches:
             patches.enter_context(patch.object(torch.Tensor, "cpu", cpu))
-            patches.enter_context(patch.object(ct, "hashlib", HashProxy()))
+            patches.enter_context(patch.object(capture, "hashlib", HashProxy()))
             patches.enter_context(patch.object(torch.cuda, "synchronize", synchronize))
             for obj, attr, stage in hooks:
                 patches.enter_context(
