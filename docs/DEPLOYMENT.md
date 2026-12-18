@@ -563,6 +563,34 @@ namespace `mx-ci`. Per-run cleanup removes test namespaces and workloads; it
 does not destroy the shared vCluster. Bootstrap runs only when the vCluster
 is absent.
 
+Before deploying workers, the workflow reads the nodes synced from AKS into
+the vCluster. It selects ready, schedulable A100 nodes from the existing
+`nvidia.com/gpu.product` label and allocatable `nvidia.com/gpu` resources.
+Nodes with untolerated `NoSchedule` or `NoExecute` taints do not count toward
+pool capacity. The workflow exports the eligible AKS `agentpool` values as
+`MX_CI_ELIGIBLE_GPU_POOLS` for required node affinity. Kubernetes chooses the
+individual nodes within those pools.
+
+- **Fleet-scale and rolling-update tests** can use hosts across domains. The
+  eligible nodes must have enough allocatable GPUs for the configured fleet size.
+- **RDMA tests** only allow domains with enough hosts for the case and at
+  least one allocatable `rdma/ib` device per host. Dynamo disaggregation needs
+  three distinct hosts.
+- **Multi-node tests** require at least two hosts in the domain, each with two
+  allocatable GPUs, two `rdma/ib` devices, and `nvidia.com/mig.config: all-disabled`.
+
+RDMA pod affinity uses the existing AKS `agentpool` label as the IB topology
+key. Each eligible pool must correspond to one IB domain. Once the first
+worker schedules, its peers stay in the same domain. Discovery checks node
+capacity. Kubernetes still checks available resources and taints when
+scheduling each worker.
+
+Drain active inference runs and let their workloads finish cleanup before
+switching to topology-based placement. GitHub queues and CI namespace labels
+are now keyed by workload placement. See the
+[CI test plan](../ci/TEST_PLAN.md#gpu-test-admission-and-readiness-budgets) for
+the queue limits.
+
 `.github/actions/setup-mx-vcluster/action.yml` pins Kubernetes `v1.36.5` to match
 the AKS host's 1.36 minor. The workflow checks the live host and vCluster
 versions on every run and rejects a vCluster minor below the host's. Updating
@@ -1799,3 +1827,56 @@ verified XOR staging and live installation, including through the shared stage
 worker. Checkpoint files are still materialized first. See
 [RL configuration](rl/CONFIGURATION.md) for bounded-memory fallback and the
 required recovery after a failed live install.
+
+### Experimental vLLM checkpoint load plans
+
+Set `VLLM_RELOAD_MODE=direct` before cold start and
+`MX_REFIT_CHECKPOINT_LOAD_PLAN=true` on every receiver. The MX option defaults
+to `false`. This requires vLLM's public direct-reload and load-plan APIs.
+MX calls vLLM's `check_plannable` at receiver initialization to reject an
+incompatible reload mode or EPLB before staging begins.
+
+Set `seed_checkpoint_path` to an immutable local HF safetensors directory
+matching the initial model, especially when starting from a Hub ID or a peer.
+If omitted, MX reads the headers from `model_config.model`, which must then be
+a local directory. Keep the files available through the first full update.
+
+The prepared checkpoint must contain the required seed weights with matching
+shapes. Each source tensor must match the resolved serving dtype (unquantized
+BF16, FP16 or FP32). For example, an FP32 checkpoint served in FP16 under
+`dtype=auto` is rejected before reload because casting can force a full
+checkpoint copy per rank. Secondary weight sources and native-to-HF converters
+are unsupported.
+
+To isolate full-checkpoint installation with child-process staging, use object
+storage as the only refit source and configure the receiver as follows.
+
+```bash
+export VLLM_RELOAD_MODE=direct
+export MX_GENERATOR_SOURCE_ORDER=OBJECT_STORAGE
+export MX_REFIT_STAGE_PROCESS=true
+export MX_REFIT_CHECKPOINT_LOAD_PLAN=true
+export MX_REFIT_INPLACE=false
+export MX_REFIT_FULL_STREAMING=false
+export MX_REFIT_DELTA_SURGICAL=false
+```
+
+When enabled, in-place installation gets the first attempt for eligible deltas.
+An unsupported attempt can fall through to a full checkpoint. A failed live
+write propagates. Streaming and surgical routes use separate installers.
+Full checkpoint installs report `installation_checkpoint_load_plan` as 1 for
+planned installation or 0 for the ordinary loader.
+
+Keep inference paused until installation succeeds on all ranks. Every full
+update reloads all weights and runs vLLM post-processing. The first update also
+builds the plan. All tensor-parallel ranks must apply the same update. With
+load plans enabled, ranks wait for each other after staging and compare their
+installation paths before taking cache locks or writing live weights. If only
+some ranks found a donor, the update fails before transfer. Release the staged
+handles and retry with a common source. Set `MX_GENERATOR_SOURCE_ORDER=OBJECT_STORAGE`
+on every receiver at startup to use object storage consistently.
+
+Ranks also agree on validation before reload and on the result after
+synchronization. A validation failure permits a corrected retry.
+After any reload failure, keep the replica paused and recreate the engine
+across ranks before serving again.

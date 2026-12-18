@@ -183,12 +183,15 @@ class FSDPTrainerAdapter(TrainerEngineAdapter):
         process happens to have current.
         """
         host = staging_mode is TrainerStagingMode.COPY_TO_HOST
-        if host and not torch.cuda.is_available():
+        if host and not torch.accelerator.is_available():
             # Arenas are allocated pinned so the non_blocking snapshot copy is an
             # asynchronous DMA the completion fence tracks; RDMA registration
-            # pins the pages regardless. torch cannot pin without CUDA, and a
-            # trainer without CUDA has no device shards to stage from.
-            raise RuntimeError("COPY_TO_HOST staging requires CUDA for pinned memory")
+            # pins the pages regardless. torch pins host memory through the
+            # active accelerator, and a trainer without one has no device shards
+            # to stage from.
+            raise RuntimeError(
+                "COPY_TO_HOST staging requires an accelerator for pinned memory"
+            )
         arenas = {}
         for s in shards:
             device = "cpu" if host else s.source_tensor.device

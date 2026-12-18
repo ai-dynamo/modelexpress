@@ -1101,7 +1101,7 @@ def test_shared_mooncake_miss_can_be_published_by_the_querying_process(
         ctx,
         lambda: [(transfer, identity)],
         engine_label="vLLM",
-        ready_fn_factory=lambda _roots: lambda: True,
+        ready_fn_factory=lambda _roots: MagicMock(return_value=True),
         artifact_publish_fn=MagicMock(),
         scheduled_publishers=scheduled,
     )
@@ -1146,7 +1146,7 @@ def test_nixl_schedule_preserves_publish_retries(monkeypatch, tmp_path):
         _publish_context(),
         lambda: [(transfer, _identity())],
         engine_label="vLLM",
-        ready_fn_factory=lambda _roots: lambda: True,
+        ready_fn_factory=lambda _roots: MagicMock(return_value=True),
         artifact_publish_fn=MagicMock(),
         scheduled_publishers={},
     )
@@ -1210,6 +1210,129 @@ def _publish_context():
         nixl_manager=object(),
         accelerator_backend=SimpleNamespace(name="cuda"),
     )
+
+
+@pytest.mark.parametrize(
+    ("engine_ready_at", "cache_state", "level", "reason"),
+    [
+        (0, None, logging.INFO, "required cache root has no files"),
+        (0, "optional-only", logging.INFO, "required cache root has no files"),
+        (0, "missing-primary", logging.INFO, "required cache root has no files"),
+        (11, None, logging.INFO, "required cache root has no files"),
+        (None, None, logging.WARNING, "engine did not become ready"),
+        (0, "unreadable", logging.WARNING, "cache files could not be inspected"),
+        (0, 9, logging.WARNING, "cache files did not become ready"),
+        (0, 1, logging.WARNING, "publication did not succeed"),
+    ],
+)
+def test_artifact_publish_timeout_names_cache(
+    monkeypatch, tmp_path, caplog, engine_ready_at, cache_state, level, reason
+):
+    monkeypatch.setenv("MX_ARTIFACT_TRANSFER", "1")
+    monkeypatch.setenv("MX_ARTIFACT_READY_TIMEOUT_SECS", "12")
+    monkeypatch.setattr(
+        artifact_lifecycle,
+        "_create_artifact_transport",
+        lambda *args, **kwargs: artifact_lifecycle.NixlArtifactTransport(),
+    )
+    monkeypatch.setattr(artifact_lifecycle.PublisherThread, "start", lambda self: None)
+    monkeypatch.setattr(artifact_lifecycle.tempfile, "gettempdir", lambda: str(tmp_path))
+    clock = MagicMock(return_value=0)
+    monkeypatch.setattr(artifact_lifecycle.time, "monotonic", clock)
+    cache_root = tmp_path / "cache"
+    if cache_state != "missing-primary":
+        cache_root.mkdir()
+    optional_root = tmp_path / "optional"
+    if cache_state in ("optional-only", "missing-primary"):
+        optional_root.mkdir()
+        (optional_root / "autotune").write_text("cache")
+    transfer = SimpleNamespace(
+        name="triton_cache",
+        mx_source_type=p2p_pb2.MX_SOURCE_TYPE_TRITON_CACHE,
+        roots=(
+            ArtifactCacheRoot("primary", cache_root, cache_root),
+            ArtifactCacheRoot("autotune", optional_root, optional_root, optional=True),
+        ),
+    )
+    scheduled = {}
+    publish = MagicMock(side_effect=RuntimeError("publish failed"))
+    artifact_lifecycle.schedule_artifact_publish(
+        _publish_context(),
+        lambda: [(transfer, _identity())],
+        engine_label="vLLM",
+        ready_fn_factory=lambda roots: artifact_lifecycle.ArtifactReadiness(
+            roots, lambda: engine_ready_at is not None and clock() >= engine_ready_at
+        ),
+        artifact_publish_fn=publish,
+        scheduled_publishers=scheduled,
+    )
+
+    publisher = next(iter(scheduled.values()))
+    assert not publisher._try_publish()
+    if isinstance(cache_state, int):
+        clock.return_value = cache_state
+        (cache_root / "kernel").write_text("cache")
+        assert not publisher._try_publish()
+    clock.return_value = 10
+    assert not publisher._try_publish()
+    assert not publisher._stop_event.is_set()
+
+    if cache_state == "unreadable":
+        cache_subdir = cache_root / "nested"
+        cache_subdir.mkdir()
+        scandir = os.scandir
+
+        def deny_cache_subdir(path):
+            if os.fspath(path) == str(cache_subdir):
+                raise PermissionError("cache is not readable")
+            return scandir(path)
+
+        monkeypatch.setattr(os, "scandir", deny_cache_subdir)
+
+    with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
+        clock.return_value = 15
+        assert not publisher._try_publish()
+
+    assert publisher._stop_event.is_set()
+    assert publish.call_count == int(cache_state == 1)
+    record = caplog.records[-1]
+    assert record.levelno == level
+    if level == logging.INFO:
+        reason = f"{reason}: {cache_root}"
+    assert f"name=triton_cache elapsed=15s timeout=12s ({reason})" in record.message
+    assert "Giving up on source publish" not in caplog.text
+
+
+def test_cache_ready_with_unreadable_optional_subdirectory(monkeypatch, tmp_path):
+    primary = tmp_path / "primary"
+    optional = tmp_path / "autotune"
+    blocked = optional / "blocked"
+    primary.mkdir()
+    blocked.mkdir(parents=True)
+    (primary / "kernel").write_text("cache")
+    (optional / "settings").write_text("cache")
+
+    scandir = os.scandir
+
+    def deny_subdirectory(path):
+        if os.fspath(path) == str(blocked):
+            raise PermissionError("cache subdirectory is not readable")
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", deny_subdirectory)
+    clock = MagicMock(return_value=0)
+    monkeypatch.setattr(artifact_lifecycle.time, "monotonic", clock)
+    readiness = artifact_lifecycle.ArtifactReadiness(
+        (
+            ArtifactCacheRoot("primary", primary, primary),
+            ArtifactCacheRoot("autotune", optional, optional, optional=True),
+        ),
+        lambda: True,
+    )
+
+    assert not readiness()
+    clock.return_value = artifact_lifecycle.CACHE_SETTLE_SECS
+    assert readiness()
 
 
 def test_nixl_publish_retries_unknown_domain_without_preparing_cache(monkeypatch, tmp_path):
