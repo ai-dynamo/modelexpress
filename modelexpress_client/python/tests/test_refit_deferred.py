@@ -2,6 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import dataclasses
+import multiprocessing
+import os
+import signal
+
 import pytest
 import torch
 from safetensors.torch import load_file
@@ -101,7 +105,7 @@ def test_failed_copy_rewrite_keeps_staged_head(tmp_path, monkeypatch):
     assert checkpoint.store.state().status is CheckpointState.STAGED
 
 
-def test_failed_materialized_rewrite_requires_recovery(tmp_path, monkeypatch):
+def test_failed_foreground_rewrite_requires_recovery(tmp_path, monkeypatch):
     monkeypatch.setenv("MX_REFIT_STAGED_LAYERS", "1")
     checkpoint = scene(tmp_path)
     checkpoint.activate(prepare(checkpoint, "v1", "base"))
@@ -113,7 +117,7 @@ def test_failed_materialized_rewrite_requires_recovery(tmp_path, monkeypatch):
 
     monkeypatch.setattr(checkpoint, "_write_overlays", fail)
     with pytest.raises(OSError, match="injected"):
-        checkpoint.materialize_head()
+        prepare(checkpoint, "v3", "v2")
     assert checkpoint.store.state().status is CheckpointState.UPDATING
     checkpoint.recover_incomplete_preparation()
     assert checkpoint.store.state().version == "base"
@@ -127,6 +131,7 @@ def test_disabling_staging_materializes_existing_head(tmp_path, monkeypatch):
     monkeypatch.setenv("MX_REFIT_STAGED_LAYERS", "0")
     prepared = prepare(checkpoint, "v1", "base")
     assert prepared.materialized
+    assert prepared.metrics["perf/mx_receive_delta_rewrite"] > 0
     assert torch.equal(weight(checkpoint), torch.tensor([1.0, 3.0]))
 
 
@@ -202,7 +207,12 @@ def test_activation_keeps_materialized_delta_base_under_pressure(
             pass
     assert not stale.exists()
     assert store.active_version() == "v2"
-    checkpoint.materialize_head()
+    # The idle worker cannot afford a private copy. Foreground reuse still fits.
+    store.max_size_bytes = store.cache_size_bytes()
+    assert checkpoint.materialize_head() is None
+    assert store.state().status is CheckpointState.STAGED
+    monkeypatch.setenv("MX_REFIT_STAGED_LAYERS", "0")
+    assert prepare(checkpoint, "v2", "v1").materialized
     assert torch.equal(weight(checkpoint), torch.tensor([4.0, 3.0]))
 
 
@@ -239,7 +249,8 @@ def test_full_admission_rejection_preserves_unactivated_staged_head(
     assert store.state() == before
     assert prepare(checkpoint, "v2", "v1").overlay == prepared.overlay
     checkpoint.activate(prepared)
-    checkpoint.materialize_head()
+    monkeypatch.setenv("MX_REFIT_STAGED_LAYERS", "0")
+    assert prepare(checkpoint, "v2", "v1").materialized
     assert weight(checkpoint).tolist() == [4.0, 3.0]
 
 
@@ -271,6 +282,7 @@ def test_staging_exhaustion_materializes_valid_head_then_replays(
         store.max_size_bytes = store.cache_size_bytes() + incoming
     prepared = prepare(checkpoint, "v2", "v1")
     assert prepared.materialized and prepared.staging is None
+    assert prepared.metrics["perf/mx_receive_delta_rewrite"] > 0
     assert checkpoint.store.state().status is CheckpointState.READY
     assert weight(checkpoint).tolist() == [4.0, 3.0]
 
@@ -321,3 +333,73 @@ def test_prefetched_sibling_after_materialization_at_limit(tmp_path, monkeypatch
     checkpoint.activate(prepared)
     checkpoint.materialize_head()
     assert weight(checkpoint).tolist() == [9.0, 3.0]
+
+
+def _kill_during_rewrite(tmp_path, idle):
+    from modelexpress_rl.inference import receiver
+    from tests.refit_fixtures import _config
+
+    checkpoint = receiver._LocalCheckpoint(
+        model_name="test/model",
+        config=dataclasses.replace(_config(tmp_path), seed_checkpoint_path=None),
+        reader=_FakeS3(
+            _delta_snapshot([4.0, 3.0], [4.0, 8.0], identity="v3", base_identity="v2")
+        ),
+        stage_deltas=True,
+    )
+    assert checkpoint.initialize()
+    write = receiver._write_all
+
+    def interrupt(fd, data, offset):
+        write(fd, data[:4], offset)
+        os.kill(os.getpid(), signal.SIGKILL)
+
+    receiver._write_all = interrupt
+    if idle:
+        checkpoint.materialize_head()
+    else:
+        checkpoint.prepare_chain(
+            (_delta("v3", base="v2", identity="v3"),), expected_head="v2"
+        )
+
+
+@pytest.mark.parametrize("idle", [True, False])
+def test_killed_background_rewrite_keeps_exact_base(tmp_path, monkeypatch, idle):
+    monkeypatch.setenv("MX_REFIT_STAGED_LAYERS", "1")
+    checkpoint = scene(tmp_path)
+    checkpoint.activate(prepare(checkpoint, "v1", "base"))
+    checkpoint.materialize_head()
+    checkpoint.activate(prepare(checkpoint, "v2", "v1"))
+    before = checkpoint.store.state()
+    assert before.base == "v1"
+    child = multiprocessing.get_context("spawn").Process(
+        target=_kill_during_rewrite, args=(tmp_path, idle)
+    )
+    child.start()
+    try:
+        child.join(timeout=45)
+        assert child.exitcode == -signal.SIGKILL
+    finally:
+        if child.is_alive():
+            child.kill()
+            child.join()
+
+    checkpoint.recover_incomplete_preparation()
+    assert checkpoint.store.state() == before
+    assert checkpoint.store.active_version() == "v2"
+    assert weight(checkpoint).tolist() == [1.0, 3.0]
+    prepared = prepare(checkpoint, "v3", "v2")
+    checkpoint.activate(prepared)
+    checkpoint.materialize_head()
+    assert weight(checkpoint).tolist() == [4.0, 8.0]
+
+
+def test_synchronous_rewrite_is_charged_once_to_new_staged_target(tmp_path, monkeypatch):
+    monkeypatch.setenv("MX_REFIT_STAGED_LAYERS", "1")
+    checkpoint = scene(tmp_path)
+    checkpoint.activate(prepare(checkpoint, "v1", "base"))
+    prepared = prepare(checkpoint, "v2", "v1")
+    assert not prepared.materialized
+    assert prepared.metrics["perf/mx_receive_delta_rewrite"] > 0
+    reused = prepare(checkpoint, "v2", "v1")
+    assert "perf/mx_receive_delta_rewrite" not in reused.metrics

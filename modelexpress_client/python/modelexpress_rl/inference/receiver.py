@@ -909,13 +909,21 @@ class _LocalCheckpoint:
                 )
                 if prepared is not None:
                     return prepared
+            rewrite_metrics: dict[str, float] = {}
+
+            def materialize(state: CheckpointRecord) -> tuple[CheckpointRecord, str]:
+                rewritten = self._materialize_staged(
+                    state, preserve_head=expected_head is not None
+                )
+                rewrite_metrics.update(rewritten.metrics)
+                return self._load_ready_state()
+
             with self.store.installation_locked(), self.store.locked():
                 state, active_version = self._load_ready_state()
                 if state.status is CheckpointState.STAGED and (
                     not self.stage_deltas or rl_envs.MX_REFIT_STAGED_LAYERS == 0
                 ):
-                    self._materialize_staged(state)
-                    state, active_version = self._load_ready_state()
+                    state, active_version = materialize(state)
                 if expected_head is not None and (
                     state.version != target.version_id
                     and (
@@ -932,6 +940,7 @@ class _LocalCheckpoint:
                     lock_wait=lock_wait,
                 )
                 if prepared is not None:
+                    prepared.metrics.update(rewrite_metrics)
                     return prepared
                 # P2P can advance the engine without advancing this disk checkpoint.
                 # Choose the replay suffix from the verified cache head under lock.
@@ -959,8 +968,7 @@ class _LocalCheckpoint:
                     if state.status is CheckpointState.STAGED and (
                         not defer or len(_staged_layers(self.store, state)) >= limit
                     ):
-                        self._materialize_staged(state)
-                        state, active_version = self._load_ready_state()
+                        state, active_version = materialize(state)
                     if defer:
                         staged_metrics = self._stage_target(
                             state, manifests[0], index_download_time
@@ -969,8 +977,7 @@ class _LocalCheckpoint:
                             staged_metrics is None
                             and state.status is CheckpointState.STAGED
                         ):
-                            self._materialize_staged(state)
-                            state, active_version = self._load_ready_state()
+                            state, active_version = materialize(state)
 
                 recovery = self.store.cache / "prefetch-recovery.json"
                 if expected_head is not None:
@@ -1000,6 +1007,7 @@ class _LocalCheckpoint:
                             lock_wait=lock_wait,
                             preserve_head=expected_head is not None,
                         )
+                    prepared.metrics.update(rewrite_metrics)
                     if expected_head is not None:
                         self.store._write_json(
                             self.store.cache / "prefetched-base.json",
@@ -1769,9 +1777,12 @@ class _LocalCheckpoint:
                 )
         return shards, time.perf_counter() - started
 
-    def _materialize_staged(self, state: CheckpointRecord) -> PreparedCheckpoint:
+    def _materialize_staged(
+        self, state: CheckpointRecord, *, preserve_head: bool
+    ) -> PreparedCheckpoint:
         """Finish rewriting the valid head before considering any incoming delta."""
         assert state.base is not None
+        started = time.perf_counter()
         original = self.store.checkpoint_path(state.files_version)
         checkpoint = (
             (self.store.working_copy(state.files_version) or original)
@@ -1779,37 +1790,43 @@ class _LocalCheckpoint:
             else original
         )
         target = self.store.materialized_path(state.version)
-        reuse = checkpoint.parent == self.store.materialized_cache
+        # A separate working copy can be consumed without touching the base.
+        # Only foreground preparation may take ownership of the head itself.
+        consume_head = (
+            not preserve_head and original.parent == self.store.materialized_cache
+        )
+        reuse = checkpoint != original or consume_head
         self.store.ensure_capacity(
             0 if reuse else self.store.path_size_bytes(checkpoint),
             protected_versions=_protected_versions(
                 self.store, state.version, state.base
             ),
         )
-        started = time.perf_counter()
         with self._open_layers(state) as layers:
             pending = _staged_tensors(layers)
 
-            if reuse:
+            if consume_head:
                 self.store.write_state(
                     status=CheckpointState.UPDATING,
                     version=state.version,
                     checkpoint_paths=self.checkpoint_paths,
                 )
-                shutil.rmtree(target, ignore_errors=True)
-                checkpoint.replace(target)
-                self._set_local_checkpoint(target)
-                self._write_overlays(pending)
-            else:
-                try:
+            try:
+                if reuse:
+                    shutil.rmtree(target, ignore_errors=True)
+                    checkpoint.replace(target)
+                    self._set_local_checkpoint(target)
+                    self._write_overlays(pending)
+                else:
                     with self.store.replace_directory(
                         target, copy_from=checkpoint
                     ) as temporary:
                         self._set_local_checkpoint(temporary)
                         self._write_overlays(pending)
-                except Exception:
+            except Exception:
+                if not consume_head:
                     self._set_local_checkpoint(original)
-                    raise
+                raise
         self._set_local_checkpoint(target)
         ready = self.store.write_state(
             status=CheckpointState.READY,
@@ -1833,7 +1850,11 @@ class _LocalCheckpoint:
                 or self.store.active_version() != state.version
             ):
                 return None
-            return self._materialize_staged(state)
+            try:
+                return self._materialize_staged(state, preserve_head=True)
+            except CheckpointCacheCapacityError:
+                logger.info("No space for an idle rewrite, keeping the staged checkpoint")
+                return None
 
     def _stage_target(
         self,

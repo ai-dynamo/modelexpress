@@ -414,3 +414,11 @@ to eager replay, subject to available checkpoint space.
 This setting does not start a worker. With `MX_REFIT_PREFETCH=true`, the idle
 stage worker can write an activated checkpoint at the limit while serving
 continues. Setting the limit back to zero writes any staged head on reuse.
+
+Keep eager writes if prefetch already finishes before each pause. Deferral
+can make the first target ready sooner and combine writes to the same tensor
+across updates. Verifying later deltas against staged layers adds work, so
+total preparation time can increase. Background rewrites need room for a
+private checkpoint copy. If one cannot fit, the idle worker leaves the head
+staged. When preparation performs the rewrite, `perf/mx_receive_delta_rewrite`
+reports its duration in seconds on that call only.
