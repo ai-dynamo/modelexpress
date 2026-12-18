@@ -5,10 +5,10 @@
 
 import sys
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
-import torch.nn as nn
+from torch import nn
 
 from modelexpress_rl.inference.engines.sglang.loader import RLMxModelLoader
 from tests.test_sglang_loader import (
@@ -38,23 +38,14 @@ def test_only_rl_loader_requires_hook_registry(monkeypatch, chain):
 def test_register_replaces_base_loader_only_for_rl(monkeypatch, chain, has_updater):
     from modelexpress_rl.inference.engines.sglang import registration
 
-    calls = []
-    for name in ("sglang", "sglang.srt", "sglang.srt.plugins"):
-        module = ModuleType(name)
-        module.__path__ = []
-        monkeypatch.setitem(sys.modules, name, module)
     runner = ModuleType("sglang.srt.model_executor.model_runner")
     runner.ModelRunner = SimpleNamespace()
     if has_updater:
         runner.ModelRunner.init_weight_updater = Mock()
     monkeypatch.setitem(sys.modules, runner.__name__, runner)
     hooks = ModuleType("sglang.srt.plugins.hook_registry")
-    hooks.HookType = type("HookType", (), {"REPLACE": "replace", "AFTER": "after"})
-    hooks.HookRegistry = type(
-        "HookRegistry",
-        (),
-        {"register": staticmethod(lambda *args, **kwargs: calls.append((args, kwargs)))},
-    )
+    hooks.HookType = SimpleNamespace(REPLACE="replace", AFTER="after")
+    hooks.HookRegistry = Mock()
     monkeypatch.setitem(sys.modules, hooks.__name__, hooks)
     monkeypatch.setattr(registration, "_registered", False)
     monkeypatch.setattr(registration, "configure_engine_logging", lambda engine: None)
@@ -62,29 +53,45 @@ def test_register_replaces_base_loader_only_for_rl(monkeypatch, chain, has_updat
     monkeypatch.setenv("MX_LOAD_STRATEGY_CHAIN", chain)
     registration.register()
     registration.register()
+    expected = []
     if has_updater:
-        assert calls.pop(0) == (
-            (
+        expected.append(
+            call(
                 "sglang.srt.model_executor.model_runner.ModelRunner.init_weight_updater",
                 registration._initialize_trainer_receiver,
-            ),
-            {"hook_type": hooks.HookType.AFTER},
+                hook_type=hooks.HookType.AFTER,
+            )
         )
     if chain == "RL":
-        assert calls.pop() == (
-            ("modelexpress.engines.sglang.loader.MxModelLoader", RLMxModelLoader),
-            {"hook_type": hooks.HookType.REPLACE},
+        expected.append(
+            call(
+                "modelexpress.engines.sglang.loader.MxModelLoader",
+                RLMxModelLoader,
+                hook_type=hooks.HookType.REPLACE,
+            )
         )
-    assert not calls
+    assert hooks.HookRegistry.register.call_args_list == expected
 
 
-@pytest.mark.parametrize("config", [None, {}, {"weight_source": "OBJECT_STORAGE"}])
-def test_startup_skips_non_trainer_sources(monkeypatch, config):
+@pytest.mark.parametrize(
+    "config, draft",
+    [
+        (None, False),
+        ({}, False),
+        ({"weight_source": "OBJECT_STORAGE"}, False),
+        ({"weight_source": "TRAINER"}, True),
+    ],
+)
+def test_startup_skips_non_trainer_sources_and_frozen_drafts(
+    monkeypatch, config, draft
+):
     from modelexpress_rl.inference.engines.sglang import registration
 
     factory = Mock()
     monkeypatch.setattr(registration, "get_modelexpress_generator", factory)
-    runner = SimpleNamespace(server_args=SimpleNamespace(modelexpress_config=config))
+    runner = SimpleNamespace(
+        is_draft_worker=draft, server_args=SimpleNamespace(modelexpress_config=config)
+    )
     registration._initialize_trainer_receiver(None, runner)
     factory.assert_not_called()
 

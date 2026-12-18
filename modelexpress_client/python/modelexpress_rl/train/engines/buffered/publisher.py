@@ -6,26 +6,16 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from threading import Condition, Thread
 
 import torch
-from modelexpress.nixl_transfer import NIXL_DRAM_MEM_TYPE
 
-from .... import envs
-from ....refit.buffered_pull import (
+from ....refit.buffered.protocol import (
     POLL_SECONDS,
-    bucket_checksum,
     bucket_notification,
     decode_bucket_notification,
-    storage_span,
-)
-from ....refit.reshard.rendezvous import (
-    PublishedShard,
-    PublishedTensor,
-    encode_shard_table,
 )
 
 
@@ -53,7 +43,11 @@ class BufferedPublication:
     """
 
     def __init__(
-        self, *, version_id: str, slots: int, readers: frozenset[str],
+        self,
+        *,
+        version_id: str,
+        slots: int,
+        readers: frozenset[str],
         headers: dict[int, torch.Tensor],
     ) -> None:
         if not version_id or slots < 1 or not readers:
@@ -73,6 +67,10 @@ class BufferedPublication:
             raise ValueError("one registered header per trainer slot is required")
         self._headers = [memoryview(headers[slot].numpy()) for slot in range(slots)]
 
+    @property
+    def cancelled(self) -> bool:
+        return self._cancelled
+
     def start(self, manager, *, timeout: float) -> None:
         Thread(target=self._serve, args=(manager, timeout), daemon=True).start()
 
@@ -80,70 +78,31 @@ class BufferedPublication:
         self._validate_slot(slot)
         with self._condition:
             if not self._condition.wait_for(
-                lambda: self._cancelled or self._error is not None or self._slots[slot] is None,
+                lambda: (
+                    self._cancelled
+                    or self._error is not None
+                    or self._slots[slot] is None
+                ),
                 timeout=timeout,
             ):
                 raise TimeoutError(f"trainer buffer slot {slot} still has readers")
             self._check_error()
 
     @contextmanager
-    def _packing_slot(self, slot: int, timeout: float):
+    def acquire_slot(self, readers: frozenset[str], *, timeout: float):
+        """Fence a single producer while it fills a reusable slot outside the lock."""
         with self._condition:
+            if self._finished or not readers or not readers <= self._readers:
+                raise ValueError("no open publication for this reader")
+            slot = self._next_sequence % len(self._slots)
             self.wait_reusable(slot, timeout=timeout)
             self._packing = True
         try:
-            yield
+            yield slot
         finally:
             with self._condition:
                 self._packing = False
                 self._condition.notify_all()
-
-    def _pack_bucket(
-        self,
-        readers: frozenset[str],
-        pack: Callable[[torch.Tensor], Mapping[str, torch.Tensor]],
-        buffers: tuple[torch.Tensor, ...],
-        agent_name: str,
-        *,
-        checksum: bool = False,
-        timeout: float,
-    ) -> None:
-        """The single producer fills a slot only after its last reader acknowledges."""
-        if self._finished or not readers or not readers <= self._readers:
-            raise ValueError("no open publication for this reader")
-        slot = self._next_sequence % len(buffers)
-        with self._packing_slot(slot, timeout):
-            buffer = buffers[slot]
-            start = buffer.data_ptr()
-            end = start + buffer.nbytes
-            tensors = []
-            checksum = checksum or envs.MX_RESHARD_PUBLISH_DIGEST
-            for name, view in pack(buffer).items():
-                addr = view.data_ptr()
-                if (
-                    view.device != buffer.device
-                    or not start <= addr <= end - storage_span(view).nbytes
-                ):
-                    raise ValueError(f"{name}: expected a view in the current buffer")
-                shape = tuple(view.shape)
-                shard = PublishedShard(
-                    agent_name=agent_name,
-                    device_id=0,
-                    addr=addr,
-                    shard_offset=(0,) * view.ndim,
-                    shape=shape,
-                    memory_type=NIXL_DRAM_MEM_TYPE,
-                    stride=None if view.is_contiguous() else view.stride(),
-                    digest=bucket_checksum(view) if checksum else None,
-                )
-                tensors.append(
-                    PublishedTensor(
-                        name, str(view.dtype), view.element_size(), shape, [shard]
-                    )
-                )
-            if not tensors:
-                raise ValueError("cannot publish an empty bucket")
-            self.publish(slot, encode_shard_table(tensors), readers=readers)
 
     def publish(self, slot: int, manifest: bytes, *, readers: frozenset[str]) -> None:
         self._validate_slot(slot)
@@ -205,22 +164,27 @@ class BufferedPublication:
         if not 0 <= slot < len(self._slots):
             raise ValueError("unknown trainer buffer slot")
 
+    def _poll(self, manager) -> bool:
+        """Process incoming opens and acknowledgements before offering more work."""
+        progressed = False
+        for agent_name, messages in manager.receive_notifications().items():
+            for raw in messages:
+                message = decode_bucket_notification(raw)
+                if message is not None and message[0] == self.version_id:
+                    progressed |= self._receive(agent_name, message)
+        for reader_id, reader in self._sessions.items():
+            if not reader.finished and reader.in_flight is None:
+                progressed |= self._offer(manager, reader_id, reader)
+        return progressed
+
     def _serve(self, manager, timeout: float) -> None:
         deadline = None
         try:
             while True:
-                progressed = False
                 with self._condition:
                     if self._cancelled:
                         return
-                    for agent_name, messages in manager.receive_notifications().items():
-                        for raw in messages:
-                            message = decode_bucket_notification(raw)
-                            if message is not None and message[0] == self.version_id:
-                                progressed |= self._receive(agent_name, message)
-                    for reader_id, reader in self._sessions.items():
-                        if not reader.finished and reader.in_flight is None:
-                            progressed |= self._offer(manager, reader_id, reader)
+                    progressed = self._poll(manager)
                     if len(self._sessions) == len(self._readers) and all(
                         reader.finished for reader in self._sessions.values()
                     ):
@@ -238,7 +202,7 @@ class BufferedPublication:
                             "no progress in trainer bucket notification stream"
                         )
                     self._condition.wait(timeout=POLL_SECONDS)
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 - report worker errors to waiting producers.
             with self._condition:
                 self._error = error
                 self._condition.notify_all()

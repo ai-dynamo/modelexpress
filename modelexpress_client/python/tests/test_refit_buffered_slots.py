@@ -5,7 +5,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, Mock
 
 import grpc
 import pytest
@@ -13,7 +13,7 @@ import torch
 
 from modelexpress_rl import ModelExpressTrainerClient, WeightVersionRef
 from modelexpress_rl.inference.source import TrainerSourceResolver
-from modelexpress_rl.refit.buffered_pull import (
+from modelexpress_rl.refit.buffered.protocol import (
     BUFFERED_HEADER_BYTES,
     PublishedSlot,
     SlotManifest,
@@ -24,40 +24,22 @@ from modelexpress_rl.refit.reshard.rendezvous import (
     decode_shard_table,
     decode_stable_manifest,
 )
-from modelexpress_rl.train.engines.buffered import (
-    BufferedPublication,
-    BufferedSlotAdapter,
-)
+from modelexpress_rl.train.engines.buffered import BufferedPublication
 from modelexpress_rl.train.resources import _TrainerResources
 
 
+def _host_buffer(size=8):
+    return torch.ones(size, dtype=torch.uint8).as_subclass(_HostBuffer)
+
+
 class _Source:
-    def __init__(self, buffers, readers=((None, 0, "target"),)):
-        self.buffers = buffers
+    def __init__(self, buffers=None, readers=((None, 0, "target"),)):
+        self.buffers = [_host_buffer()] if buffers is None else buffers
         self.readers = frozenset(readers)
 
     def subscribe(self, *, on_bucket, on_finish):
         self.on_bucket = on_bucket
         self.on_finish = on_finish
-
-
-class _Manager:
-    agent_name = "trainer-r0"
-    listen_port = 19000
-
-    def __init__(self):
-        self.registrations = []
-
-    @property
-    def nixl_metadata(self):
-        return b"registered-metadata" if self.registrations else b""
-
-    def deregister_tensors(self, names):
-        self.retired = names
-
-    def register_additional_tensors(self, tensors):
-        self.registrations.append(tensors.copy())
-        return self.nixl_metadata
 
 
 class _HostBuffer(torch.Tensor):
@@ -71,11 +53,14 @@ class _HostBuffer(torch.Tensor):
 def buffered_client(monkeypatch):
     monkeypatch.setenv("MX_TRANSFER_TIMEOUT", "123")
     monkeypatch.setenv("MX_RESHARD_PUBLISH_DIGEST", "0")
-    manager = _Manager()
+    manager = MagicMock(
+        agent_name="trainer-r0", listen_port=19000, nixl_metadata=b"registered-metadata"
+    )
+    manager.receive_notifications.return_value = {}
     resources = MagicMock(manager=manager, worker_endpoint="trainer:19001")
     monkeypatch.setattr(
         "modelexpress_rl.train.engines.buffered.trainer._allocate_header",
-        lambda: torch.empty(BUFFERED_HEADER_BYTES, dtype=torch.uint8).as_subclass(_HostBuffer),
+        lambda: _host_buffer(BUFFERED_HEADER_BYTES),
     )
     monkeypatch.setenv("MX_WORKER_HOST", "trainer")
     monkeypatch.setattr(_TrainerResources, "initialize", lambda **_: resources)
@@ -114,11 +99,10 @@ def test_buffered_client_publishes_stable_slots_without_model_tensors(
 ):
     client, resources = buffered_client
     manager = resources.manager
-    slot = torch.ones(17, dtype=torch.uint8).as_subclass(_HostBuffer)
+    slot = _host_buffer(17)
     source = _Source([slot])
     client.bind_tensors(source)
-    header = client._runtime._headers[0]
-    assert isinstance(client._runtime.method._adapter, BufferedSlotAdapter)
+    header = client._runtime._bound_tensors.headers[0]
     stale = None
     for version in (WeightVersionRef("v1"), WeightVersionRef("v2")):
         client.publish_version(version=version)
@@ -141,7 +125,7 @@ def test_buffered_client_publishes_stable_slots_without_model_tensors(
             client.release_version(version=WeightVersionRef("wrong"))
         client.release_version(version=version)
     client._stub.GetTrainerMesh.assert_called_once()
-    assert len(manager.registrations) == 1
+    manager.register_additional_tensors.assert_called_once()
     stub = MagicMock()
     stub.GetTrainerShardMetadata.return_value = SimpleNamespace(
         metadata=metadata.data, metadata_digest=metadata.digest
@@ -156,7 +140,7 @@ def test_buffered_client_publishes_stable_slots_without_model_tensors(
 
 def test_rebind_routes_each_version_to_its_current_producer(buffered_client, stream):
     client, resources = buffered_client
-    slots = [torch.zeros(8, dtype=torch.uint8).as_subclass(_HostBuffer)]
+    slots = [_host_buffer()]
     first, second = _Source(slots), _Source(slots)
 
     for source, uid, value in [(first, "v1", 1), (second, "v2", 2)]:
@@ -164,7 +148,7 @@ def test_rebind_routes_each_version_to_its_current_producer(buffered_client, str
         version = WeightVersionRef(uid)
         client.publish_version(version=version)
 
-        def pack(buffer):
+        def pack(buffer, value=value):
             return {"weight": buffer.fill_(value)}
 
         if source is second:
@@ -176,7 +160,7 @@ def test_rebind_routes_each_version_to_its_current_producer(buffered_client, str
         source.on_finish()
         client.release_version(version=version)
 
-    assert len(resources.manager.registrations) == 1
+    resources.manager.register_additional_tensors.assert_called_once()
     assert client._stub.CreateWeightVersionShard.call_count == 2
     assert client._stub.DeleteWeightVersionShard.call_count == 2
 
@@ -184,8 +168,8 @@ def test_rebind_routes_each_version_to_its_current_producer(buffered_client, str
 def test_buffered_binding_requires_readers(buffered_client):
     client, resources = buffered_client
     with pytest.raises(ValueError, match="reader"):
-        client.bind_tensors(_Source([torch.empty(8, dtype=torch.uint8)], readers=()))
-    assert not resources.manager.registrations
+        client.bind_tensors(_Source(readers=()))
+    resources.manager.register_additional_tensors.assert_not_called()
 
 
 def test_rebind_reuses_slots_and_requires_fresh_mesh_for_moved_buffers(
@@ -193,11 +177,11 @@ def test_rebind_reuses_slots_and_requires_fresh_mesh_for_moved_buffers(
 ):
     client, resources = buffered_client
     manager = resources.manager
-    first = _Source([torch.ones(8, dtype=torch.uint8).as_subclass(_HostBuffer)])
+    first = _Source()
     binding = client.bind_tensors(first)
     second = _Source(first.buffers)
     assert client.bind_tensors(second) == binding
-    assert len(manager.registrations) == 1
+    manager.register_additional_tensors.assert_called_once()
     version = WeightVersionRef("v1")
     client.publish_version(version=version)
     moved = _Source([first.buffers[0].clone()])
@@ -207,7 +191,8 @@ def test_rebind_reuses_slots_and_requires_fresh_mesh_for_moved_buffers(
     client.release_version(version=version)
 
     assert client.bind_tensors(moved) == binding
-    assert manager.retired and len(manager.registrations) == 2
+    manager.deregister_tensors.assert_called_once()
+    assert manager.register_additional_tensors.call_count == 2
     version = WeightVersionRef("v2")
     with pytest.raises(RuntimeError, match="new mesh or generation"):
         client.publish_version(version=version)
@@ -216,35 +201,74 @@ def test_rebind_reuses_slots_and_requires_fresh_mesh_for_moved_buffers(
     client.publish_version(version=version)
     moved.on_finish()
     client.release_version(version=version)
-    larger = _Source([torch.ones(16, dtype=torch.uint8).as_subclass(_HostBuffer)])
+    larger = _Source([_host_buffer(16)])
     assert client.bind_tensors(larger).logical_shard_id != binding.logical_shard_id
-    draft = _Source(larger.buffers, {("a:1", 0, "draft")})
-    assert client.bind_tensors(draft) != binding
-    assert client._runtime._readers == {"a:1/draft/0"}
 
 
-def test_failed_rebind_blocks_publication_until_retry(buffered_client, stream):
+@pytest.mark.parametrize(
+    "role, expected",
+    [("target", {"a:1/0", "b:1/0"}), ("draft", {"a:1/draft/0", "b:1/draft/0"})],
+)
+def test_reader_change_reuses_physical_registration(buffered_client, stream, role, expected):
     client, resources = buffered_client
-    source = _Source([torch.ones(8, dtype=torch.uint8).as_subclass(_HostBuffer)])
+    slot = _host_buffer()
+    original = client.bind_tensors(_Source([slot]))
+    readers = {("a:1", 0, role), ("b:1", 0, role)}
+    source = _Source([slot], readers)
+    assert client.bind_tensors(source) != original
+    resources.manager.register_additional_tensors.assert_called_once()
+    version = WeightVersionRef("v1")
+    client.publish_version(version=version)
+    metadata = resources.manifest_service.publish_metadata.call_args.kwargs["metadata"]
+    slots = decode_stable_manifest(metadata.data).slots
+    assert {s.reader_id for s in slots} == expected
+    assert {s.addr for s in slots} == {slot.data_ptr()}
+    assert len({s.header_addr for s in slots}) == 1
+    source.on_finish()
+    client.release_version(version=version)
+
+
+@pytest.mark.parametrize("damage", ["resize", "missing_header"])
+def test_invalid_registration_is_not_advertised(buffered_client, stream, damage):
+    client, _ = buffered_client
+    source = _Source()
     client.bind_tensors(source)
-    replacement = _Source([source.buffers[0].clone()])
-    register = resources.manager.register_additional_tensors
-    resources.manager.register_additional_tensors = MagicMock(
-        side_effect=RuntimeError("registration failed")
-    )
-    with pytest.raises(RuntimeError, match="registration failed"):
-        client.bind_tensors(replacement)
-    with pytest.raises(RuntimeError, match="must succeed"):
+    if damage == "resize":
+        source.buffers[0].resize_(4)
+        message = "registered buffer changed"
+    else:
+        client._runtime._bound_tensors.headers.clear()
+        message = "registered header"
+    with pytest.raises(ValueError, match=message):
         client.publish_version(version=WeightVersionRef("v1"))
     stream.start.assert_not_called()
-    resources.manager.register_additional_tensors = register
-    client.bind_tensors(replacement)
-    assert client._runtime._source is replacement
+    client._stub.CreateWeightVersionShard.assert_not_called()
+
+
+@pytest.mark.parametrize("rebind", [False, True])
+def test_failed_registration_allows_retry(buffered_client, stream, rebind):
+    client, resources = buffered_client
+    if rebind:
+        client.bind_tensors(_Source())
+    source = _Source()
+    register = resources.manager.register_additional_tensors
+    register.side_effect = RuntimeError("registration failed")
+    with pytest.raises(RuntimeError, match="registration failed"):
+        client.bind_tensors(source)
+    if rebind:
+        with pytest.raises(RuntimeError, match="must succeed"):
+            client.publish_version(version=WeightVersionRef("v1"))
+    stream.start.assert_not_called()
+    register.side_effect = None
+    client.bind_tensors(source)
+    client.publish_version(version=WeightVersionRef("v1"))
+    source.on_finish()
+    client.release_version(version=WeightVersionRef("v1"))
 
 
 def test_first_bucket_can_arrive_during_subscription(buffered_client, stream):
     client, _ = buffered_client
-    source = _Source([torch.ones(8, dtype=torch.uint8).as_subclass(_HostBuffer)])
+    source = _Source()
 
     def subscribe(*, on_bucket, on_finish):
         on_bucket(source.readers, lambda slot: {"w": slot})
@@ -263,7 +287,7 @@ def test_failed_subscription_does_not_advertise_or_start_stream(
 ):
     monkeypatch.setenv("MX_RESHARD_PUBLISH_DIGEST", "1")
     client, resources = buffered_client
-    source = _Source([torch.ones(8, dtype=torch.uint8).as_subclass(_HostBuffer)])
+    source = _Source()
     source.subscribe = MagicMock(side_effect=RuntimeError("subscription failed"))
     client.bind_tensors(source)
     source.subscribe.assert_not_called()
@@ -278,25 +302,34 @@ def test_failed_subscription_does_not_advertise_or_start_stream(
     )
 
 
-def test_invalid_buffered_publication_is_not_advertised(buffered_client):
+def test_blocked_close_keeps_trainer_alive(buffered_client, stream):
     client, resources = buffered_client
-    slot = torch.ones(8, dtype=torch.uint8).as_subclass(_HostBuffer)
-    source = _Source([slot])
-    client.bind_tensors(source)
-    client._runtime._headers.clear()
-    with pytest.raises(ValueError, match="registered header"):
-        client.publish_version(version=WeightVersionRef("v1"))
-    client._stub.CreateWeightVersionShard.assert_not_called()
-    assert client._runtime._publication is None
+    client.bind_tensors(_Source())
+    client.publish_version(version=WeightVersionRef("v1"))
+    stream.wait_drained.side_effect = TimeoutError("still has readers")
+    with pytest.raises(TimeoutError, match="still has readers"):
+        client.close()
+    assert not client._registration_stop.is_set()
+    client._channel.close.assert_not_called()
+    resources.close.assert_not_called()
+
+    stream.wait_drained.reset_mock(side_effect=True)
+    client.close()
+    stream.wait_drained.assert_called()
+    resources.close.assert_called_once()
 
 
 @pytest.mark.parametrize("offset", [0, 4, 8])
 def test_only_same_slot_can_share_storage(buffered_client, stream, offset):
     client, resources = buffered_client
-    storage = torch.ones(16, dtype=torch.uint8).as_subclass(_HostBuffer)
+    storage = _host_buffer(16)
     source = _Source([storage[:8], storage[offset : offset + 8]], {(None, 0, "target"), (None, 1, "target")})
     if offset == 8:
         client.bind_tensors(source)
+        regions = resources.manager.register_additional_tensors.call_args.args[0]
+        assert sorted(t.nbytes for t in regions.values()) == [
+            16, BUFFERED_HEADER_BYTES, BUFFERED_HEADER_BYTES
+        ]
         client.publish_version(version=WeightVersionRef("v1"))
         source.on_finish()
         client.release_version(version=WeightVersionRef("v1"))
@@ -309,7 +342,7 @@ def test_only_same_slot_can_share_storage(buffered_client, stream, offset):
 
 def test_buffered_mesh_rejects_replicas_before_subscription(buffered_client, stream):
     client, _ = buffered_client
-    source = _Source([torch.ones(8, dtype=torch.uint8).as_subclass(_HostBuffer)])
+    source = _Source()
     binding = client.bind_tensors(source)
     mesh = client._stub.GetTrainerMesh.return_value.mesh
     mesh.workers = {"trainer-r0": binding, "trainer-r1": binding}
@@ -322,9 +355,8 @@ def test_buffered_mesh_rejects_replicas_before_subscription(buffered_client, str
 @pytest.mark.parametrize("ambiguous", [False, True])
 @pytest.mark.parametrize("times_out", [False, True])
 def test_failed_publication_waits_for_running_pack(buffered_client, ambiguous, times_out):
-    client, resources = buffered_client
-    resources.manager.receive_notifications = lambda: {}
-    source = _Source([torch.ones(8, dtype=torch.uint8).as_subclass(_HostBuffer)])
+    client, _ = buffered_client
+    source = _Source()
     client.bind_tensors(source)
     version = WeightVersionRef("v1")
     if times_out:
@@ -399,10 +431,8 @@ def test_cancel_wakes_producer_waiting_for_a_busy_slot():
 
 
 def test_ambiguous_advertisement_requires_confirmed_absence(buffered_client):
-    client, resources = buffered_client
-    resources.manager.receive_notifications = lambda: {}
-    source = _Source([torch.ones(8, dtype=torch.uint8).as_subclass(_HostBuffer)])
-    client.bind_tensors(source)
+    client, _ = buffered_client
+    client.bind_tensors(_Source())
     version = WeightVersionRef("v1")
     error = grpc.RpcError()
     error.code = lambda: grpc.StatusCode.UNAVAILABLE
@@ -428,8 +458,7 @@ def test_ambiguous_advertisement_requires_confirmed_absence(buffered_client):
 
 def test_rejected_advertisement_can_retry_without_leaking_a_stream(buffered_client, stream):
     client, resources = buffered_client
-    source = _Source([torch.ones(8, dtype=torch.uint8).as_subclass(_HostBuffer)])
-    client.bind_tensors(source)
+    client.bind_tensors(_Source())
     version = WeightVersionRef("v1")
     error = grpc.RpcError()
     error.code = lambda: grpc.StatusCode.FAILED_PRECONDITION
@@ -438,32 +467,16 @@ def test_rejected_advertisement_can_retry_without_leaking_a_stream(buffered_clie
         client.publish_version(version=version)
     client.release_version(version=version)
     stream.start.assert_not_called()
-    assert client._runtime._publication is None
-    assert not client._runtime.method.published
     client.publish_version(version=version)
     stream.start.assert_called_once_with(resources.manager, timeout=123)
-    assert len(client._runtime.method.published["v1"]) == 1
     client.release_version(version=version)
 
 
-def test_staging_failure_allows_retry_but_advertisement_failure_keeps_fence(
-    buffered_client,
-    stream,
+def test_lookup_failure_allows_retry_but_advertisement_timeout_keeps_fence(
+    buffered_client, stream
 ):
-    client, resources = buffered_client
-    slot = torch.ones(8, dtype=torch.uint8).as_subclass(_HostBuffer)
-    source = _Source([slot])
-    manager = resources.manager
-    register = manager.register_additional_tensors
-    manager.register_additional_tensors = MagicMock(
-        side_effect=RuntimeError("registration failed")
-    )
-    with pytest.raises(RuntimeError, match="registration failed"):
-        client.bind_tensors(source)
-    stream.start.assert_not_called()
-    assert client._runtime._publication is None
-    manager.register_additional_tensors = register
-    client.bind_tensors(source)
+    client, _ = buffered_client
+    client.bind_tensors(_Source())
     client._stub.GetWeightVersion.side_effect = TimeoutError("lookup failed")
     with pytest.raises(TimeoutError, match="lookup failed"):
         client.publish_version(version=WeightVersionRef("v1"))
@@ -480,9 +493,7 @@ def test_staging_failure_allows_retry_but_advertisement_failure_keeps_fence(
 @pytest.mark.parametrize("checksum, strided", [(False, False), (False, True), (True, False)])
 def test_client_packs_into_registered_slots_and_encodes_views(buffered_client, checksum, strided):
     client, resources = buffered_client
-    slots = [
-        torch.empty(16, dtype=torch.uint8).as_subclass(_HostBuffer) for _ in range(2)
-    ]
+    slots = [_host_buffer(16), _host_buffer(16)]
     readers = frozenset({"a:1/0", "b:1/0"})
     incoming = [bucket_notification("v1", reader, "open", reader) for reader in readers]
     received = []
@@ -491,7 +502,7 @@ def test_client_packs_into_registered_slots_and_encodes_views(buffered_client, c
         version, session, kind, *payload = decode_bucket_notification(raw)
         if kind == "ready":
             slot, sequence, size = payload
-            header = client._runtime._headers[slot][:size].numpy().tobytes()
+            header = client._runtime._bound_tensors.headers[slot][:size].numpy().tobytes()
             received.append((slot, header))
             incoming.append(bucket_notification(version, session, "ack", session, sequence))
 
@@ -505,11 +516,8 @@ def test_client_packs_into_registered_slots_and_encodes_views(buffered_client, c
     source = _Source(slots, readers)
     client.bind_tensors(source)
     client.publish_version(version=WeightVersionRef("v1"))
-    def fail_pack(_):
-        raise RuntimeError("packing failed")
-
     with pytest.raises(RuntimeError, match="packing failed"):
-        source.on_bucket(readers, fail_pack)
+        source.on_bucket(readers, Mock(side_effect=RuntimeError("packing failed")))
     with pytest.raises(ValueError, match="current buffer"):
         source.on_bucket(readers, pack=lambda _: {"other": slots[1]})
 

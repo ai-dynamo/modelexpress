@@ -473,7 +473,7 @@ def test_resolution_checks_replica_coverage_only_in_debug_mode(
 
 @pytest.mark.parametrize("capacity", [128, 256])
 def test_debug_slot_coverage_ignores_addresses(protocol, monkeypatch, replicas, capacity):
-    from modelexpress_rl.refit.buffered_pull import PublishedSlot, SlotManifest
+    from modelexpress_rl.refit.buffered.protocol import PublishedSlot, SlotManifest
 
     monkeypatch.setenv("MX_REFIT_DEBUG_VALIDATE_REPLICAS", "1")
     for index, replica in enumerate(replicas):

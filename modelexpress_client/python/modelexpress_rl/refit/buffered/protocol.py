@@ -6,13 +6,8 @@
 from __future__ import annotations
 
 import base64
-import hashlib
 import json
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    import torch
 
 BUFFERED_SLOT_PREFIX = "mx-buffered-slot/"
 BUFFERED_HEADER_PREFIX = "mx-buffered-header/"
@@ -100,21 +95,6 @@ class SlotManifest:
         )
 
 
-def storage_span(tensor: torch.Tensor) -> torch.Tensor:
-    """Contiguous physical span starting at the first element, including padding."""
-    if tensor.is_contiguous():
-        return tensor
-    size = 1 + sum((n - 1) * stride for n, stride in zip(tensor.shape, tensor.stride()))
-    return tensor.as_strided((size if tensor.numel() else 0,), (1,))
-
-
-def bucket_checksum(tensor: torch.Tensor) -> str:
-    import torch
-
-    raw = tensor.detach().contiguous().reshape(-1).view(torch.uint8)
-    return "sha256:" + hashlib.sha256(raw.cpu().numpy()).hexdigest()
-
-
 def buffered_reader_id(engine: str | None, rank: int, role: str = "target") -> str:
     suffix = str(rank) if role == "target" else f"{role}/{rank}"
     return f"{engine}/{suffix}" if engine else suffix
@@ -123,13 +103,6 @@ def buffered_reader_id(engine: str | None, rank: int, role: str = "target") -> s
 def buffered_slot_name(reader: str, slot: int) -> str:
     """Route a stable arena registration to a rank in the rollout layout."""
     return f"{BUFFERED_SLOT_PREFIX}{reader}/{slot}"
-
-
-def buffered_slot_owner(name: str) -> tuple[str, int]:
-    reader, slot = name.removeprefix(BUFFERED_SLOT_PREFIX).rsplit("/", 1)
-    if not name.startswith(BUFFERED_SLOT_PREFIX) or not reader or not slot.isdecimal():
-        raise ValueError(f"invalid buffered trainer slot name {name!r}")
-    return reader, int(slot)
 
 
 def bucket_notification(*fields) -> bytes:

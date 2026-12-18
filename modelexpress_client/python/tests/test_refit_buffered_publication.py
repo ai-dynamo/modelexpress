@@ -11,11 +11,11 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from modelexpress.nixl_transfer import NIXL_DRAM_MEM_TYPE
-from modelexpress_rl import ModelExpressTrainerClient
-from modelexpress_rl.inference.methods import buffered_trainer
+
+from modelexpress_rl.inference.methods import buffered_session, buffered_trainer
 from modelexpress_rl.inference.plan import ResolvedTrainerSource, TrainerSourceSnapshot
-from modelexpress_rl.refit.buffered_pull import (
+from modelexpress_rl.refit.buffered import codec, layout
+from modelexpress_rl.refit.buffered.protocol import (
     SLOT_SCHEMA,
     PublishedSlot,
     SlotManifest,
@@ -23,15 +23,10 @@ from modelexpress_rl.refit.buffered_pull import (
     decode_bucket_notification,
 )
 from modelexpress_rl.refit.reshard.rendezvous import (
-    PublishedShard,
-    PublishedTensor,
     decode_stable_manifest,
-    encode_shard_table,
 )
 from modelexpress_rl.refit.reshard.transport.base import InMemoryReferenceTransport
 from modelexpress_rl.train.engines.buffered import BufferedPublication
-from modelexpress_rl.train.resources import _TrainerResources
-from modelexpress_rl.train.engines.buffered.trainer import _BufferedTrainer
 
 
 @pytest.mark.parametrize(
@@ -45,9 +40,13 @@ from modelexpress_rl.train.engines.buffered.trainer import _BufferedTrainer
     ],
 )
 def test_invalid_slot_registration(field, value):
-    slot = dict(
-        reader_id="0", slot_id=0, addr=1024, capacity_bytes=64, header_addr=2048
-    )
+    slot = {
+        "reader_id": "0",
+        "slot_id": 0,
+        "addr": 1024,
+        "capacity_bytes": 64,
+        "header_addr": 2048,
+    }
     slot[field] = value
     with pytest.raises(ValueError, match="invalid trainer slot"):
         decode_stable_manifest(
@@ -103,32 +102,27 @@ def _next_notification(agent):
 
 
 def test_buffered_reader_rechecks_notifications_before_sleeping(monkeypatch):
-    monkeypatch.setattr(
-        buffered_trainer.BufferedTrainerNixlUpdateMethod,
-        "_register_destination",
-        Mock(),
-    )
     agents = {}
     trainer = _Agent("trainer", agents)
     rollout = _Agent("rollout", agents)
     sleep = Mock()
     monkeypatch.setattr(
-        buffered_trainer, "time", SimpleNamespace(monotonic=lambda: 0, sleep=sleep)
+        buffered_session, "time", SimpleNamespace(monotonic=lambda: 0, sleep=sleep)
     )
-    monkeypatch.setattr(
-        buffered_trainer, "NixlTransferManager", lambda **kwargs: rollout
+    monkeypatch.setattr(buffered_session, "NixlReshardTransport", Mock())
+    read = SimpleNamespace(
+        agent_name="trainer", version_id="v1", slots={0: SimpleNamespace(reader_id="0")}
     )
-    method = buffered_trainer.BufferedTrainerNixlUpdateMethod(
-        reader_id="0", device_id=0, worker_id="rollout", tensors=dict, timeout=2
-    )
-    read = SimpleNamespace(agent_name="trainer", version_id="v1")
-    notifications = method._bucket_notifications(read, "session")
+    session = buffered_session.PullSession(rollout, Mock(), read, 2)
+    notifications = session._bucket_notifications()
 
     trainer.send_notification(
-        "rollout", bucket_notification("v1", "session", "ready", 0, 0, 5)
+        "rollout", bucket_notification("v1", session._session_id, "ready", 0, 0, 5)
     )
     assert next(notifications) == ["ready", 0, 0, 5]
-    trainer.send_notification("rollout", bucket_notification("v1", "session", "end"))
+    trainer.send_notification(
+        "rollout", bucket_notification("v1", session._session_id, "end")
+    )
     assert next(notifications) == ["end"]
     sleep.assert_not_called()
 
@@ -139,7 +133,10 @@ def test_idle_stream_survives_late_open_and_slow_packing():
     reader = _Agent("rollout", agents)
     readers = frozenset({"0"})
     publication = BufferedPublication(
-        version_id="v1", slots=1, readers=readers, headers={0: torch.empty(16, dtype=torch.uint8)}
+        version_id="v1",
+        slots=1,
+        readers=readers,
+        headers={0: torch.empty(16, dtype=torch.uint8)},
     )
     publication.start(trainer, timeout=0.1)
     time.sleep(0.2)
@@ -149,7 +146,9 @@ def test_idle_stream_survives_late_open_and_slow_packing():
     for sequence in range(2):
         publication.publish(0, b"header", readers=readers)
         assert _next_notification(reader) == ["v1", "s", "ready", 0, sequence, 6]
-        reader.send_notification("trainer", bucket_notification("v1", "s", "ack", "0", sequence))
+        reader.send_notification(
+            "trainer", bucket_notification("v1", "s", "ack", "0", sequence)
+        )
         publication.wait_reusable(0, timeout=2)
         assert not publication.cancel_if_unopened(timeout=0)
         time.sleep(0.2)
@@ -165,7 +164,9 @@ def test_slot_reuse_requires_all_readers_and_exact_publication_session():
     r1 = _Agent("rank1", agents)
     readers = frozenset({"0", "1"})
     header = torch.empty(16, dtype=torch.uint8)
-    publication = BufferedPublication(version_id="v1", slots=1, readers=readers, headers={0: header})
+    publication = BufferedPublication(
+        version_id="v1", slots=1, readers=readers, headers={0: header}
+    )
     publication.start(trainer, timeout=2)
     publication.publish(0, b"first", readers=readers)
     for agent, rank in [(r0, "0"), (r1, "1")]:
@@ -199,87 +200,72 @@ def test_slot_reuse_requires_all_readers_and_exact_publication_session():
     publication.wait_drained(timeout=2)
 
 
-def _published_tensor(name, source):
-    shape = tuple(source.shape)
-    return PublishedTensor(
-        name,
-        str(source.dtype),
-        source.element_size(),
-        shape,
-        [
-            PublishedShard(
-                "trainer",
-                0,
-                source.data_ptr(),
-                (0,) * source.ndim,
-                shape,
-                stride=None if source.is_contiguous() else source.stride(),
-                memory_type=NIXL_DRAM_MEM_TYPE,
-            )
-        ],
-    )
-
-
 @pytest.mark.parametrize("offset", [-2, 2])
 def test_bucket_must_fit_in_registered_slot(offset):
     source = torch.ones(4, dtype=torch.bfloat16)
-    slot = PublishedSlot("0", 0, source.data_ptr(), source.nbytes, 2048)
-    tensor = _published_tensor("w", source)
-    tensor.shards[0].addr += offset
+    slot = PublishedSlot("0", 0, source.data_ptr() + offset, source.nbytes, 2048)
+    metadata = codec.encode_bucket({"w": source}, source, "trainer", checksum=False)
     with pytest.raises(ValueError, match="invalid buffered metadata"):
-        buffered_trainer.BufferedTrainerNixlUpdateMethod._descriptors(
-            encode_shard_table([tensor]), "trainer", slot, {"w": torch.zeros_like(source)}
+        codec.plan_bucket_reads(
+            metadata, "trainer", slot, {"w": torch.zeros_like(source)}
         )
 
 
-def test_registration_rejects_overlapping_writes_but_accepts_interleaved_views(monkeypatch):
-    manager = Mock()
-    monkeypatch.setattr(buffered_trainer, "NixlTransferManager", lambda **kwargs: manager)
+@pytest.fixture
+def rollout(monkeypatch):
+    agents = {}
+    agent = _Agent("rollout", agents)
+    agent.initialize = Mock()
+    agent.register_tensors = Mock()
+    agent.register_additional_tensors = Mock()
+    agent.shutdown = Mock()
+    monkeypatch.setattr(
+        buffered_trainer, "NixlTransferManager", Mock(return_value=agent)
+    )
     monkeypatch.setattr(torch.Tensor, "is_cuda", True)
+    # Only the destination header needs a pinned allocator.
+    cpu = SimpleNamespace(
+        empty=lambda size, *, dtype, pin_memory: torch.empty(size, dtype=dtype),
+        uint8=torch.uint8,
+    )
+    monkeypatch.setattr(buffered_trainer, "torch", cpu)
+    return agent
+
+
+def test_registration_rejects_overlapping_writes_but_accepts_interleaved_views(rollout):
     weights = torch.zeros(4)
-    tensors = {"first": weights, "second": weights[1:3]}
-    header = torch.empty(buffered_trainer.BUFFERED_HEADER_BYTES, dtype=torch.uint8)
-    monkeypatch.setattr(buffered_trainer.torch, "empty", Mock(return_value=header))
-
-    def register():
-        return buffered_trainer.BufferedTrainerNixlUpdateMethod(
-            reader_id="0", device_id=0, worker_id="rollout", tensors=lambda: tensors, timeout=1
-        )
-
     with pytest.raises(ValueError, match="overlap.*first.*second"):
-        register()
-    manager.initialize.assert_not_called()
+        buffered_trainer.RegisteredDestination(
+            "rollout", 0, {"first": weights, "second": weights[1:3]}
+        )
+    rollout.initialize.assert_not_called()
+    destination = buffered_trainer.RegisteredDestination(
+        "rollout", 0, {"first": weights[::2], "second": weights[1::2]}
+    )
+    rollout.register_tensors.assert_called_once()
+    destination.close()
 
-    tensors = {"first": weights[::2], "second": weights[1::2]}
-    method = register()
-    manager.register_tensors.assert_called_once()
-    method.close()
 
-
-def test_register_mixed_destination_dtypes(monkeypatch):
-    manager = Mock()
-    monkeypatch.setattr(buffered_trainer, "NixlTransferManager", lambda **kwargs: manager)
+def test_register_mixed_destination_dtypes_once(rollout):
     tensors = {
-        str(dtype): Mock(is_cuda=True, dtype=dtype, shape=(2,))
+        str(dtype): torch.zeros(2, dtype=dtype)
         for dtype in (torch.float16, torch.bfloat16, torch.float32)
     }
-    header = torch.empty(buffered_trainer.BUFFERED_HEADER_BYTES, dtype=torch.uint8)
-    monkeypatch.setattr(buffered_trainer.torch, "empty", Mock(return_value=header))
-    method = buffered_trainer.BufferedTrainerNixlUpdateMethod(
-        reader_id="0", device_id=0, worker_id="rollout", tensors=lambda: tensors, timeout=1
-    )
-    manager.initialize.assert_called_once_with()
-    manager.register_tensors.assert_called_once_with(tensors)
-    monkeypatch.setattr(method, "_resolve_read", Mock())
-    for version_id in ("v1", "v2"):
-        method.prepare(
-            version=SimpleNamespace(version_id=version_id),
-            source=Mock(spec=ResolvedTrainerSource),
+    destination = buffered_trainer.RegisteredDestination("rollout", 0, tensors)
+    rollout.initialize.assert_called_once_with()
+    for version in ("v1", "v2"):
+        read = buffered_session.BufferedRead(
+            version,
+            "trainer:19000",
+            "trainer",
+            b"trainer",
+            {0: PublishedSlot("0", 0, 1024, 64, 2048)},
         )
-    manager.register_tensors.assert_called_once_with(tensors)
-    manager.register_additional_tensors.assert_called_once()
-    method.close()
-    manager.shutdown.assert_called_once_with()
+        destination.session(read, tensors, timeout=1)
+    rollout.register_tensors.assert_called_once_with(tensors)
+    rollout.register_additional_tensors.assert_called_once()
+    destination.close()
+    rollout.shutdown.assert_called_once_with()
 
 
 def test_mixed_bucket_uses_each_parameter_dtype_and_rejects_equal_width_mismatch():
@@ -292,44 +278,28 @@ def test_mixed_bucket_uses_each_parameter_dtype_and_rejects_equal_width_mismatch
         "proj.weight": slot[24:32].view(torch.float8_e4m3fn),
         "proj.weight_scale_inv": slot[32:].view(torch.float32),
     }
-    metadata = encode_shard_table([_published_tensor(k, v) for k, v in sources.items()])
+    metadata = codec.encode_bucket(sources, slot, "trainer", checksum=False)
     targets = {k: torch.empty_like(v) for k, v in sources.items()}
-    descriptors = buffered_trainer.BufferedTrainerNixlUpdateMethod._descriptors
-    reads = descriptors(metadata, "trainer", registration, targets.copy())
-    InMemoryReferenceTransport().read(reads)
+    reads = codec.plan_bucket_reads(metadata, "trainer", registration, targets.copy())
+    InMemoryReferenceTransport().read(reads.descriptors)
     for name, value in targets.items():
         assert torch.equal(value.view(torch.uint8), sources[name].view(torch.uint8))
 
     targets["half"] = torch.empty(4, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="invalid buffered metadata"):
-        descriptors(metadata, "trainer", registration, targets)
+        codec.plan_bucket_reads(metadata, "trainer", registration, targets)
 
 
-@pytest.mark.parametrize("failure", [None, "read", "descriptor", "moved", "checksum"])
-def test_buffered_pull_copies_new_bytes_after_reusing_the_slot(monkeypatch, failure):
-    monkeypatch.setattr(
-        buffered_trainer.BufferedTrainerNixlUpdateMethod,
-        "_register_destination",
-        Mock(),
-    )
-    agents = {}
-    trainer = _Agent("trainer", agents)
-    rollout = _Agent("rollout", agents)
+@pytest.fixture
+def transfer(monkeypatch, rollout):
+    trainer = _Agent("trainer", rollout.agents)
     transport = InMemoryReferenceTransport()
-    if failure == "read":
-
-        def fail(*args):
-            raise TimeoutError("native read timed out")
-
-        transport.read = fail
     monkeypatch.setattr(
-        buffered_trainer, "NixlTransferManager", lambda **kwargs: rollout
-    )
-    monkeypatch.setattr(
-        buffered_trainer, "NixlReshardTransport", lambda *args, **kwargs: transport
+        buffered_session, "NixlReshardTransport", Mock(return_value=transport)
     )
     slot = torch.tensor([1, 3, 2, 4], dtype=torch.bfloat16)
     targets = {name: torch.zeros_like(slot) for name in ("first", "second")}
+    header = torch.empty(buffered_trainer.BUFFERED_HEADER_BYTES, dtype=torch.uint8)
     method = buffered_trainer.BufferedTrainerNixlUpdateMethod(
         reader_id="engine:1234/0",
         device_id=0,
@@ -337,13 +307,10 @@ def test_buffered_pull_copies_new_bytes_after_reusing_the_slot(monkeypatch, fail
         tensors=lambda: targets.copy(),
         timeout=2,
     )
-    method._registered = method._destination_layout(targets)
-    method._header = torch.empty(
-        buffered_trainer.BUFFERED_HEADER_BYTES, dtype=torch.uint8
-    )
     readers = frozenset({"0"})
-    header = torch.empty_like(method._header)
-    publication = BufferedPublication(version_id="v1", slots=1, readers=readers, headers={0: header})
+    publication = BufferedPublication(
+        version_id="v1", slots=1, readers=readers, headers={0: header}
+    )
     publication.start(trainer, timeout=2)
     metadata = SlotManifest(
         b"trainer",
@@ -359,103 +326,129 @@ def test_buffered_pull_copies_new_bytes_after_reusing_the_slot(monkeypatch, fail
             )
         ),
     )
-    first = _published_tensor("unknown" if failure == "descriptor" else "first", slot)
-    first.shards[0].digest = buffered_trainer.bucket_checksum(slot)
-    publication.publish(0, encode_shard_table([first]), readers=readers)
-    if failure == "checksum":
-        slot.neg_()
 
     def pull():
         with method.installation_context(prepared):
             pass
 
-    if failure == "moved":
+    def publish(name, *, checksum=True):
+        metadata = codec.encode_bucket({name: slot}, slot, "trainer", checksum=checksum)
+        publication.publish(0, metadata, readers=readers)
+
+    return SimpleNamespace(
+        pull=pull,
+        publish=publish,
+        publication=publication,
+        method=method,
+        prepared=prepared,
+        slot=slot,
+        targets=targets,
+        transport=transport,
+    )
+
+
+@pytest.mark.parametrize(
+    "failure, error, message",
+    [
+        ("read", TimeoutError, "native read"),
+        ("descriptor", ValueError, "unexpected or repeated rollout weight"),
+        ("checksum", ValueError, "checksum mismatch"),
+    ],
+)
+def test_failed_pull_blocks_retry_and_slot_reuse(transfer, failure, error, message):
+    transfer.publish("unknown" if failure == "descriptor" else "first")
+    if failure == "checksum":
+        transfer.slot.neg_()
+    if failure == "read":
+        transfer.transport.read = Mock(
+            side_effect=TimeoutError("native read timed out")
+        )
+    with pytest.raises(error, match=message):
+        transfer.pull()
+    mutated = transfer.method.mutated_during_installation_context(transfer.prepared)
+    assert mutated is (failure != "descriptor")
+    with pytest.raises(RuntimeError, match="restarting the generator"):
+        transfer.pull()
+    with pytest.raises(TimeoutError, match="still has readers"):
+        transfer.publication.wait_reusable(0, timeout=0)
+    with pytest.raises(RuntimeError, match="retain registered"):
+        transfer.method.validate_close()
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_buffered_pull_copies_new_bytes_after_reusing_the_slot(
+    transfer, rollout, moved
+):
+    slot, targets = transfer.slot, transfer.targets
+    transfer.publish("first")
+    if moved:
         old_tensor = targets["first"]
         targets["first"] = old_tensor.clone()
-        rollout.shutdown = Mock()
-
-        def register(tensors):
-            method._registered = method._destination_layout(tensors)
-            method._header = torch.empty_like(header)
-
-        monkeypatch.setattr(method, "_register_destination", register)
-
     with ThreadPoolExecutor(max_workers=1) as executor:
-        future = executor.submit(pull)
-        if failure in ("checksum", "read", "descriptor"):
-            error, message = {
-                "read": (TimeoutError, "native read"),
-                "descriptor": (ValueError, "unexpected or repeated rollout weight"),
-                "checksum": (ValueError, "checksum mismatch"),
-            }[failure]
-            with pytest.raises(error, match=message):
-                future.result(timeout=2)
-            assert prepared.staged.started is (failure != "descriptor")
-            with pytest.raises(RuntimeError, match="restarting the generator"):
-                pull()
-            with pytest.raises(TimeoutError, match="still has readers"):
-                publication.wait_reusable(0, timeout=0)
-            with pytest.raises(RuntimeError, match="retain registered"):
-                method.validate_close()
-            return
-        publication.wait_reusable(0, timeout=2)
+        future = executor.submit(transfer.pull)
+        transfer.publication.wait_reusable(0, timeout=2)
         original = slot.clone()
         slot.neg_()
-        publication.publish(
-            0, encode_shard_table([_published_tensor("second", slot)]), readers=readers
-        )
-        publication.finish()
+        transfer.publish("second", checksum=False)
+        transfer.publication.finish()
         future.result(timeout=2)
-    if failure == "moved":
+    if moved:
         rollout.shutdown.assert_called_once()
+        assert rollout.register_tensors.call_count == 2
         assert not old_tensor.any()
     assert torch.equal(targets["first"].view(torch.int16), original.view(torch.int16))
     assert torch.equal(targets["second"].view(torch.int16), slot.view(torch.int16))
-    assert prepared.metrics["bytes_received"] == 2 * slot.nbytes
-    publication.wait_drained(timeout=2)
+    assert transfer.prepared.metrics["bytes_received"] == 2 * slot.nbytes
+    transfer.publication.wait_drained(timeout=2)
 
 
-def test_blocked_trainer_close_preserves_publication_and_client():
-    client = ModelExpressTrainerClient()
-    resources = _TrainerResources(
-        manager=Mock(),
-        manifest_service=Mock(),
-        server=Mock(),
-        worker_endpoint="trainer",
+@pytest.mark.parametrize("supply_scale", [False, True])
+def test_buffered_pull_keeps_optional_scale_unless_supplied(monkeypatch, supply_scale):
+    monkeypatch.setattr(
+        buffered_session,
+        "NixlReshardTransport",
+        lambda *args, **kwargs: InMemoryReferenceTransport(),
     )
-    publication = Mock()
-    publication.wait_drained.side_effect = TimeoutError("publication still has readers")
-    runtime = _BufferedTrainer(resources=resources, full_tensor_factory=Mock(), timeout=1)
-    runtime._publication = publication
-    client._runtime = runtime
-    client._channel = Mock()
-    client._registration_thread = Mock()
+    slot = torch.tensor([2.0, 3.0])
+    targets = {"weight": torch.tensor(0.0), "attn.k_scale": torch.tensor(1.0)}
+    read = buffered_session.BufferedRead(
+        "v1",
+        "trainer:19000",
+        "trainer",
+        b"trainer",
+        {0: PublishedSlot("0", 0, slot.data_ptr(), slot.nbytes, 2048)},
+    )
+    sources = {"weight": slot[0]}
+    if supply_scale:
+        sources["attn.k_scale"] = slot[1]
+    metadata = codec.encode_bucket(sources, slot, "trainer", checksum=False)
 
-    with pytest.raises(TimeoutError, match="still has readers"):
-        client.close()
-    assert client._runtime is runtime
-    assert runtime._publication is publication
-    assert not client._registration_stop.is_set()
-    client._channel.close.assert_not_called()
-    resources.manager.shutdown.assert_not_called()
+    def pull():
+        session = buffered_session.PullSession(Mock(), Mock(), read, 2)
+        session._buckets = lambda: [(0, 0, metadata)]
+        session.pull_into(targets, lambda name, tensor: name == "attn.k_scale")
 
-    publication.wait_drained.side_effect = None
-    client.close()
-    resources.manager.shutdown.assert_called_once()
+    pull()
+    assert targets["weight"].item() == 2.0
+    assert targets["attn.k_scale"].item() == (3.0 if supply_scale else 1.0)
+
+    targets["missing"] = torch.tensor(0.0)
+    with pytest.raises(ValueError, match="missing"):
+        pull()
 
 
 def test_fragmented_pull_builds_descriptors_lazily(monkeypatch):
     source = torch.arange(128)
     target = torch.full_like(source, -1)
     slot = PublishedSlot("0", 0, source.data_ptr(), source.nbytes, 2048)
-    metadata = encode_shard_table([_published_tensor("w", source[::2])])
-    build = Mock(wraps=buffered_trainer.ReadDescriptor)
-    monkeypatch.setattr(buffered_trainer, "ReadDescriptor", build)
-    reads = buffered_trainer.BufferedTrainerNixlUpdateMethod._descriptors(
-        metadata, "trainer", slot, {"w": target[::2]}
+    metadata = codec.encode_bucket(
+        {"w": source[::2]}, source, "trainer", checksum=False
     )
+    build = Mock(wraps=layout.ReadDescriptor)
+    monkeypatch.setattr(layout, "ReadDescriptor", build)
+    reads = codec.plan_bucket_reads(metadata, "trainer", slot, {"w": target[::2]})
     build.assert_not_called()
-    InMemoryReferenceTransport().read(reads)
+    InMemoryReferenceTransport().read(reads.descriptors)
     assert torch.equal(target[::2], source[::2])
     assert (target[1::2] == -1).all()
 
@@ -464,11 +457,12 @@ def test_strided_pull_preserves_shared_storage_gaps():
     source = torch.arange(12).view(3, 4)
     target = torch.full_like(source, -1)
     slot = PublishedSlot("0", 0, source.data_ptr(), source.nbytes, 2048)
-    metadata = encode_shard_table([_published_tensor("w", source[:, :2].t())])
-    descriptors = buffered_trainer.BufferedTrainerNixlUpdateMethod._descriptors
-    reads = descriptors(metadata, "trainer", slot, {"w": target[:, :2].t()})
-    InMemoryReferenceTransport().read(reads)
+    metadata = codec.encode_bucket(
+        {"w": source[:, :2].t()}, source, "trainer", checksum=False
+    )
+    reads = codec.plan_bucket_reads(metadata, "trainer", slot, {"w": target[:, :2].t()})
+    InMemoryReferenceTransport().read(reads.descriptors)
     assert torch.equal(target[:, :2], source[:, :2])
     assert (target[:, 2:] == -1).all()
     with pytest.raises(ValueError, match="invalid buffered metadata"):
-        descriptors(metadata, "trainer", slot, {"w": target[:2, :3]})
+        codec.plan_bucket_reads(metadata, "trainer", slot, {"w": target[:2, :3]})

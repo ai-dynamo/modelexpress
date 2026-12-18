@@ -11,15 +11,16 @@ from typing import TYPE_CHECKING
 import grpc
 import torch
 
-from ....refit.buffered_pull import (
+from .... import envs
+from ....refit.buffered.codec import encode_bucket
+from ....refit.buffered.protocol import (
     BUFFERED_HEADER_BYTES,
-    BUFFERED_HEADER_PREFIX,
     buffered_reader_id,
-    buffered_slot_name,
 )
 from ....version import TrainerTensorsMetadata, WeightVersionRef
 from ...context import BufferedTensorSource
 from ...runtime import TrainerRuntime
+from .adapter import SlotBinding
 from .publisher import BufferedPublication
 
 if TYPE_CHECKING:
@@ -47,10 +48,7 @@ class _BufferedTrainer(TrainerRuntime):
         )
         self._manager = resources.manager
         self._timeout = timeout
-        self._source: BufferedTensorSource | None = None
-        self._slots: tuple[torch.Tensor, ...] = ()
-        self._readers: frozenset[str] = frozenset()
-        self._headers: dict[int, torch.Tensor] = {}
+        self._bound_tensors: SlotBinding | None = None
         self._publication: BufferedPublication | None = None
         self._publish_uncertain = False
 
@@ -63,42 +61,32 @@ class _BufferedTrainer(TrainerRuntime):
         readers = frozenset(buffered_reader_id(*reader) for reader in source.readers)
         if not slots or not readers:
             raise ValueError("at least one buffer and reader are required")
-        headers = self._headers
-        if len(headers) != len(slots):
+        previous = self._bound_tensors
+        if previous is not None and len(previous.headers) == len(slots):
+            headers = previous.headers
+        else:
             headers = {i: _allocate_header() for i in range(len(slots))}
-        buffers = {
-            buffered_slot_name(reader, index): slot
-            for index, slot in enumerate(slots)
-            for reader in readers
-        }
-        buffers.update(
-            (f"{BUFFERED_HEADER_PREFIX}{index}", header)
-            for index, header in headers.items()
-        )
-        binding = self._bind(buffers)
-        self._source = source
-        self._slots = slots
-        self._readers = readers
-        self._headers = headers
-        return binding
+        return self._bind(SlotBinding(source, slots, headers, readers))
 
     def publish_bound(self, *, version: WeightVersionRef) -> None:
         """Subscribe before advertising so readers never see an unprepared source."""
-        if self._source is None:
+        binding = self._bound_tensors
+        if binding is None:
             raise RuntimeError("bind_tensors() must be called before publication")
         if self._publication is not None:
             raise RuntimeError("a buffered trainer version is already active")
         publication = BufferedPublication(
             version_id=version.version_id,
-            slots=len(self._slots),
-            readers=self._readers,
-            headers=self._headers,
+            slots=len(binding.buffers),
+            readers=binding.readers,
+            headers=binding.headers,
         )
 
         self._publish_uncertain = False
         try:
             self._stage_and_publish(
-                version=version, before_advertise=lambda: self._subscribe(publication)
+                version=version,
+                before_advertise=lambda: self._subscribe(publication, binding),
             )
         except grpc.RpcError as error:
             if self._publication is not publication:
@@ -116,27 +104,30 @@ class _BufferedTrainer(TrainerRuntime):
             raise
         finally:
             # An ambiguous RPC outcome can still grant readers access.
-            if self._publication is publication and not publication._cancelled:
+            if self._publication is publication and not publication.cancelled:
                 publication.start(self._manager, timeout=self._timeout)
 
-    def _subscribe(self, publication: BufferedPublication) -> None:
-        assert self._source is not None
-
+    def _subscribe(
+        self, publication: BufferedPublication, binding: SlotBinding
+    ) -> None:
         def on_bucket(readers, pack, *, checksum=False):
-            if self._publication is not publication:
+            current = self._bound_tensors
+            if self._publication is not publication or current is None:
                 raise RuntimeError("no active publication for this callback")
-            publication._pack_bucket(
-                frozenset(buffered_reader_id(*reader) for reader in readers),
-                pack,
-                self._slots,
-                self._manager.agent_name,
-                checksum=checksum,
-                timeout=self._timeout,
-            )
+            targets = frozenset(buffered_reader_id(*reader) for reader in readers)
+            with publication.acquire_slot(targets, timeout=self._timeout) as slot:
+                buffer = current.buffers[slot]
+                header = encode_bucket(
+                    pack(buffer),
+                    buffer,
+                    self._manager.agent_name,
+                    checksum=checksum or envs.MX_RESHARD_PUBLISH_DIGEST,
+                )
+                publication.publish(slot, header, readers=targets)
 
         self._publication = publication
         try:
-            self._source.subscribe(on_bucket=on_bucket, on_finish=publication.finish)
+            binding.source.subscribe(on_bucket=on_bucket, on_finish=publication.finish)
         except BaseException:
             self._publication = None
             raise
@@ -156,11 +147,12 @@ class _BufferedTrainer(TrainerRuntime):
             raise ValueError("buffered trainer version is not active")
         # A timed-out cancellation already fenced readers. Retry the pack wait
         # before discarding the local version and allowing slot reuse.
-        if self._publication._cancelled or (
-            self._publish_uncertain and not self._full_tensor().has_remote_shard(version)
-        ):
-            if self._discard_unopened(version):
-                return
+        should_cancel = self._publication.cancelled or (
+            self._publish_uncertain
+            and not self._full_tensor().has_remote_shard(version)
+        )
+        if should_cancel and self._discard_unopened(version):
+            return
         self._publication.wait_drained(timeout=self._timeout)
         super().release(version=version)
         self._publication = None
@@ -168,13 +160,6 @@ class _BufferedTrainer(TrainerRuntime):
     def validate_close(self) -> None:
         if self._publication is not None:
             self._publication.wait_drained(timeout=0)
-
-    def close(self) -> None:
-        super().close()
-        self._publication = None
-        self._source = None
-        self._slots = ()
-        self._headers.clear()
 
 
 def _allocate_header() -> torch.Tensor:

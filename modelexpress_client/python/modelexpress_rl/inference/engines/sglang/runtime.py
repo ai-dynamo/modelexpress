@@ -5,10 +5,31 @@
 
 from __future__ import annotations
 
-from ....refit.buffered_pull import buffered_reader_id
+import torch
+
+from ....refit.buffered.protocol import buffered_reader_id
 from ...plan import PreparedRuntimeTensors
 from ...runtime import BufferedTrainerCapability, EngineRuntime
 from .installer import _SglangInstaller
+
+
+def _validate_trainer_receiver(parallel) -> None:
+    # A slot is addressed by engine, TP rank and role. Attention DP groups
+    # partition TP ranks, while independent DP replicas and PP stages repeat them.
+    if parallel.dp_size != 1 or parallel.pp_size != 1:
+        raise ValueError(
+            "trainer-packed refit requires one rollout replica and one pipeline stage"
+        )
+
+
+def _is_optional_kv_scale(name: str, param: torch.Tensor) -> bool:
+    # SGLang initializes these scales locally when the checkpoint omits them.
+    return (
+        name.rsplit(".", 1)[-1] in ("k_scale", "v_scale")
+        and getattr(param, "_skip_weight_check", False)
+        and param.dtype == torch.float32
+        and param.numel() == 1
+    )
 
 
 def create_trainer_engine_runtime(runner) -> EngineRuntime:
@@ -16,12 +37,9 @@ def create_trainer_engine_runtime(runner) -> EngineRuntime:
     from sglang.srt.runtime_context import get_parallel
 
     parallel = get_parallel()
+    _validate_trainer_receiver(parallel)
     role = "draft" if getattr(runner, "is_draft_worker", False) else "target"
     engine = getattr(runner.server_args, "dist_init_addr", None)
-    if parallel.dp_size != 1 or parallel.pp_size != 1:
-        raise ValueError(
-            "trainer-packed refit requires one rollout replica and one pipeline stage"
-        )
     return EngineRuntime(
         model_name=runner.model_config.model_path,
         installer=_SglangInstaller(
@@ -29,8 +47,8 @@ def create_trainer_engine_runtime(runner) -> EngineRuntime:
         ),
         buffered_trainer=BufferedTrainerCapability(
             device_id=runner.gpu_id,
-            worker_rank=parallel.tp_rank,
             reader_id=buffered_reader_id(engine, parallel.tp_rank, role),
             parameters=lambda: dict(runner.model.named_parameters()),
+            is_optional=_is_optional_kv_scale,
         ),
     )

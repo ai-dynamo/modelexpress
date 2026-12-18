@@ -19,7 +19,7 @@ from modelexpress.nixl_transfer import (
     NIXL_MEM_TYPES,
     NIXL_VRAM_MEM_TYPE,
 )
-from modelexpress_rl.refit.buffered_pull import SLOT_SCHEMA, SlotManifest
+from modelexpress_rl.refit.buffered.protocol import SLOT_SCHEMA, SlotManifest
 from modelexpress_rl.refit.reshard.slice_plan import Shard
 from modelexpress_rl.refit.reshard.transfer_plan import SourceInfo
 

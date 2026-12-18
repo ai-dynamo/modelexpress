@@ -13,7 +13,7 @@ from time import perf_counter
 
 import grpc
 from modelexpress_rl import envs
-from modelexpress_rl.refit.buffered_pull import SLOT_SCHEMA, SlotManifest
+from modelexpress_rl.refit.buffered.protocol import SLOT_SCHEMA, SlotManifest
 from modelexpress_rl.refit.reshard.rendezvous import decode_stable_manifest
 from modelexpress_rl.refit.timing import add_refit_duration, refit_span
 

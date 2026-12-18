@@ -146,8 +146,15 @@ Leave `--sglang-modelexpress-config` unset. The bootstrap server supplies
 rank layout information. MX registers the GPU parameters for NIXL reads,
 so this path does not need SGLang's native P2P seed flags.
 
-Use one data-parallel replica and one pipeline stage per engine. Separate
-engines with matching rank layouts can share a packed group. For block
+Use one independent data-parallel replica and one pipeline stage per engine.
+Attention DP partitions the TP ranks within that replica. It requires an
+SGLang build that collects replies from every attention-DP leader for the
+ModelExpress endpoint, including when local control broadcast is enabled.
+
+A frozen speculative draft keeps its startup weights. Training the draft
+alongside the target is unsupported.
+
+Separate engines with matching rank layouts can share a packed group. For block
 quantization, choose a parallel layout that keeps each shard aligned with
 the checkpoint's quantization blocks. Enable `--check-weight-transfer-checksum`
 in Miles or set `MX_RESHARD_PUBLISH_DIGEST` on the trainer to verify each

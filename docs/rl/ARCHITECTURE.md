@@ -794,6 +794,12 @@ Miles packs weights into the layout each SGLang rank expects. While Miles
 fills one pinned host buffer, SGLang can pull the previous group from the
 other. This lets each sender stream a model larger than its two buffers.
 
+The receiver identifies each reader by engine, global TP rank and runner role.
+Independent DP replicas and pipeline stages repeat those coordinates, so MX
+rejects them before registering buffers. Attention DP partitions the TP ranks
+and works with either control broadcast scope when the scheduler dispatches
+to all ranks. A target-only update leaves a frozen draft alone.
+
 **Setup.** For `TRAINER`, the ModelExpress SGLang plugin initializes the
 rank's NIXL agent and registers the loaded GPU weights at engine startup.
 The first refit connects to the trainer. If the weights move, the receiver
@@ -801,8 +807,10 @@ registers their new storage before pulling. Registration rejects parameters
 that write to the same bytes. Disjoint strided views can share storage.
 
 Each sender calls `trainer.bind_tensors(source)` with a
-`BufferedTensorSource`. The MX trainer client registers the buffers and
-returns the sender's shard metadata. Miles collects the bindings across
+`BufferedTensorSource`. A `SlotBinding` separates physical host buffers and
+headers from logical reader assignments. Changing readers updates the mesh
+binding and slot manifest while reusing unchanged NIXL registrations.
+Miles collects the bindings across
 trainer ranks and uses the MX control client to create a trainer mesh.
 Before the first publication in each mesh generation, buffered senders
 reject replicated logical shards. A generator selects just one replica,
@@ -832,13 +840,18 @@ The mesh creation key tracks the binding generation independently of the step.
    For each parameter group, Miles calls `on_bucket(readers, pack)`. MX waits
    for a free slot, calls `pack(slot)` on the producer thread, and tells the
    selected readers which tensors are ready.
-3. Each rank's MX generator client checks the bucket header against the live
-   parameters, reads directly into GPU memory in bounded NIXL batches, and verifies any
-   supplied checksum before acknowledging the bucket. MX lets the sender
-   overwrite the slot only after all selected readers acknowledge it.
+3. A `PullSession` consumes one version using the engine's long-lived
+   `RegisteredDestination`. The shared bucket codec encodes the trainer's views
+   and checks the entire header against live parameters before issuing reads.
+   The session reads directly into GPU memory in bounded batches and verifies
+   supplied checksums. The sender can reuse a slot only after every selected
+   reader acknowledges it.
 4. Miles calls `on_finish()` once packing ends, including on a packing error.
    This ends the stream. On success, SGLang runs post-load processing after
-   all parameters arrive. Miles waits for installation, records the training
+   all required parameters arrive. SGLang keeps its local scalar FP32 KV-cache
+   scales (`k_scale`, `v_scale`) when marked `_skip_weight_check` and omitted by
+   the trainer. MX validates and transfers supplied scales like other weights.
+   Miles waits for installation, records the training
    version on the engines, and calls `trainer.release_version(version=version.ref)`
    on each sender. Rank zero deletes the MX version and resumes generation
    after every sender releases it.

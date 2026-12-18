@@ -408,8 +408,39 @@ def test_packed_refit_uses_engine_and_rank_for_routing(
             sglang_runtime.create_trainer_engine_runtime(runner)
         return
     runtime = sglang_runtime.create_trainer_engine_runtime(runner)
-    assert runtime.buffered_trainer.worker_rank == parallel.tp_rank
     assert runtime.buffered_trainer.reader_id == "engine:1234/0"
+    assert runtime.buffered_trainer.is_optional is sglang_runtime._is_optional_kv_scale
+
+
+def test_only_marked_scalar_fp32_kv_scales_are_optional():
+    optional = sglang_runtime._is_optional_kv_scale
+    scale = torch.tensor(1.0, dtype=torch.float32)
+    assert not optional("layer.attn.k_scale", scale)
+    scale._skip_weight_check = True
+    assert optional("layer.attn.k_scale", scale)
+    assert optional("layer.attn.v_scale", scale)
+    assert not optional("layer.proj.weight_scale_inv", scale)
+    assert not optional("layer.attn.weight", scale)
+    for other in (torch.ones(2), torch.ones(1, dtype=torch.bfloat16)):
+        other._skip_weight_check = True
+        assert not optional("layer.attn.k_scale", other)
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_attention_dp_keeps_global_tp_reader_ids(monkeypatch, tmp_path, local):
+    parallel = SimpleNamespace(
+        dp_size=1, pp_size=1, tp_rank=3, attn_dp_size=2,
+        enable_dp_attention_local_control_broadcast=local,
+    )
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.runtime_context",
+        SimpleNamespace(get_parallel=lambda: parallel),
+    )
+    runner = _runner(tmp_path)
+    runner.gpu_id = 3
+    runner.server_args.dist_init_addr = "host:1234"
+    runtime = sglang_runtime.create_trainer_engine_runtime(runner)
+    assert runtime.buffered_trainer.reader_id == "host:1234/3"
 
 
 def test_packed_nixl_install_propagates_sglang_finalization_error():

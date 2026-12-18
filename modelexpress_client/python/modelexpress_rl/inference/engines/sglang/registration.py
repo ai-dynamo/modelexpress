@@ -17,6 +17,9 @@ _registered = False
 def _initialize_trainer_receiver(_result, runner) -> None:
     if _generator_config(runner).get("weight_source") != WeightSource.TRAINER.value:
         return
+    # Only the target runner receives trainer updates.
+    if getattr(runner, "is_draft_worker", False):
+        return
     # SGLang uses this slot for both the first update and scheduler shutdown.
     runner.weight_updater._modelexpress.generator = get_modelexpress_generator(runner)
 
