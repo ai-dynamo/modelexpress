@@ -171,7 +171,7 @@ def test_install_votes(pair, monkeypatch, failure):
             if rank == 1 and failure == "receive":
                 raise TimeoutError("unfinished read")
 
-        stream = Mock(complete=True)
+        stream = Mock(complete=not (rank == 1 and failure == "receive"))
         stream.__iter__ = Mock(return_value=weights())
         stream.release.side_effect = stream.manager.shutdown
         streams[rank] = stream
@@ -252,3 +252,17 @@ def test_disagreeing_config_fails_before_loading(pair, monkeypatch, bad, match):
     cross._receive.assert_not_called()
     for adapter in adapters:
         adapter.load_with_checkpoint_capture.assert_not_called()
+
+
+def test_completed_read_releases_lease_on_late_install_failure(monkeypatch):
+    stream = Mock(complete=True)
+    monkeypatch.setattr(cross, "_receive", lambda *_: stream)
+    monkeypatch.setattr(cross, "_failed_reads", [])
+    monkeypatch.setattr(torch.cuda, "synchronize", Mock())
+    with (
+        pytest.raises(RuntimeError, match="after last input"),
+        cross.receiving(Mock(), {}, {}),
+    ):
+        raise RuntimeError("after last input")
+    stream.release.assert_called_once()
+    assert not cross._failed_reads

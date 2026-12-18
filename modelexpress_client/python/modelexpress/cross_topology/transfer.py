@@ -558,9 +558,16 @@ def receiving(adapter: EngineAdapter, options, identity):
         yield stream
         if not stream.complete:
             raise RuntimeError("native loader did not consume the complete checkpoint")
-        torch.cuda.synchronize()
-        stream.release()
-    except BaseException:
-        # An exception during an RDMA read does not prove that DMA stopped.
-        _failed_reads.append(stream)
-        raise
+    finally:
+        # A loader can fail after consuming the entire iterator. In that case
+        # the reads have completed and should not prevent a source reload.
+        if stream.complete:
+            try:
+                torch.cuda.synchronize()
+                stream.release()
+            except BaseException:
+                _failed_reads.append(stream)
+                raise
+        else:
+            # An interrupted read does not prove DMA stopped.
+            _failed_reads.append(stream)
