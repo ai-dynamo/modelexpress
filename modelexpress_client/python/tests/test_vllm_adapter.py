@@ -215,6 +215,32 @@ def test_apply_weight_iter_dequantizes_fp8_indexer_wk_without_target_scale(scale
 
 
 @pytest.mark.parametrize("scale_first", [False, True])
+def test_apply_weight_iter_dequantizes_partial_final_fp8_block(scale_first):
+    """A partial final block uses the checkpoint block size, not ceil(dim / blocks)."""
+    scale = torch.tensor([[2.0, 0.5, 4.0]])
+    weight = torch.randn(128, 320).to(torch.float8_e4m3fn)
+    weights = [(f"{_INDEXER}.wk.weight", weight), (f"{_INDEXER}.wk.weight_scale_inv", scale)]
+    if scale_first:
+        weights.reverse()
+    expanded = torch.cat(
+        [torch.full((128, 128), 2.0), torch.full((128, 128), 0.5), torch.full((128, 64), 4.0)],
+        dim=1,
+    )
+    model = _IndexerWkTarget(scale_param=False)
+    model.config = SimpleNamespace(quantization_config={"weight_block_size": [128, 128]})
+    result = LoadResult(value=model, model=model)
+    adapter = object.__new__(VllmAdapter)
+
+    adapter.apply_weight_iter(result, iter(weights))
+
+    loaded = dict(model.loads[0])
+    torch.testing.assert_close(
+        loaded[f"{_INDEXER}.wk.weight"],
+        (weight.float() * expanded).to(torch.bfloat16),
+    )
+
+
+@pytest.mark.parametrize("scale_first", [False, True])
 def test_apply_weight_iter_pairs_fp8_indexer_wk_with_target_scale(scale_first):
     """A target with a wk scale parameter keeps the FP8 pass-through and pair replay."""
     weight, scale, weights = _fp8_indexer_wk(torch.tensor([[2.0, 0.5]]), scale_first)

@@ -16,7 +16,7 @@ import re
 import tempfile
 import uuid
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Callable, Iterator
+from typing import TYPE_CHECKING, Callable, Iterator, Sequence
 
 import torch
 
@@ -381,14 +381,35 @@ def _indexer_wk_dequant_prefixes(model: torch.nn.Module) -> set[str]:
     }
 
 
-def _dequantize_fp8(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    """Apply a per-tensor, per-channel or block scale to an FP8 weight, giving BF16."""
+def _checkpoint_block_size(model: torch.nn.Module) -> list[int] | None:
+    """The checkpoint's FP8 ``weight_block_size`` from the HF config, if it has one."""
+    quant_config = getattr(getattr(model, "config", None), "quantization_config", None)
+    if isinstance(quant_config, dict):
+        block_size = quant_config.get("weight_block_size")
+    else:
+        block_size = getattr(quant_config, "weight_block_size", None)
+    return list(block_size) if block_size else None
+
+
+def _dequantize_fp8(
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    block_size: Sequence[int] | None = None,
+) -> torch.Tensor:
+    """Apply a per-tensor, per-channel or block scale to an FP8 weight, giving BF16.
+
+    ``block_size`` is the checkpoint's block shape; without it each block length
+    is derived from the scale grid, which is only exact for evenly divided weights.
+    """
     scale = scale.float()
     if scale.dim() == 1 and weight.dim() == 2 and scale.numel() == weight.shape[0]:
         scale = scale[:, None]
     elif scale.dim() == weight.dim():
         for dim, size in enumerate(scale.shape):
-            block = -(-weight.shape[dim] // size)
+            if block_size is not None and len(block_size) == weight.dim():
+                block = block_size[dim]
+            else:
+                block = -(-weight.shape[dim] // size)
             scale = scale.repeat_interleave(block, dim).narrow(dim, 0, weight.shape[dim])
     return (weight.float() * scale).to(torch.bfloat16)
 
@@ -397,6 +418,7 @@ def _own_buffered_indexer_tensors(
     weights: Iterator[tuple[str, torch.Tensor]],
     recorded: dict[str, torch.Tensor],
     dequant_prefixes: set[str] | frozenset[str] = frozenset(),
+    block_size: Sequence[int] | None = None,
 ) -> Iterator[tuple[str, torch.Tensor]]:
     """Copy and record FP8 indexer wk tensors, which vLLM pairs across calls.
 
@@ -418,7 +440,7 @@ def _own_buffered_indexer_tensors(
                 if len(parts) == 2:
                     del held[prefix]
                     weight_name, weight = parts["weight"]
-                    yield weight_name, _dequantize_fp8(weight, parts["scale"][1])
+                    yield weight_name, _dequantize_fp8(weight, parts["scale"][1], block_size)
                 continue
             recorded[name] = tensor
         yield name, tensor
@@ -763,7 +785,9 @@ class VllmAdapter(EngineAdapter):
         _clear_pending_indexer_pairs(result.model)
         dequant_prefixes = _indexer_wk_dequant_prefixes(result.model)
         result.model.load_weights(
-            _own_buffered_indexer_tensors(weights_iter, recorded, dequant_prefixes)
+            _own_buffered_indexer_tensors(
+                weights_iter, recorded, dequant_prefixes, _checkpoint_block_size(result.model)
+            )
         )
         _rewrite_indexer_wk_pairs(result.model, recorded)
         return result
