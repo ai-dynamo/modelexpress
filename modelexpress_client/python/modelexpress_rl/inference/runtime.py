@@ -302,7 +302,8 @@ def initialize_generator_runtime(
         WeightSource.TRAINER in resolved_source_order
         and LoadTimeTensorNixlUpdateMethod.capabilities_for(
             streaming is not None
-        ).artifact_type not in engine.installer.capabilities.artifact_types
+        ).artifact_type
+        not in engine.installer.capabilities.artifact_types
     ):
         mode = "bounded streaming" if streaming is not None else "full-copy"
         raise ValueError(f"engine does not support {mode} installation")
@@ -313,9 +314,14 @@ def initialize_generator_runtime(
         if WeightSource.OBJECT_STORAGE in resolved_source_order:
             if object_storage is None:
                 raise ValueError("object storage source requires configuration")
+            engine.installer.configure_checkpoint(object_storage.seed_checkpoint_path)
             canonical_method = CanonicalDeltaUpdateMethod(
                 model_name=engine.model_name,
                 config=object_storage,
+                stage_deltas=(
+                    rl_envs.MX_REFIT_INPLACE
+                    and engine.installer.capabilities.staged_checkpoints
+                ),
                 stream_full_checkpoints=(
                     rl_envs.MX_REFIT_FULL_STREAMING
                     and engine.installer.capabilities.streamed_checkpoints
@@ -377,6 +383,9 @@ def initialize_generator_runtime(
                     rpc_timeout_seconds=rpc_timeout_seconds,
                     service=service,
                 ),
+                prefer_prepared=canonical_method.is_prepared
+                if canonical_method is not None and rl_envs.MX_REFIT_PREFER_PREPARED
+                else None,
                 methods=method_tuple,
                 installer=engine.installer,
                 max_transfer_attempts=max_transfer_attempts,

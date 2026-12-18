@@ -23,7 +23,7 @@ from modelexpress.metadata.source_id import compute_mx_source_id
 
 def _base_identity() -> p2p_pb2.SourceIdentity:
     return p2p_pb2.SourceIdentity(
-        mx_version="0.8.0",
+        mx_version="0.10.0",
         mx_source_type=p2p_pb2.MX_SOURCE_TYPE_WEIGHTS,
         model_name="deepseek-ai/DeepSeek-V3",
         backend_framework=p2p_pb2.BACKEND_FRAMEWORK_VLLM,
@@ -64,6 +64,18 @@ def test_factory_unknown_backend_raises(monkeypatch):
     monkeypatch.setenv("MX_METADATA_BACKEND", "bogus")
     with pytest.raises(ValueError, match="Unknown MX_METADATA_BACKEND"):
         create_metadata_client()
+
+
+@pytest.mark.parametrize("pattern,expected", [
+    ("workers", "workers:16558"),
+    ("worker-{rank}:6555", "worker-3:16555"),
+])
+def test_factory_resolves_draft_service_port(monkeypatch, pattern, expected):
+    monkeypatch.setenv("MX_METADATA_BACKEND", "k8s-service")
+    monkeypatch.setenv("MX_K8S_SERVICE_PATTERN", pattern)
+    monkeypatch.setenv("MX_WORKER_GRPC_PORT", "6555")
+    client = create_metadata_client(worker_rank=3, port_offset=10000)
+    assert client._resolve_endpoint() == expected
 
 
 def test_k8s_worker_rpc_retry_policy_uses_configured_values():
