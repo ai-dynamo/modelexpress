@@ -1540,10 +1540,52 @@ client staging path rather than launching another worker. See the
 
 The RL refit CI harness and its scenario lifecycle are described in the [RL refit architecture](rl/ARCHITECTURE.md#rl-refit-ci-harness).
 
+### Checkpoint fan-out admission
+
+With `MX_CROSSTOP=1`, the server exposes the checkpoint variant of
+`FanoutService` on the existing gRPC port. The SGLang adapter resolves a
+common digest of model name, immutable revision, raw schema, HF configuration,
+dtype and quantization. Automatic admission ignores the runtime `context_len`
+that SGLang writes into the HF config. Replicas with different serving limits
+can share raw inputs. The checkpoint's position limit and RoPE configuration
+remain part of the digest. The worker group generates a new replica key at
+launch. A disaggregated job can have multiple independent groups.
+`checkpoint_fanout.py` handles admission separately from installation.
+
+The server scopes Redis keys by checkpoint digest and required transfer
+domain. It reuses the fan-out scripts for storage admission, peer capacity
+and lease fencing. One replica reads from storage. Each published
+source admits one pulling replica by default. The server setting
+`MX_CROSSTOP_MAX_TRANSFERS_PER_SOURCE` controls how many independent
+replicas can pull concurrently. All ranks in a replica share one slot.
+When the source is busy, other replicas wait for capacity.
+The final successful cold release commits the ordered endpoints
+and publication ID atomically with freeing the storage slot. Each pull
+pins a source generation. A successful receiver has no retained checkpoint
+and is ineligible for promotion. Legacy rank-paired requests are rejected
+on this experimental service.
+
+The server can prefer a cold reader width with `MX_CROSSTOP_PREFERRED_TP`.
+For the supported TP-only groups, replica world size equals TP. When
+storage is free, Redis records a 25-second deadline on the first poll
+from each nonpreferred replica. All ranks share that deadline. Polls
+reserve no slot during this interval and cannot extend it. The preferred
+width is eligible immediately. A completed publication bypasses the delay,
+and a late arrival cannot preempt an assigned reader.
+
+Each worker polls in rounds and compares decisions across the TP group
+before loading. The wait budget and maximum assignment lifetime are each
+55 minutes. Workers renew their 60-second slot during loading. After commit,
+each source rank heartbeats independently. A missing heartbeat expires the
+whole publication. Subsequent acquisitions reap expired reservations, even
+when the original job disappeared. A failed install or lease check prevents
+readiness. The publishing model owns the pinned CPU buffers and renews its
+publication until unload. Retiring a lease never frees an in-flight RDMA buffer.
+
 ### Experimental canonical-input cross-topology loading
 
 SGLang's opt-in `MX_P2P_CROSS_TOPOLOGY` path is independent of same-layout
-P2P and the vLLM cold-start election. The POC uses explicitly configured source
+P2P and the vLLM cold-start election. Without automatic admission, use explicit source
 endpoints. The SGLang entry point checks role, checkpoint identity and
 settings across ranks before any worker chooses a role. The engine adapter
 supplies a native iterator hook. The shared `modelexpress/cross_topology/`

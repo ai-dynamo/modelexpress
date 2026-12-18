@@ -25,12 +25,14 @@ class SourceSession:
         self.manager = manager
         self.registrations = registrations
         self.generation = generation
+        self.on_close = ExitStack()
         self._lock = Lock()
 
     def close(self, timeout=30.0):
         with self._lock:
             if self.server is None:
                 return
+            self.on_close.close()
             self.server.drain_tensor_reads(timeout)
             self.server.stop()
             self.manager.shutdown()

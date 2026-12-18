@@ -1828,6 +1828,90 @@ worker. Checkpoint files are still materialized first. See
 [RL configuration](rl/CONFIGURATION.md) for bounded-memory fallback and the
 required recovery after a failed live install.
 
+### Automatic SGLang checkpoint fan-out (experimental)
+
+Enable `MX_CROSSTOP=1` on a dedicated Redis-backed MX server and on every
+SGLang main-model worker in a trusted campaign. The flag defaults to `0`.
+Use the MX loader with NIXL and the `INFERENCE` policy. Each replica needs
+a full TP group with PP, EP and DP set to 1. Keep the normal graph,
+speculative decoding and benchmark settings. Draft models use their usual loader.
+
+On the CPU node, start the matching server binary with a private Redis database.
+
+```sh
+export MX_METADATA_BACKEND=redis
+export MX_REDIS_URL=redis://127.0.0.1:6379/0
+export MX_CROSSTOP=1
+modelexpress-server --host 0.0.0.0 --port 8001
+```
+
+The CPU service stores assignments and source addresses. Checkpoint bytes live
+in registered host memory on the elected SGLang workers. Keeping the service
+alive across jobs does not preserve weights after the source exits.
+
+For the same checkpoint and transfer domain, a second replica waits until
+every source rank finishes loading, registers its shards and commits the
+same publication. The target can then read while the source finishes engine
+startup. It does not wait for the source HTTP health check. Keep the source
+job alive until all readers finish. There is no automatic Slurm release.
+
+Rank zero logs `decision=wait` once when queued. A wait can also mean a
+preferred width has time to join or all transfer slots are busy. Admission
+times out after 55 minutes. A timeout fails the load. Only MX can assign a
+new storage reader after a failed or expired assignment.
+
+By default the first eligible replica reads from storage. To prefer TP4
+when launching TP4 and TP8 together, set `MX_CROSSTOP_PREFERRED_TP=4`
+on every MX server for this campaign before starting the server. Other
+widths wait up to 25 seconds for TP4 when storage is free. A TP8-only
+launch pays this delay too. A published source is usable immediately.
+Leave this setting unset for first-come admission.
+
+For two TP8 replicas pulling simultaneously from one TP4 publisher, set
+`MX_CROSSTOP_MAX_TRANSFERS_PER_SOURCE=2` on every MX server in the
+campaign. This positive integer defaults to 1. Extra replicas wait until
+a pull finishes or its lease expires. Concurrent pulls share the source's
+memory and network bandwidth. Measure serving latency before increasing
+this limit on a busy source.
+
+On each worker, use the same model path and pinned checkpoint. Adjust the
+server address, revision and memory limit to the campaign. For example, for
+GLM-5.3 NVFP4 at TP4 or TP8, with **at least 144 GiB of spare pinned host
+memory per rank** on any potential source, set
+
+```sh
+export MX_SERVER_ADDRESS=mx.internal:8001
+export MX_CROSSTOP=1
+export MX_CROSSTOP_REVISION=6e389189d564d9d3e4ea7fa284fe91f136d8ae2a
+export MX_P2P_CROSS_TOPOLOGY='{"max_staging_bytes":154618822656,"max_batch_bytes":268435456}'
+```
+
+Any eligible replica may win. Budget for roughly one checkpoint divided by
+the smallest TP size, plus arena padding, on top of normal engine usage.
+The 2 GiB default per rank suits small fixtures only. The receiver uses
+bounded windows. Set `optimized_install` to `true` in the JSON for optional
+CPU-backed selective reads. Omit it for the native loader. Never set roles,
+source URLs, frozen GPU donor options or `MX_P2P_COLD_START=1` in this mode.
+
+A full 40- or 64-digit hexadecimal revision can also come from the resolved
+model configuration or `MX_MODEL_REVISION`. Conflicting pins fail. Verify
+that the actual files match the pin before launch. An operator-supplied
+revision does not authenticate local weights. If using a topology domain,
+configure the same resolvable required domain on each worker. Set
+`MX_WORKER_HOST` per node if automatic discovery picks the wrong interface.
+
+Restrict the gRPC service, Redis and worker IPv4 listeners to a trusted
+network. Each source rank binds an ephemeral worker gRPC port for leased
+manifest reads. The control service uses the server's existing auth layer.
+Use separate MX deployments and Redis databases for different trust boundaries.
+This experiment provides no tenant isolation or model provenance validation.
+
+Check `MX_CROSSTOP` log lines for the replica key, assignment, decision and
+wait time. A simultaneous launch should produce one cold replica and one
+pull per subsequent replica. With no live source, the next job loads from
+storage. After a failure, discard the failed worker group. Stop all
+participating workers before disabling the server flag.
+
 ### Experimental SGLang cross-topology POC
 
 For a minimal TP2 to TP4 deployment, see the [source and target pods](../examples/p2p_transfer_k8s/client/sglang/sglang-cross-topology.yaml).

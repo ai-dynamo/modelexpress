@@ -8,6 +8,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
+import socket
 import threading
 from contextlib import closing, nullcontext
 
@@ -231,6 +233,49 @@ def _try_selective_install(adapter, model, stream, quantization):
     return True
 
 
+def _auto_options(options, native, config):
+    allowed = {
+        "optimized_install",
+        "verify_checksums",
+        "max_staging_bytes",
+        "max_batch_bytes",
+        "max_batch_descriptors",
+        "max_manifest_bytes",
+        "batch_scales",
+        "prefetch",
+    }
+    if not isinstance(options, dict) or set(options) - allowed:
+        raise ValueError(
+            "automatic admission rejects manual roles, endpoints and GPU donor options"
+        )
+    if native.expert_parallel_size != 1 or not native.model_name:
+        raise ValueError("automatic admission requires a model name and EP1")
+    revisions = {
+        r.lower()
+        for r in (
+            envs.MX_CROSSTOP_REVISION,
+            native.revision,
+            getattr(config, "_commit_hash", None),
+        )
+        if r and re.fullmatch(r"[a-fA-F0-9]{40}|[a-fA-F0-9]{64}", r)
+    }
+    if len(revisions) != 1 or (
+        envs.MX_CROSSTOP_REVISION and envs.MX_CROSSTOP_REVISION.lower() not in revisions
+    ):
+        raise ValueError("one pinned checkpoint revision is required")
+    options = dict(options, checkpoint_revision=revisions.pop())
+    options.setdefault("max_manifest_bytes", 256 * 1024**2)
+    if (
+        type(options["max_manifest_bytes"]) is not int
+        or not 0 < options["max_manifest_bytes"] <= 256 * 1024**2
+    ):
+        raise ValueError("invalid manifest limit")
+    if type(options.get("optimized_install", False)) is not bool:
+        raise ValueError("optimized_install must be a JSON boolean")
+    options["group_id"] = native.model_name
+    return options
+
+
 def load_cross_topology(model, load_config, model_config, device_config, raw_options):
     adapter = SglangAdapter(load_config, model_config, device_config)
     with _rank_phase(adapter, "checkpoint configuration"):
@@ -254,7 +299,10 @@ def load_cross_topology(model, load_config, model_config, device_config, raw_opt
         ):
             raise ValueError("cross-topology POC requires TP with PP=DP=1")
         options = json.loads(raw_options or "{}")
-        if (
+        auto = envs.MX_CROSSTOP
+        if auto:
+            options = _auto_options(options, native_identity, config)
+        elif (
             not isinstance(options, dict)
             or options.get("role") not in ("source", "target")
             or not all(
@@ -267,6 +315,9 @@ def load_cross_topology(model, load_config, model_config, device_config, raw_opt
             )
         receive_settings(options)
         config_dict = config.to_dict()
+        if auto:
+            # SGLang adds this serving limit. Keep the checkpoint's RoPE and position limits.
+            config_dict.pop("context_len", None)
         for key in ("_name_or_path", "_commit_hash", "transformers_version"):
             config_dict.pop(key, None)
         config_digest = hashlib.sha256(
@@ -283,15 +334,43 @@ def load_cross_topology(model, load_config, model_config, device_config, raw_opt
 
     # A worker can bind its own interface, but all ranks must enter the
     # same branch with the same checkpoint and receive policy.
-    agreement = (identity, {k: v for k, v in options.items() if k != "bind_host"})
+    agreement = (auto, identity, {k: v for k, v in options.items() if k != "bind_host"})
     if any(state != agreement for state in adapter.all_gather_state(agreement)):
         raise ValueError("checkpoint identity, role or policy differs across ranks")
     with _rank_phase(adapter, "previous checkpoint drain"):
         close_source(model)
-    return _install(model, adapter, native_identity, options, identity)
+    if not auto:
+        return _install(model, adapter, native_identity, options, identity)
+
+    from modelexpress.checkpoint_fanout import admission
+    from modelexpress.metadata.publish import _get_worker_host
+
+    checkpoint = hashlib.sha256(
+        json.dumps(identity, sort_keys=True).encode()
+    ).hexdigest()
+    identity["group_id"] = checkpoint
+    options["group_id"] = checkpoint
+    with admission(
+        adapter,
+        checkpoint,
+        native_identity.tensor_parallel_size,
+        json.dumps(options, sort_keys=True),
+    ) as lease:
+        if lease.cold:
+            with _rank_phase(adapter, "listener address"):
+                options.update(
+                    role="source",
+                    port=0,
+                    bind_host=socket.gethostbyname(_get_worker_host()),
+                )
+        else:
+            publication = lease.slot.pull_from_peer.publication
+            identity["publication_id"] = publication.generation
+            options.update(role="target", source_endpoints=list(publication.endpoints))
+        return _install(model, adapter, native_identity, options, identity, lease)
 
 
-def _install(model, adapter, native_identity, options, identity):
+def _install(model, adapter, native_identity, options, identity, lease=None):
     result = LoadResult(value=model, model=model)
     if options["role"] == "source":
         with _rank_phase(adapter, "source policy"):
@@ -321,6 +400,11 @@ def _install(model, adapter, native_identity, options, identity):
         else:
             source = transfer._publish(capture, adapter, options, identity)
             source.attach(result.model)
+            if lease is not None:
+                lease.publish(
+                    source.generation, f"{options['bind_host']}:{source.server.port}"
+                )
+                source.on_close.callback(lease.lifetime.close)
     else:
         optimized = _target_policy(adapter, options)
         with (

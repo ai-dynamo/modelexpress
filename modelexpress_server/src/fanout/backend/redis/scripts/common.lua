@@ -1,8 +1,9 @@
 -- Helpers shared by the fan-out scripts. Redis EVAL has no `require`, so
 -- redis.rs prepends this chunk to each script when the script is built.
 --
--- Ready peers are not stored here: the service lists them from the P2P
--- registry and passes them in. These keys hold only what fan-out decides.
+-- Rank-paired candidates come from the P2P registry. In the opt-in checkpoint
+-- namespace the last cold release also commits a snapshot hash and a sorted
+-- set of per-rank heartbeats, in the same slot as the assignment.
 -- Every script declares the keys it uses, all under one {model:rev} hash tag.
 --
 -- Per group:
@@ -162,7 +163,7 @@ local function free_slot(replica_state_key, ranks_done_key, xfer_key, inflight_k
     decrement(cold_key, cold_field(source, domain))
   end
   redis.call('HDEL', replica_state_key, 'decision', 'source', 'peer_domain', 'assignment_id',
-    'lease_expiry', 'deadline')
+    'lease_expiry', 'deadline', 'pending_snapshot', 'pinned_snapshot')
   redis.call('DEL', ranks_done_key)
   redis.call('ZREM', expiries_key, replica)
   redis.call('PEXPIRE', replica_state_key, REPLICA_TTL_MS)
