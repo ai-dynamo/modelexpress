@@ -20,6 +20,9 @@ def test_defaults_when_unset(monkeypatch):
         "MX_LOAD_STRATEGY_CHAIN",
         "MX_DISABLE_DRAFT_P2P",
         "MX_ENABLE_SEPARATE_DRAFT_P2P",
+        "MX_DRAFT_MODEL_URI",
+        "MX_DRAFT_MODEL_REVISION",
+        "MX_DRAFT_PORT_OFFSET",
         "MX_PLUGIN_DIR",
         "MX_LOAD_PLUGIN",
         "MX_LOAD_PLUGIN_BEFORE",
@@ -41,7 +44,10 @@ def test_defaults_when_unset(monkeypatch):
     assert envs.MX_ARTIFACT_BACKEND == "nixl"
     assert envs.MX_METADATA_PORT == 5555
     assert envs.MX_WORKER_GRPC_PORT == 6555
-    assert envs.MX_POOL_REG is False
+    assert envs.MX_DRAFT_PORT_OFFSET == 10000
+    assert envs.MX_DRAFT_MODEL_URI is None
+    assert envs.MX_DRAFT_MODEL_REVISION == ""
+    assert envs.MX_POOL_REG is True
     assert envs.MX_VMM_ARENA is False
     assert envs.MX_MS_DISTRIBUTED is True
     assert envs.MX_LOAD_STRATEGY_CHAIN == "INFERENCE"
@@ -73,6 +79,8 @@ def test_artifact_backend_normalization(monkeypatch, value, expected):
 
 
 def test_int_and_float_parsing(monkeypatch):
+    monkeypatch.setenv("MX_DRAFT_PORT_OFFSET", "2000")
+    assert envs.MX_DRAFT_PORT_OFFSET == 2000
     monkeypatch.setenv("MX_METADATA_PORT", "1234")
     monkeypatch.setenv("MX_GDS_TIMEOUT", "1.5")
     monkeypatch.setenv("MX_SOURCE_QUERY_TIMEOUT", "42")
@@ -80,6 +88,20 @@ def test_int_and_float_parsing(monkeypatch):
     assert envs.MX_GDS_TIMEOUT == pytest.approx(1.5)
     assert envs.MX_SOURCE_QUERY_TIMEOUT == 42
 
+
+@pytest.mark.parametrize(
+    ("pool_reg", "vmm_arena", "expected"),
+    [(None, "1", False), ("1", "1", True), ("0", None, False)],
+)
+def test_pool_reg_default_yields_to_vmm_arena(
+    monkeypatch, pool_reg, vmm_arena, expected
+):
+    for name, value in (("MX_POOL_REG", pool_reg), ("MX_VMM_ARENA", vmm_arena)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    assert envs.MX_POOL_REG is expected
 
 def test_invalid_int_falls_back_to_default(monkeypatch):
     monkeypatch.setenv("MX_METADATA_PORT", "not-a-number")
@@ -143,6 +165,10 @@ def test_normalization(monkeypatch):
 
 
 def test_raw_optional_passthrough(monkeypatch, tmp_path):
+    monkeypatch.setenv("MX_DRAFT_MODEL_URI", "s3://bucket/draft")
+    monkeypatch.setenv("MX_DRAFT_MODEL_REVISION", "draft-sha")
+    assert envs.MX_DRAFT_MODEL_URI == "s3://bucket/draft"
+    assert envs.MX_DRAFT_MODEL_REVISION == "draft-sha"
     monkeypatch.delenv("MX_MODEL_URI", raising=False)
     assert envs.MX_MODEL_URI is None
     monkeypatch.setenv("MX_MODEL_URI", "s3://bucket/model")
@@ -190,3 +216,15 @@ def test_cold_start_wait_default_and_override(monkeypatch):
     assert envs.MX_P2P_COLD_START_WAIT_TIMEOUT_SECS == 12.5
     monkeypatch.setenv("MX_P2P_COLD_START_WAIT_TIMEOUT_SECS", "1499.9")
     assert envs.MX_P2P_COLD_START_WAIT_TIMEOUT_SECS == 1499.9
+
+
+@pytest.mark.parametrize(
+    "raw, expected", [(None, "auto"), ("", "auto"), (" SafeTensors ", "safetensors")]
+)
+def test_cold_start_format(monkeypatch, raw, expected):
+    """MX_COLD_START_FORMAT defaults to auto and is trimmed and lower-cased."""
+    if raw is None:
+        monkeypatch.delenv("MX_COLD_START_FORMAT", raising=False)
+    else:
+        monkeypatch.setenv("MX_COLD_START_FORMAT", raw)
+    assert envs.MX_COLD_START_FORMAT == expected

@@ -15,11 +15,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from contextlib import contextmanager
+from dataclasses import dataclass
 from fcntl import LOCK_EX, LOCK_NB, LOCK_UN, flock
+from functools import partial
 from getpass import getuser
 from hashlib import sha256
 from importlib.metadata import version as pkg_version
 from pathlib import Path
+from stat import S_ISREG
 from typing import Callable, Iterator, TextIO
 
 import torch
@@ -201,7 +204,7 @@ def schedule_artifact_publish(
     transfers_factory: Callable[[], list[ArtifactEntry]],
     *,
     engine_label: str,
-    ready_fn_factory: Callable[[tuple[ArtifactCacheRoot, ...]], Callable[[], bool]],
+    ready_fn_factory: Callable[[tuple[ArtifactCacheRoot, ...]], ArtifactReadiness],
     artifact_publish_fn: Callable[
         [ArtifactTransfer, p2p_pb2.SourceIdentity], PublicationHandle
     ],
@@ -241,6 +244,7 @@ def schedule_artifact_publish(
             previous.stop()
 
         source_roots = transfer.roots
+        readiness = ready_fn_factory(source_roots)
         publisher_ref: list[PublisherThread | None] = [None]
         publisher = PublisherThread(
             mx_client=ctx.mx_client,
@@ -250,8 +254,11 @@ def schedule_artifact_publish(
             publish_fn=lambda transfer=transfer, identity=identity: (
                 artifact_publish_fn(transfer, identity).identifier
             ),
-            ready_fn=ready_fn_factory(source_roots),
+            ready_fn=readiness,
             publish_timeout_secs=envs.MX_ARTIFACT_READY_TIMEOUT_SECS,
+            on_publish_timeout=partial(
+                readiness.log_timeout, log, ctx.global_rank, transfer.name
+            ),
             interval_secs=READY_POLL_SECS,
             heartbeat_after_publish=False,
             retry_publish_on_failure=transport.retry_publish_on_failure,
@@ -392,39 +399,69 @@ def publish_artifact(
     return published
 
 
-def artifact_ready_fn(
-    source_roots: tuple[ArtifactCacheRoot, ...],
-    health_ready_fn: Callable[[], bool],
-) -> Callable[[], bool]:
-    """Return a readiness check for a stable, healthy artifact source."""
-    server_ready = False
-    stable_since: float | None = None
-    last_signature: tuple[int, int, int] | None = None
+class ArtifactReadiness:
+    """Wait for engine readiness and stable artifact cache files."""
 
-    def ready() -> bool:
-        nonlocal server_ready, stable_since, last_signature
-        if not server_ready:
-            if not health_ready_fn():
-                stable_since = None
-                last_signature = None
+    def __init__(
+        self,
+        source_roots: tuple[ArtifactCacheRoot, ...],
+        ready_fn: Callable[[], bool],
+    ) -> None:
+        self._source_roots = source_roots
+        self._ready_fn = ready_fn
+        self._engine_ready = False
+        self._stable_since: float | None = None
+        self._last_signature: tuple[int, int, int] | None = None
+        self._was_ready = False
+
+    def __call__(self) -> bool:
+        if not self._engine_ready:
+            if not self._ready_fn():
                 return False
-            server_ready = True
+            self._engine_ready = True
 
-        signature = cache_signature(source_roots)
+        signature = _scan_cache(self._source_roots).signature
         if signature is None:
-            stable_since = None
-            last_signature = None
+            self._stable_since = None
+            self._last_signature = None
             return False
-        if signature != last_signature:
-            last_signature = signature
-            stable_since = time.monotonic()
+        now = time.monotonic()
+        if signature != self._last_signature or self._stable_since is None:
+            self._last_signature = signature
+            self._stable_since = now
             return False
-        if stable_since is None:
-            stable_since = time.monotonic()
+        if now - self._stable_since < CACHE_SETTLE_SECS:
             return False
-        return time.monotonic() - stable_since >= CACHE_SETTLE_SECS
+        self._was_ready = True
+        return True
 
-    return ready
+    def log_timeout(
+        self, log: logging.Logger, rank: int, name: str, elapsed: float, timeout: int
+    ) -> None:
+        level, reason = self._timeout_reason()
+        log.log(
+            level,
+            "[Worker %s] Skipped artifact publication: name=%s elapsed=%.0fs timeout=%ss (%s)",
+            rank,
+            name,
+            elapsed,
+            timeout,
+            reason,
+        )
+
+    def _timeout_reason(self) -> tuple[int, str]:
+        if not self._engine_ready and not self._ready_fn():
+            return logging.WARNING, "engine did not become ready"
+        if self._was_ready:
+            return logging.WARNING, "publication did not succeed"
+        scan = _scan_cache(self._source_roots)
+        if scan.had_error:
+            return logging.WARNING, "cache files could not be inspected"
+        if scan.empty_required_root is not None:
+            return logging.INFO, f"required cache root has no files: {scan.empty_required_root}"
+        if scan.signature is None:
+            return logging.INFO, "no cache files were found"
+        return logging.WARNING, "cache files did not become ready"
 
 
 def artifact_health_ready(url: str, *, timeout_secs: float = 1.0) -> bool:
@@ -499,32 +536,43 @@ def has_files(path: Path) -> bool:
     return any(child.is_file() for child in path.rglob("*"))
 
 
-def cache_signature(
-    roots: tuple[ArtifactCacheRoot, ...],
-) -> tuple[int, int, int] | None:
-    if not all(has_files(root.source_root) for root in roots if not root.optional):
-        return None
+@dataclass(frozen=True)
+class _CacheScan:
+    signature: tuple[int, int, int] | None = None
+    empty_required_root: Path | None = None
+    had_error: bool = False
 
+
+def _scan_cache(roots: tuple[ArtifactCacheRoot, ...]) -> _CacheScan:
+    """Summarize readable files and retain scan errors for timeout reporting."""
     count = 0
     total_size = 0
     max_mtime_ns = 0
-    try:
-        for root in roots:
-            path = root.source_root
-            if not path.is_dir():
-                continue
-            for child in path.rglob("*"):
-                if not child.is_file():
+    had_error = False
+
+    def record_error(error: OSError) -> None:
+        nonlocal had_error
+        if not isinstance(error, (FileNotFoundError, NotADirectoryError)):
+            had_error = True
+
+    for root in roots:
+        previous_count = count
+        for directory, _, filenames in os.walk(root.source_root, onerror=record_error):
+            for filename in filenames:
+                try:
+                    file_stat = (Path(directory) / filename).stat()
+                except OSError as error:
+                    record_error(error)
                     continue
-                stat = child.stat()
+                if not S_ISREG(file_stat.st_mode):
+                    continue
                 count += 1
-                total_size += stat.st_size
-                max_mtime_ns = max(max_mtime_ns, stat.st_mtime_ns)
-    except OSError:
-        return None
-    if count == 0:
-        return None
-    return count, total_size, max_mtime_ns
+                total_size += file_stat.st_size
+                max_mtime_ns = max(max_mtime_ns, file_stat.st_mtime_ns)
+        if count == previous_count and not root.optional:
+            return _CacheScan(empty_required_root=root.source_root, had_error=had_error)
+    signature = (count, total_size, max_mtime_ns) if count else None
+    return _CacheScan(signature=signature, had_error=had_error)
 
 
 def mark_publish_scheduled(

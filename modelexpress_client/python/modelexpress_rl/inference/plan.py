@@ -11,6 +11,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
 import time
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID
@@ -82,6 +83,7 @@ class EngineCapabilities:
 
     artifact_types: frozenset[type[PreparedArtifact]]
     streamed_checkpoints: bool = False
+    staged_checkpoints: bool = False
 
 
 @dataclass(frozen=True)
@@ -91,6 +93,9 @@ class GeneratorPeerUpdateSource:
     worker: p2p_pb2.WorkerMetadata
     mx_source_id: str
     worker_id: str
+    # Identity the peer was discovered under; its source type, quantization and
+    # dtype decide which donor accelerator families are compatible.
+    identity: p2p_pb2.SourceIdentity
     kind = WeightSource.GENERATOR
     payload_format = WeightPayloadFormat.FULL_TENSOR
 
@@ -174,6 +179,14 @@ class PreparedArtifact(ABC):
     def metrics(self) -> dict[str, float]:
         """Return metrics recorded while preparing or applying this artifact."""
 
+    @property
+    def is_streamed(self) -> bool:
+        """Whether installing this artifact still reads the weights from their source.
+
+        False when preparation left a complete copy to install from.
+        """
+        return False
+
 
 @dataclass(frozen=True)
 class PreparedEngineTensors(PreparedArtifact):
@@ -207,6 +220,10 @@ class PreparedStreamingTensors(PreparedArtifact):
     @property
     def metrics(self) -> dict[str, float]:
         return dict(self.transfer_metrics)
+
+    @property
+    def is_streamed(self) -> bool:
+        return True
 
     @property
     def release_blocked(self) -> bool:
@@ -312,6 +329,10 @@ class PreparedCheckpointArtifact(PreparedArtifact):
     @property
     def metrics(self) -> dict[str, float]:
         return dict(self.checkpoint.metrics)
+
+    @property
+    def is_streamed(self) -> bool:
+        return self.checkpoint.streaming is not None
 
 
 class SourceResolver(ABC):
@@ -431,6 +452,12 @@ class EngineInstaller(ABC):
     @abstractmethod
     def capabilities(self) -> EngineCapabilities:
         """Return prepared artifact kinds accepted by this installer."""
+
+    def configure_checkpoint(self, seed_checkpoint_path: str | Path | None) -> None:
+        """Configure optional checkpoint installation before starting the receiver."""
+
+    def validate_installation(self, prepared: PreparedArtifact) -> None:
+        """Check the staged choice before the method takes locks or starts writes."""
 
     @abstractmethod
     def install(self, prepared: PreparedArtifact) -> Any:

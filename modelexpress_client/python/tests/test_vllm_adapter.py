@@ -3,6 +3,7 @@
 
 """Tests for the vLLM engine adapter."""
 
+import importlib
 import json
 import os
 import sys
@@ -46,6 +47,102 @@ def _stub_accelerator_backend_selection(monkeypatch, mock_accelerator_backend_cl
         "modelexpress.engines.vllm.adapter.accelerator_backend_for",
         lambda device: mock_accelerator_backend_cls(),
     )
+
+
+@pytest.mark.parametrize("layout", ["bf16", "bf16_bias", "prefused", "non_dsa", "bf16_scale"])
+def test_apply_weight_iter_leaves_non_fp8_indexer_weights_untouched(layout):
+    """Ordinary indexer layouts retain their original tensors without replay."""
+    prefix = "model.layers.0.self_attn.indexer"
+    weights = [(f"{prefix}.wk.weight", torch.ones(2, dtype=torch.bfloat16))]
+    if layout == "bf16_bias":
+        weights.append((f"{prefix}.wk.bias", torch.ones(2, dtype=torch.bfloat16)))
+    elif layout == "prefused":
+        weights = [(f"{prefix}.wk_weights_proj", torch.ones(2, dtype=torch.bfloat16))]
+    elif layout == "non_dsa":
+        weights = [("model.layers.0.self_attn.q_proj.weight", torch.ones(2))]
+    elif layout == "bf16_scale":
+        weights.append((f"{prefix}.wk.weight_scale_inv", torch.ones(1)))
+    loads = []
+    model = SimpleNamespace(load_weights=lambda items: loads.append(list(items)))
+    result = LoadResult(value=model, model=model)
+    adapter = object.__new__(VllmAdapter)
+
+    assert adapter.apply_weight_iter(result, iter(weights)) is result
+
+    assert len(loads) == 1
+    assert [name for name, _ in loads[0]] == [name for name, _ in weights]
+    assert loads[0][0][1] is weights[0][1]
+    if layout == "bf16_bias":
+        assert loads[0][1][1] is weights[1][1]
+
+
+@pytest.mark.parametrize("scale_name", ["weight_scale", "weight_scale_inv"])
+@pytest.mark.parametrize("scale_first", [False, True])
+def test_apply_weight_iter_replays_owned_fp8_indexer_pair(scale_name, scale_first):
+    """Replay owns both tensors even when the stream reuses its read buffers."""
+    prefix = "model.layers.0.self_attn.indexer"
+    weight = torch.ones(2).to(torch.float8_e4m3fn)
+    scale = torch.full((1,), 2.0)
+    weights = [(f"{prefix}.wk.weight", weight), (f"{prefix}.wk.{scale_name}", scale)]
+    if scale_first:
+        weights.reverse()
+    weights.insert(1, ("lm_head.weight", torch.ones(2)))
+    bf16_name = "model.layers.1.self_attn.indexer.wk.weight"
+    bf16_weight = torch.ones(2, dtype=torch.bfloat16)
+    loads = []
+    pending = {prefix: object()}
+
+    def stream():
+        """Reuse each source buffer immediately after the consumer advances."""
+        for name, tensor in weights:
+            yield name, tensor
+            tensor.zero_()
+        yield bf16_name, bf16_weight
+
+    class WrappedIndexer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = nn.Module()
+            self.model._pending_indexer_wk_fp8 = pending
+
+        def load_weights(self, items):
+            """The inner buffer must be clean before the first load and replay."""
+            assert not pending
+            loads.append(list(items))
+            if len(loads) == 1:
+                pending[prefix] = object()
+
+    model = WrappedIndexer()
+    result = LoadResult(value=model, model=model)
+    adapter = object.__new__(VllmAdapter)
+
+    assert adapter.apply_weight_iter(result, stream()) is result
+
+    assert len(loads) == 2
+    replay = dict(loads[1])
+    assert set(replay) == {name for name, _ in weights if name != "lm_head.weight"}
+    torch.testing.assert_close(replay[f"{prefix}.wk.weight"].float(), torch.ones(2))
+    torch.testing.assert_close(replay[f"{prefix}.wk.{scale_name}"], torch.full((1,), 2.0))
+    assert loads[0][-1][1] is bf16_weight
+    for name, original in weights:
+        if name == "lm_head.weight":
+            continue
+        assert replay[name] is not original
+        assert replay[name] is dict(loads[0])[name]
+
+
+def test_apply_weight_iter_rejects_fp8_indexer_weight_without_scale():
+    """An incomplete pair fails before a second loader call."""
+    name = "model.layers.0.self_attn.indexer.wk.weight"
+    weight = torch.ones(2).to(torch.float8_e4m3fn)
+    loads = []
+    model = SimpleNamespace(load_weights=lambda items: loads.append(list(items)))
+    adapter = object.__new__(VllmAdapter)
+
+    with pytest.raises(RuntimeError, match="stream lacks an FP8 indexer wk weight or scale"):
+        adapter.apply_weight_iter(LoadResult(value=model, model=model), iter([(name, weight)]))
+
+    assert len(loads) == 1
 
 
 def test_worker_rank_uses_torch_distributed_global_rank():
@@ -211,7 +308,7 @@ def test_build_vllm_load_context_uses_current_platform_for_bare_cuda(monkeypatch
     """Resolve a bare CUDA device through vLLM's current platform."""
     _stub_vllm_current_device(monkeypatch, current_device=2)
     _stub_metadata_client(monkeypatch)
-    sys.modules["vllm.distributed"].get_world_group.return_value.local_rank = 2
+    _stub_vllm_world_group(monkeypatch, local_rank=2)
     vllm_config = _context_config(load_device=None)
 
     ctx = build_vllm_load_context(vllm_config, _model_config())
@@ -220,13 +317,17 @@ def test_build_vllm_load_context_uses_current_platform_for_bare_cuda(monkeypatch
     assert ctx.target_device.index is None
     assert ctx.device_id == 2
     assert ctx.local_rank == 2
+    assert ctx.checkpoint_identity == ctx.identity
+    assert ctx.checkpoint_identity is not ctx.identity
+    ctx.identity.revision = "loaded-version"
+    assert ctx.checkpoint_identity.revision != ctx.identity.revision
 
 
 def test_build_vllm_load_context_keeps_explicit_cuda_index(monkeypatch):
     """Preserve an explicitly configured CUDA device index."""
     _stub_vllm_current_device(monkeypatch, current_device=2)
     _stub_metadata_client(monkeypatch)
-    sys.modules["vllm.distributed"].get_world_group.return_value.local_rank = 3
+    _stub_vllm_world_group(monkeypatch, local_rank=3)
     vllm_config = _context_config(load_device="cuda:3")
 
     ctx = build_vllm_load_context(vllm_config, _model_config())
@@ -240,13 +341,188 @@ def test_build_vllm_load_context_keeps_explicit_cuda_index(monkeypatch):
 def test_build_vllm_load_context_uses_node_rank_as_node_rank(monkeypatch):
     """Populate node rank from vLLM's parallel configuration."""
     _stub_metadata_client(monkeypatch)
-    sys.modules["vllm.distributed"].get_world_group.return_value.local_rank = 0
+    _stub_vllm_world_group(monkeypatch, local_rank=0)
     vllm_config = _context_config(load_device="cuda:0")
     vllm_config.parallel_config.node_rank = 1
 
     ctx = build_vllm_load_context(vllm_config, _model_config())
 
     assert ctx.node_rank == 1
+
+
+def _build_ray_load_context(
+    monkeypatch,
+    *,
+    global_rank: int,
+    local_rank: int,
+    device_count: int = 4,
+    backend: object = "ray",
+    **parallel_overrides,
+):
+    _stub_metadata_client(monkeypatch)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.platforms",
+        SimpleNamespace(current_platform=SimpleNamespace(device_count=lambda: device_count)),
+    )
+    _stub_vllm_world_group(monkeypatch, local_rank=local_rank)
+    vllm_config = _context_config(load_device=f"cuda:{local_rank}")
+    pc = vllm_config.parallel_config
+    pc.distributed_executor_backend = backend
+    pc.node_rank = 0
+    pc.master_addr = "127.0.0.1"
+    pc.data_parallel_master_ip = "127.0.0.1"
+    for key, value in parallel_overrides.items():
+        setattr(pc, key, value)
+    with patch("torch.distributed.is_initialized", return_value=True), patch(
+        "torch.distributed.get_rank", return_value=global_rank
+    ):
+        return build_vllm_load_context(vllm_config, _model_config())
+
+
+@pytest.mark.parametrize(
+    ("global_rank", "local_rank", "expected_node_rank", "expected_head_addr"),
+    [
+        (0, 0, 0, "127.0.0.1"),
+        (3, 3, 0, "127.0.0.1"),
+        (4, 0, 1, None),
+        (7, 3, 1, None),
+        (8, 0, 2, None),
+        (15, 3, 3, None),
+    ],
+)
+def test_build_vllm_load_context_ray_multinode_derives_node_rank_and_head_addr(
+    monkeypatch,
+    global_rank,
+    local_rank,
+    expected_node_rank,
+    expected_head_addr,
+):
+    """Multi-node Ray derives node_rank from rank placement and drops loopback master_addr on non-head nodes."""
+    from modelexpress.engines.vllm.artifacts import _vllm_health_url
+
+    monkeypatch.setenv("LWS_LEADER_ADDRESS", "leader-pod.svc.ns")
+    monkeypatch.delenv("MX_ARTIFACT_READY_URL", raising=False)
+    ctx = _build_ray_load_context(
+        monkeypatch,
+        global_rank=global_rank,
+        local_rank=local_rank,
+        tensor_parallel_size=8,
+        pipeline_parallel_size=2,
+        world_size=16,
+    )
+
+    assert ctx.node_rank == expected_node_rank
+    assert ctx.head_addr == expected_head_addr
+    expected_url = (
+        "http://127.0.0.1:8000/health"
+        if expected_node_rank == 0
+        else "http://leader-pod.svc.ns:8000/health"
+    )
+    assert _vllm_health_url(ctx) == expected_url
+
+
+@pytest.mark.parametrize(
+    ("world_size", "dp_rank", "global_rank", "local_rank", "expected_node_rank", "expected_head_addr"),
+    [
+        pytest.param(8, 0, 0, 0, 0, "127.0.0.1", id="dp0-node0-rank0"),
+        pytest.param(8, 0, 5, 1, 1, "10.0.0.10", id="dp0-node1-cross-node-tp"),
+        pytest.param(8, 1, 8, 0, 2, "10.0.0.10", id="dp1-node2-rank0"),
+        pytest.param(8, 1, 15, 3, 3, "10.0.0.10", id="dp1-node3-cross-node-tp"),
+        pytest.param(4, 0, 2, 2, 0, "127.0.0.1", id="elastic-ep-dp0-node0"),
+        pytest.param(4, 1, 0, 0, 1, "10.0.0.10", id="elastic-ep-dp1-node1-rank0"),
+        pytest.param(4, 1, 3, 3, 1, "10.0.0.10", id="elastic-ep-dp1-node1-rank3"),
+    ],
+)
+def test_build_vllm_load_context_ray_dp_multinode_uses_flat_rank_and_dp_master_ip(
+    monkeypatch,
+    world_size,
+    dp_rank,
+    global_rank,
+    local_rank,
+    expected_node_rank,
+    expected_head_addr,
+):
+    """Multi-node Ray with DP (global-offset or per-DP ranks) gives each (dp_rank, node) slice a unique node_rank."""
+    from modelexpress.engines.vllm.artifacts import _vllm_health_url
+
+    monkeypatch.delenv("LWS_LEADER_ADDRESS", raising=False)
+    monkeypatch.delenv("MX_ARTIFACT_READY_URL", raising=False)
+    ctx = _build_ray_load_context(
+        monkeypatch,
+        global_rank=global_rank,
+        local_rank=local_rank,
+        data_parallel_size=2,
+        data_parallel_rank=dp_rank,
+        data_parallel_master_ip="10.0.0.10",
+        tensor_parallel_size=world_size,
+        pipeline_parallel_size=1,
+        world_size=world_size,
+    )
+
+    assert ctx.node_rank == expected_node_rank
+    assert ctx.head_addr == expected_head_addr
+    expected_url = (
+        "http://127.0.0.1:8000/health"
+        if expected_node_rank == 0
+        else "http://10.0.0.10:8000/health"
+    )
+    assert _vllm_health_url(ctx) == expected_url
+
+
+@pytest.mark.parametrize(
+    ("dp_size", "dp_rank", "world_size", "global_rank", "local_rank"),
+    [
+        pytest.param(1, 0, 4, 2, 2, id="single-node-tp4"),
+        pytest.param(2, 1, 2, 1, 1, id="single-node-dp2-tp2-per-dp-rank"),
+        pytest.param(2, 1, 2, 3, 1, id="single-node-dp2-tp2-global-rank"),
+    ],
+)
+def test_build_vllm_load_context_single_node_ray_keeps_loopback_head_addr(
+    monkeypatch,
+    dp_size,
+    dp_rank,
+    world_size,
+    global_rank,
+    local_rank,
+):
+    """Single-node Ray (including multi-DP on one node) keeps node_rank=0 and loopback head_addr."""
+    from modelexpress.engines.vllm.artifacts import _vllm_health_url
+
+    monkeypatch.setenv("LWS_LEADER_ADDRESS", "other-pod.svc.ns")
+    monkeypatch.delenv("MX_ARTIFACT_READY_URL", raising=False)
+    ctx = _build_ray_load_context(
+        monkeypatch,
+        global_rank=global_rank,
+        local_rank=local_rank,
+        data_parallel_size=dp_size,
+        data_parallel_rank=dp_rank,
+        world_size=world_size,
+    )
+
+    assert ctx.node_rank == 0
+    assert ctx.head_addr == "127.0.0.1"
+    assert _vllm_health_url(ctx) == "http://127.0.0.1:8000/health"
+
+
+def test_build_vllm_load_context_ray_preserves_explicit_master_addr(monkeypatch):
+    """An explicit non-loopback master_addr takes precedence over data_parallel_master_ip."""
+
+    class _CustomRayExecutor:
+        uses_ray = True
+
+    ctx = _build_ray_load_context(
+        monkeypatch,
+        global_rank=4,
+        local_rank=0,
+        backend=_CustomRayExecutor,
+        master_addr="head.internal",
+        data_parallel_master_ip="10.0.0.10",
+        world_size=8,
+    )
+
+    assert ctx.node_rank == 1
+    assert ctx.head_addr == "head.internal"
 
 
 def test_before_rdma_receive_runs_layout_finalizers(monkeypatch):
@@ -833,6 +1109,79 @@ def test_after_weight_iter_load_does_not_rerun_model_specific_finalizers(monkeyp
     assert events == [("process", torch.device("cpu"))]
 
 
+@pytest.mark.parametrize("online_quant", (True, False))
+@pytest.mark.parametrize(
+    "hook_name",
+    ("after_native_load", "after_weight_iter_load", "before_rdma_receive"),
+)
+def test_load_hooks_finalize_online_quant_before_postprocessing(
+    monkeypatch, hook_name, online_quant
+):
+    """Check that load hooks finalize layerwise loading only for online quant.
+
+    Online-quantized checkpoint hooks release the allocator cache before
+    finalization; other loads and RDMA target preparation leave it untouched.
+    """
+    events = []
+
+    def process_weights_after_loading(model, model_config, target_device):
+        if online_quant:
+            assert not model.weight.is_meta
+            torch.testing.assert_close(model.weight, torch.ones(2, 2))
+        events.append(("process", model, model_config, target_device))
+
+    _stub_vllm_process_weights_after_loading(monkeypatch, process_weights_after_loading)
+
+    def has_online_quant(model):
+        return online_quant
+
+    def finalize(model, config):
+        assert model.weight.is_meta
+        model.weight = nn.Parameter(torch.ones(2, 2))
+        events.append(("layerwise", model, config))
+
+    monkeypatch.setattr(
+        sys.modules["vllm.model_executor.model_loader.base_loader"],
+        "_has_online_quant",
+        has_online_quant,
+    )
+    monkeypatch.setattr(
+        sys.modules["vllm.model_executor.model_loader.reload"],
+        "finalize_layerwise_processing",
+        finalize,
+    )
+
+    adapter = VllmAdapter(_context_config(load_device="cpu"), _model_config())
+    monkeypatch.setattr(
+        "modelexpress.engines.vllm.adapter.gc.collect",
+        lambda: events.append("gc"),
+    )
+    monkeypatch.setattr(
+        adapter.accelerator_backend,
+        "empty_cache",
+        lambda: events.append("empty_cache"),
+    )
+    model = nn.Module()
+    model.weight = nn.Parameter(torch.empty(2, 2, device="meta"))
+    result = LoadResult(value=model, model=model)
+    if hook_name == "before_rdma_receive":
+        monkeypatch.setattr(
+            adapter,
+            "_finalize_model_specific_weights",
+            lambda value, _names: events.append("model_specific") or value,
+        )
+
+    assert getattr(adapter, hook_name)(result) is result
+
+    expected = ["model_specific"] if hook_name == "before_rdma_receive" else []
+    if online_quant:
+        if hook_name != "before_rdma_receive":
+            expected.extend(("gc", "empty_cache"))
+        expected.append(("layerwise", model, adapter.model_config))
+    expected.append(("process", model, adapter.model_config, torch.device("cpu")))
+    assert events == expected
+
+
 def _stub_vllm_current_device(monkeypatch, *, current_device: int) -> None:
     fake_platforms = SimpleNamespace(
         current_platform=SimpleNamespace(
@@ -843,6 +1192,7 @@ def _stub_vllm_current_device(monkeypatch, *, current_device: int) -> None:
 
 
 def _stub_vllm_process_weights_after_loading(monkeypatch, process_fn) -> None:
+    """Install isolated vLLM loader stubs with a custom post-processing hook."""
     packages = [
         "vllm",
         "vllm.model_executor",
@@ -856,6 +1206,24 @@ def _stub_vllm_process_weights_after_loading(monkeypatch, process_fn) -> None:
     utils = ModuleType("vllm.model_executor.model_loader.utils")
     utils.process_weights_after_loading = process_fn
     monkeypatch.setitem(sys.modules, utils.__name__, utils)
+
+    base_loader = ModuleType("vllm.model_executor.model_loader.base_loader")
+    base_loader._has_online_quant = lambda _model: False
+    monkeypatch.setitem(sys.modules, base_loader.__name__, base_loader)
+
+    reload_module = ModuleType("vllm.model_executor.model_loader.reload")
+    reload_module.finalize_layerwise_processing = lambda *_args: None
+    monkeypatch.setitem(sys.modules, reload_module.__name__, reload_module)
+
+
+def _stub_vllm_world_group(monkeypatch, *, local_rank: int) -> None:
+    """Stub vLLM's world group on the loaded module, real or mocked."""
+    distributed = importlib.import_module("vllm.distributed")
+    monkeypatch.setattr(
+        distributed,
+        "get_world_group",
+        lambda: SimpleNamespace(local_rank=local_rank),
+    )
 
 
 def _stub_metadata_client(monkeypatch) -> None:
@@ -1557,6 +1925,20 @@ class TestTargetSharedDraftPrefixes:
         )
 
 
+def test_discovery_includes_host_parameters(mock_accelerator_backend_cls):
+    adapter = VllmAdapter(_context_config(load_device="cpu"), _model_config())
+    adapter.accelerator_backend = mock_accelerator_backend_cls(torch_device_type="meta")
+    model = nn.Module()
+    model.attn = nn.Parameter(torch.empty(4, device="meta"))
+    model.engram = nn.Parameter(torch.zeros(4))
+
+    registered = adapter.discover_tensors(LoadResult(value=model, model=model))
+
+    assert adapter.discovers_host_parameters() is True
+    assert set(registered) == {"attn", "engram"}
+    assert registered["engram"].data_ptr() == model.engram.data_ptr()
+
+
 @pytest.mark.parametrize(
     "class_module,class_name,excluded",
     [
@@ -1588,3 +1970,400 @@ def test_discovery_keeps_exact_k3_collective_state_local(
     assert op.collective.peer_ptrs is pointers
     assert op.collective.flags is flags
     assert op.collective.workspace is workspace
+
+
+@pytest.mark.parametrize(
+    "class_module,subclass,excluded",
+    [
+        ("vllm.distributed.parallel_state", False, True),
+        ("vllm.distributed.device_communicators.cuda_communicator", False, True),
+        ("vllm.distributed.device_communicators.custom_all_reduce", False, True),
+        ("torch.distributed.distributed_c10d", False, True),
+        ("torch.distributed", False, False),
+        ("torch._C._distributed_c10d", False, True),
+        ("torch.distributed._symmetric_memory", False, True),
+        ("torch.distributed.checkpoint.stateful", False, False),
+        ("vllm.distributed.parallel_state", True, True),
+        ("vllm.distributed_extra", False, False),
+        ("vllm.model_executor.layers.quantization.fp8", False, False),
+    ],
+)
+def test_discovery_keeps_distributed_state_local(
+    mock_accelerator_backend_cls, class_module, subclass, excluded,
+):
+    """TP all-reduce state behind GroupCoordinator stays local; quant tensors transfer."""
+    adapter = VllmAdapter(_context_config(load_device="cpu"), _model_config())
+    adapter.accelerator_backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+    model = nn.Module()
+    model.quant = SimpleNamespace(scale=torch.ones(4))
+    group_cls = type("GroupCoordinator", (), {"__module__": class_module})
+    if subclass:
+        group_cls = type("CustomGroup", (group_cls,), {"__module__": "my_plugin"})
+    group = group_cls()
+    buffer_t = torch.zeros(8)
+    epochs = torch.zeros(4, dtype=torch.int32)
+    rank_data = torch.zeros(16)
+    group.device_communicator = SimpleNamespace(
+        ca_comm=SimpleNamespace(mnnvl_buffer_t=buffer_t, epochs=epochs),
+        symm_mem=[rank_data],
+    )
+    model.tp_group = group
+    registered = adapter.discover_tensors(LoadResult(value=model, model=model))
+    registered_ptrs = {t.data_ptr() for t in registered.values()}
+    assert model.quant.scale.data_ptr() in registered_ptrs
+    for tensor in (buffer_t, epochs, rank_data):
+        assert (tensor.data_ptr() in registered_ptrs) is not excluded
+    assert group.device_communicator.ca_comm.mnnvl_buffer_t is buffer_t
+
+
+def test_apply_weight_iter_rejects_pairs_left_pending_after_replay():
+    """A loader that strands a complete pair after replay must fail explicitly."""
+    prefix = "model.layers.0.self_attn.indexer"
+    weights = [(f"{prefix}.wk.weight", torch.ones(2).to(torch.float8_e4m3fn)), (f"{prefix}.wk.weight_scale_inv", torch.ones(1))]
+    loads = []
+    def load(items):
+        """Strand a pair specifically during the second loader call."""
+        loads.append(list(items))
+        if len(loads) == 2:
+            model.model._pending_indexer_wk_fp8[prefix] = {"weight": object()}
+    model = nn.Module()
+    model.model = nn.Module()
+    model.model._pending_indexer_wk_fp8 = {}
+    model.load_weights = load
+    adapter = object.__new__(VllmAdapter)
+    with pytest.raises(RuntimeError, match="pairs remain pending after the rewrite"):
+        adapter.apply_weight_iter(LoadResult(value=model, model=model), iter(weights))
+    assert len(loads) == 2
+
+
+@pytest.mark.parametrize("has_draft", [True, False])
+def test_indexer_replay_scopes_mtp_completeness_validation(monkeypatch, has_draft):
+    """Only the partial replay may bypass draft-layer completeness validation."""
+    from contextlib import contextmanager
+    enabled = [True]
+    module = ModuleType("vllm.model_executor.model_loader.mtp_validation")
+    @contextmanager
+    def partial():
+        """Restore completeness validation after the partial replay exits."""
+        enabled[0] = False
+        try:
+            yield
+        finally:
+            enabled[0] = True
+    module.disable_mtp_completeness_check = partial
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    calls = []
+    def load(items):
+        """Reject missing draft layers whenever completeness validation is enabled."""
+        items = list(items)
+        calls.append(enabled[0])
+        if enabled[0] and not any(name.startswith("model.layers.1.") for name, _ in items):
+            raise ValueError("missing draft layers")
+    model = SimpleNamespace(load_weights=load)
+    prefix = "model.layers.0.self_attn.indexer.wk"
+    weights = [(prefix + ".weight", torch.ones(2).to(torch.float8_e4m3fn)), (prefix + ".weight_scale_inv", torch.ones(1))]
+    if has_draft:
+        weights.append(("model.layers.1.self_attn.indexer.wk.weight", torch.ones(2, dtype=torch.bfloat16)))
+    adapter = object.__new__(VllmAdapter)
+    if has_draft:
+        adapter.apply_weight_iter(LoadResult(value=model, model=model), iter(weights))
+        assert calls == [True, False]
+    else:
+        with pytest.raises(ValueError, match="missing draft layers"):
+            adapter.apply_weight_iter(LoadResult(value=model, model=model), iter(weights))
+        assert calls == [True]
+    assert enabled == [True]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires real vLLM and CUDA")
+@pytest.mark.parametrize("scale_first", [False, True])
+@pytest.mark.parametrize("scale_layout", ["per_channel", "block"])
+def test_fp8_indexer_replay_preserves_vllm_fused_projection(monkeypatch, scale_first, scale_layout):
+    """Replay through vLLM's loader must preserve both shards of its fused projection."""
+    deepseek = pytest.importorskip("vllm.model_executor.models.deepseek_v2")
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor import parameter
+    from vllm.model_executor.layers.linear import MergedColumnParallelLinear
+
+    monkeypatch.setattr(parameter, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(parameter, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(deepseek, "get_pp_missing_layer_names", lambda model: [])
+    monkeypatch.setattr(deepseek, "fused_moe_make_expert_params_mapping", lambda *args, **kwargs: [])
+    monkeypatch.setattr(deepseek, "get_spec_layer_idx_from_weight_name", lambda config, name: None)
+    with set_current_vllm_config(VllmConfig()), torch.device("cuda"):
+        projection = MergedColumnParallelLinear(
+            128, [128, 4], bias=False, params_dtype=torch.bfloat16, disable_tp=True,
+        )
+        projection.weight.data.fill_(-3)
+        prefix = "layers.0.self_attn.indexer"
+        fused_name = f"{prefix}.wk_weights_proj.weight"
+        snapshots = []
+        model = SimpleNamespace(
+            use_mha=False,
+            config=SimpleNamespace(n_routed_experts=1, n_shared_experts=0),
+            is_fused_shared_expert_enabled=False,
+            num_redundant_experts=0,
+            named_parameters=lambda: [(fused_name, projection.weight)],
+        )
+
+        def load_weights(items):
+            """Exercise vLLM's model loader and capture each resulting fused tensor."""
+            loaded = deepseek.DeepseekV2Model.load_weights(model, items)
+            assert fused_name in loaded
+            snapshots.append(projection.weight.detach().clone())
+
+        model.load_weights = load_weights
+        weight = (torch.arange(128 * 128).reshape(128, 128) % 8).to(torch.float8_e4m3fn)
+        scale = torch.full((128,) if scale_layout == "per_channel" else (1, 1), 2.0)
+        expected = (weight.float() * 2).to(torch.bfloat16)
+        weights = [(f"{prefix}.wk.weight", weight), (f"{prefix}.wk.weight_scale_inv", scale)]
+        if scale_first:
+            weights.reverse()
+        adapter = object.__new__(VllmAdapter)
+        adapter.apply_weight_iter(LoadResult(value=model, model=model), iter(weights))
+
+        assert len(snapshots) == 2
+        torch.testing.assert_close(snapshots[0][:128], expected)
+        torch.testing.assert_close(snapshots[0][128:], torch.full((4, 128), -3, dtype=torch.bfloat16))
+        torch.testing.assert_close(snapshots[1], snapshots[0])
+        assert not model._pending_indexer_wk_fp8
+
+
+def test_vllm_context_supplies_artifact_readiness_callback(monkeypatch):
+    from modelexpress.engines.vllm import artifacts
+
+    _stub_metadata_client(monkeypatch)
+    _stub_vllm_world_group(monkeypatch, local_rank=0)
+    config = _context_config(load_device="cuda:0")
+    config.load_config.model_loader_extra_config = {"modelexpress_artifact_ready_url": "http://127.0.0.1:9007/health"}
+    config.parallel_config.master_addr = "head.internal"
+    monkeypatch.delenv("MX_ARTIFACT_READY_URL", raising=False)
+    monkeypatch.delenv("LWS_LEADER_ADDRESS", raising=False)
+    urls = []
+    monkeypatch.setattr(
+        artifacts._artifact_lifecycle,
+        "artifact_health_ready",
+        lambda url: urls.append(url) or True,
+    )
+
+    ctx = build_vllm_load_context(config, _model_config())
+    assert ctx.artifact_ready_fn()
+    monkeypatch.setenv("MX_ARTIFACT_READY_URL", "https://custom.internal:9443/ready")
+    assert ctx.artifact_ready_fn()
+    assert urls == [
+        "http://head.internal:9007/health",
+        "https://custom.internal:9443/ready",
+    ]
+
+
+def test_adapter_native_loaders_do_not_receive_mx_readiness_options():
+    config = _context_config(load_device="cpu")
+    config.load_config.model_loader_extra_config = {
+        "modelexpress_artifact_ready_url": "http://127.0.0.1:9007/health",
+        "num_threads": 4,
+    }
+    adapter = VllmAdapter(config, _model_config())
+    assert adapter.load_config.model_loader_extra_config == {"num_threads": 4}
+    assert config.load_config.model_loader_extra_config == {
+        "modelexpress_artifact_ready_url": "http://127.0.0.1:9007/health",
+        "num_threads": 4,
+    }
+
+
+@pytest.mark.parametrize("fmt, expected", [(None, "auto"), ("safetensors", "safetensors")])
+def test_load_via_native_uses_cold_start_format(monkeypatch, fmt, expected):
+    """The disk fallback builds DefaultModelLoader with MX_COLD_START_FORMAT, not a fixed auto."""
+    if fmt is None:
+        monkeypatch.delenv("MX_COLD_START_FORMAT", raising=False)
+    else:
+        monkeypatch.setenv("MX_COLD_START_FORMAT", fmt)
+    model_config = _model_config()
+    vllm_config = _context_config(load_device="cpu")
+    vllm_config.model_config = model_config
+    adapter = VllmAdapter(vllm_config, model_config)
+    original = getattr(adapter.load_config, "load_format", None)
+    loader = MagicMock()
+    monkeypatch.setattr(
+        sys.modules["vllm.model_executor.model_loader.default_loader"],
+        "DefaultModelLoader",
+        loader,
+    )
+    model = nn.Linear(2, 2)
+    adapter.load_via_native(LoadResult(value=model, model=model))
+
+    assert loader.call_args.args[0].load_format == expected
+    assert loader.call_args.args[0] is not adapter.load_config
+    assert getattr(adapter.load_config, "load_format", None) == original
+
+
+def test_exclude_predicate_tolerates_non_string_module():
+    """A class exposing __module__ as a property (e.g. wrapt 1.x ObjectProxy) must not raise."""
+
+    class Proxy:
+        @property
+        def __module__(self):  # noqa: PLW3201
+            return "proxied"
+
+    assert VllmAdapter._exclude_hidden_tensor_object(Proxy()) is False
+
+
+def test_streaming_reload_prefers_start_and_finish_reload(monkeypatch):
+    model_config = _model_config()
+    vllm_config = _context_config(load_device="cpu")
+    adapter = VllmAdapter(vllm_config, model_config)
+    model = nn.Linear(2, 2)
+    result = LoadResult(value=model, model=model)
+
+    reload_mod = ModuleType("vllm.model_executor.model_loader.reload")
+    start_mock = MagicMock()
+    finish_mock = MagicMock()
+    reload_mod.start_reload = start_mock
+    reload_mod.finish_reload = finish_mock
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.reload", reload_mod)
+
+    adapter.begin_streaming_reload(result)
+    adapter.end_streaming_reload(result)
+
+    start_mock.assert_called_once_with(model)
+    finish_mock.assert_called_once_with(model, model_config, adapter.target_device)
+
+
+def test_streaming_reload_falls_back_to_layerwise_when_start_reload_absent(monkeypatch):
+    model_config = _model_config()
+    vllm_config = _context_config(load_device="cpu")
+    adapter = VllmAdapter(vllm_config, model_config)
+    model = nn.Linear(2, 2)
+    result = LoadResult(value=model, model=model)
+
+    reload_mod = ModuleType("vllm.model_executor.model_loader.reload")
+    init_lw = MagicMock()
+    fin_lw = MagicMock()
+    reload_mod.initialize_layerwise_reload = init_lw
+    reload_mod.finalize_layerwise_reload = fin_lw
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.reload", reload_mod)
+
+    adapter.begin_streaming_reload(result)
+    adapter.end_streaming_reload(result)
+
+    init_lw.assert_called_once_with(model)
+    fin_lw.assert_called_once_with(model, model_config)
+
+
+def test_abort_streaming_reload_resets_direct_reload_without_finishing(monkeypatch):
+    model_config = _model_config()
+    vllm_config = _context_config(load_device="cpu")
+    adapter = VllmAdapter(vllm_config, model_config)
+    model = nn.Linear(2, 2)
+    model._direct_reload_begun = True
+    model._loaded_params = {"weight"}
+    result = LoadResult(value=model, model=model)
+
+    reload_mod = ModuleType("vllm.model_executor.model_loader.reload")
+    finish_mock = MagicMock()
+    lifecycle_mod = SimpleNamespace(_weight_update_active=True)
+    direct_mod = ModuleType("vllm.model_executor.model_loader.reload.direct")
+    direct_mod.direct_reload_active = lambda m: getattr(m, "_direct_reload_begun", False)
+    reload_mod.finish_reload = finish_mock
+    reload_mod.lifecycle = lifecycle_mod
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.reload", reload_mod)
+    monkeypatch.setitem(
+        sys.modules, "vllm.model_executor.model_loader.reload.direct", direct_mod
+    )
+
+    adapter.abort_streaming_reload(result)
+
+    finish_mock.assert_not_called()
+    assert "_direct_reload_begun" not in model.__dict__
+    assert "_loaded_params" not in model.__dict__
+    assert lifecycle_mod._weight_update_active is False
+
+
+@pytest.mark.parametrize("fail_retry", [False, True])
+def test_direct_reload_partial_failure_retries_without_publishing(monkeypatch, fail_retry):
+    """A failed stream is aborted, never finalized or published as ready."""
+    from modelexpress.adapter import StrategyFailed
+    from modelexpress.load_strategy import execute_load_strategies
+    from modelexpress.load_strategy.base import LoadStrategy
+
+    adapter = VllmAdapter(_context_config(load_device="cpu"), _model_config())
+    model = nn.Linear(2, 2)
+    pointers = [p.data_ptr() for p in model.parameters()]
+    events = []
+    lifecycle = SimpleNamespace(_weight_update_active=False)
+    reload_mod = ModuleType("vllm.model_executor.model_loader.reload")
+    direct_mod = ModuleType("vllm.model_executor.model_loader.reload.direct")
+    direct_mod.direct_reload_active = lambda m: getattr(m, "_direct_reload_begun", False)
+    reload_mod.lifecycle = lifecycle
+
+    def start(m):
+        assert m is model
+        assert not lifecycle._weight_update_active
+        assert not direct_mod.direct_reload_active(m)
+        m._direct_reload_begun = True
+        m._loaded_params = set()
+        lifecycle._weight_update_active = True
+        events.append("start")
+
+    def finish(m, config, device):
+        assert m._loaded_params == {"weight", "bias"}
+        assert all(torch.all(p == 4) for p in m.parameters())
+        del m._direct_reload_begun, m._loaded_params
+        lifecycle._weight_update_active = False
+        events.append("finish")
+
+    reload_mod.start_reload = start
+    reload_mod.finish_reload = finish
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.reload", reload_mod)
+    monkeypatch.setitem(
+        sys.modules, "vllm.model_executor.model_loader.reload.direct", direct_mod
+    )
+    monkeypatch.setattr(adapter, "all_gather_state", lambda state: (state,))
+    reinit = MagicMock(side_effect=AssertionError("reload must retain the live model"))
+    monkeypatch.setattr(adapter, "reinit_for_retry", reinit)
+    register = MagicMock(side_effect=lambda *args: events.append("register"))
+    publish = MagicMock(side_effect=lambda *args: events.append("publish"))
+    monkeypatch.setattr("modelexpress.load_strategy.base.register_tensors", register)
+    monkeypatch.setattr("modelexpress.load_strategy.publish_source_if_supported", publish)
+
+    class Stream(LoadStrategy):
+        def __init__(self, name, fail):
+            self.name = name
+            self.fail = fail
+
+        def load(self, result, ctx):
+            assert result.model is model
+            assert direct_mod.direct_reload_active(model)
+            assert model._loaded_params == set()
+            events.append(self.name)
+            with torch.no_grad():
+                model.weight.fill_(float("nan") if self.fail else 4)
+                model._loaded_params.add("weight")
+                if self.fail:
+                    raise StrategyFailed("interrupted stream", mutated=True)
+                model.bias.fill_(4)
+                model._loaded_params.add("bias")
+            return result
+
+    ctx = SimpleNamespace(
+        adapter=adapter,
+        is_reload=True,
+        global_rank=0,
+        identity=SimpleNamespace(model_name="m"),
+    )
+    strategies = [Stream("first", True), Stream("retry", fail_retry)]
+    if fail_retry:
+        with pytest.raises(RuntimeError, match="No loading strategy succeeded"):
+            execute_load_strategies(model, ctx, strategies)
+        assert events == ["start", "first", "start", "retry"]
+        register.assert_not_called()
+        publish.assert_not_called()
+    else:
+        assert execute_load_strategies(model, ctx, strategies) is model
+        assert events == ["start", "first", "start", "retry", "finish", "register", "publish"]
+        register.assert_called_once()
+        publish.assert_called_once()
+    reinit.assert_not_called()
+    assert [p.data_ptr() for p in model.parameters()] == pointers
+    assert "_direct_reload_begun" not in model.__dict__
+    assert "_loaded_params" not in model.__dict__
+    assert not lifecycle._weight_update_active

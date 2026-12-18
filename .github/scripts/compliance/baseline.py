@@ -5,6 +5,7 @@
 
 A missing baseline (first nightly, expired artifacts) is recorded as unavailable.
 Any API or download error fails the job instead of producing an all-added diff.
+A 5xx response is retried twice first.
 """
 
 import argparse
@@ -13,6 +14,8 @@ import io
 import json
 import os
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -20,6 +23,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 API = "https://api.github.com"
+# A 100-job page of a re-run nightly got HTTP 502 after about 10 s. Pages of 30 took 5.3 s at most.
+JOBS_PER_PAGE = 30
+ATTEMPTS = 3
 
 
 def fail(msg: str) -> None:
@@ -31,9 +37,17 @@ def get(url: str, token: str, raw: bool = False):
     req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json"})
     # Signed artifact URLs authenticate with their query string; a forwarded bearer token gets HTTP 401.
     req.add_unredirected_header("Authorization", f"Bearer {token}")
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        data = resp.read()
-    return data if raw else json.loads(data)
+    for attempt in range(1, ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                data = resp.read()
+            return data if raw else json.loads(data)
+        except urllib.error.HTTPError as exc:
+            # GitHub sometimes answers with 5xx and serves the same request on a retry. A 4xx error is final.
+            if exc.code < 500 or attempt == ATTEMPTS:
+                raise
+            print(f"HTTP {exc.code} for {urllib.parse.urlsplit(url).path}, retrying", file=sys.stderr)
+            time.sleep(5 * attempt)
 
 
 def unavailable(args: argparse.Namespace, checked: int) -> dict:
@@ -51,11 +65,11 @@ def unavailable(args: argparse.Namespace, checked: int) -> dict:
 def job_succeeded(repo: str, run_id: int, job_name: str, token: str) -> bool:
     page = 1
     while True:
-        query = urllib.parse.urlencode({"filter": "all", "per_page": 100, "page": page})
+        query = urllib.parse.urlencode({"filter": "all", "per_page": JOBS_PER_PAGE, "page": page})
         jobs = get(f"{API}/repos/{repo}/actions/runs/{run_id}/jobs?{query}", token)["jobs"]
         if any(j["name"] == job_name and j["conclusion"] == "success" for j in jobs):
             return True
-        if len(jobs) < 100:
+        if len(jobs) < JOBS_PER_PAGE:
             return False
         page += 1
 

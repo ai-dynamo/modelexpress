@@ -4,7 +4,7 @@
 //! Source identity hashing for content-addressed metadata keys.
 //!
 //! Computes a 16-char hex `mx_source_id` from a `SourceIdentity` proto by
-//! normalizing all fields and taking the first 16 chars of SHA256.
+//! preserving opaque identifiers and taking the first 16 chars of SHA256.
 
 use modelexpress_common::digest::{DigestError, sha256_hex};
 use modelexpress_common::grpc::p2p::SourceIdentity;
@@ -12,8 +12,9 @@ use std::collections::BTreeMap;
 
 /// Compute the `mx_source_id` for a `SourceIdentity`.
 ///
-/// Normalizes the identity (lowercased strings, sorted map keys) then hashes
-/// with SHA256. Returns the first 16 hex characters of the digest.
+/// Preserves model names, revisions and extra parameters, normalizes compatibility
+/// labels, and hashes sorted-key JSON.
+/// Returns the first 16 hex characters of SHA256.
 pub fn compute_mx_source_id(identity: &SourceIdentity) -> Result<String, DigestError> {
     let canonical = canonical_json(identity);
     Ok(sha256_hex(canonical.as_bytes())?[..16].to_string())
@@ -27,28 +28,76 @@ pub fn validate_identity(identity: &SourceIdentity) -> Result<(), String> {
     Ok(())
 }
 
-fn canonical_json(identity: &SourceIdentity) -> String {
-    // Normalize extra_parameters deterministically:
-    // 1. sort by original key (String::cmp = byte order, matches Python's
-    //    default sorted() on str keys for ASCII content)
-    // 2. lowercase both keys and values
-    // 3. on case-colliding keys, keep the first value we see
-    // HashMap iteration order is non-deterministic in Rust, so relying on
-    // .collect() into BTreeMap would let a case-colliding key's surviving
-    // value flip run-to-run. Explicit sort-then-dedup keeps cross-language
-    // hashes stable with the Python implementation.
-    let mut items: Vec<(&String, &String)> = identity.extra_parameters.iter().collect();
-    items.sort_by(|a, b| a.0.cmp(b.0));
-    let mut sorted_extra: BTreeMap<String, String> = BTreeMap::new();
-    for (k, v) in items {
-        let lk = k.to_lowercase();
-        sorted_extra.entry(lk).or_insert_with(|| v.to_lowercase());
+/// Maximum accepted length of a `worker_id`, in bytes.
+///
+/// A `worker_id` reaches Kubernetes on two paths with different limits: it is
+/// interpolated into the `mx-source-{source_id}-{worker_id}` object name, which
+/// is a DNS-1123 subdomain capped at 253, and it is written verbatim as the
+/// `modelexpress.nvidia.com/mx-worker-id` label value, which is capped at 63.
+/// The label value is the binding constraint.
+const WORKER_ID_MAX_LEN: usize = 63;
+
+/// Validate a client-supplied `worker_id` before it reaches a backend.
+///
+/// The value is interpolated into a Kubernetes object name and written as a
+/// label value, so it is constrained to the intersection of what both accept:
+/// lowercase alphanumerics, `-` and `.`, with alphanumeric boundaries on every
+/// dot-separated segment. Object names are DNS-1123 and reject uppercase,
+/// which is why the lowercase rule is not merely stylistic. The documented
+/// producer is a UUID, which satisfies it.
+///
+/// This rejects rather than sanitizes, unlike the model-name path. Rewriting
+/// the value would change which object name a previously-published worker maps
+/// to, and the CR name is reconstructed from `worker_id` on later operations,
+/// so a lossy transform here would strand records rather than protect them.
+///
+/// The length check is on bytes rather than characters on purpose: Kubernetes
+/// counts bytes, and non-ASCII input is rejected by the charset check anyway.
+pub fn validate_worker_id(worker_id: &str) -> Result<(), String> {
+    if worker_id.is_empty() {
+        return Err("worker_id is required".to_string());
     }
+    if worker_id.len() > WORKER_ID_MAX_LEN {
+        return Err(format!(
+            "worker_id must be at most {} bytes, got {}",
+            WORKER_ID_MAX_LEN,
+            worker_id.len()
+        ));
+    }
+    if let Some(bad) = worker_id
+        .chars()
+        .find(|c| !(c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-' || *c == '.'))
+    {
+        return Err(format!(
+            "worker_id may only contain lowercase alphanumerics, '-' and '.', found {bad:?}"
+        ));
+    }
+    // Checked per dot-separated segment, not just on the whole value: the object
+    // name is a DNS-1123 subdomain, whose labels must each be non-empty and
+    // alphanumeric at both ends, so "a..b" and "a.-b" are as unusable as "-ab".
+    // An undotted value is one segment, which is the label-value rule.
+    let boundary_ok =
+        |b: Option<&u8>| matches!(b, Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit());
+    if worker_id.split('.').any(|segment| {
+        let bytes = segment.as_bytes();
+        !boundary_ok(bytes.first()) || !boundary_ok(bytes.last())
+    }) {
+        return Err(
+            "each dot-separated worker_id segment must start and end with a lowercase \
+             alphanumeric character"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn canonical_json(identity: &SourceIdentity) -> String {
+    let sorted_extra: BTreeMap<_, _> = identity.extra_parameters.iter().collect();
 
     let mut payload = serde_json::json!({
         "mx_version": identity.mx_version.to_lowercase(),
         "mx_source_type": identity.mx_source_type,
-        "model_name": identity.model_name.to_lowercase(),
+        "model_name": identity.model_name,
         "backend_framework": identity.backend_framework,
         "tensor_parallel_size": identity.tensor_parallel_size,
         "pipeline_parallel_size": identity.pipeline_parallel_size,
@@ -56,7 +105,7 @@ fn canonical_json(identity: &SourceIdentity) -> String {
         "dtype": identity.dtype.to_lowercase(),
         "quantization": identity.quantization.to_lowercase(),
         "extra_parameters": sorted_extra,
-        "revision": identity.revision.to_lowercase(),
+        "revision": identity.revision,
     });
 
     if let Some(object) = payload.as_object_mut() {
@@ -93,13 +142,12 @@ fn insert_non_empty_lowercase(
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 
     fn base_identity() -> SourceIdentity {
         SourceIdentity {
-            mx_version: "0.8.0".to_string(),
+            mx_version: "0.10.0".to_string(),
             mx_source_type: 0, // Weights (default)
             model_name: "deepseek-ai/DeepSeek-V3".to_string(),
             backend_framework: 1, // vllm
@@ -134,12 +182,74 @@ mod tests {
     }
 
     #[test]
-    fn test_case_insensitive() {
-        let mut upper = base_identity();
-        upper.model_name = "DEEPSEEK-AI/DEEPSEEK-V3".to_string();
-        upper.dtype = "BFLOAT16".to_string();
+    fn test_model_name_preserves_case() {
+        for (first, second) in [
+            ("s3://weights/ModelA", "s3://weights/modela"),
+            ("oss://weights/Qwen/Model", "oss://weights/qwen/model"),
+            ("/models/ModelA", "/models/modela"),
+            ("模型/Café", "模型/café"),
+        ] {
+            let mut a = base_identity();
+            let mut b = base_identity();
+            a.model_name = first.to_string();
+            b.model_name = second.to_string();
+            assert_ne!(
+                compute_mx_source_id(&a).expect("source id"),
+                compute_mx_source_id(&b).expect("source id")
+            );
+        }
+    }
+
+    #[test]
+    fn test_extra_parameters_preserve_case() {
+        for (key, value) in [
+            ("path", "s3://weights/modela"),
+            ("Path", "s3://weights/ModelA"),
+        ] {
+            let mut a = base_identity();
+            let mut b = base_identity();
+            a.extra_parameters
+                .insert("path".to_string(), "s3://weights/ModelA".to_string());
+            b.extra_parameters
+                .insert(key.to_string(), value.to_string());
+            assert_ne!(
+                compute_mx_source_id(&a).expect("source id"),
+                compute_mx_source_id(&b).expect("source id")
+            );
+        }
+        let mut a = base_identity();
+        a.extra_parameters
+            .insert("Foo".to_string(), "a".to_string());
+        a.extra_parameters
+            .insert("foo".to_string(), "b".to_string());
+        let mut b = a.clone();
+        b.extra_parameters
+            .insert("foo".to_string(), "c".to_string());
+        assert_ne!(
+            compute_mx_source_id(&a).expect("source id"),
+            compute_mx_source_id(&b).expect("source id")
+        );
+    }
+
+    #[test]
+    fn test_lowercase_identity_preserves_existing_id() {
+        let mut identity = base_identity();
+        identity.model_name = "deepseek-ai/deepseek-v3".to_string();
         assert_eq!(
-            compute_mx_source_id(&base_identity()).expect("source id"),
+            compute_mx_source_id(&identity).expect("source id"),
+            "c94a3741f4eca46e"
+        );
+    }
+
+    #[test]
+    fn test_compatibility_labels_are_case_insensitive() {
+        let mut upper = base_identity();
+        upper.dtype = "BFLOAT16".to_string();
+        upper.quantization = "FP8".to_string();
+        let mut lower = base_identity();
+        lower.quantization = "fp8".to_string();
+        assert_eq!(
+            compute_mx_source_id(&lower).expect("source id"),
             compute_mx_source_id(&upper).expect("source id")
         );
     }
@@ -175,10 +285,10 @@ mod tests {
     }
 
     #[test]
-    fn test_empty_artifact_fields_preserve_existing_id() {
+    fn test_empty_artifact_fields_use_case_preserving_id() {
         assert_eq!(
             compute_mx_source_id(&base_identity()).expect("source id"),
-            "e0d1bc7459cb4cde"
+            "44fe6f6358b199bb"
         );
     }
 
@@ -254,12 +364,12 @@ mod tests {
     }
 
     #[test]
-    fn test_revision_case_insensitive() {
+    fn test_revision_preserves_case() {
         let mut upper = base_identity();
-        upper.revision = "ABC123DEF4567890".to_string();
+        upper.revision = "Release-A".to_string();
         let mut lower = base_identity();
-        lower.revision = "abc123def4567890".to_string();
-        assert_eq!(
+        lower.revision = "release-a".to_string();
+        assert_ne!(
             compute_mx_source_id(&upper).expect("source id"),
             compute_mx_source_id(&lower).expect("source id")
         );
@@ -273,7 +383,7 @@ mod tests {
     fn test_python_cross_check_base_identity() {
         assert_eq!(
             compute_mx_source_id(&base_identity()).expect("source id"),
-            "e0d1bc7459cb4cde"
+            "44fe6f6358b199bb"
         );
     }
 
@@ -283,18 +393,28 @@ mod tests {
         pinned.revision = "abc123def4567890".to_string();
         assert_eq!(
             compute_mx_source_id(&pinned).expect("source id"),
-            "96db7e109daf9e53"
+            "6bca49d6ce7e8ccb"
         );
     }
 
     #[test]
-    fn test_python_cross_check_case_colliding_extra() {
-        // Case-colliding keys (Foo vs foo) with different values. The
-        // deterministic normalization rule: sort original keys (String::cmp
-        // byte order puts "Foo" before "foo"), lowercase, keep the first
-        // value. "Foo"="a" survives over "foo"="b" regardless of insertion
-        // order into the proto's HashMap. Matches Python
-        // test_source_id.py::test_case_colliding_extra_parameters_are_deterministic.
+    fn test_python_cross_check_unicode_identity() {
+        let mut identity = base_identity();
+        identity.model_name = "模型/Café".to_string();
+        identity
+            .extra_parameters
+            .insert("标签".to_string(), "Crème 𐐀".to_string());
+        identity.compile_config_digest = "编译-Ä".to_string();
+        assert_eq!(
+            compute_mx_source_id(&identity).expect("source id"),
+            "f15bf4b888bcb5bb"
+        );
+    }
+
+    #[test]
+    fn test_python_cross_check_case_distinct_extra() {
+        // Both Foo and foo survive. Matches Python
+        // test_source_id.py::test_case_distinct_extra_parameters_are_order_independent.
         let mut id = base_identity();
         id.extra_parameters
             .insert("Foo".to_string(), "a".to_string());
@@ -302,7 +422,7 @@ mod tests {
             .insert("foo".to_string(), "b".to_string());
         assert_eq!(
             compute_mx_source_id(&id).expect("source id"),
-            "f4eeab03e859b088"
+            "a9d1e19622c0fa4f"
         );
     }
 
@@ -316,5 +436,86 @@ mod tests {
     #[test]
     fn test_validate_passes() {
         assert!(validate_identity(&base_identity()).is_ok());
+    }
+
+    #[test]
+    fn worker_id_accepts_a_uuid() {
+        // The shape the proto documents as the producer.
+        assert!(validate_worker_id("3f2504e0-4f89-41d3-9a0c-0305e82c3301").is_ok());
+    }
+
+    #[test]
+    fn worker_id_accepts_dotted_and_numeric_forms() {
+        assert!(validate_worker_id("worker-0").is_ok());
+        assert!(validate_worker_id("rank0.replica1").is_ok());
+        assert!(validate_worker_id("0").is_ok());
+    }
+
+    #[test]
+    fn worker_id_rejects_empty() {
+        assert!(validate_worker_id("").is_err());
+    }
+
+    #[test]
+    fn worker_id_rejects_over_label_value_budget() {
+        // 63 bytes is the Kubernetes label-value cap and is accepted; 64 is not.
+        let at_cap = "a".repeat(WORKER_ID_MAX_LEN);
+        assert!(validate_worker_id(&at_cap).is_ok());
+        let over_cap = "a".repeat(WORKER_ID_MAX_LEN + 1);
+        assert!(validate_worker_id(&over_cap).is_err());
+    }
+
+    #[test]
+    fn worker_id_rejects_k8s_name_injection() {
+        // Shapes that would corrupt the object name or label value if a
+        // worker_id were interpolated without validation: '/' would escape the
+        // name component entirely, and the rest are invalid in either.
+        for bad in [
+            "a/../b", "a/b", "a b", "a\nb", "a:b", "a=b", "a,b", "a%2Fb", "a\"b", "a$b",
+        ] {
+            assert!(
+                validate_worker_id(bad).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn worker_id_rejects_uppercase() {
+        // Valid as a label value, invalid as a DNS-1123 object name, so the CR
+        // create would fail at the API server rather than here.
+        assert!(validate_worker_id("Worker-0").is_err());
+        assert!(validate_worker_id("ABC").is_err());
+    }
+
+    #[test]
+    fn worker_id_rejects_non_alphanumeric_boundaries() {
+        assert!(validate_worker_id("-abc").is_err());
+        assert!(validate_worker_id("abc-").is_err());
+        assert!(validate_worker_id(".abc").is_err());
+        assert!(validate_worker_id("abc.").is_err());
+        assert!(validate_worker_id("-").is_err());
+    }
+
+    #[test]
+    fn worker_id_rejects_malformed_dot_segments() {
+        // The object name is a DNS-1123 subdomain: every dot-separated label
+        // must be non-empty and start and end alphanumeric, not just the whole
+        // value. These pass a whole-value boundary check and then fail at the
+        // API server as a backend error instead of an invalid argument.
+        for bad in ["a..b", "a.-b", "a-.b", "a.b-.c"] {
+            assert!(
+                validate_worker_id(bad).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
+        assert!(validate_worker_id("a.b").is_ok());
+        assert!(validate_worker_id("a-b.c-d").is_ok());
+    }
+
+    #[test]
+    fn worker_id_rejects_non_ascii() {
+        assert!(validate_worker_id("wörker").is_err());
+        assert!(validate_worker_id("worker\u{200b}0").is_err());
     }
 }

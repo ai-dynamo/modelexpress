@@ -168,6 +168,14 @@ partial, or cross-namespace identity does not block publication; ModelExpress
 omits the owner reference and retains the previous reaper-based lifecycle. Redis
 and non-Kubernetes deployments ignore these fields.
 
+With [ServiceAccount authentication](#serviceaccount-authentication) enabled, a
+complete identity is also checked against the caller's verified token. A
+`POD_NAMESPACE` that differs from the ServiceAccount's namespace, or a
+`POD_NAME`/`POD_UID` that differs from the pod the token is bound to, rejects
+the publish. A token with no bound pod cannot confirm the claim, so the record is
+published without an owner reference. Partial identity is not checked and
+behaves as above.
+
 #### Storage access modes
 
 MX has one configurable filesystem path, the model weights cache (`MODEL_EXPRESS_CACHE_DIRECTORY`, default `./cache`). Its access-mode requirement depends on deployment topology, not on MX itself:
@@ -366,8 +374,8 @@ docker compose -f docker/docker-compose.yml up --build
 Python client on top of `quay.io/pypa/manylinux_2_28_${arch}`. Per target
 platform it produces:
 
-- `manylinux_2_28_x86_64` or `manylinux_2_28_aarch64` wheels for cp310,
-  cp311, cp312, cp313 (each compiles the `modelexpress.vmm._alloc_ext` shim
+- `manylinux_2_28_x86_64` or `manylinux_2_28_aarch64` wheels for cp311,
+  cp312, cp313 (each compiles the `modelexpress.vmm._alloc_ext` shim
   against the matching CPython ABI and is hardened with `auditwheel repair`)
 - `py3-none-any` pure-Python wheel built with `MX_SKIP_EXT=1` (no compiled
   extension; runtime falls back to the pool-reg path)
@@ -499,7 +507,7 @@ artifact. Both use Dynamo's OSRB CSV columns
 | Artifact | Contents | OSRB bug |
 |---|---|---|
 | `compliance-<sha>-modelexpress-server` | `linux_<arch>/osrb-modelexpress-server-<arch>-<sha8>.csv`: the dpkg and Python packages the image adds on top of its base image, plus the Rust crates compiled into its binaries. `.diff.csv`: what changed since the previous scheduled nightly, with a `change` column. `baseline/`: the baseline's provenance and CSV. | container |
-| `license-<sha>-modelexpress` | `osrb-modelexpress-deps-<sha8>.csv`: the crate closure of the published crates with all features, and the Python closure of the wheel with its user-facing extras on Python 3.10 to 3.13. `.diff.csv` and `baseline/BASELINE.md` as above. | source and crates |
+| `license-<sha>-modelexpress` | `osrb-modelexpress-deps-<sha8>.csv`: the crate closure of the published crates with all features, and the Python closure of the wheel with its user-facing extras on Python 3.11 to 3.13. `.diff.csv` and `baseline/BASELINE.md` as above. | source and crates |
 
 The diff baseline is the newest earlier scheduled `nightly-ci.yml` run on
 `main` whose GitLab trigger succeeded and that still has the same artifact
@@ -554,6 +562,34 @@ Inference CI reuses the persistent `mx-ci-cluster` vCluster in the AKS CI host
 namespace `mx-ci`. Per-run cleanup removes test namespaces and workloads; it
 does not destroy the shared vCluster. Bootstrap runs only when the vCluster
 is absent.
+
+Before deploying workers, the workflow reads the nodes synced from AKS into
+the vCluster. It selects ready, schedulable A100 nodes from the existing
+`nvidia.com/gpu.product` label and allocatable `nvidia.com/gpu` resources.
+Nodes with untolerated `NoSchedule` or `NoExecute` taints do not count toward
+pool capacity. The workflow exports the eligible AKS `agentpool` values as
+`MX_CI_ELIGIBLE_GPU_POOLS` for required node affinity. Kubernetes chooses the
+individual nodes within those pools.
+
+- **Fleet-scale and rolling-update tests** can use hosts across domains. The
+  eligible nodes must have enough allocatable GPUs for the configured fleet size.
+- **RDMA tests** only allow domains with enough hosts for the case and at
+  least one allocatable `rdma/ib` device per host. Dynamo disaggregation needs
+  three distinct hosts.
+- **Multi-node tests** require at least two hosts in the domain, each with two
+  allocatable GPUs, two `rdma/ib` devices, and `nvidia.com/mig.config: all-disabled`.
+
+RDMA pod affinity uses the existing AKS `agentpool` label as the IB topology
+key. Each eligible pool must correspond to one IB domain. Once the first
+worker schedules, its peers stay in the same domain. Discovery checks node
+capacity. Kubernetes still checks available resources and taints when
+scheduling each worker.
+
+Drain active inference runs and let their workloads finish cleanup before
+switching to topology-based placement. GitHub queues and CI namespace labels
+are now keyed by workload placement. See the
+[CI test plan](../ci/TEST_PLAN.md#gpu-test-admission-and-readiness-budgets) for
+the queue limits.
 
 `.github/actions/setup-mx-vcluster/action.yml` pins Kubernetes `v1.36.5` to match
 the AKS host's 1.36 minor. The workflow checks the live host and vCluster
@@ -783,13 +819,12 @@ Same-family transfer is unaffected. Quantized transfer remains allowed for:
 
 because source and target are expected to use the same accelerator-family post-processing layout.
 
-Cross-family transfers also require the source manifest and the target's
-registered tensors to name the exact same set. A tensor-name mismatch (a
-local-only or source-only name) or a zero-match transfer fails closed with a
-`ManifestMismatchError` rather than transferring a subset. This prevents a
-vendor-specific hidden or derived tensor from leaving part of the target at
-dummy values while RDMA reports success. Same-family transfers keep tolerating
-subset transfers (unmatched names are warned, not fatal).
+Every transfer fails closed with a `ManifestMismatchError` when the target
+registers a tensor the source manifest does not name, since that tensor would
+keep its dummy values while RDMA reports success. Cross-family transfers also
+require the reverse: a source-only name or a zero-match transfer fails closed,
+because it can be a vendor-specific hidden or derived tensor. Same-family
+transfers warn on source-only names and continue.
 
 Future work may validate specific quantized CUDA/XPU combinations on hardware. If a specific pair is proven inference-correct after RDMA, ModelExpress may add an explicit allowlist for that quantization/layout pair. ModelExpress does not currently dequantize, requantize, or convert post-processed tensor layouts during transfer. See the accelerator-compatibility rule in [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
@@ -808,6 +843,23 @@ Pick based on workload, not operational preference. The choice has structural co
 The central-coordinator backends (`redis`, `kubernetes`) are the default. Reach for `k8s-service` specifically when the deployment meets three criteria: (1) weights stay fixed for each pod's lifetime, (2) every pod behind a given Service serves the exact same checkpoint, and (3) dropping the `modelexpress-server` / Redis / CRD components is a material simplification.
 
 See [`K8S_SERVICE_BACKEND.md`](K8S_SERVICE_BACKEND.md) for the design rationale, limitations, and the structural reasons these backend families differ.
+
+### RDMA-only Loading
+
+Set `MX_LOAD_STRATEGY_CHAIN=RDMA_ONLY` in a Python inference worker to run only
+the built-in RDMA strategy. Missing or incompatible peers, unavailable RDMA,
+and exhausted transfer attempts raise `RuntimeError`; no storage strategy runs.
+Fatal recovery errors propagate unchanged. Ranks use the same availability and
+phase agreement as the default `INFERENCE` policy. `MX_LOAD_PLUGIN` must be
+unset or empty; selecting a plugin with this policy raises `ValueError` before
+loading.
+
+For a vLLM process restore, map the captured weight allocations before calling
+`reload_model(..., restore=True)`, pin the model revision, and select this policy
+only in the restoring process. A fresh source still needs `INFERENCE` or another
+loading path. This prevents storage fallback from rebuilding derived tensors
+at addresses different from those referenced by captured CUDA graphs. It does
+not compare received bytes with the captured weights or provide peers itself.
 
 ### Loading Strategy Plugins
 
@@ -853,8 +905,8 @@ Plugins execute inside the worker without sandboxing. Deploy trusted artifacts a
 | `MX_METRICS_BIND_RETRY_SECS` | `15` | How often a rank that lost the `/metrics` bind re-attempts it, so endpoint ownership migrates when the current owner exits. |
 | `MX_METRICS_SOURCE_ID_LABEL` | `0` | Restore the per-peer `source_worker_id` label on `mx_p2p_source_selections_total`, for comparing source-selection policies; it likewise gates the label on `mx_p2p_source_load`. **Benchmark runs only:** the id is `uuid4().hex[:8]` minted per process, so its label domain grows with process count over time rather than with cluster size. Point such a run at a throwaway Prometheus. |
 | `MX_METRICS_SCHEME` | `""` | Optional run/scheme label, so multiple runs compare on one dashboard. On the client it is a label on `mx_build_info` **and** on every `mx_p2p_*` family; on the server it is on `mx_build_info` only. |
-| `MX_POOL_REG` | `0` | Allocation-level NIXL registration via `cuMemGetAddressRange`. Registers each unique cudaMalloc block instead of each tensor, typically 80-99% fewer registrations, without changing transfer semantics. `MX_VMM_ARENA=1` uses direct arena registration and does not require pool-reg. |
-| `MX_VMM_ARENA` | `0` | Route weight allocations into a CUDA VMM arena via PyTorch's `CUDAPluggableAllocator`, then register the used arena range as one NIXL MR with dmabuf at end-of-load. Reserves 16.0 TiB of VA by default, with no physical commit until allocations are mapped. Requires the `modelexpress.vmm._alloc_ext` C extension to have built at install time; if it did not, this flag is a no-op with a warning and the loader falls back to the pool-reg path. See [VMM Arena](#vmm-arena-single-mr-registration). |
+| `MX_POOL_REG` | `1` (`0` with `MX_VMM_ARENA=1`) | Allocation-level NIXL registration via `cuMemGetAddressRange`. Registers each unique cudaMalloc block instead of each tensor, typically 80-99% fewer registrations, without changing transfer semantics. `MX_VMM_ARENA=1` uses direct arena registration and does not require pool-reg. |
+| `MX_VMM_ARENA` | `0` | Route weight allocations into a CUDA VMM arena via PyTorch's `CUDAPluggableAllocator`, then register the used arena range as one NIXL MR with dmabuf at end-of-load. Reserves 16.0 TiB of VA by default, with no physical commit until allocations are mapped. Requires torch >= 2.8 (older torch can free arena memory with `cudaFree` on `empty_cache()`) and the `modelexpress.vmm._alloc_ext` C extension to have built at install time; if either is missing, this flag is a no-op with a warning and the loader falls back to the pool-reg path. See [VMM Arena](#vmm-arena-single-mr-registration). |
 | `MX_ARENA_SINGLE_MR` | `0` | Keep single-MR arena registration even when the arena spans several `cuMemCreate` handles. Only safe on transports that can register across handles (dmabuf/IB); cuda_ipc cannot, so the default falls back to per-tensor registration. See [VMM Arena](#vmm-arena-single-mr-registration). |
 | `UCX_CUDA_COPY_REG_WHOLE_ALLOC` | (UCX default) | Set to `off` with `MX_VMM_ARENA=1` on any UCX predating the `cuda_copy_md` length-truncation fix (openucx/ucx#11461). Scoped to the `cuda_copy` transport; it does not affect `cuda_ipc`. |
 | `MX_NIXL_BACKEND` | `UCX` | NIXL backend for GPU-to-GPU RDMA. `UCX` (default) for InfiniBand / RoCE. `LIBFABRIC` for AWS EFA — see [NIXL Backend Selection](#nixl-backend-selection). |
@@ -864,10 +916,11 @@ Plugins execute inside the worker without sandboxing. Deploy trusted artifacts a
 | `MX_UCX_DISABLE_MEM_EVENTS` | `0` | Opt-in. `1` sets `UCX_MEM_EVENTS=n` before NIXL agent creation on the UCX backend (no-op on `LIBFABRIC`), which roughly halves NIXL agent creation time by skipping UCX's mem-hook / VM-unmap tracking. Off by default because the effect is process-wide and permanent: `UCX_MEM_EVENTS` backs registration-cache invalidation for every UCP context in the process, not just ModelExpress's, so this is only safe when the process owns UCX exclusively for ModelExpress transfers. Never overrides an operator-set `UCX_MEM_EVENTS`. UCX reads this option in a shared-library constructor, so if UCX was already loaded elsewhere in the process before agent creation, setting it here can be a no-op. |
 | `MODEL_EXPRESS_LOG_LEVEL` | (inherits vLLM) | Override log level for `modelexpress.*` loggers. `DEBUG` enables per-tensor checksums and adopted tensor details |
 | `MX_P2P_METADATA` | `1` | Enable P2P metadata exchange (source workers only). Set to `0` to publish full metadata through a central-coordinator backend. This setting is ignored on backends that require P2P metadata, currently `k8s-service`. |
-| `MX_DISABLE_DRAFT_P2P` | `0` | Set to `1` to load the SGLang or vLLM speculative draft through storage without receiving or publishing draft tensors over NIXL P2P. This overrides `MX_ENABLE_SEPARATE_DRAFT_P2P`. Main-model P2P and cold-load shard selection are unchanged. |
+| `MX_DISABLE_DRAFT_P2P` | `0` | Set to `1` to disable draft P2P receive/publication and load from storage. Applies to SGLang NIXL and TransferEngine drafts, and vLLM NIXL drafts. This overrides `MX_ENABLE_SEPARATE_DRAFT_P2P`. Main-model P2P and cold-load shard selection are unchanged. |
 | `MX_ENABLE_SEPARATE_DRAFT_P2P` | `0` | Set to `1` to enable vLLM separate-checkpoint draft P2P. This flag is vLLM-only and has no effect on SGLang. Compatible same-checkpoint MTP drafts remain enabled by default. Identity and compatibility checks still apply, with storage fallback if no compatible READY source is available. |
-| `MX_METADATA_PORT` | `5555` | Base NIXL listen port; effective port is `MX_METADATA_PORT + device_id` |
-| `MX_WORKER_GRPC_PORT` | `6555` | Base worker gRPC port for P2P tensor and artifact manifest serving |
+| `MX_METADATA_PORT` | `5555` | Base NIXL listen port. The main model listens on `MX_METADATA_PORT + device_id`. |
+| `MX_WORKER_GRPC_PORT` | `6555` | Base worker gRPC port for P2P tensor and artifact manifest serving. The main model listens on `MX_WORKER_GRPC_PORT + device_id`. |
+| `MX_DRAFT_PORT_OFFSET` | `10000` | SGLang NIXL draft port offset. Draft `i` adds `(i + 1) * offset` to the usual metadata and worker gRPC ports. Expose non-overlapping port ranges within 1–65535 and use the same offset on peers. Ignored by TransferEngine. |
 | `MX_WORKER_HOST` | (auto-detect) | Override worker IP/hostname for P2P endpoints |
 | `MX_ARTIFACT_TRANSFER` | `0` | Opt in to cache artifact transfer. The vLLM loader uses it for torch compile, Triton, DeepGEMM, TileLang, CuTe DSL, and FlashInfer JIT caches, including persistent autotune files when supported by vLLM. The SGLang NIXL loader uses the same artifact lifecycle for compatible torch compile, Triton, TVM-FFI, DeepGEMM, TileLang, CuTe DSL, and FlashInfer caches. |
 | `MX_ARTIFACT_BACKEND` | `nixl` | Select exactly one artifact backend: `nixl` or `mooncake`. There is no fallback. |
@@ -877,11 +930,13 @@ Plugins execute inside the worker without sandboxing. Deploy trusted artifacts a
 | `MX_MOONCAKE_CONFIG_PATH` | (unset) | Optional Mooncake JSON configuration file; `MOONCAKE_CONFIG_PATH` is the fallback. |
 | `MX_P2P_COLD_START` | `0` | Opt in to lease-coordinated concurrent cold starts with vLLM and a centralized Redis-backed MX server. Supports fixed non-elastic TP, PP, DP, EP and speculative decoding. TP, DP and PP have been validated on GPUs; EP has not. Prefill or decode context parallelism greater than one is rejected by the opt-in path; reload, sleep/wake and elastic EP are unsupported. |
 | `MX_P2P_COLD_START_WAIT_TIMEOUT_SECS` | `600` | Maximum time in seconds for cold-start donor discovery and election before skipping RDMA and continuing with the remaining load strategies. Also caps total donor lease renewal time from acquisition. Must be positive and less than 1500 seconds; invalid values use the default. This leaves a margin below the default 1800-second Gloo timeout, but deployments with a shorter CPU process-group timeout must configure a shorter MX wait. |
-| `MX_ARTIFACT_READY_URL` | Framework default for bundles; unset for vLLM weight publication | Readiness endpoint used before preparing and publishing cache artifact bundles. For vLLM weight metadata, readiness is gated only when explicitly configured. Bundle readiness defaults to `http://127.0.0.1:8000/health` for vLLM and `http://127.0.0.1:30000/health` for SGLang. See [Multi-node readiness](#multi-node-readiness). |
+| `MX_ARTIFACT_READY_URL` | engine-specific | Explicit HTTP readiness override for weights and artifacts. When unset, empty, or whitespace-only, both engines derive their health URLs from resolved serving settings. |
 | `MX_ARTIFACT_READY_TIMEOUT_SECS` | `1800` | Maximum time to wait for readiness and successful artifact publication before giving up. |
 | `MX_ARTIFACT_COMPILE_CONFIG_DIGEST` | `""` (unset) | Adds compile configuration as a partitioning dimension for the torch compile and kernel JIT cache (Triton, DeepGEMM, TileLang, CuTe DSL, FlashInfer; SGLang also TVM-FFI) artifact source pools. Workers that share a value discover each other's caches; workers with different values do not. Unset removes **only this dimension** — the pool is still partitioned by every other `SourceIdentity` field (model, tensor/pipeline/expert parallel size, dtype, quantization, revision, vLLM/torch/CUDA/Triton versions, GPU arch), so workers matching on all of those share one pool even when their compile configurations differ. See [Pairing workers by compile configuration](#pairing-workers-by-compile-configuration). |
-| `MX_MODEL_REVISION` | (from engine config) | Override for `SourceIdentity.revision`, used to distinguish checkpoint versions in the P2P source identity. Use the exact HF commit SHA or an immutable checkpoint version matching the weights actually loaded. This value only labels the identity: it does not pin downloads or verify weight contents. Pin the checkpoint through the engine's revision setting or an immutable storage location. Required for decentralized backends; SGLang draft P2P also requires a non-empty revision. |
-| `MX_K8S_SERVICE_PATTERN` | `mx-sources` | DNS template for the `k8s-service` backend. `{rank}` is substituted with the worker's own rank. If the resolved pattern has no `:port`, the client auto-appends `:{MX_WORKER_GRPC_PORT + rank}` (multi-GPU-per-pod shape); if it has an explicit port, that port is used verbatim (1-GPU-per-pod shape). |
+| `MX_MODEL_REVISION` | (from engine config) | Override for `SourceIdentity.revision`, used to distinguish checkpoint versions in the P2P source identity. Use the exact HF commit SHA or an immutable checkpoint version matching the weights actually loaded. This value only labels the identity: it does not pin downloads or verify weight contents. Pin the checkpoint through the engine's revision setting or an immutable storage location. Required for decentralized backends. |
+| `MX_DRAFT_MODEL_REVISION` | (conditional main override, then draft config) | SGLang draft identity revision override; does not pin weights. See [draft inheritance rules](#modelstreamer-object-storage--local-disk). |
+| `MX_COLD_START_FORMAT` | `auto` | Load format of the engine-native disk fallback, the last strategy in the load chain (and the vLLM loader's `download_model`/`load_weights`). `auto` keeps the engine's default, which for vLLM also accepts `.bin` and `.pt` checkpoints and loads them with `torch.load`. `safetensors` refuses those, so a checkpoint without safetensors fails with vLLM's `Cannot find any model weights` instead of being unpickled. Must be a vLLM `DefaultModelLoader` format (`auto`, `hf`, `safetensors`, `fastsafetensors`, `instanttensor`, `mistral`, `pt`, `npcache`); any other value fails at startup. vLLM only: the SGLang and TensorRT-LLM fallbacks ignore it. |
+| `MX_K8S_SERVICE_PATTERN` | `mx-sources` | DNS template for the `k8s-service` backend. `{rank}` is substituted with the worker's own rank. If the resolved pattern has no `:port`, the client auto-appends `:{MX_WORKER_GRPC_PORT + rank}` (multi-GPU-per-pod shape); if it has an explicit port, that port is used verbatim (1-GPU-per-pod shape). SGLang NIXL drafts add their draft offset in either case; expose these ports on the Service. |
 | `MX_K8S_SOURCE_RETRIES` | `5` | `k8s-service` backend: max retries on `FAILED_PRECONDITION` (revision mismatch during rolling updates). Each retry opens a fresh gRPC channel so kube-proxy re-picks a backend. |
 | `MX_K8S_SOURCE_BACKOFF_SECONDS` | `0.5` | `k8s-service` backend: sleep between retry attempts. |
 | `REDIS_URL` | `redis://localhost:6379` | Redis connection URL (Redis backend only) |
@@ -1190,6 +1245,8 @@ RL generator peer leases and in-place update safety are described in the [RL ref
 
 Set `MX_METADATA_PORT` and `MX_WORKER_GRPC_PORT` to fixed ports when running in K8s (port 0 picks an ephemeral port). Set `MX_WORKER_HOST` if the pod IP auto-detection doesn't produce a routable address.
 
+The main model listens on `base + device_id` for each setting, reserving `base` through `base + num_local_devices - 1` (for example `5555`–`5562` for NIXL on an 8-GPU node). Each SGLang NIXL draft shifts both ranges by `(draft_model_idx + 1) * MX_DRAFT_PORT_OFFSET`. Keep these ranges clear of each other and of other services in the pod, such as the inference engine's ZMQ or HTTP ports. If a port is already taken, the worker logs the setting, device, and any session offset and continues without P2P serving.
+
 Worker metadata endpoints may use DNS hostnames or numeric IPv4/IPv6 addresses.
 Before fetching NIXL metadata, the client resolves hostnames using the system
 resolver and selects the first IPv4 or IPv6 address in resolver order; it does
@@ -1316,7 +1373,44 @@ and Kubernetes deployments must use the matching `ModelMetadata` CRD containing
 `status.worker.artifactSource.nodeRank`. Mooncake includes the same rank in its
 deterministic object key and needs no MX metadata record.
 
+#### Artifact startup readiness
+
+`MX_ARTIFACT_READY_URL` remains an optional HTTP(S) override. When unset, empty,
+or whitespace-only:
+
+- vLLM probes its resolved HTTP host and port, including CLI/config-file
+  overrides. For example, `vllm serve MODEL --port 8001 --load-format modelexpress`
+  probes `http://127.0.0.1:8001/health` without another setting.
+- SGLang probes its resolved HTTP listener without plugin hooks. Python follower
+  nodes use their local plain-HTTP health listener, including when the head uses
+  TLS. Rust listener placement follows SGLang's native helper.
+
+Both paths wait for cache files to settle. Weight-metadata policy is unchanged.
+Startup completion does not cover specializations compiled by later requests.
+
+vLLM carries the parsed endpoint to workers through its general-plugin
+compatibility adapter, without changing source identities or compilation-cache
+hashes. Wildcard bind hosts become loopback addresses. TLS selects HTTPS with
+normal certificate verification. Without serving configuration, the fallback
+is `http://127.0.0.1:8000/health`; this also applies when compatibility patches
+are disabled. UDS, gRPC-only serving, dynamic ports, and custom frontends require
+an explicit reachable HTTP(S) URL. Headless workers retain head-address routing.
+SGLang needs no runtime compatibility patch for listener discovery. Its fallback
+is `http://127.0.0.1:30000/health`; TLS uses normal certificate verification.
+No vLLM worker extension or endpoint plugin is required. Worker-local readiness
+is supplied through `LoadContext.artifact_ready_fn`; the artifact layer adds cache
+settling and keeps publication closed if the callback is missing. The serialized
+URL travels in `model_loader_extra_config` through a single CLI-conversion
+wrapper; MX removes its key from copies passed to native loaders.
+Automatic discovery only attaches metadata for MX loaders while artifact
+transfer is enabled and no explicit URL is set. Unsupported hook shapes, missing
+parsed arguments, or read-only configuration are logged; use
+`MX_ARTIFACT_READY_URL` when discovery cannot run.
+
 #### Multi-node readiness
+
+SGLang's inferred local follower health listeners are probed locally. The
+following head-address routing applies to other loopback health URLs.
 
 Only the head node of a multi-node engine serves HTTP; the others run headless
 (for vLLM, `--headless`, which starts the executor and no API server), so a
@@ -1389,7 +1483,7 @@ Requirements and limits:
 
 ### InstantTensor (Fast Local Safetensors)
 
-InstantTensor loads the model's own safetensors directly onto CUDA using distributed loading, pipelined prefetching, and direct I/O, with GPUDirect Storage when the hardware supports it. It follows server-backed loading in the fixed chain: when no peer source is already serving, ModelExpress tries server cache first when no-shared-storage mode is enabled, then uses InstantTensor when eligible before falling back to ModelStreamer, GDS, or the native loader. Unlike ModelStreamer it needs no `MX_MODEL_URI`; it reuses vLLM's built-in `--load-format instanttensor` path, so the engine resolves the model's weight files (downloading from the Hugging Face Hub into the local cache first if they are not already local). When `MX_MODEL_URI` uses `s3://`, `gs://`, or `az://`, ModelExpress skips InstantTensor so ModelStreamer can handle that remote source directly.
+InstantTensor loads the model's own safetensors directly onto CUDA using distributed loading, pipelined prefetching, and direct I/O, with GPUDirect Storage when the hardware supports it. It follows server-backed loading in the fixed chain: when no peer source is already serving, ModelExpress tries server cache first when no-shared-storage mode is enabled, then uses InstantTensor when eligible before falling back to ModelStreamer, GDS, or the native loader. Unlike ModelStreamer it needs no `MX_MODEL_URI`; it reuses vLLM's built-in `--load-format instanttensor` path, so the engine resolves the model's weight files (downloading from the Hugging Face Hub into the local cache first if they are not already local). When `MX_MODEL_URI` is set, to an object-store URI or a local path, ModelExpress skips InstantTensor and tries ModelStreamer for that source. If ModelStreamer is unavailable or fails, the chain continues to GDS or the native loader; InstantTensor is not a fallback in that case.
 
 The strategy is enabled by default. The `instanttensor` package is a core dependency on Linux (installed automatically alongside `runai-model-streamer`), so no extra install step is needed. The strategy activates on a CUDA device **when the engine adapter implements the InstantTensor capability**. Currently only the vLLM adapter implements it; on engines that do not (for example SGLang today), the strategy falls through even when `instanttensor` and a CUDA device are available. If the package is unavailable (for example on a non-Linux platform) the chain simply skips to the next strategy.
 
@@ -1399,35 +1493,49 @@ The strategy is enabled by default. The `instanttensor` package is a core depend
 
 InstantTensor also honors its own `INSTANTTENSOR_BACKEND` environment variable (`URING`, `AIO`, `CUFILE` for GDS, `MMAP`) for selecting the I/O backend; ModelExpress passes it through unchanged.
 
+When a vLLM image sets `max_split_size_mb=20` during loading, ModelExpress temporarily uses 21 MiB while consuming InstantTensor weights and restores all runtime allocator settings afterward. Images already using 21 MiB are unchanged. This avoids accumulation of unused 20 MiB blocks during InstantTensor loading without requiring an updated vLLM image.
+
 ### ModelStreamer (Object Storage & Local Disk)
 
 ModelStreamer reads safetensor ranges concurrently through a bounded CPU staging buffer and pipelines completed tensors into the inference engine while later reads continue. It supports S3, GCS, Azure Blob Storage, and local filesystem (PVC) paths. This storage-loading path does not require P2P by itself. If the same deployment also enables ModelExpress P2P metadata and RDMA resources, later replicas can receive weights from an already-loaded source instead of streaming from storage again.
 
-All storage backends (S3, GCS, Azure) are included as core dependencies — no extra install step needed. The strategy activates when `MX_MODEL_URI` is set. See [`../examples/model_streamer_k8s/`](../examples/model_streamer_k8s/) for Kubernetes examples, including the Azure Blob recipe.
+All storage backends (S3, GCS, Azure) are included as core dependencies — no extra install step needed. The client requires `runai-model-streamer>=0.18.0`. An image that installs the client with `--no-deps` keeps the streamer from its base image; with an older streamer, a local `MX_MODEL_URI` load can be slower than InstantTensor, so upgrade the streamer in such images. For main loads, the strategy activates when `MX_MODEL_URI` is set. SGLang drafts use the URI rules below. See [`../examples/model_streamer_k8s/`](../examples/model_streamer_k8s/) for Kubernetes examples, including the Azure Blob recipe.
 
 **General configuration:**
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `MX_MODEL_URI` | (none) | Model location. Must be set to enable ModelStreamer. Accepts a remote URI (`s3://bucket/model`, `gs://...`, `az://...`) or absolute local path (`/models/deepseek-ai/DeepSeek-V4-Pro`). |
+| `MX_MODEL_URI` | (none) | Main model location. Enables ModelStreamer for main loads. Accepts a remote URI (`s3://bucket/model`, `gs://...`, `az://...`) or absolute local path (`/models/deepseek-ai/DeepSeek-V4-Pro`). |
+| `MX_DRAFT_MODEL_URI` | (conditional main override, then draft config) | SGLang draft ModelStreamer location. Explicit values override the inheritance rules below. |
 | `MX_MS_DISTRIBUTED` | `1` | Divide ModelStreamer reads across tensor-parallel ranks and share the results instead of having every rank read the full checkpoint. Requires tensor parallelism > 1 and a CUDA-capable platform; a no-op at TP1. On by default. Set to `0` to disable. |
 | `RUNAI_STREAMER_CONCURRENCY` | `8` | Number of concurrent read threads |
 | `RUNAI_STREAMER_MEMORY_LIMIT` | (none) | CPU staging buffer size in bytes. `0` reuses a single-tensor buffer (most memory efficient). See [runai-model-streamer docs](https://github.com/run-ai/runai-model-streamer). |
 
-For SGLang Qwen3.5 MTP P2P, use `--load-format remote_instance`,
-`--remote-instance-weight-loader-backend modelexpress`,
-`--speculative-draft-load-format remote_instance`, and NIXL transport for both
-passes. Use the same immutable checkpoint, exact SGLang build, and ModelExpress
-build on source and target. Set `MX_MODEL_REVISION` to that checkpoint's real
-revision and `MX_MODEL_URI` to its pinned storage location. MX recognizes
-specific SGLang main/draft class pairs with mirrored checkpoint-name rules;
-unrecognized or incompatible layouts use SGLang's storage loader. New model
-classes require validation against the deployed SGLang build and checkpoint.
-For a recognized checkpoint with a valid
-`model.safetensors.index.json`, ModelStreamer selects main and draft shard files
-before each storage read. Mixed shards can still be read in both passes; if the
-index is unavailable or incomplete, SGLang reads the full file list. This
-selection does not affect P2P target transfer.
+For SGLang draft P2P, use `--load-format remote_instance`,
+`--remote-instance-weight-loader-backend modelexpress`, and
+`--speculative-draft-load-format remote_instance`. Set
+`--speculative-draft-model-path` for a separate draft checkpoint. NIXL and
+TransferEngine drafts use independent identities and publication. Use the same
+pinned draft checkpoint and SGLang/ModelExpress builds on source and target.
+
+`MX_DRAFT_MODEL_URI` configures ModelStreamer storage for the draft;
+`MX_DRAFT_MODEL_REVISION` labels its P2P identity. Explicit draft values take
+precedence. When SGLang's resolved main/draft paths and checkpoint revisions
+match, unset draft values inherit `MX_MODEL_URI` and `MX_MODEL_REVISION`.
+An omitted draft path or revision uses the main default. If the settings differ,
+cannot be resolved, or the main override is unset, the draft uses its own
+configuration. An explicit draft URI different from the main's effective URI
+also prevents revision inheritance. Pin actual weights through SGLang's revision
+setting or immutable storage. TransferEngine's native storage fallback uses
+SGLang's model configuration.
+
+On a cold load, ModelStreamer uses known model rules and a valid
+`model.safetensors.index.json` to select main/draft shard files; otherwise it
+reads the full file list. Mixed shards may be read by both loads. Shard selection
+does not affect P2P eligibility. Drafts may retain replaced embedding/head
+tensors for P2P. See
+[SGLang draft sessions](ARCHITECTURE.md#sglang-loader) for tensor matching and
+sharing behavior.
 
 With vLLM, `MX_MODEL_URI` can also be a Hugging Face model ID. vLLM first downloads the safetensors into its local Hugging Face cache, then ModelStreamer reads those local files; ModelStreamer does not stream directly from the Hub.
 
@@ -1709,3 +1817,66 @@ See the [shared experiment contract](rl/ARCHITECTURE.md#shared-rl-refit-experime
 ### Validation, timing, and cleanup
 
 See [validation, timing, and cleanup](rl/ARCHITECTURE.md#validation-timing-and-cleanup).
+
+RL background preparation and prepared-target priority retain their existing
+`MX_REFIT_PREFETCH`, `MX_REFIT_PREFETCH_S3_WATCH`, `MX_REFIT_PREFETCH_WORKERS`,
+and `MX_REFIT_PREFER_PREPARED` controls; see [RL configuration](rl/CONFIGURATION.md).
+
+`MX_REFIT_INPLACE` defaults to `false`. Supported vLLM generators can opt into
+verified XOR staging and live installation, including through the shared stage
+worker. Checkpoint files are still materialized first. See
+[RL configuration](rl/CONFIGURATION.md) for bounded-memory fallback and the
+required recovery after a failed live install.
+
+### Experimental vLLM checkpoint load plans
+
+Set `VLLM_RELOAD_MODE=direct` before cold start and
+`MX_REFIT_CHECKPOINT_LOAD_PLAN=true` on every receiver. The MX option defaults
+to `false`. This requires vLLM's public direct-reload and load-plan APIs.
+MX calls vLLM's `check_plannable` at receiver initialization to reject an
+incompatible reload mode or EPLB before staging begins.
+
+Set `seed_checkpoint_path` to an immutable local HF safetensors directory
+matching the initial model, especially when starting from a Hub ID or a peer.
+If omitted, MX reads the headers from `model_config.model`, which must then be
+a local directory. Keep the files available through the first full update.
+
+The prepared checkpoint must contain the required seed weights with matching
+shapes. Each source tensor must match the resolved serving dtype (unquantized
+BF16, FP16 or FP32). For example, an FP32 checkpoint served in FP16 under
+`dtype=auto` is rejected before reload because casting can force a full
+checkpoint copy per rank. Secondary weight sources and native-to-HF converters
+are unsupported.
+
+To isolate full-checkpoint installation with child-process staging, use object
+storage as the only refit source and configure the receiver as follows.
+
+```bash
+export VLLM_RELOAD_MODE=direct
+export MX_GENERATOR_SOURCE_ORDER=OBJECT_STORAGE
+export MX_REFIT_STAGE_PROCESS=true
+export MX_REFIT_CHECKPOINT_LOAD_PLAN=true
+export MX_REFIT_INPLACE=false
+export MX_REFIT_FULL_STREAMING=false
+export MX_REFIT_DELTA_SURGICAL=false
+```
+
+When enabled, in-place installation gets the first attempt for eligible deltas.
+An unsupported attempt can fall through to a full checkpoint. A failed live
+write propagates. Streaming and surgical routes use separate installers.
+Full checkpoint installs report `installation_checkpoint_load_plan` as 1 for
+planned installation or 0 for the ordinary loader.
+
+Keep inference paused until installation succeeds on all ranks. Every full
+update reloads all weights and runs vLLM post-processing. The first update also
+builds the plan. All tensor-parallel ranks must apply the same update. With
+load plans enabled, ranks wait for each other after staging and compare their
+installation paths before taking cache locks or writing live weights. If only
+some ranks found a donor, the update fails before transfer. Release the staged
+handles and retry with a common source. Set `MX_GENERATOR_SOURCE_ORDER=OBJECT_STORAGE`
+on every receiver at startup to use object storage consistently.
+
+Ranks also agree on validation before reload and on the result after
+synchronization. A validation failure permits a corrected retry.
+After any reload failure, keep the replica paused and recreate the engine
+across ranks before serving again.

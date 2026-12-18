@@ -570,8 +570,11 @@ class WorkerGrpcServer:
 
     def start(self) -> int:
         """Start the gRPC server. Returns the actual bound port."""
+        # Without SO_REUSEPORT a second server on this port fails to bind
+        # instead of silently sharing it.
         self._server = grpc.server(
-            futures.ThreadPoolExecutor(max_workers=self._max_workers)
+            futures.ThreadPoolExecutor(max_workers=self._max_workers),
+            options=[("grpc.so_reuseport", 0)],
         )
         self._servicer = WorkerServiceServicer(
             tensor_protos=self._tensor_protos,
@@ -586,10 +589,20 @@ class WorkerGrpcServer:
         )
         p2p_pb2_grpc.add_WorkerServiceServicer_to_server(self._servicer, self._server)
 
-        if self._requested_port:
-            self._port = self._server.add_insecure_port(f"[::]:{self._requested_port}")
-        else:
-            self._port = self._server.add_insecure_port("[::]:0")
+        address = f"[::]:{self._requested_port or 0}"
+        bind_error: Exception | None = None
+        try:
+            port = self._server.add_insecure_port(address)
+        except RuntimeError as e:
+            port, bind_error = 0, e
+        if port == 0 or (self._requested_port and port != self._requested_port):
+            self._server = None
+            self._servicer = None
+            raise RuntimeError(
+                f"WorkerGrpcServer failed to bind {address} (got port {port}); "
+                "another process may already be listening on it"
+            ) from bind_error
+        self._port = port
 
         self._server.start()
         logger.info(
@@ -755,13 +768,8 @@ def fetch_tensor_manifest(
     timeout: float = 5.0,
     *,
     worker_id: str = "",
-) -> tuple[list[p2p_pb2.TensorDescriptor], int]:
-    """Fetch tensor descriptors directly from a source worker's WorkerService.
-
-    Returns a `(tensors, response_bytes)` tuple. `response_bytes` is the
-    wire size of the protobuf response (`response.ByteSize()`); callers
-    use it to instrument manifest fetch timing.
-    """
+) -> p2p_pb2.GetTensorManifestResponse:
+    """Fetch a source worker's tensor manifest, including its connection identity."""
     channel = grpc.insecure_channel(endpoint)
     stub = p2p_pb2_grpc.WorkerServiceStub(channel)
     request = p2p_pb2.GetTensorManifestRequest(mx_source_id=mx_source_id)
@@ -784,7 +792,7 @@ def fetch_tensor_manifest(
         f"Fetched {len(response.tensors)} tensors from worker at {endpoint} "
         f"({response_bytes} bytes)"
     )
-    return list(response.tensors), response_bytes
+    return response
 
 
 @contextmanager

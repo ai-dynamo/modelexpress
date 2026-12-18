@@ -198,7 +198,7 @@ def test_worker_grpc_server_shares_port_for_tensor_and_artifact_sources(tmp_path
     )
 
     try:
-        tensors, _ = fetch_tensor_manifest(
+        tensor_manifest = fetch_tensor_manifest(
             endpoint,
             "weight-source",
             timeout=1.0,
@@ -220,7 +220,9 @@ def test_worker_grpc_server_shares_port_for_tensor_and_artifact_sources(tmp_path
     finally:
         server.stop(grace=None)
 
-    assert [tensor.name for tensor in tensors] == ["weight"]
+    assert [tensor.name for tensor in tensor_manifest.tensors] == ["weight"]
+    assert tensor_manifest.agent_name == "source-agent"
+    assert tensor_manifest.metadata_endpoint == "127.0.0.1:5555"
     assert header.mx_source_id == "artifact-source"
     assert header.artifact_id == artifact_id
 
@@ -515,7 +517,7 @@ def test_fetch_tensor_manifest_accepts_legacy_source_without_worker_id():
     server, port = _start_server(LegacyServicer())
 
     try:
-        tensors, _ = fetch_tensor_manifest(
+        manifest = fetch_tensor_manifest(
             f"127.0.0.1:{port}",
             "source-123",
             worker_id="selected-generation",
@@ -524,7 +526,7 @@ def test_fetch_tensor_manifest_accepts_legacy_source_without_worker_id():
     finally:
         server.stop(grace=None)
 
-    assert tensors == []
+    assert list(manifest.tensors) == []
 
 
 def test_new_server_accepts_legacy_request_without_worker_id():
@@ -536,7 +538,7 @@ def test_new_server_accepts_legacy_request_without_worker_id():
     server, port = _start_server(servicer)
 
     try:
-        tensors, _ = fetch_tensor_manifest(
+        manifest = fetch_tensor_manifest(
             f"127.0.0.1:{port}",
             "source-123",
             timeout=1.0,
@@ -544,7 +546,7 @@ def test_new_server_accepts_legacy_request_without_worker_id():
     finally:
         server.stop(grace=None)
 
-    assert tensors == []
+    assert list(manifest.tensors) == []
 
 
 def test_transfer_artifact_from_worker_retries_after_source_buffer_exhaustion(
@@ -1289,7 +1291,7 @@ def test_publish_artifact_source_registers_mx_discovery_metadata(tmp_path, monke
     )
     bundle = transfer.prepare_source()
     identity = p2p_pb2.SourceIdentity(
-        mx_version="0.8.0",
+        mx_version="0.10.0",
         mx_source_type=p2p_pb2.MX_SOURCE_TYPE_TORCH_COMPILE_CACHE,
         model_name="test/model",
         backend_framework=p2p_pb2.BACKEND_FRAMEWORK_VLLM,
@@ -1407,7 +1409,7 @@ def test_discover_artifact_source_does_not_rank_match_by_default(tmp_path):
     )
     bundle = transfer.prepare_source()
     identity = p2p_pb2.SourceIdentity(
-        mx_version="0.8.0",
+        mx_version="0.10.0",
         mx_source_type=p2p_pb2.MX_SOURCE_TYPE_TORCH_COMPILE_CACHE,
         model_name="test/model",
     )
@@ -1727,7 +1729,7 @@ def test_publish_artifact_source_stops_server_when_refresh_fails(
     )
     bundle = transfer.prepare_source()
     identity = p2p_pb2.SourceIdentity(
-        mx_version="0.8.0",
+        mx_version="0.10.0",
         mx_source_type=p2p_pb2.MX_SOURCE_TYPE_TORCH_COMPILE_CACHE,
         model_name="test/model",
     )
@@ -1768,7 +1770,7 @@ def test_torch_compile_cache_transfer_discovers_source_through_mx_server(tmp_pat
     )
     bundle = transfer.prepare_source()
     identity = p2p_pb2.SourceIdentity(
-        mx_version="0.8.0",
+        mx_version="0.10.0",
         mx_source_type=p2p_pb2.MX_SOURCE_TYPE_TORCH_COMPILE_CACHE,
         model_name="test/model",
         backend_framework=p2p_pb2.BACKEND_FRAMEWORK_VLLM,
