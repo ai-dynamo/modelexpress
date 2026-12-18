@@ -4,7 +4,8 @@
 
 import pytest
 import torch
-from modelexpress.engines.sglang import glm_down as down
+from modelexpress.engines.sglang import expert_down as down
+from modelexpress.engines.sglang import finalized
 from modelexpress.engines.sglang import glm_finalized as gpu
 
 
@@ -20,7 +21,8 @@ def test_packed_real_tile_geometry(monkeypatch):
             0, 256, (256, 6144, 32), dtype=torch.uint8
         ).view(torch.float8_e4m3fn),
     }
-    extra = down.pack_down(raw)
+    layout = down.down_layout(gpu._PREFIXES, gpu._SHAPES)
+    extra = down.pack_down(raw, layout=layout)
     pub = down.packed_manifest(extra)
     assert pub["bytes"] == sum(p.numel() for p in raw.values())
     parts = {
@@ -36,7 +38,7 @@ def test_packed_real_tile_geometry(monkeypatch):
             k: torch.empty((*p.shape[:-1], p.shape[-1] // 2), dtype=p.dtype)
             for k, p in raw.items()
         }
-        plan = down.PackedDown(parts, 6 + half, local)
+        plan = down.PackedDown(parts, 6 + half, local, layout=layout, tp=4)
         for name, original in raw.items():
             src, dst, n, device = plan.read(name)
             assert (src, n, device) == (cursor, original.numel() // 2, 3)
@@ -46,7 +48,7 @@ def test_packed_real_tile_geometry(monkeypatch):
             cursor += n
             actual = local[name].view(torch.uint8)
             expected = torch.empty_like(actual)
-            gpu._split_down(
+            finalized._split_down(
                 original.view(torch.uint8),
                 expected,
                 half,
@@ -72,11 +74,15 @@ def test_reject_invalid_layout(monkeypatch, case):
         }
         for i in range(4)
     }
+    layout = down.down_layout(gpu._PREFIXES, gpu._SHAPES)
     local = {
         k: torch.empty((*shape[:-1], shape[-1] // 2), dtype=torch.uint8)
-        for k, shape in down._layout()
+        for k, shape in layout
     }
-    assert down.PackedDown(parts, 1, local).read("a.w2_weight")[0] == 328
+    assert (
+        down.PackedDown(parts, 1, local, layout=layout, tp=4).read("a.w2_weight")[0]
+        == 328
+    )
     pub = parts[3]["packed_down"]
     rank = 1
     if case == "missing":
@@ -96,12 +102,13 @@ def test_reject_invalid_layout(monkeypatch, case):
     else:
         local["a.w2_weight"] = torch.empty(3)
     with pytest.raises(ValueError):
-        down.PackedDown(parts, rank, local)
+        down.PackedDown(parts, rank, local, layout=layout, tp=4)
 
 
 def test_malformed_source(monkeypatch):
     monkeypatch.setattr(gpu, "_PREFIXES", ("a",))
     with pytest.raises(ValueError, match="invalid frozen"):
         down.pack_down(
-            {"a.w2_weight": torch.zeros(2), "a.w2_weight_scale": torch.zeros(4)}
+            {"a.w2_weight": torch.zeros(2), "a.w2_weight_scale": torch.zeros(4)},
+            layout=down.down_layout(gpu._PREFIXES, gpu._SHAPES),
         )

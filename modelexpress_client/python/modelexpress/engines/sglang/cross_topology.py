@@ -822,7 +822,11 @@ class ReceivedWeights:
         stride = min(arena.numel() // 2, capacity) // 16 * 16
         overlap = (
             self.prefetch
-            and (self.placement is not None or bool(self.windows))
+            and (
+                self.placement is not None
+                or bool(self.windows)
+                or self.finalized is not None
+            )
             and stride > 0
         )
         layouts = self._layouts(stride if overlap else capacity)
@@ -1118,6 +1122,10 @@ def _try_selective_install(adapter, model, stream, quantization):
         if quantization is not None:
             rank, tp = adapter.get_global_rank(), torch.distributed.get_world_size()
             windows = plan_expert_rows(model, stream, quantization, rank, tp)
+            if stream.gpu_parts and quantization == "compressed-tensors":
+                from .kimi_finalized import KimiExperts
+
+                finalized = KimiExperts(model, stream, rank, tp)
             if (
                 quantization == "modelopt_fp4"
                 and torch.device(stream.device).type == "cuda"
@@ -1191,12 +1199,14 @@ def _try_selective_install(adapter, model, stream, quantization):
                 len(placement.direct),
                 len(placement.staged),
             )
-            if finalized:
-                stream.finalized = finalized
-                if stream.overlap_reads:
-                    finalized.exclude_inputs(stream, placement)
-                else:
-                    finalized.install(stream, placement)
+        if finalized:
+            stream.finalized = finalized
+            if stream.overlap_reads:
+                finalized.exclude_inputs(stream, placement)
+            else:
+                finalized.install(stream, placement)
+            if placement is None:
+                windows = {}
         stream.geometry = {}
         stream.windows = windows
         logger.info("CROSS_TOPOLOGY selective expert matrices=%d", len(windows))
@@ -1263,7 +1273,7 @@ def load_cross_topology(model, load_config, model_config, device_config, raw_opt
                 raise RuntimeError(capture.failure)
         capture.validate_group(adapter)
         if frozen:
-            from .glm_finalized import publish
+            from .finalized import publish
 
             with publish(
                 result.model,

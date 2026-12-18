@@ -1633,9 +1633,27 @@ mirrored arenas and group reads by memory type and remote device.
 The native endpoint retains CPU addresses. This route requires no access
 to live model parameters and preserves the target loader's packing rules.
 
-For the experimental GLM TP4 to TP8 GPU route, `glm_finalized.py` checks
-the pinned layout and a common vector of GPU agent identities. The dedicated
-source holds the native model immutable for its entire remaining lifetime.
+With `optimized_install` and `finalized_experts` enabled, `finalized.py`
+captures selected expert parameters after native quantization. The donor
+retains its CPU checkpoint and freezes the GPU model for the remaining
+process lifetime. Each supported layout defines the required names, shapes
+and dtypes. MX checks registration bounds, agent identities and the layout
+before reading. All target ranks agree on a route before GPU writes.
+A receiver with `optimized_install` disabled uses the CPU checkpoint.
+
+For Kimi-K3.1, `kimi_finalized.py` supports the FlashInfer 0.7.2 SM100
+MXFP4 layout on SGLang `0.0.0.dev1+ge79de62d2.d20261104`. It requires EP1,
+doubled TP, a single source node and no expert remapping or padding.
+Each rank reads the finalized matrices, block scales, biases and activation
+constants. MX skips quantization only for the exact expert modules installed.
+SGLang loads attention, vision, shared experts and routing weights from
+the CPU checkpoint and builds the target-specific buffers. This hybrid
+route retains the native loader and does not support `gpu_only`.
+With `packed_down` on both sides, each target reads just its down-projection
+half, including 512-byte scale tiles. Without it, each receiver stages one
+full source layer of down projections and splits the tiles locally.
+
+For GLM TP4 to TP8, `glm_finalized.py` checks the pinned NVFP4 layout.
 A TP8 rank reads from source rank `rank // 2`. It reads each expert's fused
 gate/up half directly, then stages one layer of down weights and scales.
 Scale tiles split on the 512-byte tile axis. The target removes the matching
@@ -1657,7 +1675,7 @@ bounds. The GPU-only endpoint omits checkpoint bindings entirely. Targets
 agree on the publication digests before binding NIXL agents. These digests
 detect mixed publications. They cannot authenticate checkpoint provenance.
 
-`glm_down.py` packs the two TP8 halves of each TP4 down projection and its
+`expert_down.py` packs the two halves of each down projection and its
 scale tiles on the frozen source. `glm_gpu_only.py` independently enumerates
 non-expert parameters and scalar inputs on both sides. It packs replicated
 values once and splits row, column and fused gate/up destinations separately.

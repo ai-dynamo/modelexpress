@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Pack TP4 FlashInfer W2 weights and scales once for two TP8 readers."""
+"""Pack FlashInfer W2 weights and scales once for two readers."""
 
 import logging
 import math
@@ -9,41 +9,48 @@ import time
 import torch
 
 logger = logging.getLogger(__name__)
+# Keep the existing wire format for GLM donors.
 _LAYOUT = "glm53-w2-half-major-tile512-v1"
 _ARENA = "mx_glm53_w2_halves"
 
 
-def _layout():
-    from .glm_finalized import _PREFIXES, _SHAPES
+def down_layout(prefixes, shapes):
+    return [
+        (f"{prefix}.{key}", shapes[key])
+        for prefix in prefixes
+        for key in ("w2_weight", "w2_weight_scale")
+    ]
 
-    for prefix in _PREFIXES:
-        for family in ("w2_weight", "w2_weight_scale"):
-            yield f"{prefix}.{family}", _SHAPES[family]
+
+def down_halves(source, *, scale):
+    if source.shape[-1] % 2:
+        raise ValueError("unaligned W2 split")
+    if scale:
+        # FlashInfer block scales are swizzled in 128 x 4 byte tiles.
+        experts, rows, cols = source.shape
+        if rows % 128 or cols % 8:
+            raise ValueError("unaligned W2 scale split")
+        source = source.view(experts, rows // 128, cols // 4, 512)
+    return source.chunk(2, dim=2)
 
 
 def _pack_layer(param, output):
-    # The block scales are striped across 8 tiles of 512 bytes. A column
-    # split on the last dimension of the named parameter would corrupt them.
     source = param.detach().view(torch.uint8)
-    if param.dtype == torch.float8_e4m3fn:
-        source = source.view(256, 48, 8, 512)
-        axis = 2
-    else:
-        axis = -1
-    for dst, half in zip(output.unbind(0), source.chunk(2, dim=axis), strict=True):
+    halves = down_halves(source, scale=param.dtype == torch.float8_e4m3fn)
+    for dst, half in zip(output.unbind(0), halves, strict=True):
         dst.view(half.shape).copy_(half)
 
 
-def pack_down(params):
+def pack_down(params, *, layout):
     """The caller retains and registers this extra storage with the frozen donor."""
     started = time.perf_counter()
-    size = sum(params[name].numel() for name, _ in _layout())
+    size = sum(params[name].numel() for name, _ in layout)
     device = next(iter(params.values())).device
     if device.type == "cuda" and torch.cuda.mem_get_info(device)[0] < size + 4 * 2**30:
         raise RuntimeError("not enough HBM for frozen W2 packing")
     arena = torch.empty((2, size // 2), dtype=torch.uint8, device=device)
     offset = 0
-    for name, shape in _layout():
+    for name, shape in layout:
         param = params[name]
         dtype = torch.float8_e4m3fn if name.endswith("_scale") else torch.uint8
         if (
@@ -74,11 +81,10 @@ def packed_manifest(extra):
 class PackedDown:
     """Build one descriptor per W2 parameter using the qualified layout."""
 
-    def __init__(self, parts, rank, params):
-        if not 0 <= rank < 8 or set(parts) != set(range(4)):
-            raise ValueError("packed W2 requires TP4 to TP8")
+    def __init__(self, parts, rank, params, *, layout, tp):
+        if not 0 <= rank < 2 * tp or set(parts) != set(range(tp)):
+            raise ValueError("packed W2 requires complete source and doubled TP")
         device, half = divmod(rank, 2)
-        layout = list(_layout())
         size = sum(math.prod(shape) for _, shape in layout)
         for part in parts.values():
             pub = part.get("packed_down")

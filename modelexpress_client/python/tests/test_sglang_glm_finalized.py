@@ -11,6 +11,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 from modelexpress.engines.sglang import cross_topology as ct
+from modelexpress.engines.sglang import finalized
 from modelexpress.engines.sglang import glm_finalized as gpu
 from modelexpress.engines.sglang.glm_placement import ExpertPlacement
 
@@ -88,7 +89,7 @@ def test_tiled_scales(half):
         .contiguous()
     )
     dest = torch.empty((256, 6144, 16), dtype=torch.uint8)
-    gpu._split_down(source, dest, half, scale=True)
+    finalized._split_down(source.view(256, 6144, 32), dest, half, scale=True)
     assert torch.equal(
         dest.view(256, 48, 4, 512), source[:, :, half * 4 : half * 4 + 4, :]
     )
@@ -287,3 +288,42 @@ def test_compact_fetch_failure_is_voted(monkeypatch):
             {},
         )
     adapter.all_gather_state.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", ["peer", "listener", None])
+def test_frozen_registration_lifetime(monkeypatch, failure):
+    manager = Mock(agent_name="agent-0")
+    manager.register_tensors.return_value = b"metadata"
+    adapter = Mock()
+    adapter.get_worker_rank.return_value = 0
+    error = "peer failed" if failure == "peer" else None
+    adapter.all_gather_state.side_effect = [
+        (None, error, None, None),
+        tuple(f"agent-{rank}" for rank in range(4)),
+    ]
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 4)
+    monkeypatch.setattr(finalized, "NixlTransferManager", lambda *_: manager)
+    monkeypatch.setattr(gpu, "_parameters", lambda *args, **kwargs: {})
+    identity = {"checkpoint_revision": gpu._REVISION, "quantization": "modelopt_fp4"}
+    sessions = []
+
+    def publish():
+        with finalized.publish(Mock(), adapter, identity, sessions) as part:
+            assert part["device"] == 0
+            assert not sessions
+            if failure == "listener":
+                raise OSError("listener failed")
+
+    if failure:
+        with pytest.raises(
+            ValueError if failure == "peer" else OSError, match=failure + " failed"
+        ):
+            publish()
+        manager.shutdown.assert_called_once()
+        assert not sessions
+    else:
+        publish()
+        manager.shutdown.assert_not_called()
+        assert sessions == [(manager, {})]
