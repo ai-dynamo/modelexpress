@@ -1536,10 +1536,6 @@ client staging path rather than launching another worker. See the
 [RL configuration](rl/CONFIGURATION.md) for compatibility with engines without
 `stage_weights`, resource limits, and checkpoint-copy costs.
 
-## RL refit CI harness
-
-The RL refit CI harness and its scenario lifecycle are described in the [RL refit architecture](rl/ARCHITECTURE.md#rl-refit-ci-harness).
-
 ## M2N prepared descriptor geometry
 
 When an explicit native handle provides `prepare_reshard`, the collective half
@@ -1557,6 +1553,10 @@ the existing functional reshard path. Group ordering, watchdogs and timers are
 unchanged. This optional integration requires the corresponding proposed native
 API; installed-runtime GPU correctness and matched timing must be qualified
 before adopting it in a deployment.
+
+## RL refit CI harness
+
+The RL refit CI harness and its scenario lifecycle are described in the [RL refit architecture](rl/ARCHITECTURE.md#rl-refit-ci-harness).
 
 ## Materialized checkpoints through vLLM load plans
 

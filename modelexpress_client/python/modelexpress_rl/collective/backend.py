@@ -14,6 +14,7 @@ end of each transfer they own.
 from __future__ import annotations
 
 import ctypes
+import dataclasses
 import functools
 import logging
 import math
@@ -21,7 +22,6 @@ import threading
 import time
 from collections import OrderedDict, deque
 from contextlib import nullcontext
-from dataclasses import dataclass
 from typing import Any
 
 from . import envs
@@ -419,7 +419,7 @@ def _reshard(
         reshard(src, dst, comm.handle, **kwargs)
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class _PreparedEntry:
     src: Any
     dst: Any
@@ -951,13 +951,9 @@ class _CollectiveHalf:
         # Each per-call reshard takes the lock itself, so the windowed path
         # does not hold it across the window waits.
         group_lock = _M2N_CALL_LOCK if window is None else nullcontext()
-        with (
-            group_lock,
-            _blocked_reshard_watch(
-                ordered[0], next(iter(lanes.values())), started, calls=len(ordered)
-            ),
-            m2n.group() if grouped else nullcontext(),
-        ):
+        with group_lock, _blocked_reshard_watch(
+            ordered[0], next(iter(lanes.values())), started, calls=len(ordered)
+        ), (m2n.group() if grouped else nullcontext()):
             for entry in ordered:
                 if not grouped:
                     # Each per-call reshard is issued on its own, so the
