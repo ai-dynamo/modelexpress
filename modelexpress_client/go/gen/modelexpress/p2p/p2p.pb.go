@@ -1379,9 +1379,13 @@ type PrepareTensorReadRequest struct {
 	MxSourceId string `protobuf:"bytes,1,opt,name=mx_source_id,json=mxSourceId,proto3" json:"mx_source_id,omitempty"`
 	// Exact worker process selected through discovery. Unlike immutable artifact
 	// chunks, live tensor addresses become stale when the worker process changes.
-	WorkerId      *string `protobuf:"bytes,2,opt,name=worker_id,json=workerId,proto3,oneof" json:"worker_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	WorkerId *string `protobuf:"bytes,2,opt,name=worker_id,json=workerId,proto3,oneof" json:"worker_id,omitempty"`
+	// Cross-topology readers request a versioned checkpoint representation.
+	// Omit both fields for the normal rank-matched tensor descriptor path.
+	CheckpointFormat   string `protobuf:"bytes,3,opt,name=checkpoint_format,json=checkpointFormat,proto3" json:"checkpoint_format,omitempty"`
+	MaxCheckpointBytes uint64 `protobuf:"varint,4,opt,name=max_checkpoint_bytes,json=maxCheckpointBytes,proto3" json:"max_checkpoint_bytes,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *PrepareTensorReadRequest) Reset() {
@@ -1428,6 +1432,20 @@ func (x *PrepareTensorReadRequest) GetWorkerId() string {
 	return ""
 }
 
+func (x *PrepareTensorReadRequest) GetCheckpointFormat() string {
+	if x != nil {
+		return x.CheckpointFormat
+	}
+	return ""
+}
+
+func (x *PrepareTensorReadRequest) GetMaxCheckpointBytes() uint64 {
+	if x != nil {
+		return x.MaxCheckpointBytes
+	}
+	return 0
+}
+
 type PrepareTensorReadResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Lease protecting the returned tensor addresses from donor mutation. The
@@ -1436,9 +1454,12 @@ type PrepareTensorReadResponse struct {
 	LeaseId string `protobuf:"bytes,1,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
 	// Tensor addresses and NIXL endpoint captured under this lease. Artifact
 	// prepare returns the analogous single-chunk transfer descriptor instead.
-	Manifest      *GetTensorManifestResponse `protobuf:"bytes,2,opt,name=manifest,proto3" json:"manifest,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Manifest *GetTensorManifestResponse `protobuf:"bytes,2,opt,name=manifest,proto3" json:"manifest,omitempty"`
+	// Immutable shard catalog, domains and NIXL bindings in the requested format.
+	// These leases require explicit release. Expiry cannot prove RDMA completion.
+	CheckpointManifest []byte `protobuf:"bytes,3,opt,name=checkpoint_manifest,json=checkpointManifest,proto3" json:"checkpoint_manifest,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *PrepareTensorReadResponse) Reset() {
@@ -1481,6 +1502,13 @@ func (x *PrepareTensorReadResponse) GetLeaseId() string {
 func (x *PrepareTensorReadResponse) GetManifest() *GetTensorManifestResponse {
 	if x != nil {
 		return x.Manifest
+	}
+	return nil
+}
+
+func (x *PrepareTensorReadResponse) GetCheckpointManifest() []byte {
+	if x != nil {
+		return x.CheckpointManifest
 	}
 	return nil
 }
@@ -3264,16 +3292,19 @@ const file_p2p_proto_rawDesc = "" +
 	"\vaccelerator\x18\x06 \x01(\tR\vaccelerator\x12 \n" +
 	"\tworker_id\x18\a \x01(\tH\x00R\bworkerId\x88\x01\x01B\f\n" +
 	"\n" +
-	"_worker_id\"l\n" +
+	"_worker_id\"\xcb\x01\n" +
 	"\x18PrepareTensorReadRequest\x12 \n" +
 	"\fmx_source_id\x18\x01 \x01(\tR\n" +
 	"mxSourceId\x12 \n" +
-	"\tworker_id\x18\x02 \x01(\tH\x00R\bworkerId\x88\x01\x01B\f\n" +
+	"\tworker_id\x18\x02 \x01(\tH\x00R\bworkerId\x88\x01\x01\x12+\n" +
+	"\x11checkpoint_format\x18\x03 \x01(\tR\x10checkpointFormat\x120\n" +
+	"\x14max_checkpoint_bytes\x18\x04 \x01(\x04R\x12maxCheckpointBytesB\f\n" +
 	"\n" +
-	"_worker_id\"\x80\x01\n" +
+	"_worker_id\"\xb1\x01\n" +
 	"\x19PrepareTensorReadResponse\x12\x19\n" +
 	"\blease_id\x18\x01 \x01(\tR\aleaseId\x12H\n" +
-	"\bmanifest\x18\x02 \x01(\v2,.model_express.p2p.GetTensorManifestResponseR\bmanifest\"\x87\x01\n" +
+	"\bmanifest\x18\x02 \x01(\v2,.model_express.p2p.GetTensorManifestResponseR\bmanifest\x12/\n" +
+	"\x13checkpoint_manifest\x18\x03 \x01(\fR\x12checkpointManifest\"\x87\x01\n" +
 	"\x18ReleaseTensorReadRequest\x12 \n" +
 	"\fmx_source_id\x18\x01 \x01(\tR\n" +
 	"mxSourceId\x12 \n" +
