@@ -380,7 +380,10 @@ through installation.
 
 The NIXL receiver's owned agent, registered-buffer allocation scope, and
 completion fences come from the engine device's `AcceleratorBackend`, so CUDA
-and XPU generators share one path.
+and XPU generators share one path. The trainer's NIXL agent is configured with a
+device ordinal only, which cannot tell `cuda:N` from `xpu:N`, so its backend comes
+from the process's active torch accelerator through
+`current_accelerator_backend()`.
 
 `registered_buffer_alloc_scope()` selects the allocation scope for registered
 receive and staging buffers from `AcceleratorBackend.requires_classic_alloc_pool()`,
@@ -389,7 +392,10 @@ does not: CUDA uses the classic-`cudaMalloc` pool in
 `modelexpress_rl/refit/reshard/cuda_pool.py` because its caching allocator under
 `expandable_segments:True` can return VMM ranges that register successfully but
 fail during RDMA WRITE when `nvidia_peermem` cannot pin the underlying pages (that
-module's docstring records the exact failure signature). XPU uses its normal
+module's docstring records the exact failure signature). A CUDA pool scope
+applies to one device, so callers pass the device the buffers are allocated on;
+without it the scope covers only the current device, and an allocation on any
+other device silently comes from the default caching allocator. XPU uses its normal
 allocator because no equivalent hazard is known or has been observed on XPU.
 Successful XPU registration does not prove the WRITE-time hazard absent, so ruling
 it out would take a real RDMA write into an XPU buffer allocated under an
@@ -1805,3 +1811,34 @@ run ID, namespace, GitHub run ID/attempt and image/environment settings. Rerunni
 the whole GitHub workflow uses a new attempt and does not recover an older retained
 namespace. Never delete the shared model prefix or bucket. Every fresh run
 has isolated server/Redis state and empty worker volumes.
+
+`inference/prefetch.py` provides optional discovery for the shared stage worker;
+it has no separate subprocess or control-plane connection. Idle workers check
+explicit commands before polling, and the cache owner stages registered targets
+through the existing generator client. S3 speculation uses the same canonical
+checkpoint preparer before registration. Adoption also renames the prepared target
+in the preserved-base record, so a sibling request can restore the still-serving
+base before activation. Preparation, install and cache-head locks
+protect the served base; a background target never advances again before activation.
+The shared stage-process supervisor handles startup, replacement, and shutdown.
+
+The optional in-place checkpoint installer uses `inference/staging.py` for
+nonzero XOR offsets and values, and vLLM `inplace.py` / `sparse_experts.py` for
+layout-aware installation. It preserves live addresses and zero-initializes
+reload temporaries, including padding. Peers agree on sparse layouts and drain
+remaining collective reads on local failure; failed installs are not atomic.
+
+In-place installation retains its validated `StagedDelta` mapping through the
+install and final rank agreement. The installer accepts that mapping directly,
+so validation and installation cannot diverge on a second open. Standalone and
+overlay mappings are opened in a coordinated phase before install preflight;
+locally owned mappings close on every exit, after GPU synchronization on success.
+Ranks also agree on backend eligibility and staging-reader allocation before
+any staged-byte gather or live write. A local setup failure closes pending readers
+and makes every rank use the checkpoint reload fallback.
+
+The opt-in GPU regression `MX_TEST_INDEXER_PAIR_RELOAD=1 pytest tests/gpu/test_indexer_pair_reload.py`
+(from `modelexpress_client/python`) exercises real vLLM FP8 pair loading and
+layerwise reload accounting for completed and stranded pairs, including final
+fused values, one-time processing, and original storage preservation. It requires
+CUDA and vLLM; a skipped local run does not qualify these paths.

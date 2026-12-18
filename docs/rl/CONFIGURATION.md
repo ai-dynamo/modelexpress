@@ -301,7 +301,7 @@ Choose an existing `TrainerStagingMode` explicitly for the integration:
 | Mode | Recommendation | Lifetime and memory cost |
 |---|---|---|
 | `IN_PLACE` | First choice and lowest staging latency for synchronous integrations. Trainers wait for receivers to finish and retire/delete the version before updating its source bytes. | Registers existing contiguous storage without a second weight copy. Addresses must remain stable across updates; bytes must remain immutable while the version can be read. |
-| `COPY_TO_HOST` | First choice when `IN_PLACE` is unavailable, including trainer-side dtype conversion or moving source storage. | Keeps a persistent wire-format copy in pinned host RAM on CUDA hosts. GPU-to-host staging and host-to-receiver transfer add latency, but avoid a persistent second weight copy in VRAM. |
+| `COPY_TO_HOST` | First choice when `IN_PLACE` is unavailable, including trainer-side dtype conversion or moving source storage. | Keeps a persistent wire-format copy in pinned host RAM on CUDA and XPU hosts. GPU-to-host staging and host-to-receiver transfer add latency, but avoid a persistent second weight copy in VRAM. |
 | `COPY_TO_DEVICE` | Explicit exception when measured latency justifies the VRAM cost, typically for small models where `IN_PLACE` is unavailable. | Keeps an additional wire-format copy on the trainer device. It is generally faster than host staging but can consume substantial VRAM; budget all rank-local shards, including replicated tensors. |
 
 `IN_PLACE` cannot perform trainer-side conversion: each source must already have
@@ -312,9 +312,14 @@ to a device copy when these checks fail.
 
 The FSDP adapter supports all three modes for full-tensor payloads. Host staging
 preserves the per-tensor dtype overrides above and registers its persistent CPU
-buffers once. CUDA copy completion is fenced before publication; the served
-snapshot and its registration remain live until version retirement. Conversion
-can still require temporary device workspace; host staging eliminates the
+buffers once. Copy completion is fenced before publication on every accelerator
+device the snapshot touches, using that device's own current stream rather than
+the process current device. `COPY_TO_DEVICE` allocates each arena in the
+registered-buffer scope of its own device, selected by that device's
+`AcceleratorBackend`: the classic-allocation pool on CUDA and the default
+allocator on XPU. The scope applies to the arena's device even when another
+device is current. The served snapshot and its registration remain live until
+version retirement. Conversion can still require temporary device workspace; host staging eliminates the
 persistent wire-format device copy, not every transient allocation. Support for
 arbitrary conversion plugins remains adapter-specific.
 
@@ -342,3 +347,58 @@ identity errors still fail preparation. Debug validation requires all published
 replicas to resolve and fails if any is unavailable.
 Replica equivalence compares canonical tensor coverage and geometry while
 ignoring physical addresses, which vary by replica.
+
+`MX_REFIT_PREFETCH` (default `false`) enables autonomous discovery in the shared
+stage process introduced in #1063. One worker per host cache holds the discovery
+lock; other workers can take over after it exits. This compatibility mode prepares
+the next registered version while serving even when vLLM has no `stage_weights`
+hook. Registered targets use the existing client staging path and version leases.
+Explicit requests are checked before another discovery poll; a preparation already
+in progress finishes before the request runs. Discovery stops while an explicit
+staged handle is held and does not advance past an unactivated cache head.
+
+The stage process remains enabled by default for foreground object-storage-only
+updates. `MX_REFIT_STAGE_PROCESS=false` disables that foreground offload, but
+`MX_REFIT_PREFETCH=true` still needs the shared worker for background preparation.
+With mixed sources the parent retains its configured fallback order and the child
+only prepares object-storage targets. Streamed full checkpoints remain on the
+explicit update path. S3 and Azure reuse their canonical readers.
+
+`MX_REFIT_PREFETCH_S3_WATCH` (default `false`) also discovers complete S3 deltas
+before registration when `MX_REFIT_PREFETCH` is enabled. Speculation is one delta
+deep; matching registered sources adopt it and other requests restore the untouched
+base. `MX_REFIT_PREFER_PREPARED` (default `false`) prioritizes an exact prepared
+object-storage target over generator peers without changing source availability.
+Neither flag enables discovery by itself.
+
+`MX_REFIT_PREFETCH_WORKERS` defaults to `min(8, CPU count)`, must be positive,
+and caps background delta workers together with `MX_REFIT_DELTA_WORKERS` and the
+CPU count. The foreground worker limit is restored after each poll.
+
+Background preparation preserves the previous checkpoint tree for recovery and
+requests on a different lineage. Files are reflinked where supported and fully
+copied otherwise: on a filesystem without reflink, each newly prepared background
+delta can require a full checkpoint copy. Budget disk capacity and serving I/O
+accordingly. This path does not enable in-place installation, surgical reload, or
+full-checkpoint streaming. An explicit staging integration should disable
+autonomous discovery when it needs sole control over staging schedules.
+
+`MX_REFIT_INPLACE` (default `false`) stages verified XOR bytes for supported vLLM
+installations. Checkpoint files are still fully materialized before activation.
+The installer selects expert, generic XOR, or target-value reload paths according
+to kernel capabilities; unsupported configurations retain checkpoint reloads.
+GPU/host input placement is automatic. SGLang never stages these artifacts.
+After a failed live install the replica must stop serving and recover every rank
+from a verified checkpoint before accepting more traffic.
+
+Optional XOR collection uses a host-memory budget derived from available memory
+and cgroup limits. Exhaustion discards the entire partial staging result while
+checkpoint materialization continues; installation then uses the verified
+checkpoint reload. Non-expert reload correction keeps its snapshots on the host
+and transfers bounded chunks instead of cloning whole groups on the GPU. If the
+snapshots do not fit the host budget, ranks agree to use checkpoint reload before
+any in-place writes. Ranks also agree on staging availability and validity before
+entering staged-byte collectives and agree again before a post-install reload
+fallback. A fatal installation error fails all participating ranks instead of
+resuming only the successful ones. With `MX_REFIT_INPLACE=false`, these additional
+in-place collectives are skipped.
