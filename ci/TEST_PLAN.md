@@ -184,7 +184,9 @@ retry. A CPU-only reader retains access to full logs and JUnit results on the
 namespace's shared-model-cache PVC after the GPU job exits. Evidence is copied
 and uploaded before inline cleanup stops the trainer, removes the exact run
 directory from the shared cache through the reader, and deletes the namespace.
-Fallback cleanup performs the same removal. Model and optimizer checkpoints
+If the reader never becomes ready or cannot remove the run directory, cleanup
+still deletes the owned namespace and reports failure. Fallback cleanup uses
+the same procedure. Model and optimizer checkpoints
 use `/checkpoints/reverse-text-modelexpress` inside the GPU pod's emptyDir rather
 than the retained model cache. PrimeRL can clean this subdirectory without
 removing the volume mount; normal and fallback pod cleanup reclaim all

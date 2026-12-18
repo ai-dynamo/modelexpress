@@ -8,7 +8,7 @@ from pathlib import Path
 import tomllib
 
 from huggingface_hub import snapshot_download
-import toml
+import tomli_w
 import torch
 
 assert torch.cuda.device_count() == 2, "PrimeRL CI requires exactly two visible GPUs"
@@ -25,7 +25,7 @@ config["weight_broadcast"].update(type="modelexpress", staging_buffer_bytes=1 <<
 config.setdefault("deployment", {}).update(
     type="single_node", num_train_gpus=1, num_infer_gpus=1,
 )
-path.write_text(toml.dumps(config))
+path.write_text(tomli_w.dumps(config))
 evidence = Path(os.environ["PYTEST_OUTPUT_DIR"]).parent
 (evidence / "runtime.json").write_text(json.dumps({
     "primerl_tag": "v0.12.1",

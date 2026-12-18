@@ -49,6 +49,7 @@ case "$1" in
       "$RESULTS_DIR/run"
     ;;
   cleanup)
+    output_status=0
     [[ "$NAMESPACE" == mx-ci-* ]] || exit 1
     [[ "${GITHUB_RUN_ID:?}" =~ ^[0-9]+$ && "${GITHUB_RUN_ATTEMPT:?}" =~ ^[0-9]+$ ]] || exit 1
     owner=$(ci_kubectl get namespace "$NAMESPACE" --ignore-not-found \
@@ -59,12 +60,16 @@ case "$1" in
         --cascade=foreground --wait=true --timeout=180s
       collector=$(ci_kubectl get pod primerl-evidence -n "$NAMESPACE" --ignore-not-found -o name)
       if [ -n "$collector" ]; then
-        kubectl wait -n "$NAMESPACE" --for=condition=Ready pod/primerl-evidence --timeout=2m
-        kubectl exec -n "$NAMESPACE" primerl-evidence -- \
-          rm -rf -- "/models/mx-primerl-ci/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+        if ! kubectl wait -n "$NAMESPACE" --for=condition=Ready pod/primerl-evidence --timeout=2m ||
+          ! kubectl exec -n "$NAMESPACE" primerl-evidence -- \
+            rm -rf -- "/models/mx-primerl-ci/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"; then
+          echo "ERROR: run output was not removed from the model cache" >&2
+          output_status=1
+        fi
       fi
     fi
     bash .github/scripts/ci-namespace.sh cleanup "$NAMESPACE"
+    exit "$output_status"
     ;;
   *) exit 2 ;;
 esac

@@ -13,7 +13,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends procps \
 # Keep the qualified PrimeRL Torch/vLLM/NIXL dependency set; replace only the MX client.
 RUN --mount=type=bind,source=modelexpress_client/python,target=/opt/mx-client,rw \
     uv pip install --python /app/.venv/bin/python --no-deps --reinstall /opt/mx-client
-RUN uv pip install --python /app/.venv/bin/python 'pytest==8.4.1' 'toml==0.10.2'
+RUN uv pip install --python /app/.venv/bin/python 'pytest==8.4.1'
 # v0.12.1's bundled verifiers lacks episode_restore_point (PrimeRL #4979).
 RUN uv pip install --python /app/.venv/bin/python --no-deps --reinstall 'verifiers==0.5.0' 'renderers==0.3.0'
 COPY --from=server /app/modelexpress-server /app/.venv/bin/modelexpress-server

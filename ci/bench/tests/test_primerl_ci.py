@@ -198,14 +198,17 @@ def test_primerl_reuses_candidate_server_image():
     assert "cargo build" not in dockerfile
 
 
-@pytest.mark.parametrize("owner", ["123-1", "other-run", ""])
-def test_primerl_cleanup_removes_only_owned_run_output(tmp_path, owner):
+@pytest.mark.parametrize("owner,failure", [
+    ("123-1", ""), ("123-1", "wait"), ("123-1", "exec"), ("other-run", ""), ("", ""),
+])
+def test_primerl_cleanup_removes_only_owned_run_output(tmp_path, owner, failure):
     fake = tmp_path / "kubectl"
     fake.write_text(
         '#!/usr/bin/env python3\n'
         'import json, os, pathlib, sys\n'
         'args = [arg for arg in sys.argv[1:] if not arg.startswith(("--context=", "--request-timeout="))]\n'
         'with open(os.environ["CALLS"], "a") as out: out.write(json.dumps(args) + "\\n")\n'
+        'if args[0] == os.environ["FAILURE"]: sys.exit(1)\n'
         'deleted = pathlib.Path(os.environ["CALLS"] + ".deleted")\n'
         'if args[:2] == ["get", "namespace"]:\n'
         '    owner = os.environ["OWNER"] if not deleted.exists() else ""\n'
@@ -220,7 +223,7 @@ def test_primerl_cleanup_removes_only_owned_run_output(tmp_path, owner):
     result = subprocess.run(
         ["bash", str(CASE / "cluster.sh"), "cleanup"], cwd=ROOT,
         env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}",
-             "CALLS": str(tmp_path / "calls"), "OWNER": owner,
+             "CALLS": str(tmp_path / "calls"), "OWNER": owner, "FAILURE": failure,
              "NAMESPACE": "mx-ci-primerl-123-1", "KUBE_CONTEXT": "fixture",
              "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1"},
         capture_output=True, text=True, timeout=5,
@@ -228,13 +231,16 @@ def test_primerl_cleanup_removes_only_owned_run_output(tmp_path, owner):
     import json
 
     calls = [json.loads(line) for line in (tmp_path / "calls").read_text().splitlines()]
-    assert result.returncode == (1 if owner == "other-run" else 0), result.stderr
+    assert result.returncode == (1 if owner == "other-run" or failure else 0), result.stderr
     if owner != "123-1":
         assert all(call[:2] == ["get", "namespace"] for call in calls)
         return
     stop = next(i for i, call in enumerate(calls) if call[:2] == ["delete", "job"])
-    remove = next(i for i, call in enumerate(calls) if call[0] == "exec")
     namespace = next(i for i, call in enumerate(calls) if "delete" in call and "namespace" in call)
+    if failure == "wait":
+        assert all(call[0] != "exec" for call in calls)
+        return
+    remove = next(i for i, call in enumerate(calls) if call[0] == "exec")
     assert stop < remove < namespace
     assert "--cascade=foreground" in calls[stop] and "--wait=true" in calls[stop]
     assert calls[remove][-4:] == ["rm", "-rf", "--", "/models/mx-primerl-ci/123-1"]
