@@ -8,6 +8,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
+from contextlib import closing, nullcontext
 
 import torch
 
@@ -85,6 +87,150 @@ def checkpoint_quantization(model_config):
     )
 
 
+def _target_policy(adapter, options):
+    optimized = options.get("optimized_install", False)
+    try:
+        if type(optimized) is not bool:
+            raise TypeError("optimized_install must be a JSON boolean")
+        policy = dict(
+            receive_settings(options),
+            optimized_install=optimized,
+            **transfer._features(options),
+        )
+    except (TypeError, ValueError) as exc:
+        policy = {"error": str(exc)}
+    states = adapter.all_gather_state(policy)
+    for state in states:
+        if "error" in state:
+            raise ValueError(state["error"])
+    if any(state != policy for state in states):
+        raise ValueError("target receive settings differ across ranks")
+    return optimized
+
+
+def _try_selective_install(adapter, model, stream, quantization):
+    from modelexpress_rl.refit.reshard.types import UnsupportedReshard
+
+    from .expert_rows import ExpertRows, plan_expert_rows
+    from .selective_install import install, plan_install
+
+    if stream.gpu_only is True:
+        from .glm_finalized import install_gpu_only
+
+        install_gpu_only(adapter, model, stream, quantization)
+        return True
+
+    if stream.share_adapter is not None:
+        from .glm_sharing import shared_iterator
+
+        stream.shared_iterator = shared_iterator
+    stream.wrap_rows = ExpertRows
+    plan = windows = placement = finalized = None
+    error = reason = None
+    try:
+        if stream.verify_checksums:
+            raise UnsupportedReshard("whole-shard verification requested")
+        if quantization is not None:
+            rank, tp = adapter.get_global_rank(), torch.distributed.get_world_size()
+            windows = plan_expert_rows(model, stream, quantization, rank, tp)
+            if stream.gpu_parts and quantization == "compressed-tensors":
+                from .kimi_finalized import KimiExperts
+
+                finalized = KimiExperts(model, stream, rank, tp)
+            if (
+                quantization == "modelopt_fp4"
+                and torch.device(stream.device).type == "cuda"
+            ):
+                from .glm_placement import plan_glm_placement
+
+                try:
+                    placement = plan_glm_placement(
+                        model,
+                        stream,
+                        windows,
+                        rank,
+                        tp,
+                        batch_scales=stream.batch_scales,
+                    )
+                    if stream.gpu_parts and tp == 8:
+                        from .glm_finalized import FinalizedExperts
+
+                        finalized = FinalizedExperts(
+                            model,
+                            placement,
+                            stream.gpu_parts,
+                            rank,
+                            stream.revision,
+                            packed_down=stream.packed_down,
+                        )
+                except (ImportError, UnsupportedReshard) as exc:
+                    logger.info("CROSS_TOPOLOGY keeping native expert copies: %s", exc)
+        elif (
+            type(model).__module__ == "sglang.srt.models.qwen3"
+            and type(model).__name__ == "Qwen3ForCausalLM"
+            and all(dtype == torch.bfloat16 for dtype in stream.dtypes.values())
+        ):
+            from sglang.srt.model_loader.weight_utils import default_weight_loader
+
+            plan = plan_install(model, stream, default_weight_loader)
+        else:
+            raise UnsupportedReshard("unsupported loader or dtype")
+    except UnsupportedReshard as exc:
+        reason = str(exc)
+    except Exception as exc:  # noqa: BLE001
+        # A peer must not enter the read phase after a local planning failure.
+        error = f"{type(exc).__name__}: {exc}"
+    route = ("direct", 0)
+    if windows:
+        # Compare keys, not offsets. Each TP rank requests different rows.
+        route = (
+            "glm_placement" if placement else "expert_rows",
+            bool(placement and placement.scales),
+            finalized.agents if finalized else None,
+            hashlib.sha256(json.dumps(list(windows)).encode()).hexdigest(),
+        )
+    states = adapter.all_gather_state((error, reason, route))
+    for failure, _, _ in states:
+        if failure is not None:
+            raise RuntimeError(f"selective installation planning failed: {failure}")
+    reasons = [reason for _, reason, _ in states]
+    if any(r is not None for r in reasons) or any(
+        peer != route for _, _, peer in states
+    ):
+        logger.info("CROSS_TOPOLOGY native fallback states=%s", states)
+        return False
+    if windows:
+        # Keep the native iterator and quantization hooks. Only the receive
+        # buffers shrink. The planner still uses the original source domains.
+        if placement:
+            stream.placement = placement
+            windows = placement.windows
+            logger.info(
+                "CROSS_TOPOLOGY GLM direct=%d staged=%d",
+                len(placement.direct),
+                len(placement.staged),
+            )
+        if finalized:
+            stream.finalized = finalized
+            if stream.overlap_reads:
+                finalized.exclude_inputs(stream, placement)
+            else:
+                finalized.install(stream, placement)
+            if placement is None:
+                windows = {}
+        stream.geometry = {}
+        stream.windows = windows
+        logger.info("CROSS_TOPOLOGY selective expert matrices=%d", len(windows))
+        return False
+    install(stream, *plan)
+    logger.info(
+        "CROSS_TOPOLOGY direct install bytes=%d descriptors=%d",
+        stream.transport.bytes_moved,
+        len(plan[1]),
+    )
+    return True
+
+
 def load_cross_topology(model, load_config, model_config, device_config, raw_options):
     adapter = SglangAdapter(load_config, model_config, device_config)
     with _rank_phase(adapter, "checkpoint configuration"):
@@ -148,20 +294,64 @@ def load_cross_topology(model, load_config, model_config, device_config, raw_opt
 def _install(model, adapter, native_identity, options, identity):
     result = LoadResult(value=model, model=model)
     if options["role"] == "source":
+        with _rank_phase(adapter, "source policy"):
+            features = transfer._features(options)
         result, capture = transfer.capture_native(
             adapter, result, native_identity.tensor_parallel_size, options
         )
-        session = transfer._publish(capture, adapter, options, identity)
-        session.attach(result.model)
+        if features["finalized_experts"]:
+            from .finalized import publish
+
+            frozen_registrations = []
+            with publish(
+                result.model,
+                adapter,
+                identity,
+                frozen_registrations,
+                packed_down=features["packed_down"],
+                gpu_only=features["gpu_only"],
+            ) as publication:
+                source = transfer._publish(
+                    capture, adapter, options, dict(identity, finalized=publication)
+                )
+            # Frozen storage must never be handed to a serving engine that
+            # can mutate, refit or offload it. Keep both registrations alive.
+            logger.info("CROSS_TOPOLOGY frozen GPU donor ready")
+            threading.Event().wait()
+        else:
+            source = transfer._publish(capture, adapter, options, identity)
+            source.attach(result.model)
     else:
+        optimized = _target_policy(adapter, options)
         with (
             _rank_phase(adapter, "target receive"),
             transfer.receiving(adapter, options, identity) as stream,
         ):
-            result = adapter.apply_weight_iter(result, iter(stream))
+            if not optimized or not _try_selective_install(
+                adapter, result.model, stream, identity["quantization"]
+            ):
+                overlap = (
+                    stream.finalized.overlap(stream)
+                    if optimized and stream.overlap_reads is True and stream.finalized
+                    else nullcontext()
+                )
+                with overlap, closing(iter(stream)) as inputs:
+                    result = adapter.apply_weight_iter(result, inputs)
+            finalized = (
+                stream.finalized if transfer._finalized_enabled(options) else None
+            )
+            gpu_only = stream.gpu_only is True
         del stream
         with _rank_phase(adapter, "target postprocessing"):
-            result = adapter.after_weight_iter_load(result)
+            if finalized:
+                if gpu_only:
+                    from .adapter import capture_tensor_attrs
+
+                    with capture_tensor_attrs(adapter.accelerator_backend):
+                        result = adapter._post_load_weights(result)
+                result = finalized.postprocess(adapter, result)
+            else:
+                result = adapter.after_weight_iter_load(result)
             torch.cuda.synchronize()
         logger.info(
             "CROSS_TOPOLOGY_INSTALLED rank=%d tp=%d",

@@ -1583,9 +1583,126 @@ Payload SHA-256 validation is optional (`verify_checksums`, default false);
 metadata identity/coverage and successful transfer/install checks remain mandatory.
 Source manifests still publish digests.
 
-This path does not perform a source all-gather or trace a target LazyTensor.
-The native SGLang loader owns final sharding and parameter placement. See the
+By default the native SGLang loader owns sharding and placement. The optional
+`optimized_install` target path traces the dense BF16 Qwen3 loader on meta
+parameters using the RL LazyWeight recorder. The domain planner intersects the
+recorded slices with the same published host shards. Before direct NIXL reads,
+each rank checks that the plan covers every parameter byte exactly once. All
+ranks agree on the route and retain the normal post-load and readiness steps.
+
+For packed GLM NVFP4 and Kimi MXFP4 experts the same flag keeps SGLang's
+native loader. MX plans a dimension-zero narrow against the original source
+domains and stages the rank's rows for each supported gate or up projection.
+A tensor wrapper exposes the checkpoint shape and accepts only the expected
+TP narrow. A skipped or different slice aborts the load. Other inputs retain
+their normal representation.
+
+For GLM on SGLang 0.5.22, `glm_placement.py` checks FlashInfer TRT-LLM's
+fused expert layout with the native weight loader on scratch storage. For
+identity-mapped EP1 layouts, NIXL can write the selected gate and up rows and
+block scales into registered parameters before SGLang shuffles them. The
+planner caches relative offsets for repeated shapes within one installation.
+The receiver checks domain coverage once per repeated shape and partition
+during optimized setup. Every read still checks the live registration and
+binds the current session and addresses. Down projections and scalar scales
+use indexed native callbacks in checkpoint order. A CUDA fence protects
+staging storage at each batch boundary. The receiver deregisters the fused
+buffers before SGLang finalizes the weights.
+
+The optional `batch_scales` path checks the native scalar layout on scratch
+parameters. It gathers float32 scales from the stable tiny arena once per
+destination parameter. Gate and up weight scales use distinct slots. Both
+input scales write the same pair of slots, so the last checkpoint entry wins.
+If any scalar lacks a stable slot, all scalar callbacks stay native.
+
+Selective expert loads share a per-installation cache of slice plans.
+The cache holds relative offsets for a shape, stride, dtype and shard
+layout. Each read binds the current source session and destination address.
+
+With target `prefetch` enabled, GLM and Kimi can post one batch while
+SGLang installs the preceding batch. Two aligned windows share the receive
+arena. A large input uses the arena alone. The read deadline includes time
+spent installing the previous batch. Early exit drains the pending read and
+keeps the session and registrations alive if installation is incomplete.
+
+An optional `gpu_cache_bytes` source budget mirrors immutable checkpoint
+arenas in VRAM. MX registers both memory types under the same NIXL agent
+and includes the mapping in the compact publication digest. Receivers
+validate the original host range, translate offsets only for complete
+mirrored arenas and group reads by memory type and remote device.
+The native endpoint retains CPU addresses. This route requires no access
+to live model parameters and preserves the target loader's packing rules.
+
+With `optimized_install` and `finalized_experts` enabled, `finalized.py`
+captures selected expert parameters after native quantization. The donor
+retains its CPU checkpoint and freezes the GPU model for the remaining
+process lifetime. Each supported layout defines the required names, shapes
+and dtypes. MX checks registration bounds, agent identities and the layout
+before reading. All target ranks agree on a route before GPU writes.
+A receiver with `optimized_install` disabled uses the CPU checkpoint.
+
+For Kimi-K3.1, `kimi_finalized.py` supports the FlashInfer 0.7.2 SM100
+MXFP4 layout on SGLang `0.0.0.dev1+ge79de62d2.d20261104`. It requires EP1,
+doubled TP, a single source node and no expert remapping or padding.
+Each rank reads the finalized matrices, block scales, biases and activation
+constants. MX skips quantization only for the exact expert modules installed.
+SGLang loads attention, vision, shared experts and routing weights from
+the CPU checkpoint and builds the target-specific buffers. This hybrid
+route retains the native loader and does not support `gpu_only`.
+With `packed_down` on both sides, each target reads just its down-projection
+half, including 512-byte scale tiles. Without it, each receiver stages one
+full source layer of down projections and splits the tiles locally.
+
+For GLM TP4 to TP8, `glm_finalized.py` checks the pinned NVFP4 layout.
+A TP8 rank reads from source rank `rank // 2`. It reads each expert's fused
+gate/up half directly, then stages one layer of down weights and scales.
+Scale tiles split on the 512-byte tile axis. The target removes the matching
+checkpoint inputs only after every GPU batch completes. Scalar inputs and
+other weights retain their existing paths.
+
+During target finalization a scoped wrapper around the SGLang 0.5.22
+FlashInfer preparation helper returns the four installed tensors for each
+matched layer. SGLang still computes scalar metadata and sets aliases.
+A missing or repeated transform fails the load. This version-specific
+wrapper needs an engine hook before use with concurrent model loads in one
+process. Failed GPU transfers retain their destination and scratch buffers
+until worker teardown.
+
+The optional compact path in `cross_topology/optimized_metadata.py` fetches rank
+manifests concurrently. Rank zero supplies the ordered checkpoint catalog.
+Each rank lists bindings against sorted catalog ordinals, with parent arena
+bounds. The GPU-only endpoint omits checkpoint bindings entirely. Targets
+agree on the publication digests before binding NIXL agents. These digests
+detect mixed publications. They cannot authenticate checkpoint provenance.
+
+`expert_down.py` packs the two halves of each down projection and its
+scale tiles on the frozen source. `glm_gpu_only.py` independently enumerates
+non-expert parameters and scalar inputs on both sides. It packs replicated
+values once and splits row, column and fused gate/up destinations separately.
+Before any GPU-only writes, all target ranks must agree that their layout
+digests and live NIXL peers match and that their largest dense parameter
+fits the staging budget. Each rank then fills its parameters in bounded
+batches and regenerates MLA buffers and derived scales through SGLang.
+
+The hybrid target can instead overlap a dedicated expert agent with CPU
+reads, joining both lanes before postprocessing. A separate hybrid mode
+in `glm_sharing.py` checks physical host and GPU membership, divides each
+eligible replicated window among local peers and gathers it in place.
+Ranks vote on the window before exchange. Unaligned windows stay private.
+Both modes preserve the registered CPU representation for native receivers.
+
+There is no source weight all-gather. See the
 experimental cross-topology section in `DEPLOYMENT.md` for scope and validation.
+
+### Target startup artifacts for SGLang cross-topology loading
+
+The [optional target launcher](DEPLOYMENT.md#optional-sglang-target-startup)
+runs before graph settings are resolved. It can reduce prefill capture
+sizes and install an MX FlashInfer archive containing one complete target
+tuning set. Both require `optimized_install`. A prior matching target
+provides the artifact independently of the weight source. Each node stages
+the entire set to avoid dependence on node-rank discovery. SGLang selects
+the native tuning entries, initializes kernels and captures graphs locally.
 
 ## Materialized checkpoints through vLLM load plans
 
