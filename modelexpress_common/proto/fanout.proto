@@ -47,7 +47,22 @@ enum ColdPool {
   COLD_POOL_TRAINER = 2;
 }
 
+// Opt-in raw checkpoint admission. Version 1 is isolated from rank-paired
+// sources. The digest describes the pinned input checkpoint, excluding TP.
+message CheckpointKey {
+  uint32 version = 1;
+  string digest = 2;
+  string domain = 3;
+}
+
+message CheckpointPublication {
+  string generation = 1;
+  // Numeric IPv4:port, one immutable /manifest listener per source rank.
+  repeated string endpoints = 2;
+}
+
 message AcquireSlotRequest {
+  CheckpointKey checkpoint = 9;
   // Identity of the weights the replica needs. Its mx_source_id is the peer
   // key; its model_name and revision select the cold-start pools.
   model_express.p2p.SourceIdentity identity = 1;
@@ -80,6 +95,7 @@ enum TransferDomainEnforcement {
 }
 
 message AcquireSlotResponse {
+  uint32 checkpoint_version = 8;
   oneof decision {
     PullFromPeer pull_from_peer = 1;
     ColdStart cold_start = 2;
@@ -99,6 +115,7 @@ message AcquireSlotResponse {
 message PullFromPeer {
   // Pull rank r from rank r of this replica.
   string source_replica_key = 1;
+  CheckpointPublication publication = 2;
 }
 
 message ColdStart {
@@ -114,6 +131,9 @@ message Wait {}
 message UseExistingSources {}
 
 message RenewSlotRequest {
+  CheckpointKey checkpoint = 5;
+  // After commit, renew this rank's publication instead of the load slot.
+  string generation = 6;
   model_express.p2p.SourceIdentity identity = 1;
   string replica_key = 2;
   // Not used yet. Lets the server track each rank's liveness later, so a
@@ -139,6 +159,9 @@ enum TransferOutcome {
 }
 
 message ReleaseSlotRequest {
+  CheckpointKey checkpoint = 6;
+  // Only on successful cold load. Every rank must send the same vector.
+  CheckpointPublication publication = 7;
   model_express.p2p.SourceIdentity identity = 1;
   string replica_key = 2;
   uint32 worker_rank = 3;

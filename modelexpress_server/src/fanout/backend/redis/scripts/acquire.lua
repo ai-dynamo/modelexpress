@@ -18,6 +18,8 @@
 -- KEYS[7]:  suspect hash
 -- KEYS[8]:  expiries zset
 -- KEYS[9]:  seq counter
+-- Checkpoint mode only: KEYS[10..11] snapshot and heartbeat set, then
+-- pairs of replica state and ranks_done keys to reap on behalf of dead jobs.
 -- ARGV[1]:  replica_key
 -- ARGV[2]:  mx_source_id
 -- ARGV[3]:  transfer domain ('' for none)
@@ -31,7 +33,8 @@
 -- ARGV[11]: assignment deadline ms, below REPLICA_TTL_MS
 -- ARGV[12]: '1' when sources without a replica key (older clients) can serve
 --           every rank, so the replica can load from them as without fan-out
--- ARGV[13..]: candidates as "<source replica>|<domain>", where domain is the
+-- ARGV[13]: cold election grace in ms (checkpoint requests only)
+-- ARGV[14..]: candidates as "<source replica>|<domain>", where domain is the
 --           source's "<key>=<value>" for this replica's domain key, or '' when
 --           the replica has no domain or the source published no value for it
 --
@@ -41,9 +44,9 @@
 -- {'MISMATCH'} when the replica's state disagrees with the request, or
 -- {'BAD_ARGS', which} when an argument is malformed.
 
-local first_candidate = 13
+local first_candidate = 14
 
-local bad = bad_int_arg({{5, 1}, {6, 0}, {8, 1}, {9, 0}, {10, 1}, {11, 1}})
+local bad = bad_int_arg({{5, 1}, {6, 0}, {8, 1}, {9, 0}, {10, 1}, {11, 1}, {13, 0}})
 if bad then
   return {'BAD_ARGS', bad}
 end
@@ -80,6 +83,30 @@ if rank >= world then
 end
 
 local now = now_ms()
+if KEYS[10] then
+  -- Recheck the score under the same lock as allocation. The worker may
+  -- have renewed since the service listed the oldest reservations.
+  for i = 12, #KEYS, 2 do
+    local key = KEYS[i]
+    local old = string.match(key, ':replica:([^:]+)$')
+    local expiry = tonumber(redis.call('ZSCORE', expiries_key, old))
+    if expiry and expiry <= now then
+      free_slot(key, KEYS[i+1], xfer_key, inflight_key, cold_key, expiries_key, old)
+    end
+  end
+  local owner = redis.call('HGET', KEYS[10], 'owner')
+  if owner then
+    local earliest = redis.call('ZRANGE', KEYS[11], 0, 0, 'WITHSCORES')
+    if not earliest[2] or tonumber(earliest[2]) <= now then
+      redis.call('DEL', KEYS[10], KEYS[11])
+    elseif owner == replica then
+      return {'MISMATCH'}
+    else
+      candidates[1] = {owner, domain}
+    end
+  end
+end
+
 -- Missing fields come back as false.
 local stored_id, stored_domain, stored_enforcement, stored_world, stored_pool, stored_attempt,
     stored_decision, stored_source, stored_assignment_id, stored_lease_expiry,
@@ -96,6 +123,10 @@ local attempt = tonumber(stored_attempt) or 0
 if stored_decision then
   local lease_expiry, deadline = tonumber(stored_lease_expiry), tonumber(stored_deadline)
   if lease_expiry > now and deadline > now then
+    if KEYS[10] and stored_decision == 'PULL'
+        and (not candidates[1] or candidates[1][1] ~= stored_source) then
+      return {'STALE'}
+    end
     return {'OK', stored_decision, stored_source, stored_assignment_id,
       tostring(math.min(lease_expiry, deadline) - now), tostring(attempt)}
   end
@@ -109,6 +140,11 @@ end
 -- EXISTING or when the peer published no value for this replica's domain key.
 local function take(decision, source, peer_domain)
   if decision == 'PULL' then
+    if KEYS[10] then
+      -- Pin the publication under the same lock as the transfer reservation.
+      redis.call('HSET', replica_state_key, 'pinned_snapshot',
+        redis.call('HGET', KEYS[10], 'publication'))
+    end
     redis.call('HINCRBY', xfer_key, source, 1)
     add_inflight(inflight_key, mx_source_id, peer_domain, 1)
   elseif decision == 'COLD' then
@@ -122,6 +158,9 @@ local function take(decision, source, peer_domain)
     'world', world, 'pool', pool, 'attempt', attempt, 'decision', decision,
     'source', source, 'peer_domain', peer_domain, 'assignment_id', assignment_id,
     'lease_expiry', lease_expiry, 'deadline', deadline)
+  if KEYS[10] then
+    redis.call('HDEL', replica_state_key, 'cold_eligible_ms')
+  end
   -- No ttl while assigned, so the slot can always be freed, however late.
   redis.call('PERSIST', replica_state_key)
   redis.call('PEXPIRE', tried_key, REPLICA_TTL_MS)
@@ -135,11 +174,29 @@ end
 -- start, as they would without fan-out; that choice is stored like any other
 -- so every rank makes it, but takes no slot.
 local function no_usable_peer()
+  -- Never replace a live publication merely because a reader excluded it.
+  if KEYS[10] and #candidates > 0 then
+    return {'WAIT', tostring(attempt)}
+  end
   if existing_sources then
     return take('EXISTING', '', '')
   end
   local cold = tonumber(redis.call('HGET', cold_key, cold_field(pool, domain))) or 0
   if cold < max_cold then
+    -- No slot or lease while waiting. Every rank sees the first poll's
+    -- deadline, and a live publication above always bypasses this delay.
+    local grace = tonumber(ARGV[13])
+    if KEYS[10] and grace > 0 then
+      local eligible = tonumber(redis.call('HGET', replica_state_key, 'cold_eligible_ms'))
+      if not eligible then
+        eligible = now + grace
+        redis.call('HSET', replica_state_key, 'cold_eligible_ms', eligible)
+        redis.call('PEXPIRE', replica_state_key, REPLICA_TTL_MS)
+      end
+      if now < eligible then
+        return {'WAIT', tostring(attempt)}
+      end
+    end
     return take('COLD', pool, '')
   end
   return {'WAIT', tostring(attempt)}

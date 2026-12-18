@@ -71,6 +71,8 @@ if TYPE_CHECKING:
     MX_LOAD_PLUGIN_BEFORE: str
     MX_LOAD_STRATEGY_CHAIN: str
     MX_P2P_METADATA: str
+    MX_CROSSTOP: bool
+    MX_CROSSTOP_REVISION: str
     MX_P2P_CROSS_TOPOLOGY: str
     MX_P2P_COLD_START: bool
     MX_P2P_COLD_START_WAIT_TIMEOUT_SECS: float
@@ -226,6 +228,13 @@ def _env_positive_float(name: str, default: float) -> float:
     return value
 
 
+def _cross_topology_enabled() -> bool:
+    value = os.environ.get("MX_CROSSTOP", "0")
+    if value not in ("0", "1"):
+        raise ValueError("MX_CROSSTOP must be 0 or 1")
+    return value == "1"
+
+
 def _cold_start_wait_timeout() -> float:
     name = "MX_P2P_COLD_START_WAIT_TIMEOUT_SECS"
     default = 600.0
@@ -291,6 +300,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MX_DRAFT_PORT_OFFSET": lambda: _env_int("MX_DRAFT_PORT_OFFSET", 10000),
     "MX_WORKER_HOST": lambda: os.environ.get("MX_WORKER_HOST", ""),
     "MX_HEARTBEAT_INTERVAL_SECS": lambda: _env_int("MX_HEARTBEAT_INTERVAL_SECS", 30),
+    "MX_CROSSTOP": _cross_topology_enabled,
+    "MX_CROSSTOP_REVISION": lambda: os.environ.get("MX_CROSSTOP_REVISION", ""),
     "MX_P2P_CROSS_TOPOLOGY": lambda: os.environ.get("MX_P2P_CROSS_TOPOLOGY", ""),
     "MX_P2P_COLD_START": lambda: _env_bool("MX_P2P_COLD_START", False),
     "MX_P2P_COLD_START_WAIT_TIMEOUT_SECS": _cold_start_wait_timeout,
