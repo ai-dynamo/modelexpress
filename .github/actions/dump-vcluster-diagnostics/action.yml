@@ -4,8 +4,8 @@
 name: 'Dump vCluster diagnostics'
 description: |
   Snapshot vCluster control-plane state (pod status, conditions, recent events,
-  controller-identity overlay for disruption events, syncer logs). Used in two
-  places:
+  controller-identity overlay for disruption events, nodes of deleted or evicted
+  pods, syncer logs). Used in two places:
 
     1. The `ensure-vcluster` job runs this with `if: always()` to establish a
        baseline of vCluster health BEFORE any test fires.
@@ -114,7 +114,7 @@ runs:
 
         echo "::group::Recent disruption-related events with source.component (who emitted them)"
         # The default `kubectl get events` output doesn't show
-        # source.component / reportingController — the fields that name
+        # source.component / reportingComponent — the fields that name
         # the controller that emitted each event. Those are the most
         # diagnostic pieces of info for "what controller is causing
         # this": karpenter / cluster-autoscaler / descheduler / kubelet
@@ -136,11 +136,64 @@ runs:
         # and use awk to keep the header line plus any matching rows.
         # The full list is shown in the existing event groups above;
         # this view is just the controller-identity overlay on top.
+        #
+        # `Disrupted` is the reason Karpenter gives a pod that it deletes
+        # because the node reached its terminationTime (1 s grace, PDB
+        # bypassed). The header is printed before `tail`, so a long list
+        # keeps its column names.
         ${KCTL} get events -n "${VCLUSTER_NAMESPACE}" \
           --sort-by='.lastTimestamp' \
-          -o custom-columns='LAST-SEEN:.lastTimestamp,OBJECT:.involvedObject.name,REASON:.reason,SOURCE:.source.component,REPORTING:.reportingController,MESSAGE:.message' \
-          2>&1 | awk 'NR==1 || /Evicted|Killing|Preempted|TaintManagerEviction|NodeNotReady|Unhealthy|FailedMount|Drained|Drifted|Underutilized|Consolidating|Expired/' \
-          | tail -30 || true
+          -o custom-columns='LAST-SEEN:.lastTimestamp,OBJECT:.involvedObject.name,REASON:.reason,SOURCE:.source.component,REPORTING:.reportingComponent,MESSAGE:.message' \
+          2>&1 | awk 'NR==1 || /Disrupted|Evicted|Killing|Preempted|TaintManagerEviction|NodeNotReady|Unhealthy|FailedMount|Drained|Drifted|Underutilized|Consolidating|Expired/' \
+          | { IFS= read -r HEADER && printf '%s\n' "${HEADER}"; tail -30; } || true
+        echo "::endgroup::"
+
+        echo "::group::Nodes of pods that the cluster deleted or evicted"
+        # A deleted pod is gone when this step runs (the test jobs also
+        # clean up their namespace first), so `get pods -o wide` cannot
+        # show its node. The scheduler's Scheduled event ("Successfully
+        # assigned <ns>/<pod> to <node>") stays until the event TTL (1 h by
+        # default), so read the node from it. Then print the node and its
+        # events: Karpenter writes why it removes a node (for example
+        # "Disrupting Node: Drifted") as a DisruptionTerminating event on
+        # the Node.
+        POD_EVENTS=$(${KCTL} get events -n "${VCLUSTER_NAMESPACE}" \
+          --sort-by='.lastTimestamp' \
+          -o jsonpath='{range .items[?(@.involvedObject.kind=="Pod")]}{.reason}{"\t"}{.involvedObject.name}{"\n"}{end}' 2>&1)
+        if [ $? -ne 0 ]; then
+          echo "${POD_EVENTS}"
+          DISRUPTED_PODS=""
+        else
+          # The 10 newest pods with an involuntary-removal event.
+          DISRUPTED_PODS=$(printf '%s\n' "${POD_EVENTS}" \
+            | awk -F'\t' '$1 ~ /^(Disrupted|Evicted|Preempted|TaintManagerEviction)$/ {last[$2] = NR} END {for (p in last) print last[p] "\t" p}' \
+            | sort -n | tail -10 | cut -f2)
+          [ -n "${DISRUPTED_PODS}" ] || echo "(no Disrupted, Evicted, Preempted or TaintManagerEviction pod events in ${VCLUSTER_NAMESPACE})"
+        fi
+        DISRUPTED_NODES=""
+        for POD in ${DISRUPTED_PODS}; do
+          POD_NODE=$(${KCTL} get pod -n "${VCLUSTER_NAMESPACE}" "${POD}" \
+            -o jsonpath='{.spec.nodeName}' 2>/dev/null)
+          if [ -z "${POD_NODE}" ]; then
+            POD_NODE=$(${KCTL} get events -n "${VCLUSTER_NAMESPACE}" \
+              --field-selector "involvedObject.kind=Pod,involvedObject.name=${POD},reason=Scheduled" \
+              -o jsonpath='{range .items[*]}{.message}{"\n"}{end}' 2>/dev/null \
+              | awk '/^Successfully assigned / {node = $NF} END {print node}')
+          fi
+          echo "${POD} -> ${POD_NODE:-unknown (pod gone, no Scheduled event left)}"
+          [ -n "${POD_NODE}" ] && DISRUPTED_NODES="${DISRUPTED_NODES} ${POD_NODE}"
+        done
+        for N in $(printf '%s\n' ${DISRUPTED_NODES} | sort -u); do
+          echo "--- node ${N} ---"
+          ${KCTL} get node "${N}" \
+            -o custom-columns='NAME:.metadata.name,CREATED:.metadata.creationTimestamp,DELETING:.metadata.deletionTimestamp,NODEPOOL:.metadata.labels.karpenter\.sh/nodepool,TAINTS:.spec.taints[*].key' \
+            2>&1 || true
+          ${KCTL} get events --all-namespaces \
+            --field-selector "involvedObject.kind=Node,involvedObject.name=${N}" \
+            --sort-by='.lastTimestamp' \
+            -o custom-columns='LAST-SEEN:.lastTimestamp,REASON:.reason,SOURCE:.source.component,REPORTING:.reportingComponent,MESSAGE:.message' \
+            2>&1 | tail -20 || true
+        done
         echo "::endgroup::"
 
         echo "::group::vCluster syncer error/warn entries (current + previous container)"
