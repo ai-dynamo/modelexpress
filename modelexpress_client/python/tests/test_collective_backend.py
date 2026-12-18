@@ -74,6 +74,9 @@ def recorder(monkeypatch):
     # The stubbed nccl.m2n says nothing about the host's libnccl, so pin the
     # version probe too; TestNcclVersionFloor covers the probe itself.
     monkeypatch.setattr(backend, "loaded_nccl_version", lambda: backend.MIN_NCCL)
+    monkeypatch.setattr(
+        backend, "required_nccl_floor", lambda: (backend.MIN_NCCL, "test")
+    )
     return rec
 
 
@@ -1430,6 +1433,62 @@ class TestNcclVersionFloor:
         module.reshard = lambda *args, **kwargs: None
         monkeypatch.setitem(sys.modules, "nccl", ModuleType("nccl"))
         monkeypatch.setitem(sys.modules, "nccl.m2n", module)
+        TestNcclVersionFloor._extensions(monkeypatch, None)
+
+    @staticmethod
+    def _extensions(monkeypatch, requires):
+        """Stand in for the installed nccl-extensions; None means not installed."""
+        from importlib import metadata
+
+        def distribution(name):
+            if name != "nccl-extensions" or requires is None:
+                raise metadata.PackageNotFoundError(name)
+            return SimpleNamespace(version="0.3.0", requires=requires)
+
+        monkeypatch.setattr(metadata, "distribution", distribution)
+
+    def test_a_library_below_the_extensions_requirement_is_refused(self, monkeypatch):
+        """2.31.x clears MIN_NCCL but not nccl-extensions 0.3.0.
+
+        The refusal has to land here, before rendezvous, and name all three
+        facts: what loaded, what is needed and who asked for it.
+        """
+        self._importable(monkeypatch)
+        self._extensions(
+            monkeypatch,
+            ['nvidia-nccl-cu13>=2.32.3; extra == "cu13"', "nccl4py>=0.1.0"],
+        )
+        monkeypatch.setattr(backend, "loaded_nccl_version", lambda: (2, 31, 4))
+        with pytest.raises(backend.NcclUnavailableError) as caught:
+            backend.require_nccl_m2n()
+        message = str(caught.value)
+        assert "2.31.4" in message
+        assert "2.32.3" in message
+        assert "nccl-extensions==0.3.0 requires nvidia-nccl-cu13>=2.32.3" in message
+
+    def test_a_library_at_the_extensions_requirement_passes(self, monkeypatch):
+        self._importable(monkeypatch)
+        self._extensions(monkeypatch, ['nvidia-nccl-cu13>=2.32.3; extra == "cu13"'])
+        monkeypatch.setattr(backend, "loaded_nccl_version", lambda: (2, 32, 3))
+        backend.require_nccl_m2n()
+
+    def test_without_the_extensions_distribution_the_floor_is_min_nccl(
+        self, monkeypatch
+    ):
+        self._importable(monkeypatch)
+        self._extensions(monkeypatch, None)
+        assert backend.required_nccl_floor()[0] == backend.MIN_NCCL
+        monkeypatch.setattr(backend, "loaded_nccl_version", lambda: backend.MIN_NCCL)
+        backend.require_nccl_m2n()
+
+    def test_a_requirement_without_a_lower_bound_leaves_min_nccl(self, monkeypatch):
+        self._importable(monkeypatch)
+        self._extensions(
+            monkeypatch, ["nvidia-nccl-cu13", "nvidia-nccl-cu12<3,!=2.99.0"]
+        )
+        assert backend.required_nccl_floor()[0] == backend.MIN_NCCL
+        monkeypatch.setattr(backend, "loaded_nccl_version", lambda: backend.MIN_NCCL)
+        backend.require_nccl_m2n()
 
     def test_a_library_below_the_floor_is_refused(self, monkeypatch):
         self._importable(monkeypatch)
