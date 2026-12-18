@@ -164,3 +164,66 @@ def test_frontend_that_never_becomes_ready_fails_before_the_port_forward(tmp_pat
     kubectl = _listings(_pods(("new", False, False)))
     with pytest.raises(AssertionError, match="No frontend pod became Ready"):
         _capture_source(tmp_path, kubectl, [])
+
+
+def _labeled(uid: str, component: str, ready: bool) -> dict:
+    """A pod of DGD `dgd`, labeled as the Dynamo operator labels it.
+
+    The ModelExpress service also has `componentType: frontend`, so only
+    `nvidia.com/dynamo-component` tells it apart from the Frontend.
+    """
+    labels = {
+        "nvidia.com/dynamo-graph-deployment-name": "dgd",
+        "nvidia.com/dynamo-component": component,
+        "nvidia.com/dynamo-component-type": "frontend",
+    }
+    status = {"conditions": [{"type": "Ready", "status": "True" if ready else "False"}]}
+    return {"metadata": {"uid": uid, "labels": labels}, "status": status}
+
+
+def _selecting(*listings: list[dict], served: list[int]):
+    """Serve each pod listing once, then repeat the last one, and apply the `-l` selector as the API server does.
+
+    `served` records the index of each listing that a call returned.
+    """
+    def kubectl(*args, namespace):
+        assert args[:3] == ("get", "pods", "-l"), args
+        wanted = dict(term.split("=", 1) for term in args[3].split(","))
+        index = min(len(served), len(listings) - 1)
+        served.append(index)
+        items = [
+            pod for pod in listings[index]
+            if all(pod["metadata"]["labels"].get(key) == value for key, value in wanted.items())
+        ]
+        return subprocess.CompletedProcess(["kubectl"], 0, json.dumps({"items": items}), "")
+
+    return kubectl
+
+
+def test_ready_modelexpress_pod_does_not_end_the_frontend_wait(tmp_path):
+    # Same state as the Dec 18 nightly: the ModelExpress pod was Ready, and the new Frontend pod was still starting.
+    listings = [
+        [_labeled("mx", "ModelExpress", True), _labeled("new", "Frontend", False)],
+        [_labeled("mx", "ModelExpress", True), _labeled("new", "Frontend", False)],
+        [_labeled("mx", "ModelExpress", True), _labeled("new", "Frontend", True)],
+    ]
+    served = []
+
+    @contextmanager
+    def forwarded_once_ready(*args, **kwargs):
+        assert served and served[-1] == 2, "port-forward opened before the Frontend pod was Ready"
+        yield 18000
+
+    profiled, _ = _capture_source(
+        tmp_path, _selecting(*listings, served=served), [{"case": "row"}], route_results=(7,),
+        forward=forwarded_once_ready,
+    )
+    assert profiled == ["source"]
+
+
+def test_modelexpress_pod_replaced_during_aiperf_is_not_retried(tmp_path):
+    before = [_labeled("mx-old", "ModelExpress", True), _labeled("fe", "Frontend", True)]
+    after = [_labeled("mx-new", "ModelExpress", True), _labeled("fe", "Frontend", True)]
+    kubectl = _selecting(before, before, after, served=[])
+    with pytest.raises(AssertionError, match="AIPerf failed"):
+        _capture_source(tmp_path, kubectl, [AssertionError("AIPerf failed"), {"case": "row"}])

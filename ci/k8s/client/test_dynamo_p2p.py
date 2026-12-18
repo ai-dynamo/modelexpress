@@ -197,9 +197,11 @@ FRONTEND_REPLACEMENT_TIMEOUT_SECONDS = 600
 
 def _frontend_pods(namespace: str, dgd_name: str) -> dict[str, dict[str, bool]]:
     """Map the UID of each frontend pod to whether it is Ready and whether it is being deleted."""
+    # The ModelExpress service also has `componentType: frontend`, so select the Frontend service by name.
     selector = (
         f"nvidia.com/dynamo-graph-deployment-name={dgd_name},"
-        f"nvidia.com/dynamo-component-type=frontend"
+        f"nvidia.com/dynamo-component-type=frontend,"
+        f"nvidia.com/dynamo-component=Frontend"
     )
     pods = json.loads(kubectl("get", "pods", "-l", selector, "-o", "json", namespace=namespace).stdout)
     return {
