@@ -11,8 +11,8 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-
-from modelexpress.engines.sglang import cross_topology as cross
+from modelexpress.cross_topology import transfer as cross
+from modelexpress.engines.sglang import cross_topology as sg
 
 
 @pytest.fixture
@@ -31,13 +31,14 @@ def pair(monkeypatch):
     adapters = [Mock(target_device="cpu") for _ in states]
     for rank, adapter in enumerate(adapters):
         adapter.get_worker_rank.return_value = rank
+        adapter.get_target_device.return_value = "cpu"
         adapter.get_device_id.return_value = rank
         adapter.build_identity.return_value = SimpleNamespace(
             pipeline_parallel_size=1, tensor_parallel_size=2
         )
         adapter.all_gather_state.side_effect = gather
-    monkeypatch.setattr(cross, "_sessions", [])
-    monkeypatch.setattr(cross, "SglangAdapter", lambda *_: adapters[local.rank])
+    monkeypatch.setattr(cross, "_failed_reads", [])
+    monkeypatch.setattr(sg, "SglangAdapter", lambda *_: adapters[local.rank])
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
 
@@ -48,13 +49,19 @@ def pair(monkeypatch):
                 hf_config=SimpleNamespace(to_dict=dict), dtype=torch.float32
             )
             args = {"role": role, "checkpoint_revision": "abc", "group_id": "test"}
-            if options:
+            if options and isinstance(options[rank], dict):
                 args.update(options[rank])
             model = torch.nn.Module()
 
             def load():
-                return cross.load_cross_topology(
-                    model, None, config, None, json.dumps(args)
+                return sg.load_cross_topology(
+                    model,
+                    None,
+                    config,
+                    None,
+                    options[rank]
+                    if options and isinstance(options[rank], str)
+                    else json.dumps(args),
                 )
 
             if error:
@@ -85,7 +92,7 @@ def test_uneven_capture_budget(pair, monkeypatch):
         return result
 
     for adapter in adapters:
-        adapter.load_via_native.side_effect = native
+        adapter.load_with_checkpoint_capture.side_effect = native
     run(
         "source",
         "source capture failed: rank 1: .*staging budget",
@@ -110,6 +117,8 @@ def test_publication_cleanup(pair, monkeypatch, failure):
     adapters, run = pair
     managers = [Mock(agent_name=f"rank-{i}") for i in range(2)]
     servers = [Mock(), Mock()]
+    for manager in managers:
+        manager.register_tensors.return_value = b"metadata"
     local = threading.local()
 
     def native(result, weight_iter_transform):
@@ -120,7 +129,7 @@ def test_publication_cleanup(pair, monkeypatch, failure):
         return result
 
     for adapter in adapters:
-        adapter.load_via_native.side_effect = native
+        adapter.load_with_checkpoint_capture.side_effect = native
 
     def step(stage):
         if local.rank == 1 and stage == failure:
@@ -130,21 +139,22 @@ def test_publication_cleanup(pair, monkeypatch, failure):
         step("manager")
         return managers[local.rank]
 
-    def bind(*_):
+    def bind(*_, **kwargs):
         step("bind")
         return servers[local.rank]
 
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: step("fence"))
     monkeypatch.setattr(cross, "NixlTransferManager", create)
-    monkeypatch.setattr(cross, "ThreadingHTTPServer", bind)
+    monkeypatch.setattr(cross, "WorkerGrpcServer", bind)
     run("source", "injected " + failure)
-    servers[0].server_close.assert_called_once()
-    servers[0].serve_forever.assert_not_called()
+    if failure == "bind":
+        servers[0].stop.assert_called_once()
+    servers[0].serve.assert_not_called()
     managers[0].shutdown.assert_called_once()
     assert managers[1].shutdown.call_count == int(failure == "bind")
     if failure == "bind":
         managers[1].register_tensors.assert_called_once()
-    assert not cross._sessions
+    assert not cross._failed_reads
 
 
 @pytest.mark.parametrize("failure", ["receive", "postprocess", None])
@@ -163,7 +173,7 @@ def test_install_votes(pair, monkeypatch, failure):
 
         stream = Mock(complete=True)
         stream.__iter__ = Mock(return_value=weights())
-        cross._sessions.append(stream)
+        stream.release.side_effect = stream.manager.shutdown
         streams[rank] = stream
         return stream
 
@@ -175,6 +185,7 @@ def test_install_votes(pair, monkeypatch, failure):
     def post(result, rank):
         if rank == 1 and failure == "postprocess":
             raise RuntimeError("failed postprocess")
+        streams[rank].release.assert_called_once()
         finished.append(rank)
         return result
 
@@ -192,11 +203,11 @@ def test_install_votes(pair, monkeypatch, failure):
     )
     if failure == "receive":
         assert not finished
-        assert cross._sessions == [streams[1]]
+        assert cross._failed_reads == [streams[1]]
         streams[1].manager.shutdown.assert_not_called()
     else:
         assert sorted(finished) == ([0] if failure else [0, 1])
-        assert not cross._sessions
+        assert not cross._failed_reads
 
 
 def test_target_constructor_failure_releases_peer(pair, monkeypatch):
@@ -221,4 +232,23 @@ def test_target_constructor_failure_releases_peer(pair, monkeypatch):
     monkeypatch.setattr(cross, "NixlReshardTransport", Mock())
     run("target", "source binding failed: rank 1: .*manager unavailable")
     manager.shutdown.assert_called_once()
-    assert not cross._sessions
+    assert not cross._failed_reads
+
+
+@pytest.mark.parametrize(
+    "bad, match",
+    [
+        ("{", "checkpoint configuration failed: rank 1"),
+        ({"role": "target"}, "identity, role or policy"),
+        ({"group_id": "other"}, "identity, role or policy"),
+        ({"checkpoint_revision": "other"}, "identity, role or policy"),
+        ({"max_staging_bytes": -1}, "checkpoint configuration failed: rank 1"),
+    ],
+)
+def test_disagreeing_config_fails_before_loading(pair, monkeypatch, bad, match):
+    adapters, run = pair
+    monkeypatch.setattr(cross, "_receive", Mock())
+    run("source", match, [{}, bad])
+    cross._receive.assert_not_called()
+    for adapter in adapters:
+        adapter.load_with_checkpoint_capture.assert_not_called()

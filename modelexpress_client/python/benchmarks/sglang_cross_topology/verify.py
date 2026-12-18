@@ -4,19 +4,20 @@
 
 import argparse
 import json
+from contextlib import closing
 from pathlib import Path
-from urllib.request import urlopen
 
-from modelexpress.engines.sglang.cross_topology import tensor_digest
+from modelexpress.cross_topology.capture import tensor_digest
+from modelexpress.cross_topology.session import CheckpointReads
 from safetensors import safe_open
 
 
-def verify_source(checkpoint, urls):
+def verify_source(checkpoint, endpoints, group_id):
     checked = 0
     with safe_open(str(checkpoint), framework="pt", device="cpu") as weights:
-        for url in urls:
-            with urlopen(url, timeout=15) as response:
-                manifest = json.load(response)
+        for endpoint in endpoints:
+            with closing(CheckpointReads()) as reads:
+                manifest = json.loads(reads.read(endpoint, group_id, 256 * 1024**2))
             for name, entry in manifest["tensors"].items():
                 tensor = weights.get_tensor(name)
                 if list(tensor.shape) != entry["shape"]:
@@ -63,14 +64,15 @@ if __name__ == "__main__":
     commands = parser.add_subparsers(dest="command", required=True)
     source = commands.add_parser("source")
     source.add_argument("--checkpoint", type=Path, required=True)
-    source.add_argument("--source-urls", nargs="+", required=True)
+    source.add_argument("--group-id", required=True)
+    source.add_argument("--source-endpoints", nargs="+", required=True)
     compare = commands.add_parser("compare")
     compare.add_argument("--baseline", type=Path, required=True)
     compare.add_argument("--target", type=Path, required=True)
     compare.add_argument("--tp", type=int, required=True)
     args = parser.parse_args()
     if args.command == "source":
-        result = verify_source(args.checkpoint, args.source_urls)
+        result = verify_source(args.checkpoint, args.source_endpoints, args.group_id)
     else:
         result = compare_weights(args.baseline, args.target, args.tp)
     print(json.dumps(result))

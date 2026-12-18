@@ -12,8 +12,8 @@ import runpy
 from contextlib import nullcontext
 from pathlib import Path
 
+from modelexpress.cross_topology.capture import tensor_digest
 from modelexpress.engines.sglang.adapter import SglangAdapter, is_sglang_draft_model
-from modelexpress.engines.sglang.cross_topology import tensor_digest
 from modelexpress.engines.sglang.loader import MxModelLoader
 from modelexpress.load_strategy.context import LoadResult
 
