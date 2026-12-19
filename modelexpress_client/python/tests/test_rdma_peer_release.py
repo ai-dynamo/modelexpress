@@ -37,6 +37,7 @@ def _descriptor(name="w0", mem_type=p2p_pb2.TENSOR_MEMORY_TYPE_VRAM):
 
 def _manager():
     mgr = MagicMock()
+    mgr.retains_source_read.return_value = False
     mgr.receive_from_source.return_value = (128, 1, 0.01)
     mgr.add_remote_agent.return_value = BLOB_AGENT
     mgr.remove_remote_agent.return_value = True
@@ -200,6 +201,44 @@ class TestReleaseOnTheLoadPath:
 
 
 class TestReleaseOnFailure:
+    @pytest.mark.parametrize("p2p", [False, True])
+    def test_pending_read_keeps_source_connection_and_lease(self, p2p):
+        mgr = _manager()
+        mgr.receive_cleanup_pending = True
+        mgr.retains_source_read.return_value = True
+        mgr.receive_from_source.side_effect = TimeoutError("Transfer timed out")
+        mgr._tensor_lease_release = MagicMock()
+
+        with pytest.raises(SourceTransferError):
+            _receive(mgr, p2p=p2p)
+
+        mgr.remove_remote_agent.assert_not_called()
+        mgr._tensor_lease_release.assert_not_called()
+        if p2p:
+            release = mgr.receive_from_source.call_args.kwargs["release_source"]
+            release()
+            mgr._tensor_lease_release.assert_called_once()
+
+    def test_older_pending_read_does_not_retain_new_source_lease(self):
+        from modelexpress.nixl_transfer import NixlTransferManager, _PendingWeightRead
+
+        mgr = _manager()
+        old_release = MagicMock()
+        pending = NixlTransferManager("target", 0, accelerator_backend=MagicMock())
+        pending._agent = MagicMock()
+        pending._pending_weight_read = _PendingWeightRead({}, release_source=old_release)
+        mgr.receive_cleanup_pending = True
+        mgr.receive_from_source.side_effect = pending.receive_from_source
+        mgr.retains_source_read.side_effect = pending.retains_source_read
+        mgr._tensor_lease_release = MagicMock()
+
+        with pytest.raises(SourceTransferError, match="Previous model READ"):
+            _receive(mgr)
+
+        mgr._tensor_lease_release.assert_called_once()
+        old_release.assert_not_called()
+        assert pending.retains_source_read(old_release)
+
     def test_a_failed_transfer_still_releases_the_source(self):
         """The wedged-source case. A reader that times out and moves to the next
         candidate must not leave connection state behind on the way out."""
