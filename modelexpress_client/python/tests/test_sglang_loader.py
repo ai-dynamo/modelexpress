@@ -558,7 +558,14 @@ def test_sglang_adapter_uses_native_model_streamer_loader(monkeypatch):
     assert weights == [("w", tensor)]
 
 
-def test_qwen35_cold_load_selects_role_shards_before_streaming(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "source_options",
+    [(), (["*.safetensors"], None)],
+    ids=["legacy", "with-source-options"],
+)
+def test_qwen35_cold_load_selects_role_shards_before_streaming(
+    monkeypatch, tmp_path, source_options
+):
     import json
 
     class Qwen3_5MoeForCausalLM(nn.Module):
@@ -592,11 +599,23 @@ def test_qwen35_cold_load_selects_role_shards_before_streaming(monkeypatch, tmp_
             ]
 
         def _get_all_weights(self, model_config, model):
-            _, files = self._prepare_weights(model_config.model_weights, None)
+            _, files = self._prepare_weights(
+                model_config.model_weights, None, *source_options
+            )
             return iter((os.path.basename(path), torch.tensor([1])) for path in files)
 
+    class FakeSglangStreamerWithSourceOptions(FakeSglangStreamer):
+        def _prepare_weights(
+            self, model_uri, revision, allow_patterns_overrides, safetensors_index_file
+        ):
+            assert (allow_patterns_overrides, safetensors_index_file) == source_options
+            return super()._prepare_weights(model_uri, revision)
+
+    loader_cls = (
+        FakeSglangStreamerWithSourceOptions if source_options else FakeSglangStreamer
+    )
     _install_sglang_runai_loader_modules(
-        monkeypatch, FakeSglangStreamer, SimpleNamespace(RUNAI_STREAMER="runai_streamer")
+        monkeypatch, loader_cls, SimpleNamespace(RUNAI_STREAMER="runai_streamer")
     )
     main = SglangAdapter(_load_config(), _model_config(), _device_config())
     draft = SglangAdapter(
