@@ -6,6 +6,7 @@
 import logging
 import logging.handlers
 import os
+import sys
 from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, patch, call
 
@@ -822,6 +823,11 @@ class TestSleepHookGuard:
         monkeypatch.setenv("MX_SERVER_ADDRESS", "localhost:8001")
         # Start from a vLLM without the hooks even if a real one is installed.
         monkeypatch.delattr(loader_mod.BaseModelLoader, "on_sleep", raising=False)
+        monkeypatch.delattr(
+            sys.modules["vllm.model_executor.model_loader.base_loader"],
+            "bind_model_loader",
+            raising=False,
+        )
         yield
         for registry in (
             loader_mod._loader_registry,
@@ -832,9 +838,10 @@ class TestSleepHookGuard:
             registry.pop(0, None)
 
     @staticmethod
-    def _vllm_with_hooks(monkeypatch, load_format="modelexpress"):
+    def _vllm_with_hooks(monkeypatch, load_format="modelexpress", *, bind=False):
         """Make the stubbed vLLM look like one containing vllm#57011, serving
-        `load_format` through a hook-forwarding in-tree wrapper."""
+        `load_format` through a hook-forwarding in-tree wrapper. With `bind`,
+        also expose base_loader.bind_model_loader and return its mock."""
         import vllm.model_executor.model_loader as model_loader
         from modelexpress.engines.vllm import loader as loader_mod
 
@@ -842,6 +849,15 @@ class TestSleepHookGuard:
             loader_mod.BaseModelLoader, "on_sleep", lambda self, level: None,
             raising=False,
         )
+        bind_model_loader = None
+        if bind:
+            bind_model_loader = MagicMock()
+            monkeypatch.setattr(
+                sys.modules["vllm.model_executor.model_loader.base_loader"],
+                "bind_model_loader",
+                bind_model_loader,
+                raising=False,
+            )
 
         class InTreeWrapper(loader_mod.BaseModelLoader):
             def on_sleep(self, level):
@@ -850,6 +866,7 @@ class TestSleepHookGuard:
         monkeypatch.setitem(
             model_loader._LOAD_FORMAT_TO_MODEL_LOADER, load_format, InTreeWrapper
         )
+        return bind_model_loader
 
     @staticmethod
     def _load(load_format, enable_sleep_mode, *, draft=False, mocks=None):
@@ -946,9 +963,12 @@ class TestSleepHookGuard:
         assert ctx.serve_p2p_source is True
         assert not [r for r in caplog.records if r.levelno == logging.WARNING]
 
-    def test_plugin_format_on_hooked_vllm_is_not_published(self, monkeypatch, caplog):
-        """vLLM has the hooks, but `mx` maps straight to MxModelLoader, which
-        never binds itself to the model, so the worker still won't call it."""
+    def test_plugin_format_without_binding_api_is_not_published(
+        self, monkeypatch, caplog
+    ):
+        """vLLM has the hooks but no bind_model_loader: `mx` maps straight to
+        MxModelLoader, which then cannot bind itself to the model, so the
+        worker still won't call it."""
         import vllm.model_executor.model_loader as model_loader
         from modelexpress.engines.vllm.loader import MxModelLoader
 
@@ -959,7 +979,47 @@ class TestSleepHookGuard:
 
         publish.assert_not_called()
         assert ctx.serve_p2p_source is False
-        assert "--load-format modelexpress" in caplog.text
+        assert "bind_model_loader" in caplog.text
+        # Without the in-tree loader, "modelexpress" maps to MxModelLoader too.
+        assert "--load-format modelexpress" not in caplog.text
+
+    def test_unhooked_format_message_names_both_hook_loaders(
+        self, monkeypatch, caplog
+    ):
+        """A format served by neither the in-tree wrapper nor MxModelLoader:
+        the message names both loaders that get the hooks, and does not point
+        at --load-format modelexpress, which may be the format in use."""
+        import vllm.model_executor.model_loader as model_loader
+
+        self._vllm_with_hooks(monkeypatch, bind=True)
+        monkeypatch.delitem(
+            model_loader._LOAD_FORMAT_TO_MODEL_LOADER, "other", raising=False
+        )
+        with caplog.at_level(logging.WARNING, logger="modelexpress"):
+            _, ctx, publish = self._load("other", True)
+
+        publish.assert_not_called()
+        assert ctx.serve_p2p_source is False
+        assert "in-tree ModelExpress loader or by MxModelLoader" in caplog.text
+        assert "only path" not in caplog.text
+        assert "--load-format modelexpress" not in caplog.text
+
+    def test_plugin_format_with_binding_api_is_published(self, monkeypatch, caplog):
+        """With bind_model_loader, MxModelLoader binds itself for `mx`, so the
+        worker calls its hooks and the source may be published."""
+        import vllm.model_executor.model_loader as model_loader
+        from modelexpress.engines.vllm.loader import MxModelLoader
+
+        bind_model_loader = self._vllm_with_hooks(monkeypatch, bind=True)
+        monkeypatch.setitem(model_loader._LOAD_FORMAT_TO_MODEL_LOADER, "mx", MxModelLoader)
+        with caplog.at_level(logging.WARNING, logger="modelexpress"):
+            loader, ctx, publish = self._load("mx", True)
+
+        publish.assert_called_once()
+        assert ctx.serve_p2p_source is True
+        assert not [r for r in caplog.records if r.levelno == logging.WARNING]
+        bind_model_loader.assert_called_once()
+        assert bind_model_loader.call_args.args[1] is loader
 
     @pytest.mark.parametrize("hooks", [False, True])
     def test_sleep_mode_off_is_published(self, monkeypatch, caplog, hooks):
@@ -1034,6 +1094,78 @@ class TestSleepHookGuard:
         assert ctx.p2p_role == "draft"
         assert ctx.p2p_enabled is True
         assert ctx.serve_p2p_source is served
+
+
+class TestReloadOfAnotherCheckpoint:
+    """vLLM's reload_weights(weights_path=B) points model_config.model at B,
+    but with MX_MODEL_URI set the storage reload streams that URI."""
+
+    @staticmethod
+    def _load(loader, model_config, *, model=None):
+        ctx = _make_load_context(device_id=0)
+        with patch(
+            "modelexpress.engines.vllm.loader.build_vllm_load_context",
+            return_value=ctx,
+        ), patch(
+            "modelexpress.engines.vllm.loader.install_vllm_cache_artifacts",
+        ), patch(
+            "modelexpress.engines.vllm.loader.initialize_model",
+            return_value=torch.nn.Linear(1, 1),
+        ), patch(
+            "modelexpress.engines.vllm.loader.run_load_strategy_chain",
+            side_effect=lambda m, _ctx: m,
+        ), patch(
+            "modelexpress.engines.vllm.loader.schedule_vllm_cache_artifact_publish",
+        ):
+            if model is None:
+                return loader.load_model(MagicMock(), model_config)
+            return loader.reload_model(MagicMock(), model_config, model)
+
+    @pytest.fixture(autouse=True)
+    def _clean(self):
+        from modelexpress.engines.vllm import loader as loader_mod
+
+        yield
+        for registry in (
+            loader_mod._loader_registry,
+            loader_mod._tensor_registry,
+            loader_mod._nixl_managers,
+            loader_mod._draft_publication_gates,
+        ):
+            registry.pop(0, None)
+
+    def test_reload_naming_another_checkpoint_raises(self, monkeypatch):
+        monkeypatch.setenv("MX_MODEL_URI", "s3://bucket/a")
+        loader = _make_loader()
+        model_config = _model_config(model="org/a")
+        model = self._load(loader, model_config)
+        assert loader._loaded_model == "org/a"
+
+        model_config.model = "org/b"  # what reload_weights(weights_path=) does
+        with patch.object(loader, "_stop_serving") as stop, patch.object(
+            loader, "_load_or_reload_model"
+        ) as load, pytest.raises(ValueError, match="MX_MODEL_URI"):
+            loader.reload_model(MagicMock(), model_config, model)
+        stop.assert_not_called()
+        load.assert_not_called()
+
+    def test_reload_of_the_same_checkpoint_proceeds(self, monkeypatch):
+        monkeypatch.setenv("MX_MODEL_URI", "s3://bucket/a")
+        loader = _make_loader()
+        model_config = _model_config(model="org/a")
+        model = self._load(loader, model_config)
+        assert self._load(loader, model_config, model=model) is model
+
+    def test_reload_of_another_checkpoint_without_model_uri_proceeds(
+        self, monkeypatch
+    ):
+        monkeypatch.delenv("MX_MODEL_URI", raising=False)
+        loader = _make_loader()
+        model_config = _model_config(model="org/a")
+        model = self._load(loader, model_config)
+        model_config.model = "org/b"
+        assert self._load(loader, model_config, model=model) is model
+        assert loader._loaded_model == "org/b"
 
 
 class TestRdmaReloadIdentityGate:
@@ -1701,6 +1833,38 @@ class TestMtpDrafterSecondLoad:
         assert gate.is_open() is False  # not armed until the main pass ends
         gate.arm()
         assert gate.is_open() is True
+
+    def test_reload_does_not_wait_for_a_draft_pass(self):
+        """vLLM's reload_weights() reloads only the target, so a reload that
+        would otherwise expect a draft publishes without a draft gate."""
+        from modelexpress.engines.vllm import loader as loader_mod
+        from modelexpress.engines.vllm.source_identity import build_source_identity
+
+        config = self._spec_vllm_config()
+        target_ctx = _make_load_context(device_id=0)
+        target_ctx.identity = build_source_identity(config, target_ctx.model_config)
+        assert loader_mod._expects_draft_pass(config, target_ctx)
+        try:
+            with patch.dict(os.environ, {"MX_ARTIFACT_READY_URL": ""}), patch(
+                "modelexpress.engines.vllm.loader.build_vllm_load_context",
+                return_value=target_ctx,
+            ), patch(
+                "modelexpress.engines.vllm.loader.install_vllm_cache_artifacts",
+            ), patch(
+                "modelexpress.engines.vllm.loader.run_load_strategy_chain",
+                side_effect=lambda model, _ctx: model,
+            ), patch(
+                "modelexpress.engines.vllm.loader.schedule_vllm_cache_artifact_publish",
+            ):
+                _make_loader().reload_model(config, _model_config(), MagicMock())
+            assert target_ctx.is_reload is True
+            assert target_ctx.source_ready_fn is None
+            assert 0 not in loader_mod._draft_publication_gates
+        finally:
+            loader_mod._draft_publication_gates.pop(0, None)
+            loader_mod._loader_registry.pop(0, None)
+            loader_mod._tensor_registry.pop(0, None)
+            loader_mod._nixl_managers.pop(0, None)
 
     def test_health_url_gates_main_publication_instead_of_draft_gate(self):
         """With MX_ARTIFACT_READY_URL set, engine health (reached only after
