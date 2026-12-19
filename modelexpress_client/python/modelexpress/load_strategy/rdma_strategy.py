@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import time
+from collections.abc import Mapping
 from dataclasses import replace
 
 from .. import envs, p2p_pb2
@@ -142,6 +143,10 @@ class RdmaStrategy(LoadStrategy):
     name = "rdma"
     requires = (EngineAdapter.discover_tensors,)
     requires_tensor_read_lease = False
+
+    def __init__(self) -> None:
+        # Model attributes from prefetched P2P manifests, by (source, worker).
+        self._source_model_attributes: dict[tuple[str, str], dict[str, str]] = {}
 
     def prepare(self, result: LoadResult, ctx: LoadContext) -> None:
         """Nothing to do before load(); the target is prepared in _load_as_target.
@@ -609,6 +614,25 @@ class RdmaStrategy(LoadStrategy):
             )
         return scoped
 
+    @staticmethod
+    def _apply_draft_model_attributes(
+        result: LoadResult, ctx: LoadContext, model_attributes: Mapping[str, str]
+    ) -> None:
+        """Restore the source draft's load-time attributes on the target."""
+        namespace = ctx.draft_tensor_namespace
+        scoped = {
+            key.removeprefix(namespace): value
+            for key, value in model_attributes.items()
+            if _matches_draft_namespace(ctx, key)
+        }
+        if not scoped:
+            return
+        ctx.adapter.apply_source_model_attributes(result, scoped)
+        logger.info(
+            f"[Worker {ctx.global_rank}] Applied source draft attributes: "
+            f"{dict(sorted(scoped.items()))}"
+        )
+
     def _fetch_worker_metadata(
         self,
         ctx: LoadContext,
@@ -675,6 +699,9 @@ class RdmaStrategy(LoadStrategy):
         # transfer can reuse them without a second manifest RPC.
         source_worker.tensor_source.ClearField("tensors")
         source_worker.tensor_source.tensors.extend(manifest.tensors)
+        self._source_model_attributes[(mx_source_id, worker_id)] = dict(
+            manifest.model_attributes
+        )
         manifest_time = time.perf_counter() - manifest_start
         logger.info(
             f"[Worker {ctx.global_rank}] [TIMING] P2P tensor manifest: "
@@ -944,6 +971,15 @@ class RdmaStrategy(LoadStrategy):
                 )
 
                 ctx.accelerator_backend.synchronize()
+                if _is_shared_draft_pass(ctx):
+                    model_attributes = (
+                        tensor_read.manifest.model_attributes
+                        if tensor_read is not None
+                        else self._source_model_attributes.get(
+                            (mx_source_id, source_worker_id), {}
+                        )
+                    )
+                    self._apply_draft_model_attributes(result, ctx, model_attributes)
             finally:
                 # A weight load is one-shot, so release the source here instead of at
                 # process exit: the engine process is torn down without running atexit

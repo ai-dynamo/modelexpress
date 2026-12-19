@@ -879,6 +879,33 @@ def test_fetch_worker_metadata_fetches_missing_manifest(monkeypatch):
     )
 
 
+def test_draft_fetch_worker_metadata_reuses_empty_worker_id_manifest(monkeypatch):
+    strat = RdmaStrategy()
+    # A second manifest RPC through a k8s Service may reach another backend
+    # and fail identity validation, so the draft reuses the first response.
+    worker = p2p_pb2.WorkerMetadata(
+        worker_grpc_endpoint="service:6555",
+        tensor_source=p2p_pb2.TensorSourceMetadata(
+            tensors=[p2p_pb2.TensorDescriptor(name="mx_draft::w")],
+        ),
+    )
+    ctx = MagicMock(global_rank=0, p2p_role="draft", publication_namespace="")
+    ctx.mx_client.get_metadata.return_value = p2p_pb2.GetMetadataResponse(
+        found=True,
+        worker=worker,
+    )
+    fetch_manifest = MagicMock()
+    monkeypatch.setattr(
+        "modelexpress.metadata.worker_server.fetch_tensor_manifest",
+        fetch_manifest,
+    )
+
+    assert strat._fetch_worker_metadata(ctx, "source-123", "") == worker
+
+    fetch_manifest.assert_not_called()
+    assert strat._source_model_attributes == {}
+
+
 def test_fetch_worker_metadata_reuses_empty_worker_id_manifest(monkeypatch):
     strat = RdmaStrategy()
     worker = p2p_pb2.WorkerMetadata(
