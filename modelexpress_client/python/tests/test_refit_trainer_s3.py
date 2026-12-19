@@ -1525,3 +1525,27 @@ def test_s3_close_discards_unpublished_bucket_work(monkeypatch, tmp_path, refit_
     assert storage.closed and storage.objects == {}
     assert method._stage_threadpool is None and not method._stage_futures
     assert method._staged is None and method.snapshot == {}
+
+
+def test_untied_lm_head_is_published(monkeypatch, tmp_path, refit_server):
+    _service, server_url = refit_server
+    (tmp_path / "config.json").write_text(json.dumps({"tie_word_embeddings": False}))
+    trainer, storage = _trainer(
+        monkeypatch,
+        tmp_path,
+        server_url,
+        {"lm_head.weight": torch.tensor([1.0, 2.0])},
+    )
+
+    try:
+        trainer.stage_shard(
+            version=WeightVersionRef("target-a"),
+            tensor_iter=iter([[("lm_head.weight", torch.tensor([3.0, 4.0]))]]),
+        ).publish()
+    finally:
+        trainer.close()
+
+    index = json.loads(
+        storage.objects["s3://weights/tests/v1/model.safetensors.index.json"]
+    )
+    assert list(index["weight_map"]) == ["lm_head.weight"]

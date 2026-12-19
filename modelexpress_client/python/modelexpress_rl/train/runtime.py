@@ -17,7 +17,7 @@ from ..azure import AzureBlobClient
 from ..object_storage import ObjectStorageType
 from ..object_storage_writer import ObjectStorageWriter
 from ..s3 import S3Client
-from ..utils import make_tensor_reader
+from ..utils import make_tensor_reader, tied_tensor_names
 from ..version import TrainerTensorsMetadata, WeightVersionRef
 from .adapter import (
     StagedWeightVersionShardData,
@@ -128,6 +128,7 @@ class TrainerRuntime:
                     process_group=process_group,
                     read_seed_tensor=read_seed_tensor,
                     writer=writer,
+                    tied_names=tied_tensor_names(object_storage.seed_checkpoint_path),
                 )
             except Exception:
                 writer.close()
