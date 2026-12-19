@@ -293,11 +293,13 @@ def test_init_info_carries_the_stage_process_switch(monkeypatch, stage_process):
     assert initialize.call_args.args[0].stage_process is stage_process
 
 
-def test_shared_stage_worker_produces_inplace_artifacts(vllm, monkeypatch):
+@pytest.mark.parametrize("limit", [0, 2])
+def test_shared_stage_worker_produces_inplace_artifacts(vllm, monkeypatch, limit):
     from modelexpress_rl.version import WeightVersionRef
     from modelexpress_rl.inference.staging import StagedDelta
 
     monkeypatch.setenv("MX_REFIT_INPLACE", "true")
+    monkeypatch.setenv("MX_REFIT_STAGED_LAYERS", str(limit))
     monkeypatch.setattr(
         _Installer,
         "capabilities",
@@ -313,6 +315,7 @@ def test_shared_stage_worker_produces_inplace_artifacts(vllm, monkeypatch):
     try:
         checkpoint = handle._update.prepared.checkpoint
         assert checkpoint.staging is not None
+        assert checkpoint.overlay == ((checkpoint.staging,) if limit else ())
         assert checkpoint.staging_base == "v0"
         assert StagedDelta.base_of(checkpoint.staging) == "v0"
         assert rig.parent_reads == []

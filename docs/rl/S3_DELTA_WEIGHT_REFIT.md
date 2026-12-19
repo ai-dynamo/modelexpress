@@ -846,3 +846,17 @@ does not label an older engine version as the current checkpoint files.
 Full-checkpoint capacity checks protect the last completed replay head even
 when the engine still serves an older version, so rejection can restore it.
 A redundant working copy of a full checkpoint can be discarded during admission.
+
+## Deferred checkpoint materialization
+
+With `MX_REFIT_STAGED_LAYERS>0`, a `STAGED` head represents the base files XOR
+every staged delta after that base. Installation and fallback reloads see those
+overlays. Engine activation remains separate from preparation. Incoming deltas
+never join an unfinished rewrite.
+
+Idle and prefetch workers write to a private copy and keep the existing
+`STAGED` head valid until the new files are ready. If a worker dies mid-write,
+the next delta can still use the exact staged base. If space is tight, the
+idle worker skips the rewrite. Foreground preparation can reuse a derived
+checkpoint in place, marking it `UPDATING` first. An interruption there
+requires replay. Immutable full checkpoints are always preserved.
