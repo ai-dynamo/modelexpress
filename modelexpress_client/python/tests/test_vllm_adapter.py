@@ -3,8 +3,10 @@
 
 """Tests for the vLLM engine adapter."""
 
+import datetime
 import importlib
 import json
+import multiprocessing
 import os
 import sys
 from types import ModuleType, SimpleNamespace
@@ -1568,10 +1570,10 @@ class TestModelOwnedShardSelection:
         peer_files = ["other-node/main.safetensors", "other-node/draft.safetensors"]
         assert _converge_streamer_files(files, files[:1], True) == files
         peer_files = peer_selected = None
-        with pytest.raises(RuntimeError, match="failed to select"):
+        with pytest.raises(RuntimeError, match="failed to list or select"):
             _converge_streamer_files(files, files[:1], True)
 
-    def test_rank_that_fails_selection_joins_the_file_gather(
+    def test_rank_that_fails_listing_joins_the_file_gather(
         self, tmp_path, monkeypatch
     ):
         group = SimpleNamespace(world_size=2, cpu_group=object())
@@ -1615,6 +1617,98 @@ class TestModelOwnedShardSelection:
         with pytest.raises(OSError, match="listing failed"):
             adapter.build_model_streamer_weight_iter(str(tmp_path), model=model)
         assert gathered == [(None, None)]
+
+    def test_native_loader_falls_back_on_every_rank_when_one_cannot_list(
+        self, tmp_path, monkeypatch
+    ):
+        """Two Gloo ranks at TP1/PCP2: rank 1 cannot list the checkpoint."""
+        from modelexpress.load_strategy import _load_all_ranks
+
+        monkeypatch.setenv("MX_MS_DISTRIBUTED", "1")
+        context = multiprocessing.get_context("fork")
+        results = context.Queue()
+
+        def run_rank(rank):
+            torch.distributed.init_process_group(
+                "gloo",
+                init_method=f"file://{tmp_path}/rendezvous",
+                rank=rank,
+                world_size=2,
+                timeout=datetime.timedelta(seconds=20),
+            )
+            group = SimpleNamespace(world_size=2, cpu_group=torch.distributed.group.WORLD)
+            vllm_distributed = ModuleType("vllm.distributed")
+            vllm_distributed.get_world_group = lambda: group
+            vllm_distributed.in_single_pp_stage = lambda: False
+            sys.modules["vllm.distributed"] = vllm_distributed
+
+            class NativeLoader:
+                """Lists the checkpoint, then gathers file lists, as vLLM's does."""
+
+                def __init__(self, load_config):
+                    extra_config = load_config.model_loader_extra_config
+                    self._is_distributed = extra_config.get("distributed", False)
+
+                def _prepare_weights(self, model_uri, revision):
+                    if rank == 1:
+                        raise OSError("listing failed")
+                    return ["model.safetensors"]
+
+                def _get_weights_iterator(
+                    self, model_uri, revision, is_unused_weight=None
+                ):
+                    files = self._prepare_weights(model_uri, revision)
+                    selections = [None] * group.world_size
+                    torch.distributed.all_gather_object(
+                        selections, (files, files), group=group.cpu_group
+                    )
+                    return iter(())
+
+            streamer_module = ModuleType(
+                "vllm.model_executor.model_loader.runai_streamer_loader"
+            )
+            streamer_module.RunaiModelStreamerLoader = NativeLoader
+            sys.modules[streamer_module.__name__] = streamer_module
+
+            adapter = VllmAdapter.__new__(VllmAdapter)
+            adapter.load_config = SimpleNamespace(model_loader_extra_config={})
+            adapter.model_config = SimpleNamespace(revision=None)
+            adapter.vllm_config = SimpleNamespace(
+                parallel_config=SimpleNamespace(
+                    tensor_parallel_size=1, prefill_context_parallel_size=2
+                )
+            )
+            model = SimpleNamespace(is_unused_checkpoint_weight=lambda _name: False)
+            strategy = SimpleNamespace(
+                name="model_streamer",
+                load=lambda result, ctx: adapter.build_model_streamer_weight_iter(
+                    "s3://bucket/model", model
+                ),
+            )
+            try:
+                _load_all_ranks(
+                    strategy, None, SimpleNamespace(adapter=adapter, global_rank=rank)
+                )
+                results.put((rank, "loaded"))
+            except Exception as error:
+                results.put((rank, type(error).__name__))
+            finally:
+                torch.distributed.destroy_process_group()
+
+        processes = [context.Process(target=run_rank, args=(rank,)) for rank in (0, 1)]
+        for process in processes:
+            process.start()
+        for process in processes:
+            process.join(timeout=60)
+        hung = [process for process in processes if process.is_alive()]
+        for process in hung:
+            process.terminate()
+        assert not hung
+        # Each rank raises its own failure and falls back; none is unrecoverable.
+        assert dict(results.get(timeout=5) for _ in processes) == {
+            0: "RuntimeError",
+            1: "OSError",
+        }
 
     def test_model_hook_selects_local_shards_before_streaming(
         self, tmp_path, monkeypatch
