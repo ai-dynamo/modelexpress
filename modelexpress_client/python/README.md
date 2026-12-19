@@ -45,7 +45,7 @@ image ships 2.30.5 and needs the newer library preloaded.
 ### Requirements
 
 - Python >= 3.11
-- protobuf >= 5.27.2 and < 7
+- protobuf >= 5.27.2 and < 8
 - NVIDIA GPUs with RDMA/InfiniBand support
 - [NIXL](https://github.com/ai-dynamo/nixl) (NVIDIA Interconnect eXchange Library)
 - [NCCL M2N](https://pypi.org/project/nccl-extensions/) (`nccl-extensions`, collective refit only)
