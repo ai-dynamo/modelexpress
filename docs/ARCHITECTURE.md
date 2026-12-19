@@ -401,9 +401,7 @@ an expired donor can still finish and publish, and normal P2P fallback remains
 available. READY ranks need not belong to the same replica. The world group must
 match TP × PP × DP, with contiguous global worker ranks; prefill and decode
 context parallelism greater than one, elastic EP and larger external-DP groups
-are rejected by the opt-in path. The opt-in source
-identity includes DP and prefill/decode context parallelism, so it does not reuse
-sources published without the opt-in. Speculative drafts do not run election:
+are rejected by the opt-in path. Speculative drafts do not run election:
 same-checkpoint drafts use the existing publication gate. With vLLM,
 separate-checkpoint drafts can join the main publication and use P2P when
 `MX_ENABLE_SEPARATE_DRAFT_P2P=1`; otherwise they use the ordinary storage
