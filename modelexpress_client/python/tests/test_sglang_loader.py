@@ -22,6 +22,7 @@ from modelexpress.engines.sglang.adapter import (
 from modelexpress.engines.sglang import loader as sglang_loader
 from modelexpress.engines.sglang.loader import MxModelLoader
 from modelexpress.load_strategy.context import LoadResult
+from modelexpress.metadata.source_id import compute_mx_source_id
 
 
 def _load_config(**overrides):
@@ -58,18 +59,9 @@ def _stub_accelerator_backend_selection(monkeypatch, mock_accelerator_backend_cl
     )
 
 
-def test_sglang_adapter_builds_identity_from_sglang_configs():
+def test_sglang_adapter_builds_identity_from_sglang_configs(sglang_parallel):
     adapter = SglangAdapter(_load_config(), _model_config(), _device_config())
-
-    with patch(
-        "modelexpress.engines.sglang.adapter._get_parallel_size",
-        side_effect=lambda name: {
-            "get_tensor_model_parallel_world_size": 8,
-            "get_pipeline_model_parallel_world_size": 2,
-            "get_moe_expert_parallel_world_size": 4,
-        }[name],
-    ):
-        identity = adapter.build_identity()
+    identity = adapter.build_identity()
 
     assert identity.model_name == "deepseek-ai/DeepSeek-V3"
     assert identity.backend_framework == p2p_pb2.BACKEND_FRAMEWORK_SGLANG
@@ -79,9 +71,108 @@ def test_sglang_adapter_builds_identity_from_sglang_configs():
     assert identity.dtype == "bfloat16"
     assert identity.quantization == "fp8"
     assert identity.revision == "abc123"
+    assert dict(identity.extra_parameters) == {
+        "attention_tp_size": "8",
+        "attention_cp_size": "1",
+        "attention_dp_size": "1",
+        "dense_mlp_tp_size": "8",
+    }
 
 
-def test_sglang_context_uses_tp_rank_for_matching_and_url_override():
+def test_sglang_draft_keeps_layout_and_role(sglang_parallel, monkeypatch):
+    monkeypatch.setenv("MX_DRAFT_MODEL_REVISION", "draft-sha")
+    sglang_parallel.attn_tp_size = 4
+    sglang_parallel.attn_cp_size = 2
+    adapter = SglangAdapter(
+        _load_config(draft_model_idx=1),
+        _model_config(is_draft_model=True),
+        _device_config(),
+    )
+    params = adapter.build_identity().extra_parameters
+
+    assert params["attention_cp_size"] == "2"
+    assert params["model_role"] == "draft"
+    assert params["draft_model_idx"] == "1"
+
+
+@pytest.mark.parametrize("dense_tp, expected", [(None, "4"), (4, "4"), (1, "1")])
+def test_sglang_effective_layout(sglang_parallel, dense_tp, expected):
+    sglang_parallel.tp_size = 4
+    sglang_parallel.attn_tp_size = 1
+    sglang_parallel.attn_cp_size = 2
+    sglang_parallel.attn_dp_size = 2
+    sglang_parallel.moe_dense_tp_size = dense_tp
+
+    ctx = build_sglang_load_context(_load_config(), _model_config(), _device_config())
+
+    assert dict(ctx.identity.extra_parameters) == {
+        "attention_tp_size": "1",
+        "attention_cp_size": "2",
+        "attention_dp_size": "2",
+        "dense_mlp_tp_size": expected,
+    }
+
+
+@pytest.mark.parametrize(
+    "left, right, same_id",
+    [
+        # Each layout is (attention TP, attention CP, attention DP, dense MLP TP).
+        ((8, 1, 1, None), (8, 1, 1, 8), True),
+        ((8, 1, 1, None), (8, 1, 1, 1), False),
+        ((8, 1, 1, None), (4, 2, 1, None), False),
+        ((8, 1, 1, None), (4, 1, 2, None), False),
+        ((8, 1, 1, 1), (4, 2, 1, None), False),
+        ((8, 1, 1, 1), (4, 1, 2, None), False),
+        ((4, 2, 1, None), (4, 1, 2, None), False),
+    ],
+    ids=[
+        "default-vs-explicit-tp", "tp-vs-replicated", "tp-vs-cp", "tp-vs-dp",
+        "replicated-vs-cp", "replicated-vs-dp", "cp-vs-dp",
+    ],
+)
+def test_sglang_source_id_matches_weight_layout(sglang_parallel, left, right, same_id):
+    adapter = SglangAdapter(_load_config(), _model_config(), _device_config())
+
+    def source_id(attn_tp, attn_cp, attn_dp, dense_tp):
+        sglang_parallel.attn_tp_size = attn_tp
+        sglang_parallel.attn_cp_size = attn_cp
+        sglang_parallel.attn_dp_size = attn_dp
+        sglang_parallel.moe_dense_tp_size = dense_tp
+        return compute_mx_source_id(adapter.build_identity())
+
+    assert (source_id(*left) == source_id(*right)) == same_id
+
+
+@pytest.mark.parametrize(
+    "sglang_parallel, field",
+    [
+        ("legacy", "attn_dp_size"),
+        ("runtime_context", "attn_dp_size"),
+        ("legacy", "moe_dense_tp_size"),
+        ("runtime_context", "moe_dense_tp_size"),
+        ("legacy", "uninitialized_dp"),
+    ],
+    indirect=["sglang_parallel"],
+)
+def test_sglang_rejects_unavailable_layout(sglang_parallel, field, monkeypatch):
+    if field == "uninitialized_dp":
+        error, message = AssertionError, "dp attention not initialized!"
+        monkeypatch.setattr(
+            sys.modules["sglang.srt.layers.dp_attention"],
+            "get_attention_dp_size",
+            MagicMock(side_effect=AssertionError(message)),
+        )
+    else:
+        delattr(sglang_parallel, field)
+        error, message = AttributeError, field
+
+    adapter = SglangAdapter(_load_config(), _model_config(), _device_config())
+    with pytest.raises(error, match=message):
+        adapter.build_identity()
+
+
+def test_sglang_context_uses_tp_rank_for_matching_and_url_override(monkeypatch):
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
     ctx = build_sglang_load_context(
         _load_config(tp_rank=5, modelexpress_url="mx.example:9000"),
         _model_config(),
@@ -94,6 +185,7 @@ def test_sglang_context_uses_tp_rank_for_matching_and_url_override():
     assert ctx.identity.tensor_parallel_size == 1
     assert ctx.identity.pipeline_parallel_size == 1
     assert ctx.identity.expert_parallel_size == 1
+    assert not ctx.identity.extra_parameters
     assert ctx.mx_client.server_url == "mx.example:9000"
 
 
@@ -106,6 +198,10 @@ def sglang_parallel(request, monkeypatch):
         tp_size=8,
         pp_size=2,
         moe_ep_size=4,
+        attn_tp_size=8,
+        attn_cp_size=1,
+        attn_dp_size=1,
+        moe_dense_tp_size=None,
         world_group=SimpleNamespace(local_rank=3),
     )
     sglang_mod = ModuleType("sglang")
@@ -138,9 +234,18 @@ def sglang_parallel(request, monkeypatch):
         ):
             setattr(distributed_mod, name, getattr(parallel_state_mod, name))
         monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", None)
+        dp_attention = ModuleType("sglang.srt.layers.dp_attention")
+        dp_attention.get_attention_tp_size = lambda: parallel.attn_tp_size
+        dp_attention.get_attention_cp_size = lambda: parallel.attn_cp_size
+        dp_attention.get_attention_dp_size = lambda: parallel.attn_dp_size
+        server_args = ModuleType("sglang.srt.server_args")
+        server_args.get_global_server_args = lambda: parallel
+        monkeypatch.setitem(sys.modules, "sglang.srt.layers.dp_attention", dp_attention)
+        monkeypatch.setitem(sys.modules, "sglang.srt.server_args", server_args)
     else:
         context_mod = ModuleType("sglang.srt.runtime_context")
         context_mod.get_parallel = lambda: parallel
+        context_mod.get_server_args = lambda: parallel
         monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", context_mod)
     monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
