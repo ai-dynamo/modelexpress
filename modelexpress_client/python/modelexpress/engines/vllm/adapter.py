@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import copy
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 import gc
 import inspect
 import json
@@ -349,9 +349,13 @@ def _select_remote_weight_files(
 
 
 def _converge_streamer_files(
-    files: list[str], selected: list[str], distributed: bool
-) -> list[str]:
-    """Distributed RunAI ranks must stream the same union of selected files."""
+    files: list[str] | None, selected: list[str] | None, distributed: bool
+) -> list[str] | None:
+    """Distributed RunAI ranks must stream the same union of selected files.
+
+    A rank that failed to list or select its files passes ``None``; every rank
+    then raises.
+    """
     if not distributed or not torch.distributed.is_initialized():
         return selected
     from vllm.distributed import get_world_group
@@ -361,10 +365,37 @@ def _converge_streamer_files(
     torch.distributed.all_gather_object(
         selections, (files, selected), group=group.cpu_group
     )
+    if any(original is None for original, _ in selections):
+        raise RuntimeError("A distributed rank failed to list or select its streamer files")
     if any(original != files for original, _ in selections):
         return files
     needed = {path for _, subset in selections for path in subset}
     return [path for path in files if path in needed]
+
+
+def _streams_across_ranks(loader) -> bool:
+    """Whether vLLM's RunAI loader gathers and streams across the world group.
+
+    As in the loader, a model built on a single pipeline stage streams alone.
+    """
+    if not getattr(loader, "_is_distributed", False) or not torch.distributed.is_initialized():
+        return False
+    try:
+        from vllm.distributed import in_single_pp_stage
+    except ImportError:
+        return True
+    return not in_single_pp_stage()
+
+
+@contextmanager
+def _fail_with_peers(distributed: bool):
+    """When the block raises, join the peers' file gather with no files so they raise too."""
+    try:
+        yield
+    except Exception:
+        with suppress(RuntimeError):
+            _converge_streamer_files(None, None, distributed)
+        raise
 
 
 def _own_buffered_indexer_tensors(
@@ -736,6 +767,15 @@ class VllmAdapter(EngineAdapter):
 
         loader = RunaiModelStreamerLoader(load_config)
         revision = getattr(self.model_config, "revision", None)
+        distributed = _streams_across_ranks(loader)
+        if distributed:
+            # List the checkpoint on every rank before any file or stream
+            # collective, and have vLLM's loader reuse that listing, so a rank
+            # that cannot list it fails its peers instead of out of step.
+            with _fail_with_peers(distributed):
+                files = loader._prepare_weights(model_uri, revision)
+            _converge_streamer_files(files, files, distributed)
+            loader._prepare_weights = lambda *_args: files
 
         is_unused_weight = getattr(model, "is_unused_checkpoint_weight", None)
         rule_source = "vLLM model"
@@ -773,15 +813,16 @@ class VllmAdapter(EngineAdapter):
             filter_safetensors_files_by_weight_name = None
 
         files = loader._prepare_weights(model_uri, revision)
-        if is_runai_obj_uri(model_uri) or filter_safetensors_files_by_weight_name is None:
-            selected = _select_remote_weight_files(
-                model_uri, files, is_unused_weight
-            )
-        else:
-            selected = filter_safetensors_files_by_weight_name(
-                files, is_unused_weight
-            )
-        selected = _converge_streamer_files(files, selected, loader._is_distributed)
+        with _fail_with_peers(distributed):
+            if is_runai_obj_uri(model_uri) or filter_safetensors_files_by_weight_name is None:
+                selected = _select_remote_weight_files(
+                    model_uri, files, is_unused_weight
+                )
+            else:
+                selected = filter_safetensors_files_by_weight_name(
+                    files, is_unused_weight
+                )
+        selected = _converge_streamer_files(files, selected, distributed)
         logger.info(
             "Streaming %d/%d safetensors shards selected by the %s",
             len(selected),
@@ -999,9 +1040,12 @@ class VllmAdapter(EngineAdapter):
                 _drop_owned_entries(attr, registry, owned_ids, owned_names)
 
     def _model_streamer_distributed_enabled(self) -> bool:
-        tp_size = getattr(self.vllm_config.parallel_config, "tensor_parallel_size", 1)
+        parallel = self.vllm_config.parallel_config
+        tp_size = getattr(parallel, "tensor_parallel_size", 1)
+        # Prefill context-parallel ranks read the whole checkpoint, as TP ranks do.
+        pcp_size = getattr(parallel, "prefill_context_parallel_size", 1) or 1
         return (
-            tp_size > 1
+            tp_size * pcp_size > 1
             and envs.MX_MS_DISTRIBUTED
         )
 
