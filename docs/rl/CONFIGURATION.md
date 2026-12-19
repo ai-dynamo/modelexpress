@@ -118,6 +118,71 @@ The startup strategy name in telemetry is now `desired_version_object_storage`
 `object_storage_` prefix. Use the same client build on all ranks; mixed old and
 new labels cause a startup phase disagreement.
 
+### SGLang trainer refit
+
+The `TRAINER` path requires CUDA rollout weights and an SGLang build with
+the hook registry and `ModelRunner.init_weight_updater`. XPU rollout ranks
+are unsupported.
+
+Set `MX_TRANSFER_TIMEOUT` (default 900 seconds) on trainer and rollout workers
+to bound each wait for a bucket, including the first pack, and for reader
+acknowledgements. `rpc_timeout_seconds` applies to control-plane calls.
+
+#### Launch with Miles
+
+Set `MX_SERVER_ADDRESS` on trainer and rollout workers. Set `MX_WORKER_HOST`
+on each trainer to an address the rollout workers can reach. Add these flags
+to the Miles launch command.
+
+```bash
+--update-weight-transfer-mode modelexpress \
+--modelexpress-config '{"type":"nixl"}' \
+--sglang-enable-engine-info-bootstrap
+```
+
+Miles sets SGLang's `weight_source` to `TRAINER`, uses the run UUID as the
+model name, and takes the RPC timeout from `--update-weight-engine-request-timeout`.
+Leave `--sglang-modelexpress-config` unset. The bootstrap server supplies
+rank layout information. MX registers the GPU parameters for NIXL reads,
+so this path does not need SGLang's native P2P seed flags.
+
+Use one independent data-parallel replica and one pipeline stage per engine.
+Attention DP partitions the TP ranks within that replica. It requires an
+SGLang build that collects replies from every attention-DP leader for the
+ModelExpress endpoint, including when local control broadcast is enabled.
+
+A frozen speculative draft keeps its startup weights. Training the draft
+alongside the target is unsupported.
+
+Separate engines with matching rank layouts can share a packed group. For block
+quantization, choose a parallel layout that keeps each shard aligned with
+the checkpoint's quantization blocks. Enable `--check-weight-transfer-checksum`
+in Miles or set `MX_RESHARD_PUBLISH_DIGEST` on the trainer to verify each
+bucket before acknowledgement.
+
+#### Implement a buffered trainer source
+
+Miles provides this integration. For another trainer, pass
+`ModelExpressTrainerClient.Config(..., buffered_slots=True)` to
+`ModelExpressTrainerClient.initialize(config)`. Keep the default staging mode
+(`IN_PLACE`) and payload format (`FULL_TENSOR`). Pass a `BufferedTensorSource`
+to `bind_tensors(source)` with these members.
+
+- `buffers` holds stable, contiguous, pinned CPU byte buffers.
+- `readers` is a frozen set of `(endpoint, rank, role)` tuples. Use `None`
+  for a single engine or each engine's `dist_init_addr` for multiple engines.
+  The role is `target` or `draft`.
+- `subscribe(*, on_bucket, on_finish)` stores the callbacks for this version.
+  Start producing groups after subscription returns. Call
+  `on_bucket(readers, pack)` serially. The callback waits for a free slot
+  and calls `pack(slot)` synchronously. Return named views into the slot
+  matching the destination parameter shapes, strides and dtypes, including
+  any quantization scales. Propagate packing errors and call `on_finish()`
+  once when production ends, even on failure.
+
+See [SGLang refit integration](ARCHITECTURE.md#sglang-refit-integration)
+for mesh setup, publication, installation and release.
+
 ### Runnable Azure refit example
 
 [`examples/rl/dynamo_vllm_azure_refit`](../../examples/rl/dynamo_vllm_azure_refit)

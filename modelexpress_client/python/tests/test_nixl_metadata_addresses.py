@@ -4,7 +4,7 @@
 """NIXL's socket metadata API requires numeric worker addresses."""
 
 import socket
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -48,6 +48,19 @@ def test_fetch_resolves_worker_hostname(manager, family, address, sockaddr):
     )
     assert manager._agent.fetches == [("source", address, 5555)]
     assert manager._remote_agents == {"source": (address, 5555)}
+
+
+def test_advertise_resolves_hostname_and_strips_ipv6_brackets(manager):
+    manager._agent.send_local_metadata = Mock()
+    answers = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.0.2.10", 5555))]
+    with patch("socket.getaddrinfo", return_value=answers) as resolve:
+        manager.send_local_metadata("trainer", 5555)
+        manager._agent.send_local_metadata.assert_called_once_with(
+            ip_addr="192.0.2.10", port=5555
+        )
+        manager.send_local_metadata("[::1]", 5555)
+        manager._agent.send_local_metadata.assert_called_with(ip_addr="::1", port=5555)
+    resolve.assert_called_once()
 
 
 @pytest.mark.parametrize(

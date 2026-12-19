@@ -752,7 +752,7 @@ flowchart LR
 - A strategy that fails mid-reload, or an RDMA candidate that does, is not followed by `reinit_for_retry`: the engine retains the model it passed in, so the next strategy or candidate overwrites that same model in full. Abort does not restore the old weights. The caller must keep inference paused until a complete reload succeeds, including when every strategy fails.
 ### SGLang Refit Integration
 
-SGLang obtains its rank-local S3 refit client through the public factory:
+SGLang obtains its rank-local refit client through the public factory:
 
 ```python
 from modelexpress_rl.inference.engines.sglang import get_modelexpress_generator
@@ -761,11 +761,12 @@ generator = get_modelexpress_generator(model_runner)
 ```
 
 The factory reads `model_runner.server_args.modelexpress_config` as JSON or a
-dictionary, resolves the local seed checkpoint when no seed path is supplied,
-and reuses the client cached on `model_runner.modelexpress_generator`. Connection
-settings use `object_storage_endpoint_url` and `object_storage_region_name`,
-matching the vLLM integration. SGLang owns update coordination and closes the
-cached client during scheduler shutdown.
+dictionary and caches the client on `model_runner.modelexpress_generator`.
+With `weight_source=TRAINER`, each rank pulls packed weights from trainer
+buffers over NIXL. The default `OBJECT_STORAGE` path resolves the seed
+checkpoint locally when needed and uses `object_storage_endpoint_url` and
+`object_storage_region_name` for S3. SGLang coordinates updates and closes
+the cached client during scheduler shutdown.
 
 ### RL generator installation
 

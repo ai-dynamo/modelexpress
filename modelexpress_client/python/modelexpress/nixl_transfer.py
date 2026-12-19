@@ -1194,6 +1194,19 @@ class NixlTransferManager:
         self._remote_agents.setdefault(remote_agent_name, None)
         return remote_agent_name
 
+    def send_local_metadata(self, host: str, port: int) -> None:
+        """Advertise this agent to an existing NIXL metadata listener."""
+        self._agent.send_local_metadata(ip_addr=_resolve_metadata_host(host, port), port=port)
+
+    def has_remote_metadata(self, agent_name: str) -> bool:
+        return self._agent.check_remote_metadata(agent_name)
+
+    def send_notification(self, agent_name: str, message: bytes) -> None:
+        self._agent.send_notif(agent_name, message)
+
+    def receive_notifications(self) -> dict[str, list[bytes]]:
+        return self._agent.get_new_notifs(backends=self._backends)
+
     def remove_remote_agent(self, remote_agent_name: str) -> bool:
         """Disconnect from a remote agent and drop its cached metadata.
 
