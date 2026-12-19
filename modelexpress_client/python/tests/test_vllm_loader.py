@@ -3939,6 +3939,8 @@ def test_native_fallback_drops_streamer_options_without_mutating_config(monkeypa
         "memory_limit": 8589934592,
         "concurrency": 8,
         "distributed": True,
+        "cpu_weight_files": ["model-00002-of-00002.safetensors"],
+        "cpu_memory_limit": 107374182400,
         "enable_multithread_load": True,
         "num_threads": 4,
     }
@@ -3952,3 +3954,5 @@ def test_native_fallback_drops_streamer_options_without_mutating_config(monkeypa
     assert options["memory_limit"] == 8589934592
     assert options["concurrency"] == 8
     assert options["distributed"] is True
+    assert options["cpu_weight_files"] == ["model-00002-of-00002.safetensors"]
+    assert options["cpu_memory_limit"] == 107374182400
