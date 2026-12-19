@@ -461,7 +461,13 @@ def cold_start_load_config(load_config):
     extra_config = {
         key: value
         for key, value in (getattr(load_config, "model_loader_extra_config", None) or {}).items()
-        if key not in {"memory_limit", "concurrency", "distributed"}
+        if key not in {
+            "memory_limit",
+            "concurrency",
+            "distributed",
+            "cpu_weight_files",
+            "cpu_memory_limit",
+        }
     }
     _set_load_config_extra_config(disk_config, extra_config)
     fmt = validate_cold_start_format()
