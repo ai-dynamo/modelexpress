@@ -1937,6 +1937,8 @@ it; this includes chunk padding. NIXL registers the chunks rather than every
 individual scale or weight. It does not eliminate normal disk reads. The model owns the source server and registrations.
 Before unloading a source, call `modelexpress.cross_topology.close_source(model)`.
 It drains readers before releasing pinned memory. A timeout blocks reload.
+Use the same checkpoint protocol on both ends. The `hf-v5` reader confirms
+receipt of the manifest before issuing reads. Older `hf-v4` peers cannot join.
 Restart the affected workers after a failed transfer with uncertain completion.
 `max_manifest_bytes` caps each checkpoint manifest returned over gRPC (default 8 MiB;
 configurable up to 256 MiB for large catalogs). This is separate from tensor staging.

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+
 from modelexpress.cross_topology.capture import CheckpointCapture
 from modelexpress.cross_topology.planner import (
     plan_tensor,
@@ -401,6 +402,18 @@ def test_capture_packs_registrations_and_counts_padding(monkeypatch):
         (None, None, True),
         ("modelopt_fp4", {"quant_method": "modelopt_fp4", "quant_algo": "NVFP4"}, True),
         ("modelopt_fp4", {"quant_method": "modelopt", "quant_algo": "NVFP4"}, True),
+        *[
+            (
+                "modelopt_fp4",
+                {"quant_method": "modelopt", "quant_algo": "NVFP4", key: value},
+                False,
+            )
+            for key, value in [
+                ("kv_cache_scheme", "FP8"),
+                ("kv_cache_quant_algo", "FP8"),
+                ("kv_cache_scheme", {"type": "float", "num_bits": 8}),
+            ]
+        ],
         ("modelopt_fp4", None, False),
         (
             "modelopt_fp4",
@@ -830,7 +843,9 @@ def test_checkpoint_read_holds_source_until_explicit_release(monkeypatch):
     from unittest.mock import Mock
 
     import grpc
+
     from modelexpress.cross_topology.session import (
+        CHECKPOINT_FORMAT,
         CheckpointReads,
         SourceSession,
         close_source,
@@ -838,7 +853,10 @@ def test_checkpoint_read_holds_source_until_explicit_release(monkeypatch):
     from modelexpress.metadata.worker_server import WorkerGrpcServer
 
     server = WorkerGrpcServer(
-        [], "group", checkpoint_manifests={"hf-v4": b"{}"}, bind_host="127.0.0.1"
+        [],
+        "group",
+        checkpoint_manifests={CHECKPOINT_FORMAT: b"{}"},
+        bind_host="127.0.0.1",
     )
     endpoint = f"127.0.0.1:{server.start()}"
     model = torch.nn.Module()

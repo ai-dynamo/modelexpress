@@ -302,6 +302,7 @@ var P2PService_ServiceDesc = grpc.ServiceDesc{
 const (
 	WorkerService_GetTensorManifest_FullMethodName         = "/model_express.p2p.WorkerService/GetTensorManifest"
 	WorkerService_PrepareTensorRead_FullMethodName         = "/model_express.p2p.WorkerService/PrepareTensorRead"
+	WorkerService_ActivateTensorRead_FullMethodName        = "/model_express.p2p.WorkerService/ActivateTensorRead"
 	WorkerService_ReleaseTensorRead_FullMethodName         = "/model_express.p2p.WorkerService/ReleaseTensorRead"
 	WorkerService_GetArtifactManifestHeader_FullMethodName = "/model_express.p2p.WorkerService/GetArtifactManifestHeader"
 	WorkerService_GetArtifactManifestChunks_FullMethodName = "/model_express.p2p.WorkerService/GetArtifactManifestChunks"
@@ -323,6 +324,8 @@ type WorkerServiceClient interface {
 	// Prepare/Release protect a mutable RL generator's live tensor storage while
 	// another generator reads it during active-refit P2P transfer.
 	PrepareTensorRead(ctx context.Context, in *PrepareTensorReadRequest, opts ...grpc.CallOption) (*PrepareTensorReadResponse, error)
+	// Checkpoint readers must confirm receipt before submitting any NIXL reads.
+	ActivateTensorRead(ctx context.Context, in *ActivateTensorReadRequest, opts ...grpc.CallOption) (*ActivateTensorReadResponse, error)
 	ReleaseTensorRead(ctx context.Context, in *ReleaseTensorReadRequest, opts ...grpc.CallOption) (*ReleaseTensorReadResponse, error)
 	GetArtifactManifestHeader(ctx context.Context, in *GetArtifactManifestHeaderRequest, opts ...grpc.CallOption) (*GetArtifactManifestHeaderResponse, error)
 	GetArtifactManifestChunks(ctx context.Context, in *GetArtifactManifestChunksRequest, opts ...grpc.CallOption) (*GetArtifactManifestChunksResponse, error)
@@ -352,6 +355,16 @@ func (c *workerServiceClient) PrepareTensorRead(ctx context.Context, in *Prepare
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(PrepareTensorReadResponse)
 	err := c.cc.Invoke(ctx, WorkerService_PrepareTensorRead_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *workerServiceClient) ActivateTensorRead(ctx context.Context, in *ActivateTensorReadRequest, opts ...grpc.CallOption) (*ActivateTensorReadResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ActivateTensorReadResponse)
+	err := c.cc.Invoke(ctx, WorkerService_ActivateTensorRead_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -422,6 +435,8 @@ type WorkerServiceServer interface {
 	// Prepare/Release protect a mutable RL generator's live tensor storage while
 	// another generator reads it during active-refit P2P transfer.
 	PrepareTensorRead(context.Context, *PrepareTensorReadRequest) (*PrepareTensorReadResponse, error)
+	// Checkpoint readers must confirm receipt before submitting any NIXL reads.
+	ActivateTensorRead(context.Context, *ActivateTensorReadRequest) (*ActivateTensorReadResponse, error)
 	ReleaseTensorRead(context.Context, *ReleaseTensorReadRequest) (*ReleaseTensorReadResponse, error)
 	GetArtifactManifestHeader(context.Context, *GetArtifactManifestHeaderRequest) (*GetArtifactManifestHeaderResponse, error)
 	GetArtifactManifestChunks(context.Context, *GetArtifactManifestChunksRequest) (*GetArtifactManifestChunksResponse, error)
@@ -442,6 +457,9 @@ func (UnimplementedWorkerServiceServer) GetTensorManifest(context.Context, *GetT
 }
 func (UnimplementedWorkerServiceServer) PrepareTensorRead(context.Context, *PrepareTensorReadRequest) (*PrepareTensorReadResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method PrepareTensorRead not implemented")
+}
+func (UnimplementedWorkerServiceServer) ActivateTensorRead(context.Context, *ActivateTensorReadRequest) (*ActivateTensorReadResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ActivateTensorRead not implemented")
 }
 func (UnimplementedWorkerServiceServer) ReleaseTensorRead(context.Context, *ReleaseTensorReadRequest) (*ReleaseTensorReadResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ReleaseTensorRead not implemented")
@@ -511,6 +529,24 @@ func _WorkerService_PrepareTensorRead_Handler(srv interface{}, ctx context.Conte
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(WorkerServiceServer).PrepareTensorRead(ctx, req.(*PrepareTensorReadRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _WorkerService_ActivateTensorRead_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ActivateTensorReadRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(WorkerServiceServer).ActivateTensorRead(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: WorkerService_ActivateTensorRead_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(WorkerServiceServer).ActivateTensorRead(ctx, req.(*ActivateTensorReadRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -619,6 +655,10 @@ var WorkerService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "PrepareTensorRead",
 			Handler:    _WorkerService_PrepareTensorRead_Handler,
+		},
+		{
+			MethodName: "ActivateTensorRead",
+			Handler:    _WorkerService_ActivateTensorRead_Handler,
 		},
 		{
 			MethodName: "ReleaseTensorRead",

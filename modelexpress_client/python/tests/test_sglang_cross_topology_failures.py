@@ -11,8 +11,10 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+
 from modelexpress.cross_topology import transfer as cross
 from modelexpress.engines.sglang import cross_topology as sg
+from modelexpress.engines.sglang.loader import MxModelLoader
 
 
 @pytest.fixture
@@ -39,10 +41,22 @@ def pair(monkeypatch):
         adapter.all_gather_state.side_effect = gather
     monkeypatch.setattr(cross, "_failed_reads", [])
     monkeypatch.setattr(sg, "SglangAdapter", lambda *_: adapters[local.rank])
+    monkeypatch.setattr(sg, "_get_sglang_parallel_context", lambda: None)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
 
-    def run(role, error=None, options=None):
+    monkeypatch.setitem(
+        sg.envs.environment_variables, "MX_P2P_CROSS_TOPOLOGY", lambda: local.options
+    )
+
+    def run(role, error=None, options=None, policies=None):
+        if policies:
+            monkeypatch.setitem(
+                sg.envs.environment_variables,
+                "MX_LOAD_STRATEGY_CHAIN",
+                lambda: policies[local.rank],
+            )
+
         def worker(rank):
             local.rank = rank
             config = SimpleNamespace(
@@ -53,15 +67,15 @@ def pair(monkeypatch):
                 args.update(options[rank])
             model = torch.nn.Module()
 
+            local.options = (
+                options[rank]
+                if options and isinstance(options[rank], str)
+                else json.dumps(args)
+            )
+
             def load():
-                return sg.load_cross_topology(
-                    model,
-                    None,
-                    config,
-                    None,
-                    options[rank]
-                    if options and isinstance(options[rank], str)
-                    else json.dumps(args),
+                return MxModelLoader(None).load_model(
+                    model=model, model_config=config, device_config=None
                 )
 
             if error:
@@ -74,6 +88,31 @@ def pair(monkeypatch):
             list(pool.map(worker, range(2)))
 
     return adapters, run
+
+
+def test_load_model_votes_on_mixed_policies(pair):
+    adapters, run = pair
+    run(
+        "source",
+        "checkpoint configuration failed: rank 1: .*requires NIXL and INFERENCE",
+        policies=["INFERENCE", "RL"],
+    )
+    for adapter in adapters:
+        adapter.load_with_checkpoint_capture.assert_not_called()
+
+
+@pytest.mark.parametrize("field", ["num_dp_ranks", "dp_size"])
+def test_dp_replicas_with_separate_tp_worlds(pair, monkeypatch, field):
+    adapters, run = pair
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 4)
+    monkeypatch.setattr(
+        sg, "_get_sglang_parallel_context", lambda: SimpleNamespace(**{field: 2})
+    )
+    for adapter in adapters:
+        adapter.build_identity.return_value.tensor_parallel_size = 4
+    run("source", "requires TP with PP=DP=1")
+    for adapter in adapters:
+        adapter.load_with_checkpoint_capture.assert_not_called()
 
 
 def test_uneven_capture_budget(pair, monkeypatch):
@@ -171,7 +210,8 @@ def test_install_votes(pair, monkeypatch, failure):
             if rank == 1 and failure == "receive":
                 raise TimeoutError("unfinished read")
 
-        stream = Mock(complete=not (rank == 1 and failure == "receive"))
+        interrupted = rank == 1 and failure == "receive"
+        stream = Mock(complete=not interrupted, read_in_flight=interrupted)
         stream.__iter__ = Mock(return_value=weights())
         stream.release.side_effect = stream.manager.shutdown
         streams[rank] = stream
@@ -255,7 +295,7 @@ def test_disagreeing_config_fails_before_loading(pair, monkeypatch, bad, match):
 
 
 def test_completed_read_releases_lease_on_late_install_failure(monkeypatch):
-    stream = Mock(complete=True)
+    stream = Mock(complete=True, read_in_flight=False)
     monkeypatch.setattr(cross, "_receive", lambda *_: stream)
     monkeypatch.setattr(cross, "_failed_reads", [])
     monkeypatch.setattr(torch.cuda, "synchronize", Mock())
