@@ -447,6 +447,59 @@ def storage_view(tensor: torch.Tensor) -> torch.Tensor:
     )
 
 
+# Peer addresses that symmetric-memory rendezvous handed to this process.
+_symmetric_memory_pointers: set[int] = set()
+
+# Pointer tables hold a few entries per rank; this bounds the host reads.
+_MAX_POINTER_TABLE_NUMEL = 4096
+
+
+@contextmanager
+def record_symmetric_memory_pointers():
+    """Remember the peer addresses symmetric-memory rendezvous returns.
+
+    The addresses are valid only in the process that ran the rendezvous, so a
+    tensor holding them is process-local state, whatever module owns it.
+    """
+    try:
+        import torch.distributed._symmetric_memory as symm_mem
+    except ImportError:
+        yield
+        return
+
+    rendezvous = symm_mem.rendezvous
+
+    def recording_rendezvous(*args, **kwargs):
+        handle = rendezvous(*args, **kwargs)
+        _symmetric_memory_pointers.update(handle.buffer_ptrs)
+        _symmetric_memory_pointers.update(handle.signal_pad_ptrs)
+        _symmetric_memory_pointers.discard(0)
+        return handle
+
+    symm_mem.rendezvous = recording_rendezvous
+    try:
+        yield
+    finally:
+        symm_mem.rendezvous = rendezvous
+
+
+def symmetric_memory_pointer_tables(model: nn.Module) -> list[torch.Tensor]:
+    """Integer buffers holding peer addresses from this process's rendezvous."""
+    if not _symmetric_memory_pointers:
+        return []
+    tables = [
+        buffer
+        for _, buffer in model.named_buffers()
+        if buffer.dtype == torch.int64
+        and 0 < buffer.numel() <= _MAX_POINTER_TABLE_NUMEL
+        and buffer.is_contiguous()
+        and not _symmetric_memory_pointers.isdisjoint(buffer.flatten().tolist())
+    ]
+    if tables:
+        logger.info("Keeping %d symmetric-memory pointer tables local", len(tables))
+    return tables
+
+
 def collect_module_tensors(
     model: nn.Module,
     accelerator_backend: AcceleratorBackend | None = None,
