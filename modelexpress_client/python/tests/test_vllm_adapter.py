@@ -1672,6 +1672,63 @@ class TestModelOwnedShardSelection:
 
         assert calls == [(str(tmp_path), "pinned", rule)]
 
+    @pytest.mark.parametrize("has_unused_rule", [True, False])
+    @pytest.mark.parametrize("loader_takes_borrow", [True, False])
+    def test_model_borrow_rule_reaches_a_loader_that_accepts_it(
+        self, tmp_path, monkeypatch, has_unused_rule, loader_takes_borrow
+    ):
+        calls = []
+
+        class BorrowLoader:
+            def __init__(self, _load_config):
+                pass
+
+            def _get_weights_iterator(
+                self, model_uri, revision, is_unused_weight=None,
+                can_borrow_weight=None,
+            ):
+                calls.append((is_unused_weight, can_borrow_weight))
+                return iter(())
+
+        class OwnedLoader(BorrowLoader):
+            def _get_weights_iterator(
+                self, model_uri, revision, is_unused_weight=None
+            ):
+                calls.append((is_unused_weight, None))
+                return iter(())
+
+        streamer_module = ModuleType("vllm.model_executor.model_loader.runai_streamer_loader")
+        streamer_module.RunaiModelStreamerLoader = (
+            BorrowLoader if loader_takes_borrow else OwnedLoader
+        )
+        monkeypatch.setitem(
+            sys.modules,
+            "vllm.model_executor.model_loader.runai_streamer_loader",
+            streamer_module,
+        )
+        monkeypatch.setattr(
+            VllmAdapter, "_model_streamer_distributed_enabled", lambda self: False
+        )
+        monkeypatch.setattr(
+            "modelexpress.engines.vllm.adapter._is_speculative_draft",
+            lambda *_args: False,
+        )
+        adapter = VllmAdapter.__new__(VllmAdapter)
+        adapter.load_config = SimpleNamespace(model_loader_extra_config={})
+        adapter.model_config = SimpleNamespace(revision="pinned")
+        adapter.vllm_config = SimpleNamespace()
+        rule = lambda _name: False
+        borrow = lambda _name: True
+        model = SimpleNamespace(can_borrow_checkpoint_weight=borrow)
+        if has_unused_rule:
+            model.is_unused_checkpoint_weight = rule
+
+        adapter.build_model_streamer_weight_iter(str(tmp_path), model=model)
+
+        assert calls == [
+            (rule if has_unused_rule else None, borrow if loader_takes_borrow else None)
+        ]
+
 
 class TestLegacyMtpShardSelection:
     def _adapter_and_model(self, tmp_path, monkeypatch, module_name, class_name):
