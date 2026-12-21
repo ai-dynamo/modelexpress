@@ -683,6 +683,33 @@ class WorkerGrpcServer:
         self._servicer.drain_tensor_reads(timeout, final=final)
 
 
+def _release_checkpoint_read(stub, request, timeout):
+    """Retry the same lease ID, including when the first reply was lost."""
+    for attempt in range(3):
+        try:
+            stub.ReleaseTensorRead(request, timeout=timeout)
+            return
+        except grpc.RpcError as error:
+            code = error.code()
+            if code == grpc.StatusCode.NOT_FOUND:
+                # Source and worker were validated. The lease is already gone.
+                return
+            if code not in (
+                grpc.StatusCode.UNAVAILABLE,
+                grpc.StatusCode.DEADLINE_EXCEEDED,
+            ):
+                raise
+            if attempt == 2:
+                logger.warning(
+                    "Failed to release checkpoint lease %s on %s after retries: %s",
+                    request.lease_id,
+                    request.mx_source_id,
+                    error,
+                )
+                raise
+            time.sleep(0.05 * 2**attempt)
+
+
 class TensorReadLease:
     """A version-validated source manifest held against donor mutation."""
 
@@ -699,6 +726,7 @@ class TensorReadLease:
         checkpoint_manifest: bytes = b"",
     ) -> None:
         self.checkpoint_manifest = checkpoint_manifest
+        self._checkpoint = bool(checkpoint_manifest)
         self._channel = channel
         self._stub = stub
         self._mx_source_id = mx_source_id
@@ -717,14 +745,19 @@ class TensorReadLease:
         )
         if self._worker_id:
             request.worker_id = self._worker_id
-        self._stub.ReleaseTensorRead(request, timeout=self._timeout)
+        if self._checkpoint:
+            _release_checkpoint_read(self._stub, request, self._timeout)
+        else:
+            self._stub.ReleaseTensorRead(request, timeout=self._timeout)
         self._released = True
 
     def close(self) -> None:
         try:
             self.release()
         finally:
-            self._channel.close()
+            # CheckpointReads retains failed leases for a later close attempt.
+            if self._released or not self._checkpoint:
+                self._channel.close()
 
     def __enter__(self) -> "TensorReadLease":
         return self
@@ -796,7 +829,7 @@ def prepare_tensor_read(
                 channel=channel,
                 stub=stub,
                 mx_source_id=mx_source_id,
-                worker_id=worker_id,
+                worker_id=manifest.worker_id if checkpoint_format else worker_id,
                 lease_id=response.lease_id,
                 manifest=manifest,
                 checkpoint_manifest=response.checkpoint_manifest,
@@ -814,7 +847,10 @@ def prepare_tensor_read(
                 if manifest.HasField("worker_id"):
                     release_request.worker_id = manifest.worker_id
                 try:
-                    stub.ReleaseTensorRead(release_request, timeout=timeout)
+                    if checkpoint_format:
+                        _release_checkpoint_read(stub, release_request, timeout)
+                    else:
+                        stub.ReleaseTensorRead(release_request, timeout=timeout)
                 except grpc.RpcError as release_error:
                     logger.warning(
                         "Failed to release rejected tensor read lease %s: %s",

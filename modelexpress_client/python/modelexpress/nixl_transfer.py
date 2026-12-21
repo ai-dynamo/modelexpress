@@ -133,6 +133,10 @@ def _pool_reg_enabled() -> bool:
     return envs.MX_POOL_REG
 
 
+class ReadPreparationError(RuntimeError):
+    """NIXL failed to prepare a READ before calling transfer()."""
+
+
 @dataclass
 class PostedRead:
     """A batched RDMA READ that has been posted but not yet waited on.
@@ -1629,7 +1633,6 @@ class NixlTransferManager:
             )
 
         posted_at = time.perf_counter()
-        handle = None
         try:
             src_prepped = self._agent.prep_xfer_dlist(
                 agent_name=remote_agent_name,
@@ -1652,12 +1655,13 @@ class NixlTransferManager:
                 remote_indices=indices,
                 backends=self._backends,
             )
+        except Exception as exc:
+            raise ReadPreparationError(str(exc)) from exc
+        try:
             self._agent.transfer(handle)
         except Exception:
-            # Nothing is in flight for this batch, so drop its handle here rather
-            # than handing a dead batch to await_read_batches.
-            if handle is not None:
-                self._release_xfer_handle(handle)
+            # A submission error does not prove DMA stopped.
+            self._release_xfer_handle(handle)
             raise
 
         return PostedRead(

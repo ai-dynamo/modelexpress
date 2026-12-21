@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import logging
 import weakref
-from contextlib import ExitStack
 from threading import Lock, Thread
 
-from modelexpress.metadata.worker_server import prepare_tensor_read
+import grpc
+
+from modelexpress.metadata.worker_server import TensorReadLease, prepare_tensor_read
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +74,7 @@ class CheckpointReads:
     """Own one lease per source rank, including concurrent manifest fetches."""
 
     def __init__(self):
-        self._stack = ExitStack()
+        self._leases: set[TensorReadLease] = set()
         self._lock = Lock()
 
     def read(
@@ -89,10 +90,21 @@ class CheckpointReads:
             max_checkpoint_bytes=limit,
         )
         with self._lock:
-            self._stack.callback(lease.close)
+            self._leases.add(lease)
         data = lease.checkpoint_manifest
         lease.checkpoint_manifest = b""
         return data
 
     def close(self):
-        self._stack.close()
+        failure = None
+        with self._lock:
+            for lease in self._leases.copy():
+                try:
+                    lease.close()
+                except grpc.RpcError as error:
+                    # Still release other ranks and keep this channel for retry.
+                    failure = error
+                else:
+                    self._leases.remove(lease)
+        if failure is not None:
+            raise failure
