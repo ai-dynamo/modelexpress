@@ -9,6 +9,8 @@ import time
 
 import torch
 
+from modelexpress_rl.utils import tied_tensor_names
+
 from ...plan import (
     EngineCapabilities,
     EngineInstaller,
@@ -89,6 +91,10 @@ class _SglangInstaller(EngineInstaller):
                     model_config=runner.model_config,
                 )
             )
+            # A delta leaves the seed's tied alias bytes stale on disk.
+            tied = tied_tensor_names(prepared.path)
+            if tied:
+                weights = (item for item in weights if item[0] not in tied)
         except Exception as error:
             raise ReceiverInstallError(str(error)) from error
 

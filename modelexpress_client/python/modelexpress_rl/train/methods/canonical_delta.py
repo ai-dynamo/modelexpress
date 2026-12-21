@@ -92,8 +92,11 @@ class CanonicalDeltaPublicationMethod:
         process_group: Any,
         read_seed_tensor: Callable[[str], np.ndarray],
         writer: ObjectStorageWriter,
+        tied_names: frozenset[str] = frozenset(),
     ) -> None:
         self._config = config
+        self._tied_names = tied_names
+        self._logged_tied_names = False
         self._model_name = model_name
         self._service = service
         self._rpc_timeout_seconds = rpc_timeout_seconds
@@ -117,6 +120,21 @@ class CanonicalDeltaPublicationMethod:
         self._stage_started = 0.0
         self._stage_limit = 0
 
+    def _without_tied(
+        self, bucket: list[tuple[str, torch.Tensor]]
+    ) -> list[tuple[str, torch.Tensor]]:
+        """Drop aliases the seed config ties; their canonical tensor is published."""
+        if not self._tied_names:
+            return bucket
+        kept = [item for item in bucket if item[0] not in self._tied_names]
+        if len(kept) != len(bucket) and not self._logged_tied_names:
+            self._logged_tied_names = True
+            logger.info(
+                "ModelExpress canonical publication omits tied tensors %s",
+                sorted(self._tied_names),
+            )
+        return kept
+
     def prepare_base(
         self,
         *,
@@ -138,7 +156,7 @@ class CanonicalDeltaPublicationMethod:
 
         snapshot = {}
         for tensors in threadpool_map(
-            (bucket for bucket in tensor_iter if bucket),
+            (kept for kept in map(self._without_tied, tensor_iter) if kept),
             read_bucket,
             max_workers=rl_envs.MX_REFIT_DELTA_WORKERS,
             thread_name_prefix="modelexpress-delta-base",
@@ -222,6 +240,7 @@ class CanonicalDeltaPublicationMethod:
             raise RuntimeError(
                 "publish the staged canonical checkpoint before staging another"
             )
+        bucket = self._without_tied(bucket)
         if bucket:
             process = (
                 self._process_full_checkpoint_bucket
