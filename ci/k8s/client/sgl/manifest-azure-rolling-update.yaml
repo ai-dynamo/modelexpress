@@ -8,7 +8,7 @@
 # The first replica loads from Hugging Face and becomes the initial source.
 # The remaining workers and all rolling replacements load through the shared
 # ModelExpress NIXL strategy. NIXL uses TCP + CUDA staging so the five workers
-# can pack onto a100a MIG nodes without consuming one rdma/ib device per pod.
+# can share a host without consuming an rdma/ib device per pod.
 #
 # Environment variables substituted by envsubst before apply:
 #   WORKER_IMAGE  — image built from ci/k8s/client/sgl/Dockerfile
@@ -39,8 +39,14 @@ spec:
     spec:
       imagePullSecrets:
         - name: worker-registry
-      nodeSelector:
-        agentpool: a100a
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: agentpool
+                    operator: In
+                    values: ${MX_CI_ELIGIBLE_GPU_POOLS}
       tolerations:
         - key: nvidia.com/gpu
           operator: Exists

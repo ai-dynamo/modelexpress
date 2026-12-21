@@ -117,9 +117,9 @@ An eligible strategy can still fail and allow the next strategy to run. If a str
 | MX_SERVER_ADDRESS | unset | Preferred client address; the Python client falls back to localhost:8001 when neither address is set |
 | MODEL_EXPRESS_NO_SHARED_STORAGE | false | Enables server-backed repository-file and weight fetching when an address is configured |
 | MX_P2P_METADATA | 1 | Enables on-demand P2P metadata exchange; set 0 for full metadata through a central coordinator |
-| MX_MODEL_URI | unset | Enables ModelStreamer for s3://, gs://, az://, or absolute local paths; object-store URIs also make InstantTensor ineligible |
+| MX_MODEL_URI | unset | Enables ModelStreamer for s3://, gs://, az://, or absolute local paths; setting it also makes InstantTensor ineligible |
 | MX_MS_DISTRIBUTED | 1 | Distributes ModelStreamer reads across CUDA TP ranks when TP > 1 |
-| MX_INSTANT_TENSOR | 1 | Enables the InstantTensor eligibility gate when `MX_MODEL_URI` is not an object-store URI |
+| MX_INSTANT_TENSOR | 1 | Enables the InstantTensor eligibility gate when `MX_MODEL_URI` is unset |
 | MX_DISABLE_PATCHES | false | Disables ModelExpress runtime compatibility patches |
 | MODEL_EXPRESS_LOG_LEVEL | runtime-dependent | Use DEBUG to inspect Eligible loaders and Trying strategy |
 
@@ -144,7 +144,7 @@ MX_P2P_METADATA=0 only changes the central-coordinator metadata representation; 
 | MX_K8S_SOURCE_RETRIES | 5 | Fresh-channel retries for k8s-service revision mismatches |
 | MX_K8S_SOURCE_BACKOFF_SECONDS | 0.5 | Backoff between k8s-service retries |
 
-MX_METADATA_PORT and MX_WORKER_GRPC_PORT each reserve base..base+num_local_devices-1 (5555-5562 for the default NIXL port on an 8-GPU node). Keep both ranges clear of ports used by other services in the pod.
+For the main model, MX_METADATA_PORT and MX_WORKER_GRPC_PORT each reserve base..base+num_local_devices-1 (5555-5562 for the default NIXL port on an 8-GPU node). Each SGLang NIXL draft shifts both ranges by `(draft_model_idx + 1) * MX_DRAFT_PORT_OFFSET`. Keep all ranges clear of each other and of other services in the pod.
 
 Use a central backend for mixed revisions, live updates, or per-worker addressability. Use k8s-service only for stable, interchangeable source pods; see [Kubernetes Service backend](K8S_SERVICE_BACKEND.md).
 
@@ -195,7 +195,7 @@ ModelStreamer credentials are third-party settings. See [Load from object storag
 | MX_MC_* | unset | Artifact-store Mooncake settings promoted temporarily to the corresponding native `MC_*` names |
 | MX_ETCD_* | unset | Artifact-store etcd settings promoted temporarily to the corresponding native `ETCD_*` names |
 | MX_ARTIFACT_READY_URL | engine-specific | Explicit HTTP publication gate; when unset or blank, vLLM uses its resolved serving URL and SGLang uses native startup signaling |
-| MX_ARTIFACT_READY_TIMEOUT_SECS | 1800 | Readiness/publication timeout |
+| MX_ARTIFACT_READY_TIMEOUT_SECS | 1800 | Readiness and publication timeout per artifact. After engine readiness, an empty or missing required cache directory is reported at INFO level with its path when the deadline expires. Other timeouts log a warning naming the artifact. |
 | MX_ARTIFACT_TRANSFER_CHUNK_SIZE | 67108864 bytes | Artifact transfer chunk size; maximum is 4 GiB |
 
 The default `p2p` backend requires `MX_P2P_METADATA=1`, a central coordinator,

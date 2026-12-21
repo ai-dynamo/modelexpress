@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""SGLang checkpoint installer."""
+"""Install prepared weights into a live SGLang model runner."""
 
 from __future__ import annotations
 
@@ -14,29 +14,50 @@ from ...plan import (
     EngineInstaller,
     PreparedArtifact,
     PreparedCheckpointArtifact,
+    PreparedRuntimeTensors,
 )
 from ...receiver import PreparedCheckpoint, ReceiverInstallError
 
 
 class _SglangInstaller(EngineInstaller):
-    def __init__(self, model_runner) -> None:
+    def __init__(
+        self,
+        model_runner,
+        *,
+        artifact_types: frozenset[type[PreparedArtifact]] = frozenset(
+            {PreparedCheckpointArtifact}
+        ),
+    ) -> None:
         self._model_runner = model_runner
+        self._capabilities = EngineCapabilities(artifact_types=artifact_types)
 
     @property
     def capabilities(self) -> EngineCapabilities:
-        return EngineCapabilities(
-            artifact_types=frozenset({PreparedCheckpointArtifact})
-        )
+        return self._capabilities
 
+    @torch.no_grad()
     def install(self, prepared: PreparedArtifact) -> dict[str, float]:
-        if not isinstance(prepared, PreparedCheckpointArtifact):
-            raise TypeError("SGLang requires a prepared checkpoint")
-        checkpoint = prepared.checkpoint
-        if not isinstance(checkpoint, PreparedCheckpoint):
-            raise TypeError("checkpoint preparation has an invalid value")
-        started = time.perf_counter()
-        self._install_checkpoint(checkpoint)
-        return {"perf/mx_receive_install_time": time.perf_counter() - started}
+        if not isinstance(prepared, tuple(self.capabilities.artifact_types)):
+            expected = ", ".join(
+                sorted(
+                    artifact.__name__ for artifact in self.capabilities.artifact_types
+                )
+            )
+            raise TypeError(f"SGLang requires a prepared artifact of type {expected}")
+        if isinstance(prepared, PreparedCheckpointArtifact):
+            checkpoint = prepared.checkpoint
+            if not isinstance(checkpoint, PreparedCheckpoint):
+                raise TypeError("checkpoint preparation has an invalid value")
+            started = time.perf_counter()
+            self._install_checkpoint(checkpoint)
+            return {"perf/mx_receive_install_time": time.perf_counter() - started}
+        if isinstance(prepared, PreparedRuntimeTensors):
+            error = self._model_runner.weight_updater.end_weight_update(
+                run_post_load=True
+            )
+            if error is not None:
+                raise ReceiverInstallError(error)
+        return {}
 
     def _install_checkpoint(self, prepared: PreparedCheckpoint) -> None:
         runner = self._model_runner

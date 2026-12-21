@@ -17,8 +17,12 @@ import torch.nn as nn
 from .. import envs
 from ..adapter import EngineAdapter, StrategyFailed
 from ..nixl_transfer import is_nixl_available
-from ..tensor_utils import host_resident_parameters, log_tensor_summary
-from ..metadata.publish import extend_published_tensors, publish_metadata_and_ready
+from ..tensor_utils import log_tensor_summary, undiscovered_parameters
+from ..metadata.publish import (
+    extend_published_tensors,
+    publication_key,
+    publish_metadata_and_ready,
+)
 from .context import LoadContext, LoadResult
 
 if TYPE_CHECKING:
@@ -103,9 +107,9 @@ class LoadStrategy(ABC):
 
         The default suits strategies that hand weights to the engine through
         its own load_weights() callbacks. A cold load needs nothing here. A
-        reload enters the engine's layerwise reload, which puts parameters
-        back on the meta device and materializes each layer as its weights
-        arrive, so a reload never transiently holds two copies of the model.
+        reload enters the engine's selected reload mode. Layerwise reload
+        materializes parameters as weights arrive; direct reload exposes the
+        checkpoint layout in the existing storage.
 
         Works on ``result`` in place: it is the stable envelope the chain
         holds for the whole attempt.
@@ -118,9 +122,9 @@ class LoadStrategy(ABC):
         """Bring the loaded weights to their final runtime layout.
 
         Runs only after `load` succeeded. On a cold load that is
-        :meth:`post_process`. On a reload, leaving the layerwise reload
-        entered by :meth:`prepare` already processed each layer as it
-        materialized, so post-processing must not run again.
+        :meth:`post_process`. On a reload, the engine's finish hook owns
+        post-processing for the mode entered by :meth:`prepare`, so it must
+        not run again here.
 
         Then registers the model's tensors with NIXL. Tensor discovery has to
         see the model in its final layout, which is only true from here on.
@@ -141,13 +145,17 @@ class LoadStrategy(ABC):
     def abort(self, result: LoadResult, ctx: LoadContext) -> None:
         """Undo whatever :meth:`prepare` started, after `load` failed.
 
-        Runs instead of :meth:`finalize`. A reload has to leave the layerwise
-        reload here too, so a fallback never starts against a model still
-        deferred to meta.
+        Runs instead of :meth:`finalize`. The engine's abort hook releases
+        reload state without requiring a complete update. This is not a
+        rollback of weight values: the next strategy must overwrite the model
+        in full, and the caller must not resume inference after a failed reload.
         """
         if ctx.is_reload:
             with mutates_model():
-                ctx.adapter.end_streaming_reload(result)
+                if isinstance(ctx.adapter, EngineAdapter):
+                    ctx.adapter.abort_streaming_reload(result)
+                else:
+                    ctx.adapter.end_streaming_reload(result)
 
     def post_process(self, result: LoadResult, ctx: LoadContext) -> None:
         """Convert the raw weights a cold load delivered into their runtime layout.
@@ -293,7 +301,7 @@ def register_tensors(
     if ctx.adapter is None:
         raise RuntimeError("NIXL registration requires an engine adapter")
     if (
-        ctx.p2p_role == "draft"
+        ctx.shares_main_publication
         and ctx.nixl_manager is None
         and ctx.shared_nixl_manager is None
     ):
@@ -320,21 +328,22 @@ def register_tensors(
                 )
                 return
 
-            # Only accelerator tensors are transferred, so a peer would keep
-            # dummy values for host parameters. Raise instead of returning so
-            # the handler below also releases a manager that artifact install
-            # already created.
-            host_params = host_resident_parameters(
-                result.model, ctx.accelerator_backend
+            # A peer would keep dummy values for parameters discovery skips.
+            # Raise instead of returning so the handler below also releases a
+            # manager that artifact install already created.
+            skipped = undiscovered_parameters(
+                result.model,
+                ctx.accelerator_backend,
+                include_host_parameters=ctx.adapter.discovers_host_parameters(),
             )
-            if host_params:
+            if skipped:
                 raise RuntimeError(
-                    f"{len(host_params)} parameters are outside accelerator "
-                    f"memory (first: {host_params[0]})"
+                    f"{len(skipped)} parameters are in memory that discovery "
+                    f"does not collect from (first: {skipped[0]})"
                 )
 
             ctx.tensors = ctx.adapter.discover_tensors(result)
-            if ctx.p2p_role == "draft":
+            if ctx.shares_main_publication:
                 ctx.tensors = {
                     ctx.draft_tensor_namespace + name: tensor
                     for name, tensor in ctx.tensors.items()
@@ -349,7 +358,7 @@ def register_tensors(
                 ctx.nixl_manager = ctx.shared_nixl_manager
             else:
                 base_port = envs.MX_METADATA_PORT
-                listen_port = base_port + ctx.device_id
+                listen_port = base_port + ctx.port_offset + ctx.device_id
                 try:
                     ctx.nixl_manager = _init_nixl_manager(
                         ctx.global_rank,
@@ -359,14 +368,15 @@ def register_tensors(
                         ctx.accelerator_backend,
                     )
                 except Exception as e:
+                    offset_term = f" + port_offset ({ctx.port_offset})" if ctx.port_offset else ""
                     raise RuntimeError(
                         f"NIXL agent with listen port {listen_port} = "
-                        f"MX_METADATA_PORT ({base_port}) + device_id "
+                        f"MX_METADATA_PORT ({base_port}){offset_term} + device_id "
                         f"({ctx.device_id}) failed to start; if the port is "
                         f"taken by another service, change MX_METADATA_PORT: {e}"
                     ) from e
 
-        if ctx.p2p_role == "draft":
+        if ctx.shares_main_publication:
             # Reusing the target's manager means tensor_descriptors is already
             # populated; the draft must still register its own tensors, and
             # append rather than replace the target's catalog. Per-tensor (not
@@ -392,7 +402,7 @@ def register_tensors(
                 ctx.nixl_manager.register_tensors(ctx.tensors)
             logger.debug(f"[Worker {ctx.global_rank}] Tensors registered with NIXL")
     except Exception as e:
-        if ctx.p2p_role == "draft":
+        if ctx.shares_main_publication:
             # Never publish draft descriptors that are not registered; the
             # shared agent itself stays with the main load.
             ctx.nixl_manager = None
@@ -429,6 +439,12 @@ def register_tensors(
 
 def publish_metadata(ctx: LoadContext) -> None:
     """Publish metadata to the MX server. Failures are logged but do not raise."""
+    if getattr(ctx, "serve_p2p_source", True) is False:
+        logger.info(
+            f"[Worker {ctx.global_rank}] P2P source-serving disabled for this "
+            "load, skipping metadata publish"
+        )
+        return
     if ctx.nixl_manager is None:
         logger.info(
             f"[Worker {ctx.global_rank}] No NIXL manager, skipping metadata publish"
@@ -444,7 +460,7 @@ def publish_metadata(ctx: LoadContext) -> None:
             f"[Worker {ctx.global_rank}] No MX server configured, skipping metadata publish"
         )
         return
-    if ctx.p2p_role == "draft":
+    if ctx.shares_main_publication:
         # Same checkpoint, same SourceIdentity: extend the main load's
         # publication instead of starting a second worker gRPC server on
         # MX_WORKER_GRPC_PORT + device_id under a colliding mx_source_id.
@@ -470,12 +486,18 @@ def publish_metadata(ctx: LoadContext) -> None:
             ctx.draft_published = True
         return
     try:
+        session_options = (
+            {"publication_namespace": ctx.publication_namespace,
+             "port_offset": ctx.port_offset}
+            if ctx.publication_namespace else {}
+        )
         publish_metadata_and_ready(
             ctx.mx_client, ctx.nixl_manager, ctx.tensors,
             ctx.worker_rank, ctx.device_id, ctx.identity, ctx.worker_id,
             accelerator=ctx.accelerator_backend.name,
             ready_fn=ctx.source_ready_fn,
             accelerator_backend=ctx.accelerator_backend,
+            **session_options,
         )
     except Exception as e:
         logger.warning(
@@ -502,6 +524,7 @@ def unpublish_metadata(ctx: LoadContext) -> None:
     unpublish_metadata_for_worker(
         worker_rank=ctx.worker_rank,
         device_id=ctx.device_id,
+        **({"publication_namespace": ctx.publication_namespace} if ctx.publication_namespace else {}),
     )
 
 
@@ -509,18 +532,22 @@ def drain_tensor_readers(ctx: LoadContext, *, timeout: float) -> None:
     """Block new tensor reads and wait for current readers before mutation."""
     from ..metadata.publish import _heartbeat_threads, _worker_servers
 
-    worker_server = _worker_servers.get(ctx.device_id)
+    device_key = publication_key(ctx.device_id, ctx.publication_namespace)
+    worker_key = publication_key(ctx.worker_rank, ctx.publication_namespace)
+    worker_server = _worker_servers.get(device_key)
     if worker_server is not None:
         worker_server.drain_tensor_reads(timeout)
         return
-    if _heartbeat_threads.get(ctx.worker_rank) is not None:
+    if _heartbeat_threads.get(worker_key) is not None:
         raise RuntimeError(
             "active refit cannot safely mutate centrally published tensors; "
             "enable MX_P2P_METADATA"
         )
 
 
-def unpublish_metadata_for_worker(*, worker_rank: int, device_id: int) -> None:
+def unpublish_metadata_for_worker(
+    *, worker_rank: int, device_id: int, publication_namespace: str = "",
+) -> None:
     """Stop one worker's publication without requiring a boot-load context."""
     from ..metadata.publish import (
         _central_manifests,
@@ -528,8 +555,8 @@ def unpublish_metadata_for_worker(*, worker_rank: int, device_id: int) -> None:
         _worker_servers,
     )
 
-    _central_manifests.pop(device_id, None)
-    hb = _heartbeat_threads.pop(worker_rank, None)
+    _central_manifests.pop(publication_key(device_id, publication_namespace), None)
+    hb = _heartbeat_threads.pop(publication_key(worker_rank, publication_namespace), None)
     if hb is not None:
         try:
             hb.stop()  # also marks STALE on MX server
@@ -539,7 +566,7 @@ def unpublish_metadata_for_worker(*, worker_rank: int, device_id: int) -> None:
                 f"[Worker {worker_rank}] Failed to stop heartbeat cleanly: {e}"
             )
 
-    ws = _worker_servers.pop(device_id, None)
+    ws = _worker_servers.pop(publication_key(device_id, publication_namespace), None)
     if ws is not None:
         try:
             ws.stop()

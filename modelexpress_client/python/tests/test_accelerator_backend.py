@@ -11,12 +11,14 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from torch.cuda._utils import _get_device_index
 
 from modelexpress import p2p_pb2
 from modelexpress.accelerators import (
     CudaAcceleratorBackend,
     XpuAcceleratorBackend,
     accelerator_backend_for,
+    current_accelerator_backend,
 )
 from modelexpress.adapter import EngineAdapter
 from modelexpress.load_strategy.context import LoadResult
@@ -88,6 +90,8 @@ class TestCudaAcceleratorBackend:
 
         assert backend.tensor_mem_type(FakeCudaTensor()) == p2p_pb2.TENSOR_MEMORY_TYPE_VRAM
         assert backend.tensor_mem_type(torch.zeros(1)) == p2p_pb2.TENSOR_MEMORY_TYPE_DRAM
+        with pytest.raises(ValueError, match="meta"):
+            backend.tensor_mem_type(torch.empty(1, device="meta"))
 
     def test_accelerator_backend_for_cuda(self):
         assert isinstance(
@@ -199,6 +203,8 @@ class TestXpuAcceleratorBackend:
 
         assert backend.tensor_mem_type(FakeTensor("xpu")) == p2p_pb2.TENSOR_MEMORY_TYPE_VRAM
         assert backend.tensor_mem_type(FakeTensor("cpu")) == p2p_pb2.TENSOR_MEMORY_TYPE_DRAM
+        with pytest.raises(ValueError, match="cuda"):
+            backend.tensor_mem_type(FakeTensor("cuda"))
 
     def test_xpu_backend_torch_device(self):
         assert XpuAcceleratorBackend().torch_device(1) == torch.device("xpu", 1)
@@ -221,6 +227,41 @@ class TestXpuAcceleratorBackend:
 
         with pytest.raises(ValueError, match="torch.xpu is not available"):
             accelerator_backend_for(torch.device("xpu:0"))
+
+
+class TestCurrentAcceleratorBackend:
+    @pytest.mark.parametrize(
+        ("device_type", "backend_type"),
+        [("cuda", CudaAcceleratorBackend), ("xpu", XpuAcceleratorBackend)],
+    )
+    def test_resolves_the_active_accelerator(
+        self, monkeypatch, device_type, backend_type
+    ):
+        monkeypatch.setattr(torch.accelerator, "is_available", lambda: True)
+        monkeypatch.setattr(
+            torch.accelerator,
+            "current_accelerator",
+            lambda *args, **kwargs: torch.device(device_type),
+        )
+        monkeypatch.setattr(
+            torch, "xpu", SimpleNamespace(is_available=lambda: True), raising=False
+        )
+
+        assert isinstance(current_accelerator_backend(), backend_type)
+
+    def test_rejects_without_querying_when_no_accelerator_is_available(
+        self, monkeypatch
+    ):
+        def current_accelerator(*args, **kwargs):
+            raise AssertionError("current_accelerator must not be queried")
+
+        monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
+        monkeypatch.setattr(
+            torch.accelerator, "current_accelerator", current_accelerator
+        )
+
+        with pytest.raises(ValueError, match="No torch accelerator is available"):
+            current_accelerator_backend()
 
 
 class TestAcceleratorCapabilityGates:
@@ -398,15 +439,54 @@ class TestAcceleratorCapabilityGates:
 
         @contextmanager
         def fake_use_mem_pool(pool, device=None):
-            entered.append(pool)
+            if device is not None:
+                # Validate like the real use_mem_pool, which rejects indexless devices.
+                _get_device_index(device)
+            entered.append((pool, device))
             yield
 
-        with patch.object(cuda_pool, "_get_pool", return_value="pool"):
-            with patch.object(torch.cuda, "use_mem_pool", fake_use_mem_pool):
-                with registered_buffer_alloc_scope(backend):
-                    pass
+        with (
+            patch.object(cuda_pool, "_get_pool", side_effect=lambda i: f"pool{i}"),
+            patch.object(torch.cuda, "use_mem_pool", fake_use_mem_pool),
+            patch.object(torch.cuda, "current_device", return_value=3),
+        ):
+            with registered_buffer_alloc_scope(backend):
+                pass
+            with registered_buffer_alloc_scope(backend, device=torch.device("cuda", 1)):
+                pass
+            with registered_buffer_alloc_scope(backend, device=torch.device("cuda")):
+                pass
 
-        assert entered == ["pool"]
+        # Each device uses its own pool: the buffer's device when given,
+        # otherwise the current one, which is also where an indexless device
+        # allocates. use_mem_pool itself rejects an indexless device.
+        assert entered == [("pool3", 3), ("pool1", 1), ("pool3", 3)]
+
+    def test_classic_pool_is_created_per_device_with_that_device_current(self):
+        from modelexpress_rl.refit.reshard import cuda_pool
+
+        current = []
+
+        @contextmanager
+        def fake_device(index):
+            current.append(index)
+            yield
+            current.pop()
+
+        def fake_mem_pool(_allocator):
+            # A MemPool registers with the device current at construction.
+            return SimpleNamespace(created_on=current[-1])
+
+        allocator = SimpleNamespace(allocator=lambda: "allocator")
+        with (
+            patch.dict(cuda_pool._pools, clear=True),
+            patch.object(cuda_pool, "_get_allocator", return_value=allocator),
+            patch.object(torch.cuda, "device", fake_device),
+            patch.object(torch.cuda, "MemPool", fake_mem_pool),
+        ):
+            pool0, pool1 = cuda_pool._get_pool(0), cuda_pool._get_pool(1)
+            assert (pool0.created_on, pool1.created_on) == (0, 1)
+            assert cuda_pool._get_pool(1) is pool1
 
     def test_registered_buffer_scope_rejects_an_unimplemented_backend_pool(
         self,
@@ -429,6 +509,17 @@ class TestAcceleratorCapabilityGates:
         ):
             with pytest.raises(NotImplementedError, match="rocm"):
                 registered_buffer_alloc_scope(backend)
+
+    @pytest.mark.parametrize("device", ["cpu", "xpu:1"])
+    def test_classic_cuda_alloc_rejects_a_non_cuda_device(self, device):
+        from modelexpress_rl.refit.reshard import classic_cuda_alloc, cuda_pool
+
+        with patch.object(cuda_pool, "_get_pool") as get_pool:
+            with pytest.raises(ValueError, match="needs a CUDA device"):
+                with classic_cuda_alloc(device):
+                    pass
+
+        get_pool.assert_not_called()
 
     def test_vmm_runtime_noops_when_backend_does_not_support_arena(
         self,

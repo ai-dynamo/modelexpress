@@ -175,9 +175,22 @@ async fn bound_worker_observed(
     )
 }
 
+/// Return an ephemeral port that no earlier call in this test binary returned.
+///
+/// The probe socket closes before the server binds the port, so the OS can give
+/// the same port to a later call. Tests in a binary run in parallel, and two
+/// servers on one port fail with `AddrInUse`.
 fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().expect("local addr").port()
+    static RESERVED: std::sync::Mutex<std::collections::BTreeSet<u16>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    for _ in 0..100 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().expect("local addr").port();
+        if RESERVED.lock().expect("reserved ports lock").insert(port) {
+            return port;
+        }
+    }
+    panic!("no unreserved ephemeral port in 100 attempts");
 }
 
 fn unique_id(tag: &str) -> String {

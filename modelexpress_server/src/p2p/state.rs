@@ -293,7 +293,6 @@ impl P2pStateManager {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
     use crate::p2p::backend::MockMetadataBackend;
@@ -304,7 +303,7 @@ mod tests {
 
     fn test_identity() -> SourceIdentity {
         SourceIdentity {
-            mx_version: "0.8.0".to_string(),
+            mx_version: "0.10.0".to_string(),
             mx_source_type: MxSourceType::Weights as i32,
             model_name: "my-model".to_string(),
             backend_framework: 1,
@@ -555,6 +554,7 @@ mod tests {
                     accelerator: String::new(),
                     source_load: None,
                     topology: Default::default(),
+                    replica_key: String::new(),
                     artifact_source: None,
                 },
                 WorkerRecord {
@@ -576,6 +576,7 @@ mod tests {
                     accelerator: String::new(),
                     source_load: None,
                     topology: Default::default(),
+                    replica_key: String::new(),
                     artifact_source: None,
                 },
             ],
@@ -730,6 +731,7 @@ mod tests {
                     accelerator: "cuda".to_string(),
                     source_load: None,
                     topology: Default::default(),
+                    replica_key: String::new(),
                     training_step: None,
                     layout_signature: None,
                 }])

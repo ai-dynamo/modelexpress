@@ -403,7 +403,7 @@ class MetricsCollector:
         self.attempts = Counter(
             "mx_p2p_source_attempts_total",
             "Source attempts by result.",
-            # success|metadata_miss|transfer_retry|transfer_fallback
+            # success|metadata_miss|identity_mismatch|transfer_retry|transfer_fallback
             ["policy", "scheme", "result"],
             registry=registry,
         )

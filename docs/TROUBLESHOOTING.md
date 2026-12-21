@@ -16,6 +16,7 @@ Start with the worker's loader decision, then check the dependency used by that 
 | Offline worker cannot resolve the model | Model configuration, tokenizer, and other non-weight files |
 | Server does not start | `MX_METADATA_BACKEND` and its required connection settings |
 | Weights load but artifacts are rebuilt | `MX_ARTIFACT_TRANSFER`, metadata mode, and writable cache paths |
+| vLLM workers crash-loop with `Executable was changed during NUMA binding context` | vLLM version and `numa_bind` setting |
 
 ## Loader selection
 
@@ -74,6 +75,18 @@ kubectl rollout status -n <namespace> deploy/<deployment>
 ```
 
 For `k8s-service`, also check the source Service selectors, endpoints, and rank-to-port mapping. Use a central Redis or Kubernetes backend for mixed revisions, live updates, or per-worker source selection.
+
+## vLLM NUMA binding startup race
+
+Workers exit during vLLM worker creation, before any weights load, with:
+
+```text
+AssertionError: Executable was changed during NUMA binding context
+```
+
+This is a vLLM bug, not a ModelExpress one. It affects vLLM v0.34.0 with `numa_bind` left at its automatic default (`None`) and is tracked in [vllm-project/vllm#67851](https://github.com/vllm-project/vllm/issues/67851). The fix is [#69978](https://github.com/vllm-project/vllm/pull/69978); check that your vLLM image includes it.
+
+Until it does, pass `--no-numa-bind` to the vLLM worker. This restores the v0.33 default of no NUMA binding.
 
 ## Artifact transfer
 

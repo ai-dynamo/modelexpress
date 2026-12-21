@@ -14,6 +14,7 @@ import grpc
 from modelexpress_rl.refit.timing import refit_span
 
 from ... import refit_pb2, refit_pb2_grpc
+from ..engines.buffered import BufferedSlotAdapter
 from ..manifest import version_metadata, version_metadata_digest
 from modelexpress_rl import envs as mx_envs
 from ...version import MeshIdentity, TrainerTensorsMetadata, WeightVersionRef
@@ -94,6 +95,7 @@ class FullTensorNixlPublicationMethod:
         *,
         version: WeightVersionRef,
         staged: object,
+        before_advertise: Callable[[], None] | None = None,
     ) -> None:
         if not isinstance(staged, StagedWeightVersionShardData):
             raise TypeError("full-tensor publication received an invalid shard")
@@ -128,10 +130,12 @@ class FullTensorNixlPublicationMethod:
             version_response.version.trainer_mesh_id,
             version_response.version.trainer_mesh_generation,
         )
-        if self._metadata_identity == identity:
-            assert self._metadata_digest == stable_digest
+        if self._metadata_identity == identity and self._metadata_digest != stable_digest:
+            raise RuntimeError("changed registrations require a new mesh or generation")
         if self._metadata_identity != identity and self.published:
             raise RuntimeError("release published versions before changing trainer metadata")
+        if self._metadata_identity != identity and isinstance(self._adapter, BufferedSlotAdapter):
+            self._validate_buffered_mesh(identity)
         record = (
             version_metadata(
                 version_id=version.version_id,
@@ -169,6 +173,13 @@ class FullTensorNixlPublicationMethod:
             version_metadata_digest=content_digest,
             metadata_endpoint=endpoint,
         )
+        if before_advertise is not None:
+            try:
+                before_advertise()
+            except BaseException:
+                if record is not None:
+                    self.discard_local_version(version)
+                raise
         self.published.setdefault(version.version_id, []).append(staged)
         with refit_span(
             "setup_registration",
@@ -180,6 +191,30 @@ class FullTensorNixlPublicationMethod:
                 refit_pb2.CreateWeightVersionShardRequest(shard=shard),
                 timeout=self._rpc_timeout_seconds,
             )
+
+    def _validate_buffered_mesh(self, identity: MeshIdentity) -> None:
+        # Resolution picks one replica per logical shard. Every buffered sender
+        # needs its own readers to acknowledge the slots it fills.
+        mesh = self._service().GetTrainerMesh(
+            refit_pb2.GetTrainerMeshRequest(mesh_id=identity.mesh_id),
+            timeout=self._rpc_timeout_seconds,
+        ).mesh
+        if MeshIdentity(mesh.mesh_id, mesh.generation) != identity:
+            raise RuntimeError("trainer mesh generation changed before publication")
+        shards = [worker.logical_shard_id for worker in mesh.workers.values()]
+        if len(set(shards)) != len(shards):
+            raise ValueError("buffered trainer meshes cannot contain shard replicas")
+
+    def has_remote_shard(self, version: WeightVersionRef) -> bool:
+        response = self._service().ListWeightVersionShards(
+            refit_pb2.ListWeightVersionShardsRequest(version_id=version.version_id),
+            timeout=self._rpc_timeout_seconds,
+        )
+        return any(
+            shard.worker_id == self._worker_id
+            and shard.logical_shard_id == self.logical_shard_id
+            for shard in response.shards
+        )
 
     def release(self, *, version: WeightVersionRef) -> None:
         if version.version_id not in self.published:
@@ -206,11 +241,15 @@ class FullTensorNixlPublicationMethod:
                 ):
                     raise
                 sleep(min(0.05, max(deadline - monotonic(), 0)))
+        self.discard_local_version(version)
+
+    def discard_local_version(self, version: WeightVersionRef) -> None:
+        """Drop local state only when the shard is known to be unavailable."""
         self._manifest_publisher.release_version_metadata(
             version_id=version.version_id,
-            logical_shard_id=logical_shard_id,
+            logical_shard_id=self.logical_shard_id,
         )
-        del self.published[version.version_id]
+        self.published.pop(version.version_id, None)
 
     def close(self) -> None:
         self.published.clear()

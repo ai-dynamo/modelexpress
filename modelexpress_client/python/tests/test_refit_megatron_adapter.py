@@ -170,6 +170,7 @@ def test_megatron_adapter_uses_shared_trainer_publication_flow(monkeypatch):
         manager=_Manager(),
         manifest_service=manifest_service,
         worker_endpoint="trainer-3:9000",
+        validate_close=lambda: None,
         close=lambda: None,
     )
     monkeypatch.setattr(

@@ -156,7 +156,7 @@ flowchart LR
 
     subgraph Trainer["Trainer rank"]
         TR["TrainerRuntime"]
-        TA["Explicit engine context<br/>Megatron or FSDP"]
+        TA["Trainer adapter<br/>Megatron, FSDP or buffered slots"]
         PM["Publication method<br/>full tensor NIXL or canonical checkpoint"]
         B["Registered source buffers"]
         M["RefitWorkerService<br/>metadata endpoint"]
@@ -315,11 +315,19 @@ enforced by initialization, reconstruction, and activation.
 | Load engine weights | None | Shared | Shared |
 | Commit activation when the installation context exits | None | Shared | Exclusive |
 
-The corresponding trainer composition is owned by `TrainerRuntime`. Public
-`FSDPTrainerContext` and `MegatronTrainerContext` select only engine capture;
-full-tensor NIXL and canonical-checkpoint object-storage publication remain separate
-method implementations. This keeps transport, payload preparation, engine
-geometry, and framework orchestration independently replaceable.
+`ModelExpressTrainerClient` selects the runtime at initialization. Megatron,
+FSDP and buffered sources share the same `bind_tensors()`, `publish_version()`
+and `release_version()` calls and full-tensor NIXL publication method.
+
+For streaming, start with
+[`_BufferedTrainer`](../../modelexpress_client/python/modelexpress_rl/train/engines/buffered/trainer.py).
+It implements the trainer runtime for any framework that supplies a
+[`BufferedTensorSource`](CONFIGURATION.md#implement-a-buffered-trainer-source).
+The framework chooses the destination readers and packs the tensors.
+`BufferedSlotAdapter` registers the source buffers and headers across versions.
+Each `BufferedPublication` tracks acknowledgements for one version. The
+runtime waits for readers to drain before releasing that version.
+
 For canonical publication, the runtime selects `S3Client` or `AzureBlobClient`.
 Both implement the internal `ObjectStorageWriter` interface for immutable writes
 and resource cleanup.
@@ -380,7 +388,10 @@ through installation.
 
 The NIXL receiver's owned agent, registered-buffer allocation scope, and
 completion fences come from the engine device's `AcceleratorBackend`, so CUDA
-and XPU generators share one path.
+and XPU generators share one path. The trainer's NIXL agent is configured with a
+device ordinal only, which cannot tell `cuda:N` from `xpu:N`, so its backend comes
+from the process's active torch accelerator through
+`current_accelerator_backend()`.
 
 `registered_buffer_alloc_scope()` selects the allocation scope for registered
 receive and staging buffers from `AcceleratorBackend.requires_classic_alloc_pool()`,
@@ -389,7 +400,10 @@ does not: CUDA uses the classic-`cudaMalloc` pool in
 `modelexpress_rl/refit/reshard/cuda_pool.py` because its caching allocator under
 `expandable_segments:True` can return VMM ranges that register successfully but
 fail during RDMA WRITE when `nvidia_peermem` cannot pin the underlying pages (that
-module's docstring records the exact failure signature). XPU uses its normal
+module's docstring records the exact failure signature). A CUDA pool scope
+applies to one device, so callers pass the device the buffers are allocated on;
+without it the scope covers only the current device, and an allocation on any
+other device silently comes from the default caching allocator. XPU uses its normal
 allocator because no equivalent hazard is known or has been observed on XPU.
 Successful XPU registration does not prove the WRITE-time hazard absent, so ruling
 it out would take a real RDMA write into an XPU buffer allocated under an
@@ -769,16 +783,105 @@ modelexpress_client/python/modelexpress_rl/
 
 ### SGLang refit integration
 
-SGLang obtains its rank-local object-storage refit client through
+SGLang obtains its rank-local refit client through
 `modelexpress_rl.inference.engines.sglang.get_modelexpress_generator(model_runner)`.
 The factory reads `model_runner.server_args.modelexpress_config` as JSON or a
-dictionary, resolves the local seed checkpoint when no seed path is supplied,
-and reuses the client cached on `model_runner.modelexpress_generator`.
+dictionary and caches the client on `model_runner.modelexpress_generator`.
+
+SGLang closes the cached client during scheduler shutdown. The `weight_source`
+setting selects how each rank receives an update.
+
+#### Trainer pull over NIXL (`TRAINER`)
+
+Miles packs weights into the layout each SGLang rank expects. While Miles
+fills one pinned host buffer, SGLang can pull the previous group from the
+other. This lets each sender stream a model larger than its two buffers.
+
+The receiver identifies each reader by engine, global TP rank and runner role.
+Independent DP replicas and pipeline stages repeat those coordinates, so MX
+rejects them before registering buffers. Attention DP partitions the TP ranks
+and works with either control broadcast scope when the scheduler dispatches
+to all ranks. A target-only update leaves a frozen draft alone.
+
+**Setup.** For `TRAINER`, the ModelExpress SGLang plugin initializes the
+rank's NIXL agent and registers the loaded GPU weights at engine startup.
+The first refit connects to the trainer. If the weights move, the receiver
+registers their new storage before pulling. Registration rejects parameters
+that write to the same bytes. Disjoint strided views can share storage.
+
+Each sender calls `trainer.bind_tensors(source)` with a
+`BufferedTensorSource`. A `SlotBinding` separates physical host buffers and
+headers from logical reader assignments. Changing readers updates the mesh
+binding and slot manifest while reusing unchanged NIXL registrations.
+Miles collects the bindings across
+trainer ranks and uses the MX control client to create a trainer mesh.
+Before the first publication in each mesh generation, buffered senders
+reject replicated logical shards. A generator selects just one replica,
+leaving the others waiting for acknowledgements.
+
+Miles reuses the mesh across training steps. If buffers or reader assignments
+change, senders rebind after releasing the previous version. MX reuses
+unchanged registrations. Miles updates mesh membership when workers change
+but cover the same logical shards. It creates a new mesh when coverage changes
+or when new buffer addresses would otherwise leave the mesh metadata unchanged.
+The mesh creation key tracks the binding generation independently of the step.
+
+**Each weight update follows four steps.**
+
+1. Miles rank zero calls `ModelExpressControlClient.create_full_tensor_version()`
+   with the mesh ID. Each sender calls `trainer.publish_version(version=version.ref)`.
+   MX activates the publication before subscribing so the source can send
+   its first bucket immediately. If subscription fails, MX clears the local
+   version and its checksums without advertising the slots. If publication
+   is rejected, MX cancels queued packs and waits for the active pack before
+   reusing slots. After an ambiguous RPC failure, release does this only
+   when the shard is absent and no reader opened a session. In either case,
+   if the active pack exceeds the RPC timeout during cancellation, MX raises
+   `TimeoutError` and keeps the slots reserved. Retry `release_version()`
+   after the pack exits.
+2. Rank zero pauses generation and starts the SGLang pulls in the background.
+   For each parameter group, Miles calls `on_bucket(readers, pack)`. MX waits
+   for a free slot, calls `pack(slot)` on the producer thread, and tells the
+   selected readers which tensors are ready.
+3. A `PullSession` consumes one version using the engine's long-lived
+   `RegisteredDestination`. The shared bucket codec encodes the trainer's views
+   and checks the entire header against live parameters before issuing reads.
+   The session reads directly into GPU memory in bounded batches and verifies
+   supplied checksums. The sender can reuse a slot only after every selected
+   reader acknowledges it.
+4. Miles calls `on_finish()` once packing ends, including on a packing error.
+   This ends the stream. On success, SGLang runs post-load processing after
+   all required parameters arrive. SGLang keeps its local scalar FP32 KV-cache
+   scales (`k_scale`, `v_scale`) when marked `_skip_weight_check` and omitted by
+   the trainer. MX validates and transfers supplied scales like other weights.
+   Miles waits for installation, records the training
+   version on the engines, and calls `trainer.release_version(version=version.ref)`
+   on each sender. Rank zero deletes the MX version and resumes generation
+   after every sender releases it.
+
+If the server rejects a shard before registration, the trainer can retry.
+An ambiguous RPC outcome keeps the buffers reserved because a reader may
+already have access. Waiting for an acknowledgement is timed separately
+from waiting for the first reader or for the trainer to pack another bucket.
+
+For quantized models, Miles packs weights and scales in the destination
+dtypes. If post-load processing changes parameter addresses or layouts, the
+generator registers the current parameters before the next pull. A failed
+read can leave partially updated weights. Restart the receiver from a
+consistent checkpoint before serving again.
+
+See [SGLang trainer refit](CONFIGURATION.md#sglang-trainer-refit) for the
+Miles launch flags and the source callback contract.
+
+#### Object storage (`OBJECT_STORAGE`, default)
+
+When `weight_source` is omitted, the factory uses object storage. It resolves
+the local seed checkpoint from the model path and revision if
+`seed_checkpoint_path` is omitted.
 `object_storage_type` selects `S3` (the default) or `AZURE`. S3 connection settings
 use `object_storage_endpoint_url` and `object_storage_region_name`, matching the
 vLLM integration. Azure rejects these S3-only settings and uses the Azure SDK
-authentication configuration. SGLang owns update coordination and closes the
-cached client during scheduler shutdown.
+authentication configuration.
 
 ### vLLM Refit Installation
 
@@ -863,6 +966,20 @@ can trip a loader that per-source order does not. Unexpected engine errors
 propagate, and parameter loader hooks are restored on every exit. This optimizes
 the first capture without caching layouts across model or source changes.
 
+Besides `copy_`, a loader may assign through view indexing
+(`param.data[a:b] = src`, recorded as a copy into that view; advanced indexing
+and broadcasting assignment are unsupported) and reshape a source like another
+tensor (`view_as`/`reshape_as`, recorded with the explicit shape). A conversion
+may `torch.cat` or `torch.stack` published sources, as when a trainer publishes
+the gate and up projections that a checkpoint fuses or interleaves. The
+concatenation is tracked as a view of the combined shape: once a loader's view
+falls inside one source it continues as a view of that source, and a copy that
+spans sources is split into one copy per source, unflattening a dim that a
+`flatten` merged across the stacked dim. Each recorded copy therefore still reads
+exactly one published source. A 1-D empty source, which `torch.cat` skips along
+any dim, is skipped too. An operation that takes a list of sources and is not one
+of these is reported as unsupported for that source.
+
 Trainer adapters encode registered shard geometry in stable worker manifests.
 The refit control plane owns worker registration, immutable version publication,
 and version leases; receivers resolve those manifests before planning transfers.
@@ -893,11 +1010,19 @@ requires an engine restart.
 
 ### Experimental streamed full refit
 
-Streamed refit requires `runai-model-streamer>=0.17.0` for ranged window reads.
+Streamed refit requires `runai-model-streamer>=0.17.0` for ranged window reads. 0.18.0 or newer is recommended.
 For S3-compatible storage, configure matching `AWS_ENDPOINT_URL` and
-`AWS_DEFAULT_REGION` on every generator worker. The generator's
+`AWS_DEFAULT_REGION` in every generator's engine container. For a path-style
+endpoint such as the SeaweedFS Kubernetes Service in the refit example, also
+set `RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING=0` in that container. This makes
+ModelStreamer send requests to `endpoint/bucket/key`. The generator's
 `object_storage_endpoint_url` and `object_storage_region_name` configure the
 `S3Client` index read; shard reads use RunAI's separate configuration.
+
+If a streamed refit fails with `File access error` during shard metadata reads,
+set `RUNAI_STREAMER_LOG_TO_STDERR=1` on the engine container to see the native
+reader's shard and S3 error details. The index can be readable through
+`S3Client` while ModelStreamer fails its first ranged shard read.
 
 With `MX_REFIT_FULL_STREAMING=true`, vLLM can stream a new, non-checksummed full
 HF checkpoint directly from indexed S3 shards through its existing graph-safe
@@ -996,13 +1121,39 @@ metadata to separate load-time ties from runtime-only aliases such as WNA16's
 `w13_weight` and `w2_weight`. Capture and checkpoint loading reconnect only the
 load-time slots; native post-processing recreates runtime aliases. Missing
 load-time slots still fail restoration, and final runtime identity and storage
-validation remains required.
+validation remains required. A runtime-only slot that shares its tensor with a
+load-time slot (an MoE kernel's `e_score_correction_bias` holding the router's
+bias parameter) keeps the live tensor during reload and is written by the
+load-time slot's copy-back, so it is not a capture destination or a coverage
+requirement of its own.
 
 During geometry capture, writes to live registered parameter or buffer storage,
 including views and detached aliases, are rejected before execution and reported
 as unsupported sources. Lazy-source copies remain record-only, and independent
-scratch tensors may still be mutated. The guard ends when capture exits; it does
-not change installation or native post-load processing.
+scratch tensors may still be mutated. A loader write over destination bytes that
+a source was already copied into is also rejected: replaying the copy alone
+would install the value before that write. The check compares the byte runs
+each strided view addresses, so zeroing a column beside a copied column is
+allowed. With ordered source replay, a write that recomputes the whole
+destination from itself (vLLM's `composed_weight_loader`, which stores Mamba2's
+`A = -exp(A_log)`, or an in-place scale such as
+`param.data.copy_(w).mul_(scale)`) is instead recorded as the copy's epilogue,
+the aten operations between the copy and the write, and installation runs it on
+the destination right after the copy lands, assigning its value with `copy_`'s
+broadcasting as the loader did. Writes that read other non-scalar tensors, cover
+part of the destination, or follow another copy into the same destination stay
+unsupported. Capture also rejects an epilogue that replay could not reproduce:
+
+- its value does not broadcast to the destination, or the write is an in-place
+  view op such as `squeeze_`, which changes only metadata;
+- a later copy, under any name, lands in bytes the destination shares;
+- the destination holds bytes from a non-zero write that no copy recorded;
+- the value it writes was changed after it was computed, by a write to its
+  storage directly or through a view.
+
+Zeroing destination bytes that no copy wrote, such as vocabulary padding, is
+allowed because replay starts every destination from zeros. The guard ends when
+capture exits; it does not change native post-load processing.
 
 Load-layout capture caches a deep copy of the result and returns another deep
 copy on a cache hit, preserving shared references within each result while
@@ -1757,3 +1908,34 @@ run ID, namespace, GitHub run ID/attempt and image/environment settings. Rerunni
 the whole GitHub workflow uses a new attempt and does not recover an older retained
 namespace. Never delete the shared model prefix or bucket. Every fresh run
 has isolated server/Redis state and empty worker volumes.
+
+`inference/prefetch.py` provides optional discovery for the shared stage worker;
+it has no separate subprocess or control-plane connection. Idle workers check
+explicit commands before polling, and the cache owner stages registered targets
+through the existing generator client. S3 speculation uses the same canonical
+checkpoint preparer before registration. Adoption also renames the prepared target
+in the preserved-base record, so a sibling request can restore the still-serving
+base before activation. Preparation, install and cache-head locks
+protect the served base; a background target never advances again before activation.
+The shared stage-process supervisor handles startup, replacement, and shutdown.
+
+The optional in-place checkpoint installer uses `inference/staging.py` for
+nonzero XOR offsets and values, and vLLM `inplace.py` / `sparse_experts.py` for
+layout-aware installation. It preserves live addresses and zero-initializes
+reload temporaries, including padding. Peers agree on sparse layouts and drain
+remaining collective reads on local failure; failed installs are not atomic.
+
+In-place installation retains its validated `StagedDelta` mapping through the
+install and final rank agreement. The installer accepts that mapping directly,
+so validation and installation cannot diverge on a second open. Standalone and
+overlay mappings are opened in a coordinated phase before install preflight;
+locally owned mappings close on every exit, after GPU synchronization on success.
+Ranks also agree on backend eligibility and staging-reader allocation before
+any staged-byte gather or live write. A local setup failure closes pending readers
+and makes every rank use the checkpoint reload fallback.
+
+The opt-in GPU regression `MX_TEST_INDEXER_PAIR_RELOAD=1 pytest tests/gpu/test_indexer_pair_reload.py`
+(from `modelexpress_client/python`) exercises real vLLM FP8 pair loading and
+layerwise reload accounting for completed and stranded pairs, including final
+fused values, one-time processing, and original storage preservation. It requires
+CUDA and vLLM; a skipped local run does not qualify these paths.

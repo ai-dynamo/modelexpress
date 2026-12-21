@@ -1,8 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-#![allow(clippy::expect_used)]
-
 use modelexpress_common::{
     artifact_manifest::ArtifactManifest,
     grpc::p2p::worker_metadata::SourcePayload,
@@ -17,7 +15,7 @@ use std::fs;
 
 fn base_identity() -> SourceIdentity {
     SourceIdentity {
-        mx_version: "0.8.0".to_string(),
+        mx_version: "0.10.0".to_string(),
         mx_source_type: MxSourceType::Weights as i32,
         model_name: "Qwen/Qwen3.5-0.8B".to_string(),
         backend_framework: BackendFramework::Vllm as i32,

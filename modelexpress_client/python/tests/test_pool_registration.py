@@ -637,6 +637,135 @@ class TestRawDescriptorMemType:
         on_transfer_start.assert_not_called()
 
 
+class TestPerTensorAliasedRegistration:
+    """Per-tensor registration describes each physical range to NIXL once.
+
+    Tied weights (e.g. embed_tokens.weight and lm_head.weight) reach the
+    manager as two names for one storage. Registering the same range twice
+    publishes agent metadata a receiving agent refuses to load, so the
+    duplicate must be dropped from registration while both names stay in the
+    published manifest.
+    """
+
+    @staticmethod
+    def _make_manager(backend=None) -> NixlTransferManager:
+        mgr = NixlTransferManager(
+            agent_name="test",
+            device_id=0,
+            accelerator_backend=backend or _StandInCudaBackend(),
+        )
+        mgr._agent = MagicMock()
+        mgr._agent.get_agent_metadata.return_value = b"metadata"
+        return mgr
+
+    def test_exact_alias_registers_one_range_and_keeps_both_names(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("MX_POOL_REG", "0")
+        weight = torch.arange(16, dtype=torch.float32)
+        mgr = self._make_manager()
+
+        assert mgr.register_tensors({"first": weight, "second": weight}) == (
+            b"metadata"
+        )
+
+        mgr._agent.register_memory.assert_called_once_with(
+            [weight], backends=["UCX"]
+        )
+        descriptors = {d.name: (d.addr, d.size) for d in mgr.tensor_descriptors}
+        assert descriptors == {
+            "first": (weight.data_ptr(), weight.nbytes),
+            "second": (weight.data_ptr(), weight.nbytes),
+        }
+        assert mgr._tensors["first"] is weight
+        assert mgr._tensors["second"] is weight
+
+    def test_distinct_tensor_objects_on_one_storage_register_once(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("MX_POOL_REG", "0")
+        storage = torch.arange(16, dtype=torch.float32)
+        embed = storage.view(4, 4)
+        lm_head = storage.view(4, 4)
+        mgr = self._make_manager()
+
+        mgr.register_tensors({"embed.weight": embed, "lm_head.weight": lm_head})
+
+        mgr._agent.register_memory.assert_called_once_with(
+            [embed], backends=["UCX"]
+        )
+        assert [d.name for d in mgr.tensor_descriptors] == [
+            "embed.weight",
+            "lm_head.weight",
+        ]
+
+    @pytest.mark.parametrize("view_first", [True, False])
+    def test_view_inside_another_tensor_reuses_its_range(
+        self, monkeypatch, view_first
+    ):
+        monkeypatch.setenv("MX_POOL_REG", "0")
+        parent = torch.arange(16, dtype=torch.float32)
+        view = parent[4:8]
+        entries = [("view", view), ("parent", parent)]
+        if not view_first:
+            entries.reverse()
+        mgr = self._make_manager()
+
+        mgr.register_tensors(dict(entries))
+
+        mgr._agent.register_memory.assert_called_once_with(
+            [parent], backends=["UCX"]
+        )
+        assert {d.name for d in mgr.tensor_descriptors} == {"view", "parent"}
+        assert mgr._base_registration_ranges == [
+            (parent.data_ptr(), parent.data_ptr() + parent.nbytes)
+        ]
+
+    def test_nonoverlapping_views_still_register_separately(self, monkeypatch):
+        monkeypatch.setenv("MX_POOL_REG", "0")
+        storage = torch.arange(16, dtype=torch.float32)
+        low, high = storage[:8], storage[8:]
+        mgr = self._make_manager()
+
+        mgr.register_tensors({"low": low, "high": high})
+
+        mgr._agent.register_memory.assert_called_once_with(
+            [low, high], backends=["UCX"]
+        )
+
+    def test_force_per_tensor_dedupes_aliases(self, monkeypatch):
+        monkeypatch.setenv("MX_POOL_REG", "1")
+        weight = MagicMock(wraps=torch.arange(16, dtype=torch.float32))
+        weight.is_cuda = True
+        mgr = self._make_manager()
+        mgr._find_cuda_allocations = MagicMock()
+
+        mgr.register_tensors(
+            {"first": weight, "second": weight}, force_per_tensor=True
+        )
+
+        mgr._find_cuda_allocations.assert_not_called()
+        mgr._agent.register_memory.assert_called_once_with(
+            [weight], backends=["UCX"]
+        )
+
+    def test_host_alias_registers_one_dram_range(self, monkeypatch):
+        monkeypatch.setenv("MX_POOL_REG", "0")
+        weight = torch.arange(16, dtype=torch.float32)
+        mgr = NixlTransferManager(agent_name="test", device_id=3)
+        mgr._agent = MagicMock()
+        mgr._agent.get_agent_metadata.return_value = b"metadata"
+
+        mgr.register_tensors({"first": weight, "second": weight})
+
+        mgr._agent.register_memory.assert_called_once_with(
+            [(weight.data_ptr(), weight.nbytes, 0, "")],
+            mem_type="DRAM",
+            backends=["UCX"],
+        )
+        assert [d.name for d in mgr.tensor_descriptors] == ["first", "second"]
+
+
 class TestHostMemoryRegistration:
     @staticmethod
     def _make_manager() -> NixlTransferManager:
@@ -777,7 +906,7 @@ class TestHostMemoryRegistration:
         mgr._agent.transfer.assert_not_called()
         mgr._agent.release_xfer_handle.assert_called_once_with("vram-handle")
 
-    def test_receive_release_failure_keeps_releasing_and_original_error(
+    def test_receive_failure_retains_requests_and_original_error(
         self, monkeypatch
     ):
         gpu = self._gpu_stand_in()
@@ -799,9 +928,16 @@ class TestHostMemoryRegistration:
                 remote_agent_name="source",
             )
 
-        assert mgr._agent.release_xfer_handle.call_args_list == [
-            call("vram-handle"),
-            call("dram-handle"),
+        mgr._agent.release_xfer_handle.assert_not_called()
+        mgr._agent.check_xfer_state.return_value = "DONE"
+        with pytest.raises(RuntimeError, match="busy"):
+            mgr.shutdown()
+        assert mgr.receive_cleanup_pending
+        mgr._agent.release_xfer_handle.side_effect = None
+        agent = mgr._agent
+        mgr.shutdown()
+        assert agent.release_xfer_handle.call_args_list == [
+            call("vram-handle"), call("vram-handle"), call("dram-handle"),
         ]
 
     def test_descriptors_record_memory_type_and_host_device(self):
@@ -854,6 +990,29 @@ class TestHostMemoryRegistration:
             call([(gpu.data_ptr(), 16, 3, "")], mem_type="VRAM", backends=["UCX"]),
             call([(host.data_ptr(), 8, 0, "")], mem_type="DRAM", backends=["UCX"]),
         ]
+
+    def test_arena_host_aliases_register_one_dram_range(self):
+        gpu = self._gpu_stand_in()
+        host = torch.zeros(2, dtype=torch.float32)
+
+        class FakeArena:
+            live_allocation_count = 1
+
+            def registered_range(self):
+                return gpu.data_ptr(), 16
+
+        mgr = self._make_manager()
+        mgr.register_arena(FakeArena(), {"gpu": gpu, "h1": host, "h2": host})
+
+        dram_calls = [
+            c
+            for c in mgr._agent.register_memory.call_args_list
+            if c.kwargs.get("mem_type") == "DRAM"
+        ]
+        assert len(dram_calls) == 1
+        assert dram_calls[0].args[0] == [(host.data_ptr(), host.nbytes, 0, "")]
+        names = {d.name for d in mgr._tensor_descriptors}
+        assert {"gpu", "h1", "h2"} <= names
 
     def test_appended_host_tensor_registers_and_deregisters_as_dram(self, monkeypatch):
         monkeypatch.setenv("MX_POOL_REG", "0")
@@ -1081,49 +1240,50 @@ class TestReceiveFromSourceManifestValidation:
                 remote_agent_name="dummy",
             )
 
-    def test_unmatched_name_skips_silently(self, monkeypatch):
-        # No matching local tensor for the source's "w". Loop should `continue`
-        # without raising; the caller decides whether the empty match list is
-        # an error. We just verify the validation doesn't fire spuriously.
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_local_only_tensor_raises_in_every_mode(self, monkeypatch, strict):
+        # "lm_head" would keep its dummy values while RDMA reports success, so a
+        # same-family receive fails closed too.
+        embed = torch.full((4,), 7.0)
+        lm_head = torch.full((4,), -1.0)
         mgr = self._make_manager(
-            monkeypatch, {"x": torch.zeros(1, dtype=torch.float32)}
+            monkeypatch, {"embed": embed, "lm_head": lm_head}
         )
-        wrong_name = TensorDescriptor(
-            name="w",
-            addr=0x1000,
-            size=4,
-            device_id=0,
-            dtype="torch.float32",
-        )
-        # Empty match -> early-return (0, 0, 0.0); no exception.
-        result = mgr.receive_from_source(
-            source_metadata=b"",
-            source_tensors=[wrong_name],
-            remote_agent_name="dummy",
-        )
-        assert result == (0, 0, 0.0)
-
-    def test_unmatched_name_warns(self, monkeypatch, caplog):
-        # Unmatched names stay non-fatal but are surfaced: an unmatched local
-        # tensor keeps its init values.
-        mgr = self._make_manager(
-            monkeypatch, {"x": torch.zeros(1, dtype=torch.float32)}
-        )
-        wrong_name = TensorDescriptor(
-            name="w",
-            addr=0x1000,
-            size=4,
-            device_id=0,
-            dtype="torch.float32",
-        )
-        with caplog.at_level(logging.WARNING, logger="modelexpress.nixl_transfer"):
+        with pytest.raises(
+            ManifestMismatchError,
+            match=r"1 local-only \(first: \['lm_head'\]\), 0 source-only",
+        ):
             mgr.receive_from_source(
                 source_metadata=b"",
-                source_tensors=[wrong_name],
+                source_tensors=[
+                    TensorDescriptor("embed", 0x1000, 16, 0, str(embed.dtype))
+                ],
+                remote_agent_name="dummy",
+                require_exact_match=strict,
+            )
+        mgr._agent.prep_xfer_dlist.assert_not_called()
+        assert torch.equal(lm_head, torch.full((4,), -1.0))
+
+    def test_source_only_tensor_warns_without_raising(self, monkeypatch, caplog):
+        # A source-only tensor leaves nothing on the target uninitialized.
+        monkeypatch.setattr(torch.cuda, "synchronize", lambda *args, **kwargs: None)
+        local = torch.zeros(1, dtype=torch.float32)
+        mgr = self._make_manager(monkeypatch, {"w": local})
+        mgr._agent.prep_xfer_dlist.side_effect = ["src", "dst"]
+        mgr._agent.make_prepped_xfer.return_value = "handle"
+        mgr._agent.check_xfer_state.return_value = "DONE"
+        with caplog.at_level(logging.WARNING, logger="modelexpress.nixl_transfer"):
+            result = mgr.receive_from_source(
+                source_metadata=b"",
+                source_tensors=[
+                    TensorDescriptor("w", 0x1000, 4, 0, "torch.float32"),
+                    TensorDescriptor("extra", 0x2000, 4, 0, "torch.float32"),
+                ],
                 remote_agent_name="dummy",
             )
+        assert result[:2] == (4, 1)
         assert any(
-            "1 local-only (first: ['x']), 1 source-only (first: ['w'])"
+            "1 tensors this target does not register (first: ['extra'])"
             in rec.getMessage()
             for rec in caplog.records
         )
@@ -1146,7 +1306,7 @@ class TestReceiveFromSourceManifestValidation:
             device_id=0,
             dtype="torch.float32",
         )
-        with pytest.raises(ManifestMismatchError, match="heterogeneous transfer"):
+        with pytest.raises(ManifestMismatchError, match="Tensor name mismatch"):
             mgr.receive_from_source(
                 source_metadata=b"",
                 source_tensors=[src],
@@ -1209,7 +1369,7 @@ class TestReceiveFromSourceManifestValidation:
                 dtype="torch.float32",
             ),
         ]
-        with pytest.raises(ManifestMismatchError, match="heterogeneous transfer"):
+        with pytest.raises(ManifestMismatchError, match="Tensor name mismatch"):
             mgr.receive_from_source(
                 source_metadata=b"",
                 source_tensors=src,
@@ -1230,7 +1390,7 @@ class TestReceiveFromSourceManifestValidation:
             device_id=0,
             dtype="torch.float32",
         )
-        with pytest.raises(ManifestMismatchError, match="heterogeneous transfer"):
+        with pytest.raises(ManifestMismatchError, match="Tensor name mismatch"):
             mgr.receive_from_source(
                 source_metadata=b"",
                 source_tensors=[src],
@@ -1242,8 +1402,8 @@ class TestReceiveFromSourceManifestValidation:
         # Identical name sets must clear the name-mismatch guard: with only "w"
         # on both sides and require_exact_match=True, execution proceeds past the
         # guard to the size check, which here fails on a deliberate size skew.
-        # A ManifestMismatchError about "heterogeneous transfer" would mean the
-        # name guard fired spuriously; a "size mismatch" proves it did not.
+        # A "Tensor name mismatch" error would mean the name guard fired
+        # spuriously; a "size mismatch" proves it did not.
         local = torch.zeros(10, dtype=torch.float32)
         mgr = self._make_manager(monkeypatch, {"w": local})
         src = TensorDescriptor(
@@ -1467,7 +1627,7 @@ class TestAddresslessTensorTransfers:
 
     @pytest.mark.parametrize("strict", [False, True])
     @pytest.mark.parametrize("mixed", [False, True])
-    def test_unallocated_source_is_partial_or_rejected(
+    def test_unallocated_source_is_rejected_for_allocated_target(
         self, monkeypatch, strict, mixed
     ):
         source_tensors = {"w": torch.empty(1, device="meta")}
@@ -1478,29 +1638,18 @@ class TestAddresslessTensorTransfers:
         source = self._manager(monkeypatch, source_tensors)
         target = self._manager(monkeypatch, local_tensors)
         outcomes = self._outcomes(monkeypatch)
-        kwargs = dict(
-            source_metadata=b"metadata",
-            source_tensors=source.tensor_descriptors,
-            remote_agent_name="source",
-            require_exact_match=strict,
-        )
 
-        if strict:
-            with pytest.raises(ManifestMismatchError, match="w.*source.*address"):
-                target.receive_from_source(**kwargs)
-            target._agent.prep_xfer_dlist.assert_not_called()
-            assert outcomes == ["rejected"]
-        else:
-            result = target.receive_from_source(**kwargs)
-            assert result[:2] == (8 if mixed else 0, 2 if mixed else 1)
-            assert outcomes == ["partial"]
-            if mixed:
-                assert target._agent.prep_xfer_dlist.call_args_list[0].kwargs[
-                    "xfer_list"
-                ] == [(source_tensors["live"].data_ptr(), 8, 0)]
-            else:
-                target._agent.prep_xfer_dlist.assert_not_called()
-            assert local_tensors["w"].item() == 7.0
+        with pytest.raises(ManifestMismatchError, match="w.*source.*address"):
+            target.receive_from_source(
+                source_metadata=b"metadata",
+                source_tensors=source.tensor_descriptors,
+                remote_agent_name="source",
+                require_exact_match=strict,
+            )
+
+        target._agent.prep_xfer_dlist.assert_not_called()
+        assert outcomes == ["rejected"]
+        assert local_tensors["w"].item() == 7.0
 
     @pytest.mark.parametrize("strict", [False, True])
     def test_unallocated_destination_is_rejected(self, monkeypatch, strict):
@@ -1634,17 +1783,20 @@ class TestReceiveOutcomeLabelsAtTheCallSite:
         assert spy.receives == ["complete"]
         assert spy.errors == []
 
-    def test_a_name_diff_counts_one_partial_and_not_a_complete(self, monkeypatch):
-        # A local-only tensor keeps its dummy values while the transfer still
-        # returns success, which is the whole reason `partial` exists.
+    def test_a_source_only_diff_counts_one_partial_and_not_a_complete(
+        self, monkeypatch
+    ):
         local = torch.zeros(4, dtype=torch.float32)
         spy = self._spy(monkeypatch)
-        mgr = self._manager(monkeypatch, {"w": local, "unmatched": local})
+        mgr = self._manager(monkeypatch, {"w": local})
         self._arm(mgr, "DONE")
 
         mgr.receive_from_source(
             source_metadata=b"",
-            source_tensors=[self._matching("w", local)],
+            source_tensors=[
+                self._matching("w", local),
+                self._matching("unmatched", local),
+            ],
             remote_agent_name="source",
         )
 
@@ -1655,7 +1807,7 @@ class TestReceiveOutcomeLabelsAtTheCallSite:
         # Returns (0, 0, 0.0) -- success to the caller, nothing moved on the wire.
         local = torch.zeros(4, dtype=torch.float32)
         spy = self._spy(monkeypatch)
-        mgr = self._manager(monkeypatch, {"x": local})
+        mgr = self._manager(monkeypatch, {})
 
         assert mgr.receive_from_source(
             source_metadata=b"",
@@ -1726,6 +1878,8 @@ class TestReceiveOutcomeLabelsAtTheCallSite:
 
         assert spy.errors == ["timeout"]
         assert spy.receives == []
+        mgr._agent.check_xfer_state.return_value = "DONE"
+        mgr.shutdown()
 
     def test_an_err_status_counts_a_status_error_and_no_receive(self, monkeypatch):
         local = torch.zeros(4, dtype=torch.float32)
@@ -1742,6 +1896,8 @@ class TestReceiveOutcomeLabelsAtTheCallSite:
 
         assert spy.errors == ["status_error"]
         assert spy.receives == []
+        mgr._agent.check_xfer_state.return_value = "DONE"
+        mgr.shutdown()
 
     # The batched reshard path (`await_read_batches` -> `_wait_for_xfers`) has its
     # own copy of the two failure classifications. Driving the wait directly keeps

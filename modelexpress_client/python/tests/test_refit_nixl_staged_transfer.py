@@ -34,9 +34,9 @@ from modelexpress_rl.refit.reshard.types import (
 from modelexpress_rl.refit.reshard.verify import tensor_digest
 from modelexpress_rl.inference.adapter import TrainerSourceShard
 from modelexpress_rl.inference.methods import LoadTimeTensorNixlUpdateMethod
+from modelexpress_rl.inference.nixl_peer import load_agent_metadata
 from modelexpress_rl.inference.nixl_staged_transfer import (
     _SourceBinding,
-    _load_agent_metadata,
     _NixlStagedTransfer,
     _PreparedBoundedTransfer,
     _PreparedNixlTransfer,
@@ -235,7 +235,7 @@ def test_fixed_mode_updates_receive_changed_values(harness, monkeypatch, failure
     manager = transfer._manager
     monkeypatch.setattr(transfer, "_device", torch.device("cpu"))
     monkeypatch.setattr(
-        transfer_module, "registered_buffer_alloc_scope", lambda _backend: nullcontext()
+        transfer_module, "registered_buffer_alloc_scope", lambda _backend, **_: nullcontext()
     )
     capture_failure = False
 
@@ -472,11 +472,11 @@ def test_load_agent_metadata_validates_embedded_agent_identity():
             calls.append(metadata)
             return b"agent-a"
 
-    _load_agent_metadata(_Manager(), {"agent-a": b"metadata"})
+    load_agent_metadata(_Manager(), {"agent-a": b"metadata"})
     assert calls == [b"metadata"]
 
     with pytest.raises(RuntimeError, match="does not match its manifest"):
-        _load_agent_metadata(_Manager(), {"agent-b": b"metadata"})
+        load_agent_metadata(_Manager(), {"agent-b": b"metadata"})
 
 
 def test_transformed_source_is_fully_reconstructed_for_verification(monkeypatch):
@@ -643,7 +643,7 @@ def test_transfer_manager_is_closed_after_failed_init_and_only_once(monkeypatch)
 
 def test_registered_workspace_is_reused_only_for_the_same_layout(monkeypatch):
     monkeypatch.setattr(
-        transfer_module, "registered_buffer_alloc_scope", lambda _backend: nullcontext()
+        transfer_module, "registered_buffer_alloc_scope", lambda _backend, **_: nullcontext()
     )
     transfer = object.__new__(_NixlStagedTransfer)
     transfer._weight_update_plan = None
@@ -1154,7 +1154,7 @@ def test_staging_synchronizes_and_allocates_through_the_device_backend(
     monkeypatch.setattr(
         transfer_module,
         "registered_buffer_alloc_scope",
-        lambda backend: scopes.append(backend) or nullcontext(),
+        lambda backend, *, device: scopes.append((backend, device)) or nullcontext(),
     )
     transfer = object.__new__(_NixlStagedTransfer)
     transfer._device = torch.device("xpu", 1)
@@ -1164,7 +1164,7 @@ def test_staging_synchronizes_and_allocates_through_the_device_backend(
         pass
 
     assert xpu_backend.synchronize_calls == [1]
-    assert scopes == [xpu_backend]
+    assert scopes == [(xpu_backend, torch.device("xpu", 1))]
 
 
 def test_host_device_staging_needs_no_backend(monkeypatch, xpu_backend):

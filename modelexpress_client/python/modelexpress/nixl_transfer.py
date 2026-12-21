@@ -46,10 +46,12 @@ logger = logging.getLogger("modelexpress.nixl_transfer")
 NIXL_AVAILABLE = False
 NixlAgent = None
 nixl_agent_config = None
+_NIXL_NOT_POSTED_ERRORS: tuple[type[Exception], ...] = ()
 _nixl_api = load_nixl_api()
 if _nixl_api is not None:
     NixlAgent = _nixl_api.nixl_agent
     nixl_agent_config = _nixl_api.nixl_agent_config
+    _NIXL_NOT_POSTED_ERRORS = (_nixl_api.nixlBind.nixlNotPostedError,)
     NIXL_AVAILABLE = True
 
 
@@ -147,9 +149,45 @@ class PostedRead:
     posted_at: float = field(default_factory=time.perf_counter)
 
 
+@dataclass
+class _PendingWeightRead:
+    tensors: dict[str, torch.Tensor]
+    handles: list[Any] = field(default_factory=list)
+    descriptors: list[Any] = field(default_factory=list)
+    submitted: int = 0
+    completed: bool = False
+    release_source: Callable[[], None] | None = None
+
+
 def _has_memory_range(size: int, addr: int) -> bool:
     """True when a tensor owns allocated bytes that can be registered and read."""
     return size > 0 and addr != 0
+
+
+def _outermost_descriptors(
+    descriptors: list[TensorDescriptor],
+) -> list[TensorDescriptor]:
+    """Descriptors whose range is not inside another descriptor's range.
+
+    Tied weights and views reach per-tensor registration as several names for
+    the same bytes. NIXL rejects agent metadata that describes one region more
+    than once, so only the outermost range of each nested group is registered;
+    a contained tensor is still reachable through it. Exact duplicates keep the
+    first entry. Partially overlapping ranges are both kept. Input order is
+    preserved.
+    """
+    keep: set[int] = set()
+    max_end = -1
+    order = sorted(
+        range(len(descriptors)),
+        key=lambda i: (descriptors[i].addr, -descriptors[i].size, i),
+    )
+    for i in order:
+        end = descriptors[i].addr + descriptors[i].size
+        if end > max_end:
+            keep.add(i)
+            max_end = end
+    return [d for i, d in enumerate(descriptors) if i in keep]
 
 
 def _spanning_descriptors(
@@ -225,11 +263,17 @@ class NixlTransferManager:
         # has been observed on a transfer this manager issued.
         self._data_plane_error: str | None = None
         self._atexit_registered = False
+        self._pending_weight_read: _PendingWeightRead | None = None
 
     @property
     def agent_name(self) -> str:
         """Get NIXL agent name."""
         return self._agent_name
+
+    @property
+    def accelerator_backend(self) -> AcceleratorBackend:
+        """Backend that classified and registered this agent's tensors."""
+        return self._accelerator_backend
 
     @property
     def backends(self) -> list[str]:
@@ -354,8 +398,17 @@ class NixlTransferManager:
         """Register manager-owned process teardown once."""
         if self._atexit_registered:
             return
-        atexit.register(self.shutdown)
+        atexit.register(self._shutdown_at_exit)
         self._atexit_registered = True
+
+    def _shutdown_at_exit(self) -> None:
+        self._atexit_registered = False
+        try:
+            self.shutdown()
+        except Exception as exc:
+            if not self.receive_cleanup_pending:
+                raise
+            logger.warning("Model READ cleanup incomplete at process exit: %s", exc)
 
     def _build_tensor_descriptors(
         self, tensors: dict[str, torch.Tensor]
@@ -418,7 +471,7 @@ class NixlTransferManager:
         return self._accelerator_backend.nixl_mem_type
 
     def _register_dram_descriptors(self, descriptors: list[TensorDescriptor]) -> Any:
-        """Register host-memory tensors as NIXL DRAM, one region per tensor."""
+        """Register host-memory tensors as NIXL DRAM, one region per outermost range."""
         not_dram = [
             d.name for d in descriptors if d.mem_type != p2p_pb2.TENSOR_MEMORY_TYPE_DRAM
         ]
@@ -480,12 +533,7 @@ class NixlTransferManager:
             if _has_memory_range(descriptor.size, descriptor.addr)
             and descriptor.mem_type == p2p_pb2.TENSOR_MEMORY_TYPE_DRAM
         ]
-        vram_names = {descriptor.name for descriptor in vram_descriptors}
-        vram_tensors = [
-            tensor
-            for name, tensor in self._tensors.items()
-            if name in vram_names
-        ]
+        vram_tensors = [self._tensors[d.name] for d in vram_descriptors]
 
         # Phase 1: Discover CUDA allocation boundaries (if pool reg enabled)
         alloc_discovery_start = time.perf_counter()
@@ -544,25 +592,30 @@ class NixlTransferManager:
                 (base, base + size) for base, size in allocations
             ]
         elif vram_tensors:
+            outermost = _outermost_descriptors(vram_descriptors)
             self._registered_memory.append(
                 self._agent.register_memory(
-                    vram_tensors, backends=self._backends
+                    [self._tensors[d.name] for d in outermost],
+                    backends=self._backends,
                 )
             )
-            reg_count = len(vram_tensors)
+            reg_count = len(outermost)
             self._base_registration_ranges = [
-                (d.addr, d.addr + d.size) for d in vram_descriptors
+                (d.addr, d.addr + d.size) for d in outermost
             ]
         else:
             reg_count = 0
             self._base_registration_ranges = []
+        dram_reg_count = 0
         if dram_descriptors:
+            dram_outermost = _outermost_descriptors(dram_descriptors)
             self._registered_memory.append(
-                self._register_dram_descriptors(dram_descriptors)
+                self._register_dram_descriptors(dram_outermost)
             )
-            reg_count += len(dram_descriptors)
+            dram_reg_count = len(dram_outermost)
+            reg_count += dram_reg_count
             self._base_registration_ranges += [
-                (d.addr, d.addr + d.size) for d in dram_descriptors
+                (d.addr, d.addr + d.size) for d in dram_outermost
             ]
         nixl_reg_time = time.perf_counter() - nixl_reg_start
 
@@ -584,7 +637,9 @@ class NixlTransferManager:
             f"get_metadata={metadata_time:.3f}s [{len(self._metadata)} bytes])"
         )
         logger.info(
-            f"Registered {reg_count} regions from {len(tensor_descriptors)} tensors "
+            f"Registered {reg_count} regions "
+            f"({reg_count - dram_reg_count} VRAM, {dram_reg_count} DRAM) "
+            f"from {len(tensor_descriptors)} tensors "
             f"({reduction:.1f}% reduction), {total_bytes / 1e9:.2f} GB total"
         )
 
@@ -750,6 +805,7 @@ class NixlTransferManager:
         """
         if self._agent is None:
             raise RuntimeError("NIXL agent not initialized")
+        self._cleanup_weight_read()
         removed = {name for name in names if name in self._appended_registrations}
         if not removed:
             return
@@ -906,12 +962,14 @@ class NixlTransferManager:
             )
         )
         self._base_registration_ranges = [(base, base + used)]
+        dram_outermost = []
         if dram_descriptors:
+            dram_outermost = _outermost_descriptors(dram_descriptors)
             self._registered_memory.append(
-                self._register_dram_descriptors(dram_descriptors)
+                self._register_dram_descriptors(dram_outermost)
             )
             self._base_registration_ranges += [
-                (d.addr, d.addr + d.size) for d in dram_descriptors
+                (d.addr, d.addr + d.size) for d in dram_outermost
             ]
         nixl_reg_time = time.perf_counter() - nixl_reg_start
 
@@ -923,11 +981,13 @@ class NixlTransferManager:
         reduction = (1 - 1 / len(tensor_descriptors)) * 100 if tensor_descriptors else 0
         logger.info(
             f"[TIMING] register_arena: {nixl_reg_time + metadata_time:.3f}s total "
-            f"(nixl_register={nixl_reg_time:.3f}s [1 region, {used / 1e9:.2f} GB], "
+            f"(nixl_register={nixl_reg_time:.3f}s "
+            f"[1 arena region, {used / 1e9:.2f} GB, {len(dram_outermost)} DRAM], "
             f"get_metadata={metadata_time:.3f}s [{len(self._metadata)} bytes])"
         )
         logger.info(
-            f"Registered arena as 1 region from {len(tensor_descriptors)} tensors "
+            f"Registered arena as 1 region ({len(dram_outermost)} DRAM regions "
+            f"beside it) from {len(tensor_descriptors)} tensors "
             f"({reduction:.1f}% reduction), {total_bytes / 1e9:.2f} GB live in "
             f"{used / 1e9:.2f} GB arena bump range"
         )
@@ -1134,6 +1194,19 @@ class NixlTransferManager:
         self._remote_agents.setdefault(remote_agent_name, None)
         return remote_agent_name
 
+    def send_local_metadata(self, host: str, port: int) -> None:
+        """Advertise this agent to an existing NIXL metadata listener."""
+        self._agent.send_local_metadata(ip_addr=_resolve_metadata_host(host, port), port=port)
+
+    def has_remote_metadata(self, agent_name: str) -> bool:
+        return self._agent.check_remote_metadata(agent_name)
+
+    def send_notification(self, agent_name: str, message: bytes) -> None:
+        self._agent.send_notif(agent_name, message)
+
+    def receive_notifications(self) -> dict[str, list[bytes]]:
+        return self._agent.get_new_notifs(backends=self._backends)
+
     def remove_remote_agent(self, remote_agent_name: str) -> bool:
         """Disconnect from a remote agent and drop its cached metadata.
 
@@ -1185,6 +1258,7 @@ class NixlTransferManager:
         require_exact_match: bool = False,
         destination_tensors: dict[str, torch.Tensor] | None = None,
         on_transfer_start: Callable[[], None] | None = None,
+        release_source: Callable[[], None] | None = None,
     ) -> tuple[int, int, float]:
         """
         Receive weights from a remote source via NIXL RDMA.
@@ -1204,30 +1278,36 @@ class NixlTransferManager:
             remote_agent_name: If set, use this pre-loaded agent (P2P mode)
                 instead of calling add_remote_agent with source_metadata
                 (centralized mode)
-            require_exact_match: When True, require the source manifest and the
-                locally registered tensors to name the exact same set and reject
-                a zero-match transfer. Used for cross-family (heterogeneous)
-                transfers where a name diff can mean vendor-specific hidden or
-                derived tensors, which would otherwise leave part or all of the
-                target at dummy values while RDMA reports success. Same-family
-                transfers leave this False and tolerate subset transfers.
+            require_exact_match: When True, also reject source-only tensors
+                and a zero-match transfer. Used for cross-family (heterogeneous)
+                transfers, where a name diff can mean vendor-specific hidden or
+                derived tensors. Every mode rejects a local tensor the source
+                does not provide, since it would keep its dummy values while
+                RDMA reports success.
             destination_tensors: Optional registered destination catalog used for
                 name matching. Defaults to the most recently registered catalog.
             on_transfer_start: Optional callback invoked immediately before the
                 NIXL transfer is submitted.
+            release_source: Retain this source lease if READ cleanup is pending;
+                release it only after the outstanding requests can be freed.
 
         Returns:
             Tuple of (total_bytes, total_tensors, duration)
 
         Raises:
             ManifestMismatchError: On a size/dtype mismatch for a shared tensor,
-                or, when ``require_exact_match`` is set, on any tensor-name
-                mismatch, a nonempty source tensor without an address, or a
-                zero-match transfer. A nonempty local tensor without an address
-                is rejected in every mode.
+                a local tensor missing from the source manifest, a nonempty
+                source tensor without an address for an allocated local
+                tensor, or a nonempty local tensor without an address. When
+                ``require_exact_match`` is set, also on source-only tensors, any
+                nonempty source tensor without an address, or a zero-match
+                transfer.
         """
         if self._agent is None:
             raise RuntimeError("NIXL agent not initialized")
+
+        if self.receive_cleanup_pending:
+            raise RuntimeError("Previous model READ cleanup is still pending")
 
         start_time = time.perf_counter()
         self._accelerator_backend.set_device(self._device_id)
@@ -1285,7 +1365,10 @@ class NixlTransferManager:
             matched_tensors += 1
             if not _has_memory_range(src_tensor.size, src_tensor.addr):
                 if src_tensor.size > 0:
-                    if require_exact_match:
+                    local_allocated = _has_memory_range(
+                        local_size, local_tensor.data_ptr()
+                    )
+                    if require_exact_match or local_allocated:
                         transfer_metrics.record_nixl_receive("rejected")
                         raise ManifestMismatchError(
                             f"Tensor '{src_tensor.name}' has {src_tensor.size} "
@@ -1333,38 +1416,28 @@ class NixlTransferManager:
         src_names = {s.name for s in source_tensors}
         local_only = sorted(set(local_tensors) - src_names)
         source_only = sorted(src_names - set(local_tensors))
-        if local_only or source_only:
-            if require_exact_match:
-                # Cross-family transfer: a name diff can mean vendor-specific
-                # hidden or derived tensors, so completing the transfer would
-                # leave the local-only tensors at dummy values while reporting
-                # RDMA success. Fail closed instead.
-                transfer_metrics.record_nixl_receive("rejected")
-                raise ManifestMismatchError(
-                    "Tensor name mismatch on heterogeneous transfer: "
-                    f"{len(local_only)} local-only "
-                    f"(first: {local_only[:5]}), "
-                    f"{len(source_only)} source-only "
-                    f"(first: {source_only[:5]})"
-                )
-            # Completing here leaves the local-only tensors at their dummy
-            # values while the transfer still reports success, so the warning is
-            # the only evidence today. Downgrade the outcome rather than
-            # recording now: this path falls through to the same return as a
-            # clean transfer, and recording here would count the receive twice.
-            receive_result = "partial"
-            # Names, not just counts. A local-only tensor keeps its dummy value
-            # while the transfer still reports success, so this line is the only
-            # thing between a partial load and silently wrong output -- and a
-            # count cannot distinguish "48 harmless empty buffers" from "48
-            # weights that never arrived". The strict branch above already
-            # reports names for exactly this reason.
-            logger.warning(
+        if local_only or (source_only and require_exact_match):
+            # A local-only tensor keeps its dummy values while RDMA reports
+            # success. Buffers are no exception: bare tensors derived from the
+            # weights in process_weights_after_loading are adopted as buffers.
+            # Cross-family transfers also reject source-only tensors, which can
+            # be vendor-specific hidden or derived tensors.
+            transfer_metrics.record_nixl_receive("rejected")
+            raise ManifestMismatchError(
                 "Tensor name mismatch between source manifest and local "
-                "registration: %d local-only (first: %s), "
-                "%d source-only (first: %s)",
-                len(local_only),
-                local_only[:10],
+                f"registration: {len(local_only)} local-only "
+                f"(first: {local_only[:5]}), "
+                f"{len(source_only)} source-only "
+                f"(first: {source_only[:5]})"
+            )
+        if source_only:
+            # Downgrade the outcome rather than recording now: this path falls
+            # through to the same return as a clean transfer, and recording here
+            # would count the receive twice.
+            receive_result = "partial"
+            logger.warning(
+                "Source manifest has %d tensors this target does not register "
+                "(first: %s)",
                 len(source_only),
                 source_only[:10],
             )
@@ -1392,7 +1465,10 @@ class NixlTransferManager:
         # Prepare every group before starting any transfer, so a preparation
         # failure leaves local memory untouched and on_transfer_start unfired.
         prep_start = time.perf_counter()
-        handles = []
+        pending = _PendingWeightRead(local_tensors)
+        self._pending_weight_read = pending
+        handles = pending.handles
+        transfer_failed = False
         try:
             for (remote_mem_type, local_mem_type), (
                 remote_descs,
@@ -1404,12 +1480,14 @@ class NixlTransferManager:
                     mem_type=self._nixl_mem_type_name(remote_mem_type),
                     backends=self._backends,
                 )
+                pending.descriptors.append(src_prepped)
                 dst_prepped = self._agent.prep_xfer_dlist(
                     agent_name="",
                     xfer_list=local_descs,
                     mem_type=self._nixl_mem_type_name(local_mem_type),
                     backends=self._backends,
                 )
+                pending.descriptors.append(dst_prepped)
                 indices = list(range(len(remote_descs)))
                 handles.append(
                     self._agent.make_prepped_xfer(
@@ -1429,11 +1507,24 @@ class NixlTransferManager:
             if on_transfer_start is not None:
                 on_transfer_start()
             for handle in handles:
+                # Submission can raise after posting only part of a request.
+                pending.submitted += 1
                 self._agent.transfer(handle)
             self._wait_for_xfers(handles, timeout_seconds, "Transfer")
+            pending.completed = True
+        except BaseException:
+            transfer_failed = True
+            raise
         finally:
-            for handle in handles:
-                self._release_xfer_handle(handle)
+            try:
+                self._cleanup_weight_read()
+            except Exception as error:
+                pending.release_source = release_source
+                self._register_atexit()
+                self._data_plane_error = f"Model READ cleanup failed: {error}"
+                if not transfer_failed:
+                    raise
+                logger.warning(self._data_plane_error)
 
         # CRITICAL: Synchronize the device to ensure RDMA writes are visible.
         # GPUDirect RDMA writes bypass torch streams, so we must sync.
@@ -1736,10 +1827,51 @@ class NixlTransferManager:
         """Last data-plane failure observed on a transfer, or None."""
         return self._data_plane_error
 
+    @property
+    def receive_cleanup_pending(self) -> bool:
+        return self._pending_weight_read is not None
+
+    def retains_source_read(self, release_source: Callable[[], None]) -> bool:
+        pending = self._pending_weight_read
+        return pending is not None and pending.release_source == release_source
+
+    def _cleanup_weight_read(self) -> None:
+        pending = self._pending_weight_read
+        if pending is None:
+            return
+        while pending.handles:
+            handle = pending.handles[0]
+            if not pending.completed and pending.submitted:
+                try:
+                    state = self._agent.check_xfer_state(handle)
+                except _NIXL_NOT_POSTED_ERRORS:
+                    pass
+                else:
+                    # NIXL latches ERR; it does not prove all UCX writes stopped.
+                    if state in ("ERR", "ERROR", "FAIL"):
+                        raise RuntimeError(
+                            "Model READ cleanup cannot confirm completion after "
+                            f"{state}; resources retained until process exit"
+                        )
+                    if state not in ("DONE", "SUCCESS"):
+                        raise RuntimeError(f"Model READ cleanup is incomplete: {state}")
+            self._agent.release_xfer_handle(handle)
+            pending.handles.pop(0)
+            pending.submitted = max(0, pending.submitted - 1)
+        self._pending_weight_read = None
+        if pending.release_source is not None:
+            try:
+                pending.release_source()
+            except Exception:
+                logger.warning(
+                    "Failed to release completed model READ source lease", exc_info=True,
+                )
+
     def shutdown(self) -> None:
         """Disconnect remote agents before releasing local NIXL resources."""
+        self._cleanup_weight_read()
         if self._atexit_registered:
-            atexit.unregister(self.shutdown)
+            atexit.unregister(self._shutdown_at_exit)
             self._atexit_registered = False
         disconnected = self.disconnect_remote_agents()
         if self._agent is not None:

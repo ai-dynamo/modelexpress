@@ -14,7 +14,7 @@ For technical architecture, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). 
 - **Rust**: Latest stable version (recommended: 1.90+)
 - **Cargo**: Rust's package manager (included with Rust)
 - **protoc**: Protocol Buffers compiler
-- **Python 3.10+** (optional): For the P2P client library
+- **Python 3.11+** (optional): For the P2P client library
 - **C++ compiler** (optional, `g++` or any compiler in `$CXX`): To build the `modelexpress.vmm._alloc_ext` extension that enables the `MX_VMM_ARENA=1` fast path. Without a working compiler the Python install still succeeds and `MX_VMM_ARENA=1` falls back to the pool-reg path at runtime with a warning
 - **Docker** (optional): For containerized deployment
 - **Redis** (optional): For P2P metadata coordination
@@ -206,6 +206,11 @@ Contributions intended to add significant new functionality must follow a more c
 Feature branches use `<username>/feature-name` format, forked from `main`.
 
 ## Python CI prerequisites
+
+The `dev` extra includes the supported Azure SDK versions used by the real-SDK
+refit tests. The protobuf CI matrix and local `pip install -e
+"modelexpress_client/python[dev]"` installs therefore exercise these tests with
+supported dependencies, rather than incidental transitive SDK versions.
 
 The Python protobuf matrix builds and imports `modelexpress.vmm._alloc_ext` before
 running tests. Self-hosted builder images should include `g++`; missing compilers
