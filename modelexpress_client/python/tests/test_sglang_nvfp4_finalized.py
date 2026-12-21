@@ -334,3 +334,49 @@ def test_frozen_registration_lifetime(monkeypatch, failure):
         publish()
         manager.shutdown.assert_not_called()
         assert sessions == [(manager, {})]
+
+
+@pytest.mark.parametrize(
+    "tp,experts,hidden,width", [(1, 7, 512, 256), (3, 12, 1024, 512)]
+)
+def test_layout_from_runtime_without_model_config(
+    monkeypatch, tp, experts, hidden, width
+):
+    class Method:
+        enable_flashinfer_trtllm_moe = True
+        use_flashinfer_trtllm_weight_layout = True
+        load_up_proj_weight_first = False
+        quant_config = SimpleNamespace(group_size=16)
+
+    for module, symbols in (
+        ("sglang.version", SimpleNamespace(__version__="0.5.22")),
+        (
+            "sglang.srt.eplb.expert_location",
+            SimpleNamespace(get_global_expert_location_metadata=lambda: None),
+        ),
+        (
+            "sglang.srt.layers.quantization.modelopt_quant",
+            SimpleNamespace(ModelOptNvFp4FusedMoEMethod=Method),
+        ),
+    ):
+        monkeypatch.setitem(sys.modules, module, symbols)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    layer = SimpleNamespace(
+        w13_weight=torch.empty(experts, 2 * width, hidden // 2, device="meta"),
+        quant_method=Method(),
+        moe_runner_config=SimpleNamespace(is_gated=True),
+        moe_tp_size=tp,
+        moe_tp_rank=0,
+        moe_ep_size=1,
+        use_presharded_weights=False,
+        num_local_experts=experts,
+        intermediate_size_per_partition=width,
+        _expert_storage_rank=0,
+        _num_local_routed=experts,
+    )
+    modules = {"encoder.blocks.42.router.experts": layer}
+    model = SimpleNamespace(named_modules=modules.items)
+    assert gpu._layers(model, tp) == (modules, experts, hidden, width)
+    layer.intermediate_size_per_partition -= 1
+    with pytest.raises(ValueError, match="unqualified"):
+        gpu._layers(model, tp)

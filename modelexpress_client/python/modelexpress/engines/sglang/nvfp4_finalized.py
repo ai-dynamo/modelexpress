@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Frozen NVFP4 expert snapshots for the two-way FlashInfer TRTLLM split."""
 
-import logging
 import math
 import threading
 
@@ -10,7 +9,6 @@ import torch
 
 from .finalized import ExpertTransfer, capture_parameters, check_storage, validate_group
 
-logger = logging.getLogger(__name__)
 _SHUFFLE_LOCK = threading.Lock()
 
 
@@ -62,6 +60,8 @@ def _layers(model, tp):
             or layer.moe_ep_size != 1
             or layer.use_presharded_weights
             or layer.num_local_experts != experts
+            or layer.intermediate_size_per_partition != width
+            or method.quant_config.group_size != 16
             or layer._expert_storage_rank != 0
             or layer._num_local_routed != experts
             or getattr(layer, "inference_moe_w13_interleaved", False)

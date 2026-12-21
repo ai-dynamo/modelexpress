@@ -192,6 +192,6 @@ class Mxfp4Experts(ExpertTransfer):
                 ):
                     raise RuntimeError(f"rebound finalized parameter {prefix}.{key}")
                 setattr(layer, key, torch.nn.Parameter(tensor, requires_grad=False))
-            if hasattr(layer, "_situ_routing_bias_bf16"):
-                layer._situ_routing_bias_bf16 = None
+            # The skipped FlashInfer post-load hook initializes this lazy cache.
+            layer._situ_routing_bias_bf16 = None
         return adapter.after_weight_iter_load(result, finalized_modules=self.layers)

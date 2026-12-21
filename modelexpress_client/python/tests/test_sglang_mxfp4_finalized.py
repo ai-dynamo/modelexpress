@@ -85,6 +85,7 @@ def test_transfer_and_finalize(monkeypatch, rank, packed):
     adapter = Mock()
     result = object()
     plan.postprocess(adapter, result)
+    assert layer._situ_routing_bias_bf16 is None
     adapter.after_weight_iter_load.assert_called_once_with(
         result, finalized_modules={PREFIX: layer}
     )
