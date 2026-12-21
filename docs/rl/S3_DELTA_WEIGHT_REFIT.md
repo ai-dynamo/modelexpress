@@ -350,10 +350,16 @@ checkpoint exists, the receiver reconstructs from the full root.
 
 ## SGLang backend
 
-Use an SGLang build with the `/update_weights_from_modelexpress` endpoint and an
-MX build exposing `get_modelexpress_generator()` in
-`modelexpress_rl.inference.engines.sglang`. The ModelExpress package must be
-installed in each SGLang worker's environment.
+Use [SGLang #42103](https://github.com/sgl-project/sglang/pull/42103) at
+[revision `f4c1520cf5`](https://github.com/sgl-project/sglang/commit/f4c1520cf5237605ceb11824bdc4f6cb75bf0947)
+or later on that branch. This is the minimum revision for client reuse and
+shutdown. Earlier builds can expose `/update_weights_from_modelexpress` but
+create a new client on every refit, leaving registration threads and gRPC
+channels running. In compatible builds, each runner's `WeightUpdater` retains
+one client and closes it at scheduler shutdown.
+
+Install an MX build exposing `get_modelexpress_generator()` in
+`modelexpress_rl.inference.engines.sglang` in each SGLang worker's environment.
 
 ### Start SGLang
 
