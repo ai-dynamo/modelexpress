@@ -435,7 +435,9 @@ def test_packed_trainer_runtime_accepts_direct_installation(monkeypatch):
         lambda _context: EngineRuntime(
             model_name=engine.model_name,
             installer=installer,
-            buffered_trainer=runtime_module.BufferedTrainerCapability(0, "3", dict),
+            buffered_trainer=runtime_module.BufferedTrainerCapability(
+                0, torch.device("cuda", 0), "3", dict
+            ),
         ),
     )
     create_transfer = Mock()
