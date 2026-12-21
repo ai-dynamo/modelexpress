@@ -675,6 +675,10 @@ Loading precedence: CLI args > environment variables > config file > defaults.
 RL trainers and generators use the optional `modelexpress_rl` namespace from the same Python distribution. See the [RL package guide](rl/README.md) and [RL refit architecture](rl/ARCHITECTURE.md).
 
 Trainer NIXL refit stages ordered source replay batches for engine installation.
+For descriptor-heavy row slices of uniformly column-sharded matrices, the planner
+can stage one contiguous read per shard. The install copy interleaves columns
+through a strided destination view without extra staging. Whole-source digest
+verification retains the canonical layout.
 Direct generator-peer refit owns its donor leases and reads in the runtime-tensor
 update method, borrowing the inference NIXL manager independently of trainer staging.
 
