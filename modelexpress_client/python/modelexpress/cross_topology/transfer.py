@@ -19,7 +19,7 @@ import torch
 
 from modelexpress.adapter import EngineAdapter
 from modelexpress.metadata.worker_server import WorkerGrpcServer
-from modelexpress.nixl_transfer import NixlTransferManager
+from modelexpress.nixl_transfer import NixlTransferManager, ReadPreparationError
 from modelexpress_rl.refit.reshard.slice_plan import Shard
 from modelexpress_rl.refit.reshard.transport.nixl import NixlReshardTransport
 
@@ -606,7 +606,11 @@ class ReceivedWeights:
     def _read_batch(self, descriptors):
         # If read raises, NIXL may still be writing into the registered arena.
         self.read_in_flight = True
-        self.transport.read(descriptors)
+        try:
+            self.transport.read(descriptors)
+        except ReadPreparationError:
+            self.read_in_flight = False
+            raise
         self.read_in_flight = False
         self.read_batches += 1
 
@@ -801,11 +805,18 @@ class ReceivedWeights:
 
 @contextmanager
 def receiving(adapter: EngineAdapter, options, identity):
-    stream = _receive(adapter, options, identity)
-    try:
+    with receive_session(adapter, options, identity) as stream:
         yield stream
         if not stream.complete:
             raise RuntimeError("native loader did not consume the complete checkpoint")
+
+
+@contextmanager
+def receive_session(adapter: EngineAdapter, options, identity):
+    """Share lease and buffer cleanup between native loading and bulk probes."""
+    stream = _receive(adapter, options, identity)
+    try:
+        yield stream
     finally:
         if stream.read_in_flight or stream.gpu_read_in_flight is True:
             _failed_reads.append(stream)

@@ -6,6 +6,7 @@
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -88,6 +89,56 @@ def pair(monkeypatch):
             list(pool.map(worker, range(2)))
 
     return adapters, run
+
+
+def _check_rank_enablement(rank, rendezvous):
+    from modelexpress.engines.sglang import adapter
+
+    dist = torch.distributed
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=15),
+    )
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            group = SimpleNamespace(world_size=2, cpu_group=dist.group.WORLD)
+            patch.setattr(
+                adapter,
+                "_get_sglang_parallel_context",
+                lambda: SimpleNamespace(world_group=group),
+            )
+            patch.setattr(adapter, "accelerator_backend_for", Mock())
+            patch.setattr(
+                MxModelLoader,
+                "_load_model_via_nixl",
+                Mock(side_effect=AssertionError("entered regular loader")),
+            )
+            key = "MX_P2P_CROSS_TOPOLOGY"
+            for missing in (None, ""):
+                if rank == 0:
+                    patch.setenv(key, '{"role":"source"}')
+                elif missing is None:
+                    patch.delenv(key, raising=False)
+                else:
+                    patch.setenv(key, missing)
+                with pytest.raises(ValueError, match="MX_P2P_CROSS_TOPOLOGY.*ranks"):
+                    MxModelLoader(None).load_model(
+                        model=torch.nn.Module(),
+                        model_config=SimpleNamespace(),
+                        device_config=SimpleNamespace(device="cpu"),
+                    )
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires Gloo")
+def test_main_ranks_must_agree_on_cross_topology_enablement(tmp_path):
+    torch.multiprocessing.spawn(
+        _check_rank_enablement, args=((tmp_path / "init").as_uri(),), nprocs=2
+    )
 
 
 def test_load_model_votes_on_mixed_policies(pair):

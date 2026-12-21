@@ -22,7 +22,7 @@ from concurrent import futures
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from threading import Condition, Lock
+from threading import Condition, Lock, Thread
 from typing import Any
 
 import grpc
@@ -683,6 +683,60 @@ class WorkerGrpcServer:
         self._servicer.drain_tensor_reads(timeout, final=final)
 
 
+def _try_checkpoint_release(stub, request, timeout, *, retry=True):
+    try:
+        stub.ReleaseTensorRead(request, timeout=timeout)
+    except grpc.RpcError as error:
+        code = error.code()
+        if code == grpc.StatusCode.NOT_FOUND:
+            # Source and worker were validated. The lease is already gone.
+            return True
+        if retry and code in (
+            grpc.StatusCode.UNAVAILABLE,
+            grpc.StatusCode.DEADLINE_EXCEEDED,
+        ):
+            return False
+        raise
+    return True
+
+
+def _retry_checkpoint_release(endpoint, request, timeout):
+    """Own just the pending release, independent of the loader and its channel."""
+    with grpc.insecure_channel(endpoint) as channel:
+        stub = p2p_pb2_grpc.WorkerServiceStub(channel)
+        delay = 1.0
+        while True:
+            time.sleep(delay)
+            try:
+                if _try_checkpoint_release(stub, request, timeout):
+                    logger.info("Released deferred checkpoint lease %s", request.lease_id)
+                    return
+            except grpc.RpcError:
+                logger.exception("Cannot release checkpoint lease %s", request.lease_id)
+                return
+            delay = min(delay * 2, 30.0)
+
+
+def _release_checkpoint_read(endpoint, stub, request, timeout):
+    """Only called when no DMA was submitted or all reads have finished."""
+    for delay in (0.05, 0.1):
+        if _try_checkpoint_release(stub, request, timeout):
+            return
+        time.sleep(delay)
+    if _try_checkpoint_release(stub, request, timeout, retry=bool(endpoint)):
+        return
+    logger.warning(
+        "Retrying checkpoint lease %s on %s in the background",
+        request.lease_id,
+        request.mx_source_id,
+    )
+    Thread(
+        target=_retry_checkpoint_release,
+        args=(endpoint, request, timeout),
+        daemon=True,
+    ).start()
+
+
 class TensorReadLease:
     """A version-validated source manifest held against donor mutation."""
 
@@ -697,8 +751,11 @@ class TensorReadLease:
         manifest: p2p_pb2.GetTensorManifestResponse,
         timeout: float,
         checkpoint_manifest: bytes = b"",
+        endpoint: str | None = None,
     ) -> None:
         self.checkpoint_manifest = checkpoint_manifest
+        self._checkpoint = bool(checkpoint_manifest)
+        self._endpoint = endpoint
         self._channel = channel
         self._stub = stub
         self._mx_source_id = mx_source_id
@@ -717,14 +774,19 @@ class TensorReadLease:
         )
         if self._worker_id:
             request.worker_id = self._worker_id
-        self._stub.ReleaseTensorRead(request, timeout=self._timeout)
+        if self._checkpoint:
+            _release_checkpoint_read(self._endpoint, self._stub, request, self._timeout)
+        else:
+            self._stub.ReleaseTensorRead(request, timeout=self._timeout)
         self._released = True
 
     def close(self) -> None:
         try:
             self.release()
         finally:
-            self._channel.close()
+            # Deferred releases own a separate channel and only the release request.
+            if self._released or not self._checkpoint:
+                self._channel.close()
 
     def __enter__(self) -> "TensorReadLease":
         return self
@@ -793,10 +855,11 @@ def prepare_tensor_read(
                     activation.worker_id = manifest.worker_id
                 stub.ActivateTensorRead(activation, timeout=timeout)
             lease = TensorReadLease(
+                endpoint=endpoint,
                 channel=channel,
                 stub=stub,
                 mx_source_id=mx_source_id,
-                worker_id=worker_id,
+                worker_id=manifest.worker_id if checkpoint_format else worker_id,
                 lease_id=response.lease_id,
                 manifest=manifest,
                 checkpoint_manifest=response.checkpoint_manifest,
@@ -814,7 +877,10 @@ def prepare_tensor_read(
                 if manifest.HasField("worker_id"):
                     release_request.worker_id = manifest.worker_id
                 try:
-                    stub.ReleaseTensorRead(release_request, timeout=timeout)
+                    if checkpoint_format:
+                        _release_checkpoint_read(endpoint, stub, release_request, timeout)
+                    else:
+                        stub.ReleaseTensorRead(release_request, timeout=timeout)
                 except grpc.RpcError as release_error:
                     logger.warning(
                         "Failed to release rejected tensor read lease %s: %s",

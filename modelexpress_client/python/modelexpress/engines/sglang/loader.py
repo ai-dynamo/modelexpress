@@ -37,6 +37,7 @@ from ...topology import (
     warn_if_no_domain_match,
 )
 from .adapter import (
+    SglangAdapter,
     _get_model_name,
     build_sglang_load_context,
     is_sglang_draft_model,
@@ -173,8 +174,12 @@ class MxModelLoader:
         # on the same worker; label it separately so the target's load-time
         # percentiles stay meaningful.
         is_draft = is_sglang_draft_model(model_config)
-        # Cross-topology ranks validate policy together before choosing a role.
+        # A missing flag must not let one main rank skip the configuration vote.
         cross_options = None if is_draft else envs.MX_P2P_CROSS_TOPOLOGY
+        if not is_draft:
+            enabled = SglangAdapter.all_gather_state(bool(cross_options))
+            if any(enabled) and not all(enabled):
+                raise ValueError("MX_P2P_CROSS_TOPOLOGY enablement differs across ranks")
         if not cross_options:
             self._validate_load_policy(transport)
         if is_draft and envs.MX_LOAD_STRATEGY_CHAIN == "RL":

@@ -30,7 +30,11 @@ import time
 from collections import defaultdict
 from typing import Any
 
-from modelexpress.nixl_transfer import NIXL_DRAM_MEM_TYPE, NIXL_MEM_TYPES
+from modelexpress.nixl_transfer import (
+    NIXL_DRAM_MEM_TYPE,
+    NIXL_MEM_TYPES,
+    ReadPreparationError,
+)
 
 logger = logging.getLogger("modelexpress_rl.refit.reshard.transport.nixl")
 
@@ -137,7 +141,7 @@ class NixlReshardTransport:
                         local_mem_type=self._local_mem_type,
                     )
                 )
-        except Exception:
+        except Exception as post_error:
             # Batches posted before the failure are in flight and still own
             # handles. Drain them so nothing leaks, but never let that cleanup
             # replace the original error.
@@ -153,6 +157,11 @@ class NixlReshardTransport:
                         len(posted),
                         exc,
                     )
+                    if isinstance(post_error, ReadPreparationError):
+                        # Preparation failed for one peer, but earlier peers may
+                        # still be writing. Do not signal safe cleanup.
+                        message = f"{post_error} (earlier READ completion unknown)"
+                        raise RuntimeError(message) from post_error  # noqa: TRY004 - transport failure
             raise
         return posted
 

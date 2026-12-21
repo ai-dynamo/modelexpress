@@ -86,7 +86,8 @@ class SglangAdapter(EngineAdapter):
 
         return int(parallel_state.get_world_group().local_rank)
 
-    def all_gather_state(self, state) -> tuple[object, ...]:
+    @staticmethod
+    def all_gather_state(state) -> tuple[object, ...]:
         """Gather rank-local state through SGLang's world CPU process group."""
         if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
             return (state,)
