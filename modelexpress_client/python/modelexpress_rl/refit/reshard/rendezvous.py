@@ -19,6 +19,7 @@ from modelexpress.nixl_transfer import (
     NIXL_MEM_TYPES,
     NIXL_VRAM_MEM_TYPE,
 )
+from modelexpress_rl.refit.buffered.protocol import SLOT_SCHEMA, SlotManifest
 from modelexpress_rl.refit.reshard.slice_plan import Shard
 from modelexpress_rl.refit.reshard.transfer_plan import SourceInfo
 
@@ -26,6 +27,7 @@ logger = logging.getLogger("modelexpress_rl.refit.reshard.rendezvous")
 
 _SCHEMA = "mx.reshard.shard_table.v1"
 _HOST_SCHEMA = "mx.reshard.shard_table.v2"
+_BUFFERED_SCHEMA = "mx.reshard.buffered_bucket.v1"
 
 
 @dataclass
@@ -33,8 +35,9 @@ class PublishedShard:
     """One published shard of a source tensor: the sub-box it covers and where
     to READ it from (owning agent / device / base address).
 
-    ``digest`` is a position-sensitive digest over the shard's bytes, from
-    :func:`modelexpress_rl.refit.reshard.verify.tensor_digest`. ``None`` means the
+    ``digest`` is SHA-256 over logical tensor bytes for buffered buckets and
+    :func:`modelexpress_rl.refit.reshard.verify.tensor_digest` for resharding.
+    ``None`` means the
     publisher did not compute one, which a checker must read as *unchecked* rather
     than as agreement.
     """
@@ -46,6 +49,7 @@ class PublishedShard:
     shape: tuple
     digest: str | None = None
     memory_type: str = NIXL_VRAM_MEM_TYPE
+    stride: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.memory_type not in NIXL_MEM_TYPES:
@@ -78,6 +82,8 @@ def _encode_shard(shard) -> dict:
         "shard_offset": list(shard.shard_offset),
         "shape": list(shard.shape),
     }
+    if shard.stride is not None:
+        encoded["stride"] = list(shard.stride)
     if shard.digest is not None:
         encoded["digest"] = shard.digest
     if shard.memory_type != NIXL_VRAM_MEM_TYPE:
@@ -115,8 +121,13 @@ def _encode_tensor_entries(tensors: list) -> list[dict]:
 
 def encode_shard_table(tensors: list) -> bytes:
     """Serialize published tensors + shards to a JSON blob."""
+    # Older readers would silently ignore strides or skip checksum validation.
+    buffered = any(
+        s.stride is not None or (s.digest or "").startswith("sha256:")
+        for t in tensors for s in t.shards
+    )
     payload = {
-        "schema": _schema_for(tensors),
+        "schema": _BUFFERED_SCHEMA if buffered else _schema_for(tensors),
         "tensors": _encode_tensor_entries(tensors),
     }
     return json.dumps(payload).encode("utf-8")
@@ -126,11 +137,8 @@ def decode_shard_table(blob: bytes) -> list:
     """Inverse of ``encode_shard_table``; returns ``list[PublishedTensor]``."""
     payload = json.loads(blob.decode("utf-8"))
     schema = payload.get("schema")
-    if schema not in (_SCHEMA, _HOST_SCHEMA):
-        raise ValueError(
-            f"unexpected shard-table schema {schema!r} "
-            f"(want one of {_SCHEMA!r}, {_HOST_SCHEMA!r})"
-        )
+    if schema not in (_SCHEMA, _HOST_SCHEMA, _BUFFERED_SCHEMA):
+        raise ValueError(f"unexpected shard-table schema {schema!r}")
     return decode_shard_entries(payload["tensors"])
 
 
@@ -152,6 +160,7 @@ def decode_shard_entries(entries: list) -> list:
                 shard_offset=tuple(s["shard_offset"]),
                 shape=tuple(s["shape"]),
                 digest=s.get("digest"),
+                stride=tuple(s["stride"]) if "stride" in s else None,
                 memory_type=s.get("memory_type", NIXL_VRAM_MEM_TYPE),
             )
             for s in t["shards"]
@@ -399,7 +408,18 @@ class RendezvousPayload(NamedTuple):
 
 def unwrap_rendezvous_blob(blob: bytes, *, stable: bool = False) -> RendezvousPayload:
     """Decode a blob; stable metadata also requires counts and excludes checksums."""
-    payload = json.loads(blob.decode("utf-8"))
+    return _decode_rendezvous(json.loads(blob), stable=stable)
+
+
+def decode_stable_manifest(blob: bytes) -> RendezvousPayload | SlotManifest:
+    """Validate the physical metadata served by a trainer worker."""
+    payload = json.loads(blob)
+    if payload.get("schema") == SLOT_SCHEMA:
+        return SlotManifest.from_payload(payload)
+    return _decode_rendezvous(payload, stable=True)
+
+
+def _decode_rendezvous(payload: dict, *, stable: bool) -> RendezvousPayload:
     if payload.get("schema") not in (_SCHEMA, _HOST_SCHEMA):
         raise ValueError(f"unexpected rendezvous blob schema {payload.get('schema')!r}")
     agent_metadata = base64.b64decode(payload["agent_meta_b64"])

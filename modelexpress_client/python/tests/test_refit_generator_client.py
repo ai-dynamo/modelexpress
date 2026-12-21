@@ -862,7 +862,7 @@ def test_generator_handles_mesh_change_with_configured_peer_fallback(
                 )
                 return super().prepare(version=version, source=source)
 
-        class Installer:
+        class Installer(EngineInstaller):
             @property
             def capabilities(self) -> EngineCapabilities:
                 return EngineCapabilities(

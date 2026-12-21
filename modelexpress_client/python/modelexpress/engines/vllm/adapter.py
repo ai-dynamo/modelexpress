@@ -24,6 +24,7 @@ from ... import envs
 from ...adapter import EngineAdapter
 from ...accelerators import accelerator_backend_for
 from ...load_strategy.context import LoadContext, LoadResult
+from ...metadata.artifact_lifecycle import _is_loopback
 from ...metadata.client_factory import create_metadata_client
 from ...rank_utils import get_global_rank
 from ...tensor_utils import adopt_hidden_tensors, capture_tensor_attrs, collect_module_tensors
@@ -80,17 +81,39 @@ def cold_start_expected_workers(vllm_config) -> int:
     return expected
 
 def _local_runtime_tensors(model: torch.nn.Module) -> list[torch.Tensor]:
-    """Identify local state through the attention layer's declared backend."""
+    """Identify local attention and collective state by engine type."""
     tensors = []
     for module in model.modules():
+        local_fields = {
+            ("vllm.models.kimi_k3.nvidia.latent_moe_runner",
+             "LatentMoERunner"): "_zero_residual",
+            ("vllm.model_executor.models.kimi_k25_vit",
+             "Rope2DPosEmbRepeated"): "freqs_cis",
+        }
+        for cls in type(module).__mro__:
+            name = local_fields.get((cls.__module__, cls.__name__))
+            if name is not None:
+                tensor = getattr(module, name, None)
+                if isinstance(tensor, torch.Tensor):
+                    tensors.append(tensor)
         backend = getattr(module, "attn_backend", None)
         get_name = getattr(backend, "get_name", None)
-        if not callable(get_name) or get_name() != "FLASHINFER_MLA":
+        if not callable(get_name):
             continue
+        fields = {
+            "FLASHINFER_MLA": ("_multi_ctas_kv_counter_buffer",),
+            "FLASHINFER_MLA_SPARSE": (
+                "topk_indices_buffer", "_workspace_buffer",
+            ),
+            "FLASHINFER_MLA_SPARSE_SM120": (
+                "topk_indices_buffer", "_workspace_buffer",
+            ),
+        }.get(get_name(), ())
         impl = getattr(module, "impl", None)
-        counter = getattr(impl, "_multi_ctas_kv_counter_buffer", None)
-        if isinstance(counter, torch.Tensor):
-            tensors.append(counter)
+        for name in fields:
+            tensor = getattr(impl, name, None)
+            if isinstance(tensor, torch.Tensor):
+                tensors.append(tensor)
     return tensors
 
 
@@ -449,6 +472,17 @@ def cold_start_load_config(load_config):
     return disk_config
 
 
+# Classes defined under these modules hold process-local communicator state.
+# The torch entries stay narrow so helpers such as
+# torch.distributed.checkpoint.stateful.Stateful are still scanned.
+_DISTRIBUTED_MODULE_PREFIXES = (
+    "vllm.distributed.",
+    "torch.distributed.distributed_c10d.",
+    "torch._C._distributed_c10d.",
+    "torch.distributed._symmetric_memory.",
+)
+
+
 class VllmAdapter(EngineAdapter):
     """Adapter that maps strategy hooks onto vLLM's native loader APIs."""
 
@@ -505,11 +539,30 @@ class VllmAdapter(EngineAdapter):
 
     @staticmethod
     def _exclude_hidden_tensor_object(obj: object) -> bool:
-        """Keep K3 peer pointers, barriers, and collective workspaces local."""
-        cls = type(obj)
-        return (
-            cls.__module__ == "vllm.models.kimi_k3.nvidia.ops.latent_moe_tail"
-            and cls.__name__ == "KimiK3LatentMoETailOp"
+        """Keep K3 peer pointers, barriers, and collective workspaces local.
+
+        Also keeps distributed process-group and communicator state local
+        (GroupCoordinator, device communicators, custom all-reduce, symm_mem):
+        their buffers hold peer-GPU memory, epochs, and rank-local pointers.
+        Matches classes defined under vllm.distributed,
+        torch.distributed.distributed_c10d, torch._C._distributed_c10d, or
+        torch.distributed._symmetric_memory, with an MRO walk so subclasses
+        defined outside those modules match too.
+        """
+        mro = type(obj).__mro__
+        if any(
+            (cls.__module__, cls.__name__) in {
+                ("vllm.models.kimi_k3.nvidia.ops.latent_moe_tail",
+                 "KimiK3LatentMoETailOp"),
+                ("vllm.v1.attention.ops.cp_common", "DirectCPWorkspace"),
+            }
+            for cls in mro
+        ):
+            return True
+        return any(
+            isinstance(module := getattr(base, "__module__", None), str)
+            and (module + ".").startswith(_DISTRIBUTED_MODULE_PREFIXES)
+            for base in mro
         )
 
     def discovers_host_parameters(self) -> bool:
@@ -550,21 +603,64 @@ class VllmAdapter(EngineAdapter):
         if result.model is None:
             raise RuntimeError("vLLM streaming reload requires result.model")
 
-        from vllm.model_executor.model_loader.reload import (
-            initialize_layerwise_reload,
-        )
+        from vllm.config import set_current_vllm_config
 
-        initialize_layerwise_reload(result.model)
+        try:
+            from vllm.model_executor.model_loader.reload import start_reload
+        except ImportError:
+            from vllm.model_executor.model_loader.reload import (
+                initialize_layerwise_reload,
+            )
+
+            with set_current_vllm_config(self.vllm_config):
+                initialize_layerwise_reload(result.model)
+            return
+
+        with set_current_vllm_config(self.vllm_config):
+            start_reload(result.model)
 
     def end_streaming_reload(self, result: LoadResult) -> None:
         if result.model is None:
             return
 
-        from vllm.model_executor.model_loader.reload import (
-            finalize_layerwise_reload,
-        )
+        from vllm.config import set_current_vllm_config
 
-        finalize_layerwise_reload(result.model, self.model_config)
+        try:
+            from vllm.model_executor.model_loader.reload import finish_reload
+        except ImportError:
+            from vllm.model_executor.model_loader.reload import (
+                finalize_layerwise_reload,
+            )
+
+            with set_current_vllm_config(self.vllm_config):
+                finalize_layerwise_reload(result.model, self.model_config)
+            return
+
+        with set_current_vllm_config(self.vllm_config):
+            finish_reload(result.model, self.model_config, self.target_device)
+
+    def abort_streaming_reload(self, result: LoadResult) -> None:
+        if result.model is None:
+            return
+
+        try:
+            from vllm.model_executor.model_loader.reload import lifecycle
+            from vllm.model_executor.model_loader.reload.direct import (
+                direct_reload_active,
+            )
+        except ImportError:
+            self.end_streaming_reload(result)
+            return
+
+        if callable(direct_reload_active) and direct_reload_active(result.model) is True:
+            # vLLM has no public direct-abort hook. Clear attempt state without
+            # post-processing partial weights; the next strategy reloads in full.
+            result.model.__dict__.pop("_direct_reload_begun", None)
+            result.model.__dict__.pop("_loaded_params", None)
+            lifecycle._weight_update_active = False
+            return
+
+        self.end_streaming_reload(result)
 
     def prepare_rdma_target(self, result: LoadResult) -> LoadResult:
         if result.model is None:
@@ -992,6 +1088,128 @@ def _get_vllm_device_id(target_device: torch.device) -> int:
     return device_id
 
 
+def _int_attr(obj: object, name: str, default: int) -> int:
+    value = getattr(obj, name, default)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return default
+    return value
+
+
+def _uses_ray_executor(parallel_config) -> bool:
+    if getattr(parallel_config, "use_ray", False) is True:
+        return True
+    backend = getattr(parallel_config, "distributed_executor_backend", None)
+    return backend == "ray" or (
+        isinstance(backend, type) and getattr(backend, "uses_ray", False) is True
+    )
+
+
+def _get_local_device_count() -> int:
+    try:
+        from vllm.platforms import current_platform
+    except ImportError:
+        current_platform = None
+    if current_platform is not None:
+        device_count = getattr(current_platform, "device_count", None)
+        if callable(device_count):
+            try:
+                count = device_count()
+            except RuntimeError:
+                logger.debug("vllm current_platform.device_count() failed", exc_info=True)
+            else:
+                if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+                    return count
+    if torch.cuda.is_available():
+        count = torch.cuda.device_count()
+        if isinstance(count, int) and count > 0:
+            return count
+    return 0
+
+
+def _get_vllm_node_rank(
+    parallel_config,
+    *,
+    global_rank: int,
+    local_rank: int,
+) -> int:
+    """Resolve the node index for vLLM artifact matching.
+
+    vLLM only populates ``parallel_config.node_rank`` for the ``mp`` executor;
+    under Ray every node sees the default ``0``. Derive the node index from the
+    worker's rank placement (flattened across DP replicas) so each node maps to
+    its own rank slice in ``torch_compile_cache``.
+
+    Assumes uniform, fully allocated nodes (all visible GPUs on each node are
+    used by vLLM). Layouts where a node sees more GPUs than vLLM uses (for
+    example, partial-GPU placement or separate-host DP without restricting
+    ``CUDA_VISIBLE_DEVICES``) are out of scope and may not produce unique node
+    ranks.
+    """
+    configured = _int_attr(parallel_config, "node_rank", 0)
+    if configured != 0 or not _uses_ray_executor(parallel_config):
+        return configured
+
+    dp_size = max(_int_attr(parallel_config, "data_parallel_size", 1), 1)
+    dp_rank = max(_int_attr(parallel_config, "data_parallel_rank", 0), 0)
+    world_size = _int_attr(parallel_config, "world_size", 0)
+    if world_size <= 0:
+        tp_size = max(_int_attr(parallel_config, "tensor_parallel_size", 1), 1)
+        pp_size = max(_int_attr(parallel_config, "pipeline_parallel_size", 1), 1)
+        world_size = tp_size * pp_size
+
+    dp_offset = dp_rank * world_size if dp_size > 1 and world_size > 0 else 0
+    # Standard DP offsets torch.distributed rank by dp_offset; per-DP groups
+    # (e.g. elastic EP) keep global_rank within [0, world_size).
+    if dp_offset > 0 and global_rank < world_size:
+        rank_within_dp = global_rank
+        flat_rank = dp_offset + global_rank
+    else:
+        rank_within_dp = max(global_rank - dp_offset, 0)
+        flat_rank = global_rank
+    node_base_within_dp = max(rank_within_dp - local_rank, 0)
+    node_base = flat_rank - local_rank
+    if node_base <= 0:
+        return 0
+
+    # TODO: Derive node rank from Ray node/placement metadata instead of local
+    # GPU count if nodes where vLLM uses fewer GPUs than are visible need to
+    # be supported.
+    ranks_per_node = _get_local_device_count()
+    # Divide when on the first node of a DP replica (node_base_within_dp == 0,
+    # e.g. multiple DP replicas on one node) or when evenly divisible by
+    # ranks_per_node.
+    if ranks_per_node > 0 and (
+        node_base_within_dp == 0
+        or (
+            node_base_within_dp % ranks_per_node == 0
+            and node_base % ranks_per_node == 0
+        )
+    ):
+        return node_base // ranks_per_node
+    return node_base
+
+
+def _get_vllm_head_addr(parallel_config, *, node_rank: int) -> str | None:
+    """Resolve the engine head address for readiness probes.
+
+    vLLM defaults ``parallel_config.master_addr`` to ``127.0.0.1`` and only
+    updates it for ``mp``. On non-head Ray nodes, ignore that loopback default
+    so readiness falls back to ``data_parallel_master_ip`` or
+    ``LWS_LEADER_ADDRESS`` instead of probing the headless worker's loopback.
+    """
+    master_addr = getattr(parallel_config, "master_addr", None)
+    if not isinstance(master_addr, str):
+        master_addr = None
+    if not _uses_ray_executor(parallel_config) or node_rank == 0:
+        return master_addr
+    if master_addr and not _is_loopback(master_addr):
+        return master_addr
+    dp_master_ip = getattr(parallel_config, "data_parallel_master_ip", None)
+    if isinstance(dp_master_ip, str) and dp_master_ip and not _is_loopback(dp_master_ip):
+        return dp_master_ip
+    return None
+
+
 def build_vllm_load_context(vllm_config, model_config) -> LoadContext:
     """Build a LoadContext from vLLM config objects."""
 
@@ -1002,19 +1220,31 @@ def build_vllm_load_context(vllm_config, model_config) -> LoadContext:
     adapter = VllmAdapter(vllm_config, model_config)
     global_rank = adapter.get_global_rank()
     worker_rank = adapter.get_worker_rank()
+    identity = adapter.build_identity()
+    checkpoint_identity = type(identity)()
+    checkpoint_identity.CopyFrom(identity)
+    local_rank = int(get_world_group().local_rank)
+    parallel_config = vllm_config.parallel_config
+    node_rank = _get_vllm_node_rank(
+        parallel_config,
+        global_rank=global_rank,
+        local_rank=local_rank,
+    )
+    head_addr = _get_vllm_head_addr(parallel_config, node_rank=node_rank)
     ctx = LoadContext(
         model_config=model_config,
         load_config=vllm_config.load_config,
         target_device=adapter.get_target_device(),
         global_rank=global_rank,
         worker_rank=worker_rank,
-        local_rank=int(get_world_group().local_rank),
+        local_rank=local_rank,
         device_id=adapter.get_device_id(),
-        identity=adapter.build_identity(),
+        identity=identity,
         mx_client=create_metadata_client(worker_rank=worker_rank),
         worker_id=uuid.uuid4().hex[:8],
-        node_rank=int(getattr(vllm_config.parallel_config, "node_rank", 0)),
-        head_addr=getattr(vllm_config.parallel_config, "master_addr", None),
+        checkpoint_identity=checkpoint_identity,
+        node_rank=node_rank,
+        head_addr=head_addr,
         adapter=adapter,
         accelerator_backend=adapter.accelerator_backend,
     )

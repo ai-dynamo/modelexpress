@@ -51,6 +51,7 @@ from modelexpress_rl.inference.plan import SourceReplayBatch, TrainerSourceSnaps
 
 from ..train.manifest import ShardChecksumKey
 from ..version import MeshIdentity
+from .nixl_peer import load_agent_metadata
 from .plan import StreamingSettings
 from .trainer_plan import TrainerTransferPlan, TransferBatch
 
@@ -199,21 +200,6 @@ def _required_agent_metadata(
     }
 
 
-def _load_agent_metadata(
-    manager: NixlTransferManager, metadata_by_agent: dict[str, bytes]
-) -> None:
-    """Load the exact source registrations carried by the version manifests."""
-    for expected_agent, metadata in metadata_by_agent.items():
-        loaded_agent = manager.add_remote_agent(metadata)
-        if isinstance(loaded_agent, bytes):
-            loaded_agent = loaded_agent.decode("utf-8")
-        if loaded_agent != expected_agent:
-            raise RuntimeError(
-                "NIXL metadata agent does not match its manifest: "
-                f"expected {expected_agent!r}, got {loaded_agent!r}"
-            )
-
-
 class _NixlStagedTransfer:
     """Own trainer receive storage and NIXL transfer execution.
 
@@ -308,7 +294,7 @@ class _NixlStagedTransfer:
         backend = self._backend
         if backend is None:
             return nullcontext()
-        return registered_buffer_alloc_scope(backend)
+        return registered_buffer_alloc_scope(backend, device=self._device)
 
     def _invalidate_descriptors(self) -> None:
         self._descriptor_caches = None
@@ -435,7 +421,7 @@ class _NixlStagedTransfer:
         self._ensure_manager_initialized()
         if changed:
             self._native_setup_started = True
-        _load_agent_metadata(self._manager, changed)
+        load_agent_metadata(self._manager, changed)
         self._loaded_agent_metadata.update(changed)
         return NixlReshardTransport(
             self._manager,

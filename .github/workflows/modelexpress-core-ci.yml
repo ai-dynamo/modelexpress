@@ -41,10 +41,10 @@ jobs:
     runs-on: ${{ inputs.runs_on || 'ubuntu-24.04' }}
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
       - run: python3 -m pip install uv pyyaml
@@ -59,13 +59,13 @@ jobs:
     runs-on: ${{ inputs.runs_on || 'ubuntu-24.04' }}
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - run: python3 -m pip install pytest pyyaml
+      - run: python3 -m pip install pytest pyyaml tomli-w==1.2.0
       - run: python3 -m pytest ci/bench/tests -q
 
   test:
@@ -125,8 +125,7 @@ jobs:
 
     - name: Install system dependencies
       run: |
-        sudo apt-get update
-        sudo apt-get install -y protobuf-compiler pkg-config libssl-dev build-essential
+        bash .github/scripts/apt-install.sh protobuf-compiler pkg-config libssl-dev build-essential
 
     - name: Check CRDs are up to date with Rust types
       if: matrix.rust == 'stable'
@@ -199,8 +198,7 @@ jobs:
 
     - name: Install system dependencies
       run: |
-        sudo apt-get update
-        sudo apt-get install -y protobuf-compiler pkg-config libssl-dev build-essential
+        bash .github/scripts/apt-install.sh protobuf-compiler pkg-config libssl-dev build-essential
 
     - name: Lint with clippy
       run: cargo clippy --workspace --all-targets ${{ matrix.features }} -- -D warnings
@@ -225,8 +223,7 @@ jobs:
 
     - name: Install system dependencies
       run: |
-        sudo apt-get update
-        sudo apt-get install -y protobuf-compiler build-essential
+        bash .github/scripts/apt-install.sh protobuf-compiler build-essential
 
     - name: Building with no TLS backend must fail
       run: |
@@ -239,7 +236,7 @@ jobs:
   python-test:
     name: Python Tests (protobuf ${{ matrix.protobuf_major }})
     runs-on: ${{ inputs.runs_on || 'ubuntu-24.04' }}
-    timeout-minutes: 20
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -264,14 +261,14 @@ jobs:
       run: pip install uv
 
     - name: Install C toolchain
-      timeout-minutes: 5
+      # apt-install.sh can make 3 attempts with 60 s between them, and one slow
+      # Ubuntu download alone ran past 5 minutes.
+      timeout-minutes: 15
       # setup.py builds _alloc_ext with $CXX (default g++), not cc.
       run: |
         set -euo pipefail
         if ! command -v g++ >/dev/null; then
-          APT_OPTIONS=(-o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
-          sudo apt-get "${APT_OPTIONS[@]}" update
-          sudo apt-get "${APT_OPTIONS[@]}" install -y --no-install-recommends g++
+          bash .github/scripts/apt-install.sh --no-install-recommends g++
         fi
         g++ --version
 
@@ -279,7 +276,7 @@ jobs:
       working-directory: modelexpress_client/python
       run: |
         uv venv .venv --python 3.12
-        uv pip install -e ".[dev]" '${{ matrix.protobuf_spec }}'
+        uv pip install -e ".[dev,azure]" '${{ matrix.protobuf_spec }}'
         .venv/bin/python -c 'from modelexpress.vmm import _alloc_ext; print(_alloc_ext.__file__)'
 
     - name: Run tests
@@ -297,12 +294,12 @@ jobs:
 
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
       with:
         persist-credentials: false
 
     - name: Set up Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v7
       with:
         python-version: "3.12"
 
@@ -351,8 +348,7 @@ jobs:
 
     - name: Install system dependencies
       run: |
-        sudo apt-get update
-        sudo apt-get install -y protobuf-compiler
+        bash .github/scripts/apt-install.sh protobuf-compiler
 
     - name: Install protoc plugins
       run: |
@@ -406,8 +402,7 @@ jobs:
 
     - name: Install system dependencies
       run: |
-        sudo apt-get update
-        sudo apt-get install -y protobuf-compiler build-essential
+        bash .github/scripts/apt-install.sh protobuf-compiler build-essential
 
     - name: Run artifact transfer contract tests
       run: |
@@ -459,8 +454,7 @@ jobs:
 
     - name: Install system dependencies
       run: |
-        sudo apt-get update
-        sudo apt-get install -y protobuf-compiler build-essential
+        bash .github/scripts/apt-install.sh protobuf-compiler build-essential
 
     - name: Build release
       run: cargo build --release
@@ -479,6 +473,13 @@ jobs:
       run: |
         cargo test -p modelexpress-server --lib \
           p2p:: -- --ignored --test-threads=1
+
+    - name: Run fan-out Redis backend tests
+      env:
+        MX_TEST_REDIS_URL: redis://localhost:${{ job.services.redis.ports['6379'] }}
+      run: |
+        cargo test -p modelexpress-server --lib \
+          fanout:: -- --ignored --test-threads=1
 
     - name: Run Refit service Redis integration tests
       env:
@@ -535,7 +536,7 @@ jobs:
       run: rustc --version
 
     - name: Install C toolchain
-      run: command -v cc >/dev/null || { sudo apt-get update && sudo apt-get install -y build-essential; }
+      run: command -v cc >/dev/null || bash .github/scripts/apt-install.sh build-essential
 
     - name: Install cargo-audit
       run: cargo install cargo-audit --locked
@@ -588,8 +589,7 @@ jobs:
 
     - name: Install system dependencies
       run: |
-        sudo apt-get update
-        sudo apt-get install -y protobuf-compiler pkg-config libssl-dev build-essential
+        bash .github/scripts/apt-install.sh protobuf-compiler pkg-config libssl-dev build-essential
 
     - name: Install cargo-llvm-cov
       run: cargo install cargo-llvm-cov
@@ -602,6 +602,8 @@ jobs:
         cargo llvm-cov --all-features --workspace --no-report
         cargo llvm-cov --all-features -p modelexpress-server --lib --no-report -- \
           p2p:: --ignored --test-threads=1
+        cargo llvm-cov --all-features -p modelexpress-server --lib --no-report -- \
+          fanout:: --ignored --test-threads=1
         cargo llvm-cov --all-features -p model-express-workspace-tests \
           --test refit_service_redis --no-report -- --include-ignored
         cargo llvm-cov report --lcov --output-path lcov.info

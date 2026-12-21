@@ -22,13 +22,9 @@ from .context import LoadResult
 
 logger = logging.getLogger("modelexpress.strategy_instant_tensor")
 
-_OBJECT_STORE_URI_PREFIXES = ("s3://", "gs://", "az://")
-
-
-def _has_object_store_model_uri() -> bool:
-    """Return whether MX_MODEL_URI targets a supported object store."""
-    model_uri = (envs.MX_MODEL_URI or "").strip().lower()
-    return model_uri.startswith(_OBJECT_STORE_URI_PREFIXES)
+def _has_model_uri() -> bool:
+    """Return whether MX_MODEL_URI names a source for ModelStreamer."""
+    return bool((envs.MX_MODEL_URI or "").strip())
 
 
 class InstantTensorStrategy(WeightsIteratorLoadStrategy):
@@ -39,9 +35,9 @@ class InstantTensorStrategy(WeightsIteratorLoadStrategy):
     ModelStreamer, GDS, or the default loader. Unlike ModelStreamer it needs no
     streaming URI; the engine resolves the model's own weight files.
 
-    Enabled by default and gated by ``MX_INSTANT_TENSOR``. An object-store
-    ``MX_MODEL_URI`` skips this strategy so ModelStreamer handles the remote
-    source directly. InstantTensor also requires the ``instanttensor`` package,
+    Enabled by default and gated by ``MX_INSTANT_TENSOR``. Setting
+    ``MX_MODEL_URI``, to an object store or a local path, skips this strategy
+    so ModelStreamer loads that source. InstantTensor also requires the ``instanttensor`` package,
     a CUDA-like device, and an engine adapter that implements its iterator.
     """
 
@@ -58,9 +54,9 @@ class InstantTensorStrategy(WeightsIteratorLoadStrategy):
                 f"[Worker {ctx.global_rank}] MX_INSTANT_TENSOR disabled, skipping instant tensor"
             )
             return False
-        if _has_object_store_model_uri():
+        if _has_model_uri():
             logger.info(
-                f"[Worker {ctx.global_rank}] MX_MODEL_URI points to object storage, "
+                f"[Worker {ctx.global_rank}] MX_MODEL_URI is set, "
                 "skipping instant tensor in favor of model streamer"
             )
             return False

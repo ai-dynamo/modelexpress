@@ -2,7 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 from types import ModuleType, SimpleNamespace
+from urllib.parse import urlsplit
 
 import pytest
 import torch
@@ -216,8 +219,55 @@ def test_windowed_weights_reject_windows_that_do_not_cover_checkpoint(monkeypatc
     assert not any(isinstance(e, tuple) and e[0] == "stream" for e in events)
 
 
+@pytest.fixture
+def path_style_s3(monkeypatch):
+    objects = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            payload = objects.get(urlsplit(self.path).path)
+            if payload is None:
+                self.send_error(404)
+                return
+            value = self.headers.get("Range")
+            if value is None or not value.startswith("bytes="):
+                self.send_error(400)
+                return
+            start, end = map(int, value.removeprefix("bytes=").split("-"))
+            part = payload[start : end + 1]
+            self.send_response(206)
+            self.send_header("Content-Length", str(len(part)))
+            self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+            self.send_header("ETag", '"test-etag"')
+            self.end_headers()
+            self.wfile.write(part)
+
+        def log_message(self, *_args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
+        monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+        monkeypatch.setenv("AWS_REGION", "us-east-1")
+        monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+        monkeypatch.setenv("AWS_ENDPOINT_URL", f"http://127.0.0.1:{server.server_port}")
+        monkeypatch.delenv("AWS_ENDPOINT_URL_S3", raising=False)
+        monkeypatch.setenv("RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING", "0")
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield objects
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="ModelStreamer requires Linux")
-def test_windowed_weights_real_streamer_across_shards_and_windows(monkeypatch, tmp_path):
+@pytest.mark.parametrize("storage", ["local", "s3"])
+def test_windowed_weights_real_streamer_across_shards_and_windows(
+    monkeypatch, tmp_path, request, storage
+):
     from safetensors.torch import save_file
 
     platforms = ModuleType("vllm.platforms")
@@ -237,10 +287,15 @@ def test_windowed_weights_real_streamer_across_shards_and_windows(monkeypatch, t
     ]
     paths = []
     expected = {}
+    objects = request.getfixturevalue("path_style_s3") if storage == "s3" else None
     for index, tensors in enumerate(shards):
         path = tmp_path / f"shard-{index}.safetensors"
         save_file(tensors, str(path))
-        paths.append(str(path))
+        if objects is None:
+            paths.append(str(path))
+        else:
+            objects[f"/checkpoints/c/{path.name}"] = path.read_bytes()
+            paths.append(f"s3://checkpoints/c/{path.name}")
         expected.update(tensors)
     windows = layer_windows(expected, 1)
     assert len(windows) == 4
@@ -257,3 +312,19 @@ def test_windowed_weights_real_streamer_across_shards_and_windows(monkeypatch, t
         assert tensor.device.type == "cpu"
         assert tensor.dtype == expected[name].dtype
         assert torch.equal(tensor, expected[name])
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="ModelStreamer requires Linux")
+def test_windowed_weights_reports_s3_metadata_read_failure(monkeypatch, path_style_s3):
+    platforms = ModuleType("vllm.platforms")
+    platforms.current_platform = SimpleNamespace(is_cuda_alike=lambda: False)
+    monkeypatch.setitem(sys.modules, "vllm.platforms", platforms)
+
+    weights = windowed_weights(
+        ["s3://checkpoints/c/missing.safetensors"], [["weight"]], is_distributed=False
+    )
+    with pytest.raises(
+        ValueError, match="ModelStreamer could not read safetensors metadata"
+    ) as error:
+        next(weights)
+    assert "File access error" in str(error.value.__cause__)

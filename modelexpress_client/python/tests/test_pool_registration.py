@@ -637,6 +637,135 @@ class TestRawDescriptorMemType:
         on_transfer_start.assert_not_called()
 
 
+class TestPerTensorAliasedRegistration:
+    """Per-tensor registration describes each physical range to NIXL once.
+
+    Tied weights (e.g. embed_tokens.weight and lm_head.weight) reach the
+    manager as two names for one storage. Registering the same range twice
+    publishes agent metadata a receiving agent refuses to load, so the
+    duplicate must be dropped from registration while both names stay in the
+    published manifest.
+    """
+
+    @staticmethod
+    def _make_manager(backend=None) -> NixlTransferManager:
+        mgr = NixlTransferManager(
+            agent_name="test",
+            device_id=0,
+            accelerator_backend=backend or _StandInCudaBackend(),
+        )
+        mgr._agent = MagicMock()
+        mgr._agent.get_agent_metadata.return_value = b"metadata"
+        return mgr
+
+    def test_exact_alias_registers_one_range_and_keeps_both_names(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("MX_POOL_REG", "0")
+        weight = torch.arange(16, dtype=torch.float32)
+        mgr = self._make_manager()
+
+        assert mgr.register_tensors({"first": weight, "second": weight}) == (
+            b"metadata"
+        )
+
+        mgr._agent.register_memory.assert_called_once_with(
+            [weight], backends=["UCX"]
+        )
+        descriptors = {d.name: (d.addr, d.size) for d in mgr.tensor_descriptors}
+        assert descriptors == {
+            "first": (weight.data_ptr(), weight.nbytes),
+            "second": (weight.data_ptr(), weight.nbytes),
+        }
+        assert mgr._tensors["first"] is weight
+        assert mgr._tensors["second"] is weight
+
+    def test_distinct_tensor_objects_on_one_storage_register_once(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("MX_POOL_REG", "0")
+        storage = torch.arange(16, dtype=torch.float32)
+        embed = storage.view(4, 4)
+        lm_head = storage.view(4, 4)
+        mgr = self._make_manager()
+
+        mgr.register_tensors({"embed.weight": embed, "lm_head.weight": lm_head})
+
+        mgr._agent.register_memory.assert_called_once_with(
+            [embed], backends=["UCX"]
+        )
+        assert [d.name for d in mgr.tensor_descriptors] == [
+            "embed.weight",
+            "lm_head.weight",
+        ]
+
+    @pytest.mark.parametrize("view_first", [True, False])
+    def test_view_inside_another_tensor_reuses_its_range(
+        self, monkeypatch, view_first
+    ):
+        monkeypatch.setenv("MX_POOL_REG", "0")
+        parent = torch.arange(16, dtype=torch.float32)
+        view = parent[4:8]
+        entries = [("view", view), ("parent", parent)]
+        if not view_first:
+            entries.reverse()
+        mgr = self._make_manager()
+
+        mgr.register_tensors(dict(entries))
+
+        mgr._agent.register_memory.assert_called_once_with(
+            [parent], backends=["UCX"]
+        )
+        assert {d.name for d in mgr.tensor_descriptors} == {"view", "parent"}
+        assert mgr._base_registration_ranges == [
+            (parent.data_ptr(), parent.data_ptr() + parent.nbytes)
+        ]
+
+    def test_nonoverlapping_views_still_register_separately(self, monkeypatch):
+        monkeypatch.setenv("MX_POOL_REG", "0")
+        storage = torch.arange(16, dtype=torch.float32)
+        low, high = storage[:8], storage[8:]
+        mgr = self._make_manager()
+
+        mgr.register_tensors({"low": low, "high": high})
+
+        mgr._agent.register_memory.assert_called_once_with(
+            [low, high], backends=["UCX"]
+        )
+
+    def test_force_per_tensor_dedupes_aliases(self, monkeypatch):
+        monkeypatch.setenv("MX_POOL_REG", "1")
+        weight = MagicMock(wraps=torch.arange(16, dtype=torch.float32))
+        weight.is_cuda = True
+        mgr = self._make_manager()
+        mgr._find_cuda_allocations = MagicMock()
+
+        mgr.register_tensors(
+            {"first": weight, "second": weight}, force_per_tensor=True
+        )
+
+        mgr._find_cuda_allocations.assert_not_called()
+        mgr._agent.register_memory.assert_called_once_with(
+            [weight], backends=["UCX"]
+        )
+
+    def test_host_alias_registers_one_dram_range(self, monkeypatch):
+        monkeypatch.setenv("MX_POOL_REG", "0")
+        weight = torch.arange(16, dtype=torch.float32)
+        mgr = NixlTransferManager(agent_name="test", device_id=3)
+        mgr._agent = MagicMock()
+        mgr._agent.get_agent_metadata.return_value = b"metadata"
+
+        mgr.register_tensors({"first": weight, "second": weight})
+
+        mgr._agent.register_memory.assert_called_once_with(
+            [(weight.data_ptr(), weight.nbytes, 0, "")],
+            mem_type="DRAM",
+            backends=["UCX"],
+        )
+        assert [d.name for d in mgr.tensor_descriptors] == ["first", "second"]
+
+
 class TestHostMemoryRegistration:
     @staticmethod
     def _make_manager() -> NixlTransferManager:
@@ -777,7 +906,7 @@ class TestHostMemoryRegistration:
         mgr._agent.transfer.assert_not_called()
         mgr._agent.release_xfer_handle.assert_called_once_with("vram-handle")
 
-    def test_receive_release_failure_keeps_releasing_and_original_error(
+    def test_receive_failure_retains_requests_and_original_error(
         self, monkeypatch
     ):
         gpu = self._gpu_stand_in()
@@ -799,9 +928,16 @@ class TestHostMemoryRegistration:
                 remote_agent_name="source",
             )
 
-        assert mgr._agent.release_xfer_handle.call_args_list == [
-            call("vram-handle"),
-            call("dram-handle"),
+        mgr._agent.release_xfer_handle.assert_not_called()
+        mgr._agent.check_xfer_state.return_value = "DONE"
+        with pytest.raises(RuntimeError, match="busy"):
+            mgr.shutdown()
+        assert mgr.receive_cleanup_pending
+        mgr._agent.release_xfer_handle.side_effect = None
+        agent = mgr._agent
+        mgr.shutdown()
+        assert agent.release_xfer_handle.call_args_list == [
+            call("vram-handle"), call("vram-handle"), call("dram-handle"),
         ]
 
     def test_descriptors_record_memory_type_and_host_device(self):
@@ -854,6 +990,29 @@ class TestHostMemoryRegistration:
             call([(gpu.data_ptr(), 16, 3, "")], mem_type="VRAM", backends=["UCX"]),
             call([(host.data_ptr(), 8, 0, "")], mem_type="DRAM", backends=["UCX"]),
         ]
+
+    def test_arena_host_aliases_register_one_dram_range(self):
+        gpu = self._gpu_stand_in()
+        host = torch.zeros(2, dtype=torch.float32)
+
+        class FakeArena:
+            live_allocation_count = 1
+
+            def registered_range(self):
+                return gpu.data_ptr(), 16
+
+        mgr = self._make_manager()
+        mgr.register_arena(FakeArena(), {"gpu": gpu, "h1": host, "h2": host})
+
+        dram_calls = [
+            c
+            for c in mgr._agent.register_memory.call_args_list
+            if c.kwargs.get("mem_type") == "DRAM"
+        ]
+        assert len(dram_calls) == 1
+        assert dram_calls[0].args[0] == [(host.data_ptr(), host.nbytes, 0, "")]
+        names = {d.name for d in mgr._tensor_descriptors}
+        assert {"gpu", "h1", "h2"} <= names
 
     def test_appended_host_tensor_registers_and_deregisters_as_dram(self, monkeypatch):
         monkeypatch.setenv("MX_POOL_REG", "0")
@@ -1719,6 +1878,8 @@ class TestReceiveOutcomeLabelsAtTheCallSite:
 
         assert spy.errors == ["timeout"]
         assert spy.receives == []
+        mgr._agent.check_xfer_state.return_value = "DONE"
+        mgr.shutdown()
 
     def test_an_err_status_counts_a_status_error_and_no_receive(self, monkeypatch):
         local = torch.zeros(4, dtype=torch.float32)
@@ -1735,6 +1896,8 @@ class TestReceiveOutcomeLabelsAtTheCallSite:
 
         assert spy.errors == ["status_error"]
         assert spy.receives == []
+        mgr._agent.check_xfer_state.return_value = "DONE"
+        mgr.shutdown()
 
     # The batched reshard path (`await_read_batches` -> `_wait_for_xfers`) has its
     # own copy of the two failure classifications. Driving the wait directly keeps

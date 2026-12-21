@@ -14,6 +14,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "proto/p2p.proto",
                 "proto/refit.proto",
                 "proto/refit_collective.proto",
+                "proto/fanout.proto",
             ],
             &["proto"],
         )?;
