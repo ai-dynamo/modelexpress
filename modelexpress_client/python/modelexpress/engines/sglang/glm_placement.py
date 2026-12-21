@@ -122,8 +122,14 @@ def _plan_scales(plan, stream, count):
 def plan_glm_placement(model, stream, windows, rank, tp, *, batch_scales=False):
     from sglang.version import __version__
 
-    if __version__.split("+")[0] != "0.5.22":
-        raise UnsupportedReshard("unqualified SGLang expert loader version")
+    # This path bypasses the model's expert mapping entirely. Other loaders
+    # keep their native callbacks and only narrow the inputs.
+    if (
+        __version__.split("+")[0] != "0.5.22"
+        or type(model).__module__ != "sglang.srt.models.glm4_moe"
+        or type(model).__name__ != "GlmMoeDsaForCausalLM"
+    ):
+        raise UnsupportedReshard("unqualified SGLang expert placement")
 
     from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE

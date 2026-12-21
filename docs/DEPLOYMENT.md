@@ -1907,22 +1907,24 @@ Target options in the same JSON control verification and receive batching:
 | `optimized_install` | `false` | Enable selective installation on targets. Also required on sources publishing finalized GLM or Kimi experts. |
 | `batch_scales` | `false` | Target-only JSON boolean. Gather GLM scalar scales from the tiny arena on the optimized fused path. |
 | `finalized_experts` | `false` | Transfer finalized experts from a frozen GLM or Kimi donor. Requires `optimized_install` on each participating side. See restrictions below. |
-| `prefetch` | `false` | Target-only JSON boolean. Overlap one read with installation on supported GLM and Kimi paths. |
+| `prefetch` | `false` | Target-only JSON boolean. Overlap one read with installation on selective expert paths. |
 | `max_staging_bytes` | `2147483648` | Aggregate target receive-arena capacity, including alignment. |
 | `max_batch_bytes` | `67108864` | Target size for general batches; a larger individual input is allowed if it fits the staging budget. |
 | `max_batch_descriptors` | `4096` | Maximum descriptor ranges per read set, from 1 to 65536. |
 
 With `optimized_install` omitted or false, the full HF stream goes through
 SGLang's native loader. With it enabled, all ranks must agree before writing.
-The target chooses an installation path based on the runtime model.
+The target checks what its loader can consume before selecting a path.
 
-- **Dense BF16 Qwen3** traces the loader and reads directly into registered GPU
-  parameters. This path uses `max_batch_descriptors` for submission.
-- **GLM-5.3 ModelOpt NVFP4 and Kimi-K3.1-Pro compressed-tensors MXFP4** use
-  TP greater than one and EP1. Each target reads
-  only its contiguous rows of routed expert gate and up matrices (Kimi
-  `w1` and `w3` when present). SGLang normally places those rows and receives
-  scales and down projections in full.
+- **Dense models** can read directly into registered GPU parameters when
+  the loader trace covers each parameter exactly once. Supported inputs
+  are unquantized FP16, BF16 and FP32 with matching target dtypes.
+  `max_batch_descriptors` bounds each read submission.
+- **MoE models** with TP greater than one and EP1 can load just the local
+  rows of per-expert gate and up matrices. MX recognizes `gate_proj` and
+  `up_proj` or `w1` and `w3` under `experts.<index>`. It checks the
+  instantiated fused expert's slicing callback before enabling this path.
+  Scales and down projections normally use the full native input.
 - **GLM on SGLang 0.5.22 with FlashInfer TRT-LLM** can also place gate/up
   weights and block scales directly into fused buffers. MX checks the native
   ordering on scratch tensors first. If the layout is ineligible, the group
@@ -1934,17 +1936,29 @@ The target chooses an installation path based on the runtime model.
   scratch check of the native layout. The log reports the number of replaced
   callbacks under `batched_scales`. Missing tiny slots keep the native callbacks.
 
-For both GLM and Kimi, set `optimized_install` and `prefetch` to true on
+For selective expert reads, set `optimized_install` and `prefetch` to true on
 the target to overlap batched reads with installation. Two windows share
 the existing receive arena. Oversized inputs transfer synchronously.
 `prefetched_batches` counts batches posted ahead of consumption. Serial
 reads and native fallback report zero.
 
-Unsupported models or layouts detected during planning and
-`verify_checksums: true` select full native loading for the entire group.
+On the ordinary HF path, an unsupported plan on any rank or
+`verify_checksums: true` selects full native installation over MX for all
+ranks. This does not extend the checkpoint formats listed above. Frozen
+layouts have additional requirements described below.
 A failed read or unexpected expert slice after planning aborts loading.
 Look for `CROSS_TOPOLOGY GLM direct=`, `CROSS_TOPOLOGY direct install`, `CROSS_TOPOLOGY selective expert matrices`
 or `CROSS_TOPOLOGY native fallback` in each rank's log.
+
+To qualify a new model, start with `optimized_install: true` on the target
+and leave frozen donor options off. Check the selected path on every rank,
+then compare the installed tensors and greedy generations against a disk
+load at the **target** TP size. A healthy endpoint alone cannot establish
+which path ran. On GB200 the Llama loader for SmolLM2-135M-Instruct used
+direct reads at TP1 to TP3. Both TP3 controls used SGLang's fallback logits
+collective because its Triton kernel required a power-of-two group. A
+two-layer BF16 Mixtral fixture with four experts used selective rows at
+TP1 to TP2. These tests cover the loader contracts for those layouts.
 
 **GPU checkpoint cache (experimental).** For any supported checkpoint
 format, the source can keep a bounded copy of raw checkpoint data on

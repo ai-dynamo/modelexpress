@@ -1583,19 +1583,29 @@ Payload SHA-256 validation is optional (`verify_checksums`, default false);
 metadata identity/coverage and successful transfer/install checks remain mandatory.
 Source manifests still publish digests.
 
-By default the native SGLang loader owns sharding and placement. The optional
-`optimized_install` target path traces the dense BF16 Qwen3 loader on meta
-parameters using the RL LazyWeight recorder. The domain planner intersects the
-recorded slices with the same published host shards. Before direct NIXL reads,
-each rank checks that the plan covers every parameter byte exactly once. All
-ranks agree on the route and retain the normal post-load and readiness steps.
+SGLang owns sharding and placement by default. With `optimized_install`
+enabled, all target ranks must agree on a plan before the first write.
+The two general paths select by loader behavior.
 
-For packed GLM NVFP4 and Kimi MXFP4 experts the same flag keeps SGLang's
-native loader. MX plans a dimension-zero narrow against the original source
-domains and stages the rank's rows for each supported gate or up projection.
-A tensor wrapper exposes the checkpoint shape and accepts only the expected
-TP narrow. A skipped or different slice aborts the load. Other inputs retain
-their normal representation.
+- **Dense weights.** The RL LazyWeight recorder runs the loader once in
+  checkpoint order on a disposable copy with meta parameters. The planner
+  intersects the recorded slices with published CPU or cached GPU domains.
+  Direct NIXL reads require matching dtypes, disjoint storage, complete
+  source accounting and exactly one write per destination byte. A trace
+  that changes the module structure or requires auxiliary buffer writes
+  cannot use direct placement.
+- **Routed experts.** MX matches individual gate and up tensors to local
+  fused experts. For each candidate layout it passes a scratch expert and
+  a tensor exposing the original checkpoint shape to the runtime weight
+  loader. If the callback uses the expected dimension-zero TP narrow, the
+  receiver can fetch just those rows. SGLang retains its native callbacks.
+  Other tensors pass through in full. The same narrow is enforced during
+  installation and skipping a selected tensor aborts the load.
+
+If any rank reports an unsupported plan, the group replays the full HF
+stream through SGLang over MX. This requires a compatible checkpoint and a
+published HF stream. Explicit frozen GPU-only transfers have no such stream.
+Transport errors and partial writes abort the load.
 
 For GLM on SGLang 0.5.22, `glm_placement.py` checks FlashInfer TRT-LLM's
 fused expert layout with the native weight loader on scratch storage. For
@@ -1619,7 +1629,7 @@ Selective expert loads share a per-installation cache of slice plans.
 The cache holds relative offsets for a shape, stride, dtype and shard
 layout. Each read binds the current source session and destination address.
 
-With target `prefetch` enabled, GLM and Kimi can post one batch while
+With target `prefetch` enabled, selective expert reads can post one batch while
 SGLang installs the preceding batch. Two aligned windows share the receive
 arena. A large input uses the arena alone. The read deadline includes time
 spent installing the previous batch. Early exit drains the pending read and

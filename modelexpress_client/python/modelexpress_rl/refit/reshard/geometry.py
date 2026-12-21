@@ -51,11 +51,11 @@ from modelexpress_rl.refit.reshard.slice_plan import (
 from modelexpress_rl.refit.reshard.types import (
     CaptureResult,
     EpilogueRef,
-    _connected_groups,
     OpChain,
     OpSpec,
     RecordedCopy,
     UnsupportedReshard,
+    _connected_groups,
     summarize_unsupported,
 )
 
@@ -1347,6 +1347,7 @@ def capture_weights(
     default_weight_loader: Callable | None = None,
     *,
     source_replay: bool = False,
+    strict_order: bool = False,
 ) -> CaptureResult:
     """Capture per-param slice geometry by dry-running ``load_weights`` with the
     pre-built ``weights`` against ``model`` (ideally a disposable meta twin).
@@ -1361,6 +1362,8 @@ def capture_weights(
         default_weight_loader: the framework's default loader, used to attribute
             copies for params that have no explicit ``weight_loader`` (e.g. vLLM's
             ``default_weight_loader``). Optional.
+        strict_order: Trace exactly one loader invocation in checkpoint order.
+            An interrupted trace cannot describe a direct installation.
 
     Returns a ``CaptureResult`` (recorded copies + unsupported/unattributed).
     """
@@ -1389,8 +1392,11 @@ def capture_weights(
         ) as guard:
             try:
                 with recorder.attempt():
-                    model.load_weights(sorted(weights.items()))
+                    items = weights.items()
+                    model.load_weights(iter(items) if strict_order else sorted(items))
             except UnsupportedReshard as bulk_error:
+                if strict_order:
+                    raise
                 guard.reset()
                 # The per-source retry can succeed for every source even when bulk
                 # order trips a loader, which would otherwise leave `unsupported`

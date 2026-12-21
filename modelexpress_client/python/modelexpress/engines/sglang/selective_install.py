@@ -2,62 +2,126 @@
 # SPDX-License-Identifier: Apache-2.0
 """Trace dense loader slices on metadata-only parameters before direct reads."""
 
-from copy import copy
+from copy import deepcopy
+from types import SimpleNamespace
 
 import torch
-from modelexpress_rl.refit.reshard.geometry import capture_geometry
-from modelexpress_rl.refit.reshard.slice_plan import plan_pull
+
+from modelexpress_rl.refit.reshard.geometry import build_lazy_weights, capture_weights
+from modelexpress_rl.refit.reshard.slice_plan import plan_pull, pull_metrics
 from modelexpress_rl.refit.reshard.transport.base import ReadDescriptor
 from modelexpress_rl.refit.reshard.types import UnsupportedReshard
 
 
 def _shadow(module, memo):
-    """Copy only the module tree and weight metadata used by the dense loader."""
-    # A tied LM head and embedding must remain the same module in the trace.
-    if module in memo:
-        return memo[module]
-    twin = copy(module)
-    memo[module] = twin
-    twin._modules = {
-        name: _shadow(child, memo) if child is not None else None
-        for name, child in module._modules.items()
-    }
-    twin._buffers = {
-        name: buf.to("meta") if buf is not None else None
-        for name, buf in module._buffers.items()
-    }
-    twin._parameters = {}
-    for name, param in module._parameters.items():
-        if param is None:
-            twin._parameters[name] = None
-            continue
+    """Isolate loader state, preserving tied weights and rebinding callbacks."""
+    for param in module.parameters():
         if type(param) is not torch.nn.Parameter or not param.is_contiguous():
             raise UnsupportedReshard("specialized or noncontiguous parameter")
-        shadow = torch.nn.Parameter(
+        memo[id(param)] = torch.nn.Parameter(
             torch.empty_like(param, device="meta"), requires_grad=False
         )
-        shadow.__dict__.update(vars(param))
-        loader = getattr(param, "weight_loader", None)
-        if getattr(loader, "__self__", None) is module:
-            shadow.weight_loader = loader.__func__.__get__(twin)
-        twin._parameters[name] = shadow
+    for buf in module.buffers():
+        memo[id(buf)] = buf.to("meta")
+    for child in module.modules():
+        for attr in vars(child).values():
+            if isinstance(attr, torch.Tensor) and id(attr) not in memo:
+                memo[id(attr)] = attr.to("meta")
+            elif isinstance(
+                attr, (torch.distributed.ProcessGroup, torch.Stream, torch.cuda.Stream)
+            ):
+                memo[id(attr)] = object()
+            elif (
+                type(attr).__module__ == "sglang.srt.distributed.parallel_state"
+                and type(attr).__name__ == "GroupCoordinator"
+            ):
+                # SGLang's linear layers need the partition, never live
+                # collectives or non-copyable process groups during a trace.
+                for handle in vars(attr).values():
+                    if isinstance(handle, torch.distributed.ProcessGroup):
+                        memo[id(handle)] = object()
+                memo[id(attr)] = SimpleNamespace(
+                    rank_in_group=attr.rank_in_group,
+                    world_size=attr.world_size,
+                    is_first_rank=attr.is_first_rank,
+                    is_last_rank=attr.is_last_rank,
+                )
+
+    # A shallow module copy leaves loader caches and bound methods pointing
+    # at the live model. Substitute all weight storage before copying metadata.
+    twin = deepcopy(module, memo)
+    for param in module.parameters():
+        vars(memo[id(param)]).update(deepcopy(vars(param), memo))
     return twin
+
+
+def _structure(model):
+    """Direct placement cannot reproduce loader-created state."""
+
+    def identity(value):
+        if isinstance(value, dict):
+            return [(key, id(item)) for key, item in value.items()]
+        if isinstance(value, (tuple, list, set)):
+            return tuple(map(id, value))
+        return id(value)
+
+    return [
+        (id(module), {k: identity(v) for k, v in vars(module).items()})
+        for module in model.modules()
+    ]
 
 
 def plan_install(model, stream, default_loader):
     params = dict(model.named_parameters())
+    if not params or not callable(getattr(model, "load_weights", None)):
+        raise UnsupportedReshard("no dense weight loader")
+    device = next(iter(params.values())).device
+    target = torch.device(getattr(stream, "device", device))
+    if target.type != device.type or (target.index is not None and target != device):
+        raise UnsupportedReshard("offloaded destination storage")
+    if any(
+        p.device != device
+        or not p.numel()
+        or p.storage_offset()
+        or not p.is_floating_point()
+        for p in params.values()
+    ):
+        raise UnsupportedReshard("unsupported destination storage")
     owners = [p.untyped_storage().data_ptr() for p in params.values()]
-    if len(set(owners)) != len(owners):
+    buffers = {b.untyped_storage().data_ptr() for b in model.buffers() if not b.is_meta}
+    if len(set(owners)) != len(owners) or buffers.intersection(owners):
         raise UnsupportedReshard("aliased destination storage")
     manifest = [(n, stream.dtypes[n], shape) for n, shape in stream.shapes.items()]
-    trace = capture_geometry(_shadow(model, {}), manifest, default_loader)
+    try:
+        twin = _shadow(model, {})
+        before = _structure(twin)
+        trace = capture_weights(
+            twin, build_lazy_weights(manifest), default_loader, strict_order=True
+        )
+    except (
+        AttributeError,
+        KeyError,
+        TypeError,
+        ValueError,
+        IndexError,
+        AssertionError,
+    ) as exc:
+        raise UnsupportedReshard(f"loader cannot trace on meta tensors: {exc}") from exc
+    except RuntimeError as exc:
+        # Meta kernels cannot materialize data. Propagate unrelated runtime
+        # failures (including device errors) through the rank vote.
+        if "meta tensor" not in str(exc).lower():
+            raise
+        raise UnsupportedReshard("loader requires concrete weights") from exc
+    if _structure(twin) != before:
+        raise UnsupportedReshard("loader modifies model state")
     unused = set(stream.shapes) - {c.src_name for c in trace.copies}
     # The checkpoint can contain both names even when SGLang only loads
     # the embedding. Require an actual tied module, not just a config hint.
     if (
         unused == {"lm_head.weight"}
         and "model.embed_tokens.weight" in params
-        and model.lm_head is model.model.embed_tokens
+        and getattr(model, "lm_head", None) is model.model.embed_tokens
     ):
         unused.clear()
     if trace.unsupported or trace.unattributed or unused:
@@ -66,10 +130,27 @@ def plan_install(model, stream, default_loader):
     ranges = {name: [] for name in params}
     reads = []
     for c in trace.copies:
+        if c.param_name not in params:
+            raise UnsupportedReshard("loader writes auxiliary buffers")
         param = params[c.param_name]
         shards = stream.domains[c.src_name]
+        if any(
+            op in {"zero_", "to", "float", "half", "bfloat16", "double"}
+            for op, _, _ in c.op_chain
+        ):
+            raise UnsupportedReshard("loader transforms checkpoint values")
         if c.epilogue or c.dest_dtype != param.dtype:
             raise UnsupportedReshard("destination requires conversion")
+        # A transpose can expand to one descriptor per element.
+        count, size = pull_metrics(
+            c,
+            stream.shapes[c.src_name],
+            stream.dtypes[c.src_name],
+            param.element_size(),
+            shards,
+        )
+        if count > len(shards) and size == count * param.element_size():
+            raise UnsupportedReshard("elementwise transfer")
         for run in plan_pull(
             c,
             stream.shapes[c.src_name],

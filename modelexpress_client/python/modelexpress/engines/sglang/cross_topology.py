@@ -111,7 +111,7 @@ def _target_policy(adapter, options):
 def _try_selective_install(adapter, model, stream, quantization):
     from modelexpress_rl.refit.reshard.types import UnsupportedReshard
 
-    from .expert_rows import ExpertRows, plan_expert_rows
+    from .expert_rows import ExpertRows, has_expert_inputs, plan_expert_rows
     from .selective_install import install, plan_install
 
     if stream.gpu_only is True:
@@ -130,7 +130,7 @@ def _try_selective_install(adapter, model, stream, quantization):
     try:
         if stream.verify_checksums:
             raise UnsupportedReshard("whole-shard verification requested")
-        if quantization is not None:
+        if quantization is not None or has_expert_inputs(stream.shapes):
             rank, tp = adapter.get_global_rank(), torch.distributed.get_world_size()
             windows = plan_expert_rows(model, stream, quantization, rank, tp)
             if stream.gpu_parts and quantization == "compressed-tensors":
@@ -165,10 +165,9 @@ def _try_selective_install(adapter, model, stream, quantization):
                         )
                 except (ImportError, UnsupportedReshard) as exc:
                     logger.info("CROSS_TOPOLOGY keeping native expert copies: %s", exc)
-        elif (
-            type(model).__module__ == "sglang.srt.models.qwen3"
-            and type(model).__name__ == "Qwen3ForCausalLM"
-            and all(dtype == torch.bfloat16 for dtype in stream.dtypes.values())
+        elif stream.shapes and all(
+            dtype in (torch.float16, torch.bfloat16, torch.float32)
+            for dtype in stream.dtypes.values()
         ):
             from sglang.srt.model_loader.weight_utils import default_weight_loader
 
