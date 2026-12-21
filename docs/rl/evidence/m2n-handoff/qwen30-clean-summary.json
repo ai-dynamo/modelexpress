@@ -1,0 +1,90 @@
+{
+  "measurement_date": "2026-12-11",
+  "framework": "PrimeRL + ModelExpress + vLLM",
+  "model": "Qwen/Qwen3-30B-A3B",
+  "model_revision": "ad44e777bcd18fa416d9da3bd8f70d33ebb85d39",
+  "dtype": "bfloat16",
+  "prime_commit": "6f662c82ae5513185a083ba498ee93f1d669da68",
+  "mx_commit": "ec7cf44a19692a6f1643c06c503bbe62ba8be53d",
+  "topology": {
+    "gpu": "GB200",
+    "nodes": 2,
+    "trainer_gpus": 4,
+    "trainer_layout": "FSDP4",
+    "inference_gpus": 4,
+    "inference_layout": "one TP4 replica",
+    "expert_parallel": false,
+    "exposed_rdma_verbs_devices_per_pod": 1
+  },
+  "runtime": {
+    "torch": "2.14.0+cu130",
+    "vllm": "0.34.0",
+    "transformers": "5.20.2",
+    "nccl_extensions": "0.3.0.dev0",
+    "nccl4py": "0.6.0",
+    "loaded_nccl": "2.30.7"
+  },
+  "logical_model_bytes": 61064245248,
+  "workload": "Refit-only alternating synthetic parameter deltas; no optimizer or backward pass",
+  "source": "Pensieve RL/MX_RL_API_2026/evidence/20261211-qwen30-clean/results/summary.json",
+  "results": {
+    "updates": 10,
+    "warmup_updates": 2,
+    "baseline_exact_parity": true,
+    "full_buffer_hashing": false,
+    "production_worker": true,
+    "trainer_receiver_exit_codes": [
+      0,
+      0
+    ],
+    "warm_fleet_ready_seconds": {
+      "count": 8,
+      "median": 3.776703012525104,
+      "min": 3.729832864133641,
+      "max": 3.826410859124735,
+      "p95_nearest_rank": 3.826410859124735
+    },
+    "warm_admin_transfer_seconds": {
+      "count": 8,
+      "median": 3.5316727111348882,
+      "min": 3.484629506012425,
+      "max": 3.545321648940444,
+      "p95_nearest_rank": 3.545321648940444
+    },
+    "warm_trainer_rank0_seconds": {
+      "count": 8,
+      "median": 3.8128678555367514,
+      "min": 3.806358970934525,
+      "max": 3.814799712970853,
+      "p95_nearest_rank": 3.814799712970853
+    },
+    "warm_pause_rpc_seconds": {
+      "count": 8,
+      "median": 0.024584339000284672,
+      "min": 0.024165074806660414,
+      "max": 0.024873459013178945,
+      "p95_nearest_rank": 0.024873459013178945
+    },
+    "warm_resume_rpc_seconds": {
+      "count": 8,
+      "median": 0.0035013629822060466,
+      "min": 0.0033784981351345778,
+      "max": 0.00374627485871315,
+      "p95_nearest_rank": 0.00374627485871315
+    },
+    "cold_fleet_ready_seconds": 25.02716146898456,
+    "timing_note": "single launch, 8 measured updates, no source hash or audit worker; transfer includes install and excludes prepare; no clean total pause metric on this candidate; no training optimizer",
+    "node_0_observed_gpu_peak_mib": [
+      51143,
+      51135,
+      51063,
+      51055
+    ],
+    "node_1_observed_gpu_peak_mib": [
+      129823,
+      129815,
+      129743,
+      129735
+    ]
+  }
+}
