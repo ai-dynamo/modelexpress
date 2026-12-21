@@ -1912,6 +1912,85 @@ pull per subsequent replica. With no live source, the next job loads from
 storage. After a failure, discard the failed worker group. Stop all
 participating workers before disabling the server flag.
 
+#### Slurm preview for GLM-5.3
+
+Use the same commit on the CPU host and all GPU nodes. Build the server with
+`cargo build --locked -p modelexpress-server --bin modelexpress-server`.
+Start a private Redis instance, then run the server command above using
+`target/debug/modelexpress-server`. For a TP4/TP8 campaign, set
+`MX_CROSSTOP_PREFERRED_TP=4` on the server. Set
+`MX_CROSSTOP_MAX_TRANSFERS_PER_SOURCE=2` only when testing concurrent pulls.
+Allow access to port 8001 from the workers and communication between their
+ephemeral gRPC ports. Keep the CPU service and first SGLang model running
+until all pulls complete.
+
+The GB200 test used four GPUs per node and SGLang 0.5.22 with NIXL 1.5.0.
+The tested worker image is
+`lmsysorg/sglang@sha256:06441be3de19a816ddbac917535e920cbfc7fc43171abc08417394f43634ffb6`
+on Linux arm64. Mount this checkout and the snapshot read-only into the image.
+Use the matching SGLang build for your node architecture. The wrapper adds
+the checkout to `PYTHONPATH`, so no second MX package install is needed.
+The example runs an isolated startup test with one request at a time,
+42 prefill graph sizes and full batch-one decode graphs. The main model
+uses MX. Do not infer speculative decoding or serving throughput from it.
+
+In each allocation, set the same MX address and immutable model path.
+Use one Slurm task per node with all four GPUs visible to that task. The
+examples assume your site already selected the container, GPU allocation
+and network interfaces. Replace `mx.internal` and the model directory.
+
+```bash
+export MX_SERVER_ADDRESS=mx.internal:8001
+export MX_CROSSTOP_REVISION=6e389189d564d9d3e4ea7fa284fe91f136d8ae2a
+export MODEL_PATH=/models/hub/models--RadixArk--GLM-5.3-NVFP4/snapshots/$MX_CROSSTOP_REVISION
+export NIXL_UCX_TLS=rc,cuda_copy,cuda_ipc
+launch=examples/sglang_cross_topology/launch.sh
+common=(--dtype bfloat16 --quantization modelopt_fp4 --host 0.0.0.0 --port 30000
+        --mem-fraction-static 0.85 --max-running-requests 1 --chunked-prefill-size 8192
+        --cuda-graph-backend-decode full --cuda-graph-max-bs-decode 1 --watchdog-timeout 4800
+        --served-model-name RadixArk/GLM-5.3-NVFP4)
+```
+
+Launch the two allocations independently. In the one-node TP4 job run
+
+```bash
+srun -N1 -n1 --kill-on-bad-exit=1 "$launch" 4 "${common[@]}" \
+    --context-length 131072 --max-total-tokens 147456 >tp4.log 2>&1
+```
+
+In the two-node TP8 job run
+
+```bash
+first=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -n1)
+export DIST_INIT_ADDR="$first:50000"
+srun -N2 -n2 --ntasks-per-node=1 --kill-on-bad-exit=1 "$launch" 8 "${common[@]}" \
+    --context-length 1048576 --max-total-tokens 1114112 >tp8.log 2>&1
+```
+
+For the first run use a fresh shell without an inherited
+`MX_P2P_CROSS_TOPOLOGY`. The launcher defaults to selective installation
+with a 144 GiB host budget per rank. To test SGLang's native loader over
+MX set `MX_P2P_CROSS_TOPOLOGY='{"max_staging_bytes":154618822656}'`.
+For a disk baseline omit the wrapper and all MX options and use the same
+SGLang parameters. Do not run a storage baseline during the MX cold read.
+
+After both servers report healthy, run the following from a host that can
+read both logs. Include all ranks in each log and use new files for each run.
+
+```bash
+python examples/sglang_cross_topology/check_logs.py 4=tp4.log 8=tp8.log
+```
+
+This checks the election and weight-transfer log markers. Also check
+`/health` on the first node of each job and compare greedy generations
+against a native run. Record time from process launch to health separately
+from the logged admission wait. An early `decision=wait` with no progress
+can indicate a busy reader. Inspect the elected job's shard progress.
+Two cold assignments for overlapping jobs warrant checking model paths,
+pins, quantization, transfer domains and the shared MX address. If worker
+gRPC fails, verify `MX_WORKER_HOST` points to a reachable address **on
+each node**, then check NIXL NIC selection and locked-memory limits.
+
 ### Experimental SGLang cross-topology POC
 
 For a minimal TP2 to TP4 deployment, see the [source and target pods](../examples/p2p_transfer_k8s/client/sglang/sglang-cross-topology.yaml).
