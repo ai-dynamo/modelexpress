@@ -690,12 +690,21 @@ class VllmAdapter(EngineAdapter):
         result = self._finalize_model_specific_weights(
             result, _VLLM_PRE_RDMA_FINALIZER_NAMES
         )
-        return self._process_weights_after_loading(result)
+        # vLLM's model-level post-load hook also calls the target-local
+        # finalizers. Their tensors are not sent by RDMA, so keep them out of
+        # tensor discovery until after_rdma_receive builds them.
+        with self._defer_model_specific_finalizers(
+            result, _VLLM_POST_RDMA_FINALIZER_NAMES
+        ):
+            return self._process_weights_after_loading(result)
 
     def after_rdma_receive(self, result: LoadResult) -> LoadResult:
         """Build target-local tensors derived from the received weights."""
+        # Native load_weights() builds these outside tensor capture, so a
+        # source does not publish them. Keep them bare here as well, or a later
+        # discovery on this worker would register tensors no source provides.
         result = self._finalize_model_specific_weights(
-            result, _VLLM_POST_RDMA_FINALIZER_NAMES
+            result, _VLLM_POST_RDMA_FINALIZER_NAMES, capture_tensors=False
         )
         result = self._refresh_host_quantization_state(result)
         # Release idle post-processing storage after the receive is complete,
@@ -924,6 +933,8 @@ class VllmAdapter(EngineAdapter):
         self,
         result: LoadResult,
         finalizer_names: tuple[str, ...],
+        *,
+        capture_tensors: bool = True,
     ) -> LoadResult:
         """Run selected model finalizers that vLLM normally calls in load_weights()."""
 
@@ -931,7 +942,12 @@ class VllmAdapter(EngineAdapter):
             raise RuntimeError("vLLM RDMA post-load processing requires result.model")
 
         finalized_prefixes: list[str] = []
-        with capture_tensor_attrs(self.accelerator_backend):
+        capture = (
+            capture_tensor_attrs(self.accelerator_backend)
+            if capture_tensors
+            else nullcontext()
+        )
+        with capture:
             for name, module in result.model.named_modules():
                 # Some vLLM finalizers are model-level hooks that recursively
                 # transform child layers. If a parent ran one, do not call another
@@ -959,6 +975,36 @@ class VllmAdapter(EngineAdapter):
                 if module_finalized:
                     finalized_prefixes.append(name)
         return result
+
+    @contextmanager
+    def _defer_model_specific_finalizers(
+        self,
+        result: LoadResult,
+        finalizer_names: tuple[str, ...],
+    ) -> Iterator[None]:
+        """Make selected model finalizers no-ops while post-load processing runs."""
+
+        if result.model is None:
+            raise RuntimeError("vLLM RDMA post-load processing requires result.model")
+
+        deferred: list[tuple[torch.nn.Module, str]] = []
+        try:
+            for name, module in result.model.named_modules():
+                for finalizer_name in finalizer_names:
+                    if not callable(getattr(module, finalizer_name, None)):
+                        continue
+
+                    logger.debug(
+                        "Deferring vLLM model finalizer %s on %s",
+                        finalizer_name,
+                        name or type(module).__name__,
+                    )
+                    module.__dict__[finalizer_name] = lambda: None
+                    deferred.append((module, finalizer_name))
+            yield
+        finally:
+            for module, finalizer_name in deferred:
+                module.__dict__.pop(finalizer_name, None)
 
     def _resolve_target_device(self) -> torch.device:
         load_device = (
