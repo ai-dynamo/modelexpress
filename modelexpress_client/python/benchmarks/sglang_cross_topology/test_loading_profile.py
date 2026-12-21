@@ -60,3 +60,12 @@ def test_iterator_close_restores_state_and_closes_underlying_generator():
 )
 def test_size_buckets(size, bucket):
     assert size_bucket(size) == bucket
+
+
+def test_instrument_restores_expert_planner():
+    from modelexpress.engines.sglang import nvfp4_placement
+
+    planner = nvfp4_placement.plan_nvfp4_placement
+    with LoadingProfile().instrument():
+        assert nvfp4_placement.plan_nvfp4_placement is not planner
+    assert nvfp4_placement.plan_nvfp4_placement is planner
