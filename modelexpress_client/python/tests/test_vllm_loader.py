@@ -1864,9 +1864,40 @@ class TestMtpDrafterSecondLoad:
             device_id=2,
             worker_rank=5,
             accelerator_backend=ctx.accelerator_backend,
+            model_attributes={},
         )
         publish.assert_not_called()
         assert ctx.draft_published is True
+
+    def test_draft_publish_namespaces_model_attributes(self):
+        from modelexpress.load_strategy.base import publish_metadata
+
+        ctx = self._draft_ctx(self._populated_manager(), device_id=2, worker_rank=5)
+        ctx.nixl_manager = ctx.shared_nixl_manager
+        ctx.draft_tensor_namespace = "mx_draft::abc::"
+        ctx.tensors = {"mx_draft::abc::w": MagicMock()}
+        with patch.dict(os.environ, {"MX_SERVER_ADDRESS": "localhost:8001"}), patch(
+            "modelexpress.load_strategy.base.extend_published_tensors",
+            return_value=True,
+        ) as extend:
+            publish_metadata(ctx, {"has_own_lm_head": "true"})
+
+        assert extend.call_args.kwargs["model_attributes"] == {
+            "mx_draft::abc::has_own_lm_head": "true"
+        }
+
+    def test_draft_source_publication_reads_adapter_attributes(self):
+        from modelexpress.load_strategy import base
+
+        ctx = self._draft_ctx(self._populated_manager())
+        ctx.adapter = MagicMock()
+        ctx.adapter.source_model_attributes.return_value = {"has_own_lm_head": "true"}
+        result = LoadResult(value=MagicMock(), model=MagicMock())
+        with patch.object(base, "publish_metadata") as publish:
+            base.publish_source_if_supported(result, ctx)
+
+        ctx.adapter.source_model_attributes.assert_called_once_with(result)
+        publish.assert_called_once_with(ctx, {"has_own_lm_head": "true"})
 
     def test_draft_publication_flag_stays_false_without_main_publication(self):
         from modelexpress.load_strategy.base import publish_metadata
@@ -2440,8 +2471,9 @@ class TestExtendPublishedTensors:
         finally:
             publish_mod._worker_servers.pop(3, None)
 
-        (protos,), _ = server.extend_tensors.call_args
+        (protos, attributes), _ = server.extend_tensors.call_args
         assert [p.name for p in protos] == ["mx_draft::mtp.weight"]
+        assert attributes is None
 
     def test_worker_server_serves_extended_manifest(self):
         from modelexpress.metadata.worker_server import WorkerGrpcServer
@@ -2453,10 +2485,44 @@ class TestExtendPublishedTensors:
         servicer = MagicMock()
         server._servicer = servicer
         extra = [p2p_pb2.TensorDescriptor(name="mx_draft::w")]
-        server.extend_tensors(extra)
+        attributes = {"mx_draft::has_own_lm_head": "true"}
+        server.extend_tensors(extra, attributes)
 
         assert [p.name for p in server._tensor_protos] == ["target.w", "mx_draft::w"]
-        servicer.extend_tensors.assert_called_once_with(extra)
+        servicer.extend_tensors.assert_called_once_with(extra, attributes)
+
+    def test_servicer_manifest_serves_model_attributes(self):
+        from modelexpress.metadata.worker_server import WorkerServiceServicer
+
+        servicer = WorkerServiceServicer(
+            tensor_protos=[p2p_pb2.TensorDescriptor(name="target.w")],
+            mx_source_id="src",
+        )
+        assert dict(servicer._tensor_manifest_response().model_attributes) == {}
+
+        servicer.extend_tensors(
+            [p2p_pb2.TensorDescriptor(name="mx_draft::w")],
+            {"mx_draft::has_own_lm_head": "true"},
+        )
+        servicer.extend_tensors([], {"mx_draft::has_own_embed_tokens": "false"})
+
+        response = servicer._tensor_manifest_response()
+        assert dict(response.model_attributes) == {
+            "mx_draft::has_own_lm_head": "true",
+            "mx_draft::has_own_embed_tokens": "false",
+        }
+
+    def test_worker_server_keeps_attributes_extended_before_start(self):
+        from modelexpress.metadata.worker_server import WorkerGrpcServer
+
+        server = WorkerGrpcServer(tensor_protos=[], mx_source_id="src", port=0)
+        server.extend_tensors([], {"mx_draft::has_own_lm_head": "true"})
+        server.start()
+        try:
+            response = server._servicer._tensor_manifest_response()
+        finally:
+            server.stop()
+        assert dict(response.model_attributes) == {"mx_draft::has_own_lm_head": "true"}
 
     def test_servicer_manifest_includes_extended_tensors(self):
         from modelexpress.metadata.worker_server import WorkerServiceServicer
@@ -3952,3 +4018,69 @@ def test_native_fallback_drops_streamer_options_without_mutating_config(monkeypa
     assert options["memory_limit"] == 8589934592
     assert options["concurrency"] == 8
     assert options["distributed"] is True
+
+
+def _draft_flag_adapter(runner_type="draft"):
+    from types import SimpleNamespace
+    from modelexpress.engines.vllm.adapter import VllmAdapter
+
+    adapter = object.__new__(VllmAdapter)  # __init__ touches devices
+    adapter.vllm_config = SimpleNamespace(speculative_config=SimpleNamespace())
+    adapter.model_config = SimpleNamespace(runner_type=runner_type)
+    return adapter
+
+
+class _EagleDraft(nn.Module):
+    has_own_embed_tokens = False
+    has_own_lm_head = False
+
+
+def test_vllm_draft_source_attributes_report_loaded_ownership_flags():
+    model = _EagleDraft()
+    model.has_own_lm_head = True  # set by load_weights() for this checkpoint
+
+    attributes = _draft_flag_adapter().source_model_attributes(
+        LoadResult(value=model, model=model)
+    )
+
+    assert attributes == {"has_own_lm_head": "true", "has_own_embed_tokens": "false"}
+
+
+def test_vllm_source_attributes_skip_targets_and_drafts_without_flags():
+    eagle = _EagleDraft()
+    assert _draft_flag_adapter("generate").source_model_attributes(
+        LoadResult(value=eagle, model=eagle)
+    ) == {}
+    plain = nn.Module()
+    assert _draft_flag_adapter().source_model_attributes(
+        LoadResult(value=plain, model=plain)
+    ) == {}
+
+
+def test_vllm_applies_source_ownership_flags_to_rdma_draft():
+    model = _EagleDraft()
+
+    _draft_flag_adapter().apply_source_model_attributes(
+        LoadResult(value=model, model=model),
+        {"has_own_lm_head": "true", "has_own_embed_tokens": "false", "other": "true"},
+    )
+
+    assert model.has_own_lm_head is True
+    assert model.has_own_embed_tokens is False
+    assert not hasattr(model, "other")
+
+
+def test_vllm_ignores_unknown_flag_values_and_models_without_flags():
+    model = _EagleDraft()
+    plain = nn.Module()
+    adapter = _draft_flag_adapter()
+
+    adapter.apply_source_model_attributes(
+        LoadResult(value=model, model=model), {"has_own_lm_head": "yes"}
+    )
+    adapter.apply_source_model_attributes(
+        LoadResult(value=plain, model=plain), {"has_own_lm_head": "true"}
+    )
+
+    assert model.has_own_lm_head is False
+    assert not hasattr(plain, "has_own_lm_head")
