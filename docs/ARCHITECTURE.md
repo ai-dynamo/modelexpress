@@ -1559,8 +1559,13 @@ existing bounded lifetime.
 
 The publishing model owns the server and pinned registrations. On unload it
 rejects new readers and keeps release RPCs available until the last lease
-drains. Allocation and registration failures release leases immediately.
-A read with unknown completion retains the buffers and leases until restart.
+drains. Targets retry transient release errors twice with the same lease ID.
+If those attempts fail, a later close retries only the outstanding leases.
+
+Both the loader and bulk probe release leases on allocation, registration,
+planning or descriptor preparation failures before submission. If another
+peer already started a read, cleanup waits for that read to finish. A read
+with unknown completion retains the buffers and leases until restart.
 
 The adapter captures original HF inputs during
 native disk loading and distributes retained pinned CPU copies across source TP ranks.

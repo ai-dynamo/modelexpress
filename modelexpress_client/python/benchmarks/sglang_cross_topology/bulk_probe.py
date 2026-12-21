@@ -19,6 +19,7 @@ from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
+
 from modelexpress.cross_topology import transfer as ct
 
 
@@ -85,11 +86,24 @@ def main():
             if identity[key] != options[key]:
                 raise ValueError(f"unexpected source {key}")
         del manifest
+    result = probe(adapter, options, identity, rank, args.repeats)
+    dist.destroy_process_group()
+    output = Path(args.output)
+    output.mkdir(parents=True, exist_ok=True)
+    (output / f"bulk-{rank}.json").write_text(json.dumps(result, indent=2))
+    print(json.dumps({k: v for k, v in result.items() if k != "trials"}), flush=True)
+
+
+def probe(adapter, options, identity, rank, repeats):
     started = time.perf_counter()
-    stream = ct._receive(adapter, options, identity)
+    with ct.receive_session(adapter, options, identity) as stream:
+        return run_trials(stream, rank, repeats, time.perf_counter() - started)
+
+
+def run_trials(stream, rank, repeats, setup_seconds):
     result = {
         "rank": rank,
-        "manifest_setup_seconds": time.perf_counter() - started,
+        "manifest_setup_seconds": setup_seconds,
         "trials": [],
     }
     name = max(
@@ -97,6 +111,7 @@ def main():
         key=lambda n: math.prod(stream.shapes[n]) * stream.dtypes[n].itemsize,
     )
     tensor = ct._receive_buffer(stream.shapes[name], stream.dtypes[name], stream.device)
+    stream.arenas[name] = tensor
     nbytes = tensor.numel() * tensor.element_size()
     result.update(tensor=name, bytes_per_read=nbytes)
     started = time.perf_counter()
@@ -105,8 +120,7 @@ def main():
     started = time.perf_counter()
     descriptors = ct.plan_tensor(name, tensor, stream.domains[name])
     result["planning_seconds"] = time.perf_counter() - started
-    # Retain registrations on failure: an unfinished READ may still own the buffer.
-    stream.transport.read(descriptors)
+    stream._read_batch(descriptors)
     verify(tensor, stream.domains[name])
     for readers in (1, dist.get_world_size()):
         for trial in range(3):
@@ -115,8 +129,8 @@ def main():
             dist.barrier()
             started = time.perf_counter()
             if rank < readers:
-                for _ in range(args.repeats):
-                    stream.transport.read(descriptors)
+                for _ in range(repeats):
+                    stream._read_batch(descriptors)
             elapsed = time.perf_counter() - started
             dist.barrier()
             after = counters()
@@ -126,11 +140,11 @@ def main():
                 {
                     "readers": readers,
                     "trial": trial,
-                    "repeats": args.repeats,
+                    "repeats": repeats,
                     "local_seconds": elapsed,
                     "max_reader_seconds": max(durations[:readers]),
                     "aggregate_payload_GBps": readers
-                    * args.repeats
+                    * repeats
                     * nbytes
                     / max(durations[:readers])
                     / 1e9,
@@ -142,12 +156,7 @@ def main():
     verify(tensor, stream.domains[name])
     result["checksum_before_after"] = True
     stream.manager.deregister_tensors([name])
-    stream.release()
-    dist.destroy_process_group()
-    output = Path(args.output)
-    output.mkdir(parents=True, exist_ok=True)
-    (output / f"bulk-{rank}.json").write_text(json.dumps(result, indent=2))
-    print(json.dumps({k: v for k, v in result.items() if k != "trials"}), flush=True)
+    return result
 
 
 if __name__ == "__main__":
