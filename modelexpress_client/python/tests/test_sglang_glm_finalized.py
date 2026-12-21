@@ -255,7 +255,7 @@ def test_overlap_joins_before_return(monkeypatch, failure):
     plan._read_worker = worker
 
     def run():
-        with plan.overlap(None):
+        with plan.overlap(SimpleNamespace()):
             assert entered.wait(timeout=3)
             installed.set()
             if failure == "loader":

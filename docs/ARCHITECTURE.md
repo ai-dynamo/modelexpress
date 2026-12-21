@@ -1551,10 +1551,16 @@ package owns capture, domain planning, publication and batched reads.
 Only SGLang enables the hook today.
 
 `WorkerGrpcServer.PrepareTensorRead` returns the requested checkpoint
-manifest under an explicit read lease. Each reader releases the lease after
-its transport shuts down. The publishing model owns the server and pinned
-registrations. Unloading drains readers first. Failed reads with unknown
-completion keep their buffers until process exit.
+manifest with a provisional lease. If the reply is lost, the lease expires
+after 15 seconds. The target validates the reply and calls `ActivateTensorRead`
+before using the addresses. Activated leases require explicit release because
+a timeout cannot establish DMA completion. Rank-matched RL leases keep their
+existing bounded lifetime.
+
+The publishing model owns the server and pinned registrations. On unload it
+rejects new readers and keeps release RPCs available until the last lease
+drains. Allocation and registration failures release leases immediately.
+A read with unknown completion retains the buffers and leases until restart.
 
 The adapter captures original HF inputs during
 native disk loading and distributes retained pinned CPU copies across source TP ranks.

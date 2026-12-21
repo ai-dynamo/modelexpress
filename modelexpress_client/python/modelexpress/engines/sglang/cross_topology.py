@@ -18,7 +18,7 @@ from modelexpress.cross_topology import close_source, transfer
 from modelexpress.cross_topology.transfer import _rank_phase, receive_settings
 from modelexpress.load_strategy.context import LoadResult
 
-from .adapter import SglangAdapter
+from .adapter import SglangAdapter, _get_sglang_parallel_context
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +77,8 @@ def checkpoint_quantization(model_config):
             quantization == "modelopt_fp4"
             and checkpoint.get("quant_method") in ("modelopt", "modelopt_fp4")
             and checkpoint.get("quant_algo") == "NVFP4"
+            and checkpoint.get("kv_cache_scheme") in (None, "auto")
+            and checkpoint.get("kv_cache_quant_algo") in (None, "auto")
         ):
             return quantization
         if quantization == "compressed-tensors" and _serialized_mxfp4(checkpoint):
@@ -117,7 +119,9 @@ def _try_selective_install(adapter, model, stream, quantization):
     if stream.gpu_only is True:
         from .glm_finalized import install_gpu_only
 
+        stream.gpu_read_in_flight = True
         install_gpu_only(adapter, model, stream, quantization)
+        stream.gpu_read_in_flight = False
         return True
 
     if stream.share_adapter is not None:
@@ -214,7 +218,9 @@ def _try_selective_install(adapter, model, stream, quantization):
             if stream.overlap_reads:
                 finalized.exclude_inputs(stream, placement)
             else:
+                stream.gpu_read_in_flight = True
                 finalized.install(stream, placement)
+                stream.gpu_read_in_flight = False
             if placement is None:
                 windows = {}
         stream.geometry = {}
@@ -246,8 +252,12 @@ def load_cross_topology(model, load_config, model_config, device_config, raw_opt
             )
         native_identity = adapter.build_identity()
         config = model_config.hf_config
+        # Each DP replica can have its own TP-sized world and bind the same ports.
+        parallel = _get_sglang_parallel_context()
+        dp_size = getattr(parallel, "num_dp_ranks", getattr(parallel, "dp_size", 1))
         if (
-            native_identity.pipeline_parallel_size != 1
+            dp_size != 1
+            or native_identity.pipeline_parallel_size != 1
             or torch.distributed.get_world_size()
             != native_identity.tensor_parallel_size
         ):

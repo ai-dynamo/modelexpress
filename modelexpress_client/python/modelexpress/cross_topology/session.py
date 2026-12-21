@@ -8,11 +8,14 @@ from __future__ import annotations
 import logging
 import weakref
 from contextlib import ExitStack
-from threading import Lock
+from threading import Lock, Thread
 
 from modelexpress.metadata.worker_server import prepare_tensor_read
 
 logger = logging.getLogger(__name__)
+
+# Older readers do not activate leases and must not receive expiring addresses.
+CHECKPOINT_FORMAT = "hf-v5"
 
 # If a peer disappears, elapsed wall time cannot establish RDMA completion.
 # Retain buffers and their registration owners until the process is restarted.
@@ -27,19 +30,25 @@ class SourceSession:
         self.generation = generation
         self._lock = Lock()
 
-    def close(self, timeout=30.0):
+    def close(self, timeout=30.0, *, final=False):
         with self._lock:
             if self.server is None:
                 return
-            self.server.drain_tensor_reads(timeout)
+            self.server.drain_tensor_reads(timeout, final=final)
             self.server.stop()
             self.manager.shutdown()
             self.registrations.clear()
             self.server = None
 
-    def _on_unload(self):
+    def _on_unload(self, timeout=0):
         try:
-            self.close(timeout=0)
+            try:
+                self.close(timeout=timeout, final=True)
+            except TimeoutError:
+                if timeout is None:
+                    raise
+                # Keep release RPCs alive without blocking the model finalizer.
+                Thread(target=self._on_unload, args=(None,), daemon=True).start()
         except Exception:
             logger.exception("Retaining checkpoint source after incomplete drain")
             _uncertain_sources.append(self)
@@ -67,7 +76,9 @@ class CheckpointReads:
         self._stack = ExitStack()
         self._lock = Lock()
 
-    def read(self, endpoint, group_id, limit, representation="hf-v4", timeout=15):
+    def read(
+        self, endpoint, group_id, limit, representation=CHECKPOINT_FORMAT, timeout=15
+    ):
         if type(limit) is not int or not 0 < limit <= 256 * 1024**2:
             raise ValueError("max_manifest_bytes must be between 1 and 256 MiB")
         lease, _ = prepare_tensor_read(

@@ -125,6 +125,7 @@ def test_uncertain_read_retains_model(inputs):
     ],
 )
 def test_native_route_for_default_and_fallback(monkeypatch, options):
+    monkeypatch.setattr(cross, "_get_sglang_parallel_context", lambda: None)
     adapter = Mock()
     adapter.build_identity.return_value = SimpleNamespace(
         pipeline_parallel_size=1, tensor_parallel_size=1
@@ -142,6 +143,8 @@ def test_native_route_for_default_and_fallback(monkeypatch, options):
     )
     stream = Mock(
         complete=True,
+        read_in_flight=False,
+        gpu_read_in_flight=False,
         shapes={"a": (2,)},
         dtypes={"a": torch.int64},
         verify_checksums=options.get("verify_checksums", False),

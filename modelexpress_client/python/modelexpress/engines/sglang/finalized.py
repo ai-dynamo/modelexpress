@@ -181,11 +181,13 @@ class ExpertTransfer:
         device = torch.cuda.current_device()
         torch.cuda.synchronize()
         with ThreadPoolExecutor(max_workers=1) as pool:
+            stream.gpu_read_in_flight = True
             future = pool.submit(self._read_worker, device)
             try:
                 yield
             finally:
                 future.result()
+                stream.gpu_read_in_flight = False
 
     @torch.inference_mode()
     def _read_worker(self, device):

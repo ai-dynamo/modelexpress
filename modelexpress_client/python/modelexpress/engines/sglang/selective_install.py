@@ -188,7 +188,7 @@ def install(stream, params, reads):
     torch.cuda.synchronize()
     stream.manager.register_additional_tensors(params)
     for i in range(0, len(reads), stream.max_batch_descriptors):
-        stream.transport.read(reads[i : i + stream.max_batch_descriptors])
+        stream._read_batch(reads[i : i + stream.max_batch_descriptors])
     torch.cuda.synchronize()
     stream.manager.deregister_tensors(list(params))
     stream.pending = None

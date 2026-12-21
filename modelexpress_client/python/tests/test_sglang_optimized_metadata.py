@@ -81,7 +81,7 @@ def _publish(monkeypatch, mutate=None):
 
 def test_fetch_preserves_source_order_and_verifiable_domains(monkeypatch):
     parts, captures = _publish(monkeypatch)
-    assert "catalog" not in json.loads(parts["1compact-v1"])
+    assert "catalog" not in json.loads(parts["1compact-v2"])
     manifests, specs, shapes, dtypes, domains = meta.fetch(
         ENDPOINTS[::-1], 8192, IDENTITY, reads=ct.CheckpointReads()
     )
@@ -110,7 +110,7 @@ def test_gpu_only_skips_cpu_catalog(monkeypatch):
     assert not any(decoded)
     assert all(m["finalized"]["metadata"] == "gpu" for m in manifests)
     for rank in range(2):
-        header = json.loads(parts[f"{rank}gpu-v1"])
+        header = json.loads(parts[f"{rank}gpu-v2"])
         assert not header.keys() & {"tensors", "catalog", "bindings", "metadata"}
 
 
@@ -119,14 +119,14 @@ def test_gpu_only_skips_cpu_catalog(monkeypatch):
 )
 def test_rejects_bad_publication(monkeypatch, case):
     parts, _ = _publish(monkeypatch)
-    key = "1compact-v1"
+    key = "1compact-v2"
     bad = json.loads(parts[key])
     if case == "mixed":
         bad["generation"][0] = "old"
     if case == "stale":
         bad["agent"] = "restarted"
     if case == "duplicate":
-        bad = json.loads(parts["0compact-v1"])
+        bad = json.loads(parts["0compact-v2"])
     parts[key] = json.dumps(bad).encode()
     identity = IDENTITY if case != "identity" else dict(IDENTITY, group_id="other")
     with pytest.raises(ValueError):
@@ -317,7 +317,7 @@ def test_compact_fetch_keeps_worker_leases_until_transfer_finishes(
                 IDENTITY["group_id"],
                 bind_host="127.0.0.1",
                 checkpoint_manifests={
-                    fmt: parts[f"{rank}{fmt}"] for fmt in ("compact-v1", "gpu-v1")
+                    fmt: parts[f"{rank}{fmt}"] for fmt in ("compact-v2", "gpu-v2")
                 },
             )
             cleanup.callback(worker.stop)

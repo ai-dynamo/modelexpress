@@ -74,10 +74,10 @@ def publish(manifest, adapter):
     if len(hashes) != tp:
         raise ValueError("incomplete compact source group")
     part["generation"] = [h[0] for h in hashes]
-    responses = {"compact-v1": _encode(part)}
+    responses = {"compact-v2": _encode(part)}
     if "finalized" in header:
         header["generation"] = [h[1] for h in hashes]
-        responses["gpu-v1"] = _encode(header)
+        responses["gpu-v2"] = _encode(header)
     return responses
 
 
@@ -89,7 +89,7 @@ def _read(endpoint, limit, identity, gpu_only, deadline, reads):
         endpoint,
         identity["group_id"],
         limit,
-        "gpu-v1" if gpu_only else "compact-v1",
+        "gpu-v2" if gpu_only else "compact-v2",
         timeout=deadline - started,
     )
     if len(data) > limit:

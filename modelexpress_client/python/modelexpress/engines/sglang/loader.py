@@ -164,7 +164,6 @@ class MxModelLoader:
 
         configure_sglang_logging()
         transport = getattr(self.load_config, "modelexpress_transport", "nixl")
-        self._validate_load_policy(transport)
         # L0 wraps the dispatcher rather than each transport, so the
         # transfer_engine path -- which never touches the strategy chain -- still
         # reports a load duration. Instrumenting only the chain would leave that
@@ -174,6 +173,10 @@ class MxModelLoader:
         # on the same worker; label it separately so the target's load-time
         # percentiles stay meaningful.
         is_draft = is_sglang_draft_model(model_config)
+        # Cross-topology ranks validate policy together before choosing a role.
+        cross_options = None if is_draft else envs.MX_P2P_CROSS_TOPOLOGY
+        if not cross_options:
+            self._validate_load_policy(transport)
         if is_draft and envs.MX_LOAD_STRATEGY_CHAIN == "RL":
             raise ValueError(
                 "RL initial loading does not support speculative draft models"
@@ -185,7 +188,7 @@ class MxModelLoader:
         with selection_metrics.time_load("sglang", model_id, model_role):
             # A speculative draft shares the worker's environment, but has its
             # own weights, identity and loader. Never bind it to the main model.
-            if not is_draft and envs.MX_P2P_CROSS_TOPOLOGY:
+            if cross_options:
                 from .cross_topology import load_cross_topology
 
                 return load_cross_topology(
@@ -193,7 +196,7 @@ class MxModelLoader:
                     self.load_config,
                     model_config,
                     device_config,
-                    envs.MX_P2P_CROSS_TOPOLOGY,
+                    cross_options,
                 )
             if transport == "nixl":
                 return self._load_model_via_nixl(

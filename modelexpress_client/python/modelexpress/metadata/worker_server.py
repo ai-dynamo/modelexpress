@@ -6,7 +6,7 @@ Per-worker gRPC server for P2P manifest exchange.
 
 When MX_P2P_METADATA=1, each source worker starts a WorkerGrpcServer
 that serves its tensor descriptors directly to target workers via the
-GetTensorManifest RPC. Tensor readers acquire a bounded lease before accessing
+GetTensorManifest RPC. Tensor readers acquire a lease before accessing
 published storage. Artifact sources can serve their sealed file manifest through
 GetArtifactManifestHeader/GetArtifactManifestChunks and coordinate NIXL file
 chunk transfers through PrepareArtifactChunk/ReleaseArtifactChunk.
@@ -35,6 +35,9 @@ logger = logging.getLogger("modelexpress.metadata.worker_server")
 # This is not the artifact byte chunk size; 1024 keeps metadata responses bounded
 # while avoiding one RPC per transfer chunk.
 _ARTIFACT_CHUNK_METADATA_PAGE_SIZE = 1024
+
+# Bound orphaned manifest requests even when the client never receives a lease ID.
+_CHECKPOINT_ACTIVATION_TIMEOUT_SECONDS = 15.0
 
 
 def _tensor_read_lease_timeout_seconds() -> int:
@@ -68,6 +71,16 @@ class _TensorReadLeases:
             self._leases[lease_id] = time.monotonic() + timeout_seconds
             return lease_id
 
+    def activate(self, lease_id: str) -> None:
+        with self._condition:
+            self._drop_expired_locked()
+            if lease_id not in self._leases:
+                raise KeyError(lease_id)
+            if not self._accepting:
+                raise RuntimeError("tensor source is draining")
+            # Only an explicit release can establish that DMA has finished.
+            self._leases[lease_id] = math.inf
+
     def ensure_accepting(self) -> None:
         with self._condition:
             if not self._accepting:
@@ -80,10 +93,10 @@ class _TensorReadLeases:
                 raise KeyError(lease_id)
             self._condition.notify_all()
 
-    def drain(self, timeout: float) -> None:
-        if timeout < 0:
+    def drain(self, timeout: float | None, *, final: bool = False) -> None:
+        if timeout is not None and timeout < 0:
             raise ValueError("tensor read drain timeout must not be negative")
-        deadline = time.monotonic() + timeout
+        deadline = math.inf if timeout is None else time.monotonic() + timeout
         with self._condition:
             self._accepting = False
             while self._leases:
@@ -93,13 +106,14 @@ class _TensorReadLeases:
                 now = time.monotonic()
                 remaining = deadline - now
                 if remaining <= 0:
-                    self._accepting = True
+                    self._accepting = not final
                     self._condition.notify_all()
                     raise TimeoutError(
                         f"timed out waiting for {len(self._leases)} tensor readers"
                     )
                 next_expiry = min(self._leases.values()) - now
-                self._condition.wait(timeout=min(remaining, max(next_expiry, 0.0)))
+                wait = min(remaining, max(next_expiry, 0.0))
+                self._condition.wait(timeout=None if math.isinf(wait) else wait)
 
     def _drop_expired_locked(self) -> None:
         now = time.monotonic()
@@ -227,6 +241,22 @@ class WorkerServiceServicer(p2p_pb2_grpc.WorkerServiceServicer):
         )
         return response
 
+    def ActivateTensorRead(self, request, context):
+        self._validate_tensor_source(
+            request.mx_source_id,
+            request.worker_id if request.HasField("worker_id") else None,
+            context,
+        )
+        if not self._checkpoint_manifests:
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, "not a checkpoint source")
+        try:
+            self._tensor_read_leases.activate(request.lease_id)
+        except KeyError:
+            context.abort(grpc.StatusCode.NOT_FOUND, "checkpoint lease expired or unknown")
+        except RuntimeError as error:
+            context.abort(grpc.StatusCode.UNAVAILABLE, str(error))
+        return p2p_pb2.ActivateTensorReadResponse()
+
     def ReleaseTensorRead(self, request, context):
         self._validate_tensor_source(
             request.mx_source_id,
@@ -246,13 +276,15 @@ class WorkerServiceServicer(p2p_pb2_grpc.WorkerServiceServicer):
         )
         return p2p_pb2.ReleaseTensorReadResponse()
 
-    def drain_tensor_reads(self, timeout: float) -> None:
-        self._tensor_read_leases.drain(timeout)
+    def drain_tensor_reads(self, timeout: float | None, *, final: bool = False) -> None:
+        self._tensor_read_leases.drain(timeout, final=final)
 
     def _prepare_tensor_read_lease(self, context) -> str:
         try:
             return self._tensor_read_leases.prepare(
-                math.inf if self._checkpoint_manifests else self._tensor_read_lease_timeout
+                _CHECKPOINT_ACTIVATION_TIMEOUT_SECONDS
+                if self._checkpoint_manifests
+                else self._tensor_read_lease_timeout
             )
         except RuntimeError as error:
             context.abort(grpc.StatusCode.UNAVAILABLE, str(error))
@@ -645,10 +677,10 @@ class WorkerGrpcServer:
             server.stop(grace)
             logger.info("WorkerGrpcServer stopped")
 
-    def drain_tensor_reads(self, timeout: float) -> None:
+    def drain_tensor_reads(self, timeout: float | None, *, final: bool = False) -> None:
         if self._servicer is None:
             raise RuntimeError("Server must be started before draining tensor reads")
-        self._servicer.drain_tensor_reads(timeout)
+        self._servicer.drain_tensor_reads(timeout, final=final)
 
 
 class TensorReadLease:
@@ -753,6 +785,13 @@ def prepare_tensor_read(
                 )
             if checkpoint_format and not (0 < len(response.checkpoint_manifest) <= max_checkpoint_bytes):
                 raise RuntimeError("missing or oversized checkpoint manifest")
+            if checkpoint_format:
+                activation = p2p_pb2.ActivateTensorReadRequest(
+                    mx_source_id=mx_source_id, lease_id=response.lease_id
+                )
+                if manifest.HasField("worker_id"):
+                    activation.worker_id = manifest.worker_id
+                stub.ActivateTensorRead(activation, timeout=timeout)
             lease = TensorReadLease(
                 channel=channel,
                 stub=stub,
@@ -764,16 +803,8 @@ def prepare_tensor_read(
                 timeout=timeout,
             )
             return lease, response.ByteSize()
-        except grpc.RpcError as error:
-            channel.close()
-            if (
-                error.code() == grpc.StatusCode.FAILED_PRECONDITION
-                and attempt < max_retries
-            ):
-                time.sleep(retry_backoff_seconds)
-                continue
-            raise
-        except RuntimeError:
+        except (RuntimeError, grpc.RpcError) as error:
+            # A lost activation reply still leaves us with the ID to release.
             if response is not None and response.lease_id:
                 manifest = response.manifest
                 release_request = p2p_pb2.ReleaseTensorReadRequest(
@@ -784,13 +815,18 @@ def prepare_tensor_read(
                     release_request.worker_id = manifest.worker_id
                 try:
                     stub.ReleaseTensorRead(release_request, timeout=timeout)
-                except grpc.RpcError as error:
+                except grpc.RpcError as release_error:
                     logger.warning(
                         "Failed to release rejected tensor read lease %s: %s",
                         response.lease_id,
-                        error,
+                        release_error,
                     )
             channel.close()
+            if (
+                isinstance(error, grpc.RpcError)
+                and error.code() != grpc.StatusCode.FAILED_PRECONDITION
+            ):
+                raise
             if attempt < max_retries:
                 time.sleep(retry_backoff_seconds)
                 continue

@@ -150,8 +150,7 @@ class _Session:
                 for batch in stream._descriptor_batches(views.items()):
                     reads = list(_owned_reads(batch, base, base + width))
                     if reads:
-                        stream.transport.read(reads)
-                        stream.read_batches += 1
+                        stream._read_batch(reads)
                         covered += sum(d.nbytes for d in reads)
                 if covered != width:
                     raise RuntimeError("incomplete node sharing interval")
