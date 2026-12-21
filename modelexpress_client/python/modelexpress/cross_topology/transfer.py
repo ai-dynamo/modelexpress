@@ -16,16 +16,16 @@ from bisect import bisect_right
 from contextlib import ExitStack, contextmanager
 
 import torch
-from modelexpress_rl.refit.reshard.slice_plan import Shard
-from modelexpress_rl.refit.reshard.transport.nixl import NixlReshardTransport
 
 from modelexpress.adapter import EngineAdapter
 from modelexpress.metadata.worker_server import WorkerGrpcServer
 from modelexpress.nixl_transfer import NixlTransferManager
+from modelexpress_rl.refit.reshard.slice_plan import Shard
+from modelexpress_rl.refit.reshard.transport.nixl import NixlReshardTransport
 
 from .capture import CheckpointCapture, checkpoint_dtype, tensor_digest
 from .planner import plan_tensor, validate_domains
-from .session import CheckpointReads, SourceSession
+from .session import CHECKPOINT_FORMAT, CheckpointReads, SourceSession
 
 logger = logging.getLogger(__name__)
 _SCHEMA = "mx.hf-inputs.v4"
@@ -128,7 +128,7 @@ def _publish(capture, adapter: EngineAdapter, options, identity):
                     for name, (t, offset, full) in shards.items()
                 },
             )
-            responses = {"hf-v4": json.dumps(manifest).encode()}
+            responses = {CHECKPOINT_FORMAT: json.dumps(manifest).encode()}
 
         with _rank_phase(adapter, "source listener"):
             port = int(options.get("port", 19000))
@@ -380,6 +380,7 @@ class ReceivedWeights:
         self.tiny_views = {}
         self.arena_names = {}
         self.started = self.complete = False
+        self.read_in_flight = False
         self.peak_registered_bytes = 0
         self.receive_seconds = 0.0
         self.copy_seconds = 0.0
@@ -455,12 +456,17 @@ class ReceivedWeights:
             for descriptor in plan_tensor(name, tensor, self.domains[name]):
                 descriptors.append(descriptor)
                 if len(descriptors) == self.max_batch_descriptors:
-                    self.transport.read(descriptors)
-                    self.read_batches += 1
+                    self._read_batch(descriptors)
                     descriptors = []
         if descriptors:
-            self.transport.read(descriptors)
-            self.read_batches += 1
+            self._read_batch(descriptors)
+
+    def _read_batch(self, descriptors):
+        # If read raises, NIXL may still be writing into the registered arena.
+        self.read_in_flight = True
+        self.transport.read(descriptors)
+        self.read_in_flight = False
+        self.read_batches += 1
 
     def _batches(self):
         arena = self.arenas.get("receive")
@@ -559,15 +565,13 @@ def receiving(adapter: EngineAdapter, options, identity):
         if not stream.complete:
             raise RuntimeError("native loader did not consume the complete checkpoint")
     finally:
-        # A loader can fail after consuming the entire iterator. In that case
-        # the reads have completed and should not prevent a source reload.
-        if stream.complete:
+        if stream.read_in_flight:
+            _failed_reads.append(stream)
+        else:
             try:
-                torch.cuda.synchronize()
+                if stream.read_batches:
+                    torch.cuda.synchronize()
                 stream.release()
             except BaseException:
                 _failed_reads.append(stream)
                 raise
-        else:
-            # An interrupted read does not prove DMA stopped.
-            _failed_reads.append(stream)
