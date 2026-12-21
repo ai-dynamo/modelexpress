@@ -4,24 +4,20 @@
 
 import pytest
 import torch
+
 from modelexpress.engines.sglang import expert_down as down
 from modelexpress.engines.sglang import finalized
-from modelexpress.engines.sglang import glm_finalized as gpu
+from modelexpress.engines.sglang import nvfp4_finalized as gpu
 
 
-def test_packed_real_tile_geometry(monkeypatch):
-    monkeypatch.setattr(gpu, "_PREFIXES", ("layer",))
-    # A smaller weight and real scale tiles exercise different axis layouts.
-    monkeypatch.setattr(
-        gpu, "_SHAPES", {"w2_weight": (2, 3, 8), "w2_weight_scale": (256, 6144, 32)}
-    )
+def test_packed_real_tile_geometry():
     raw = {
         "layer.w2_weight": torch.arange(48, dtype=torch.uint8).view(2, 3, 8),
         "layer.w2_weight_scale": torch.randint(
             0, 256, (256, 6144, 32), dtype=torch.uint8
         ).view(torch.float8_e4m3fn),
     }
-    layout = down.down_layout(gpu._PREFIXES, gpu._SHAPES)
+    layout = finalized.down_layout(raw)
     extra = down.pack_down(raw, layout=layout)
     pub = down.packed_manifest(extra)
     assert pub["bytes"] == sum(p.numel() for p in raw.values())
@@ -60,13 +56,10 @@ def test_packed_real_tile_geometry(monkeypatch):
 
 @pytest.mark.parametrize(
     "case",
-    ["missing", "layout", "short", "overflow", "overlap", "dense", "rank", "target"],
+    ["missing", "layout", "short", "overflow", "overlap", "rank", "target"],
 )
-def test_reject_invalid_layout(monkeypatch, case):
-    monkeypatch.setattr(gpu, "_PREFIXES", ("a", "b"))
-    monkeypatch.setattr(
-        gpu, "_SHAPES", {"w2_weight": (2, 3, 8), "w2_weight_scale": (2, 3, 4)}
-    )
+def test_reject_invalid_layout(case):
+    shapes = {"w2_weight": (2, 3, 8), "w2_weight_scale": (2, 3, 4)}
     parts = {
         i: {
             "regions": {"w": [12, 24]},
@@ -74,7 +67,7 @@ def test_reject_invalid_layout(monkeypatch, case):
         }
         for i in range(4)
     }
-    layout = down.down_layout(gpu._PREFIXES, gpu._SHAPES)
+    layout = down.down_layout(("a", "b"), shapes)
     local = {
         k: torch.empty((*shape[:-1], shape[-1] // 2), dtype=torch.uint8)
         for k, shape in layout
@@ -95,8 +88,6 @@ def test_reject_invalid_layout(monkeypatch, case):
         pub["addr"] = 2**64 - 1
     elif case == "overlap":
         pub["addr"] = 20
-    elif case == "dense":
-        parts[3]["dense"] = {"addr": 399, "bytes": 20}
     elif case == "rank":
         rank = 8
     else:
@@ -105,10 +96,9 @@ def test_reject_invalid_layout(monkeypatch, case):
         down.PackedDown(parts, rank, local, layout=layout, tp=4)
 
 
-def test_malformed_source(monkeypatch):
-    monkeypatch.setattr(gpu, "_PREFIXES", ("a",))
+def test_malformed_source():
     with pytest.raises(ValueError, match="invalid frozen"):
         down.pack_down(
             {"a.w2_weight": torch.zeros(2), "a.w2_weight_scale": torch.zeros(4)},
-            layout=down.down_layout(gpu._PREFIXES, gpu._SHAPES),
+            layout=down.down_layout(("a",), gpu._shapes(3, 256, 128)),
         )

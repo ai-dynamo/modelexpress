@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Kimi K3.1 FlashInfer MXFP4 expert placement for doubled TP with EP1."""
+"""FlashInfer MXFP4 expert placement for doubled TP with EP1."""
 
 from importlib.metadata import version
 
 import torch
+
 from modelexpress_rl.refit.reshard.types import UnsupportedReshard
 
 from .expert_down import PackedDown, down_layout
@@ -16,12 +17,12 @@ _REPLICAS = ("w2_weight_bias", "gemm1_alpha", "gemm1_beta", "gemm1_clamp_limit")
 
 
 def _layout(tp):
-    return f"kimi-k31-mxfp4-trtllm-sm100-{_FLASHINFER}-{_VERSION}-tp{tp}-v1"
+    return f"mxfp4-trtllm-sm100-{_FLASHINFER}-{_VERSION}-tp{tp}-v1"
 
 
 def _shapes(experts, hidden, width):
     if min(experts, hidden, width) <= 0 or hidden % 128 or width % 128:
-        raise UnsupportedReshard("padded Kimi MXFP4 experts")
+        raise UnsupportedReshard("padded MXFP4 experts")
     return {
         "w13_weight": (experts, 2 * width, hidden // 2),
         "w13_weight_scale": (experts, 2 * width, hidden // 32),
@@ -49,23 +50,21 @@ def _layers(model, tp):
     if (
         __version__ != _VERSION
         or version("flashinfer-python") != _FLASHINFER
-        or type(model).__module__ != "sglang.srt.models.kimi_k3"
-        or type(model).__name__ != "KimiK31ForConditionalGeneration"
+        or getattr(model, "num_fused_shared_experts", 0)
     ):
-        raise UnsupportedReshard("unqualified Kimi runtime")
-    layers = {n: m for n, m in model.named_modules() if n.endswith(".mlp.experts")}
+        raise UnsupportedReshard("unqualified MXFP4 runtime")
+    layers = {n: m for n, m in model.named_modules() if n.endswith(".experts")}
     if not layers:
-        raise UnsupportedReshard("no Kimi routed experts")
-    config = model.config.text_config
-    experts = config.num_experts
-    hidden = config.routed_expert_hidden_size
-    width, rem = divmod(config.moe_intermediate_size, tp)
+        raise UnsupportedReshard("no routed experts")
+    first = next(iter(layers.values()))
+    experts = first.num_local_experts
+    hidden = first.quant_method.hidden_size
+    width = first.quant_method.intermediate_size_per_partition
     locations = get_global_expert_location_metadata()
     for name, layer in layers.items():
         method = layer.quant_method
         if (
-            rem
-            or type(method) is not Mxfp4MoEMethod
+            type(method) is not Mxfp4MoEMethod
             or not method.use_flashinfer
             or method._fi_kernel != "trtllm_sm100"
             or method.use_mega_moe
@@ -88,7 +87,7 @@ def _layers(model, tp):
                 )
             )
         ):
-            raise UnsupportedReshard(f"unqualified Kimi expert layout for {name}")
+            raise UnsupportedReshard(f"unqualified expert layout for {name}")
     return dict(sorted(layers.items())), experts, hidden, width
 
 
@@ -106,10 +105,10 @@ def _parameters(layers, shapes, *, target):
     return capture_parameters(layers, shapes, _dtype, bind=bind)
 
 
-def capture(model, identity, tp, *, gpu_only):
-    if gpu_only or tp not in (1, 2, 4):
-        raise ValueError("Kimi requires hybrid TP1, TP2 or TP4 source")
+def capture(model, tp):
     layers, experts, hidden, width = _layers(model, tp)
+    if width % 256:
+        raise ValueError("MXFP4 donor cannot split into two aligned tiles")
     params = _parameters(layers, _shapes(experts, hidden, width), target=False)
     check_storage(model, params)
     return _layout(tp), params
@@ -118,32 +117,44 @@ def capture(model, identity, tp, *, gpu_only):
 def _inputs(stream, prefixes, experts, hidden, width):
     expected = set()
     for prefix in prefixes:
-        root = prefix.replace(".mlp.experts", ".block_sparse_moe.experts")
+        roots = {prefix, prefix.replace(".mlp.experts", ".block_sparse_moe.experts")}
+        mappings = [
+            (root, projections)
+            for root in roots
+            for projections in (
+                ("w1", "w2", "w3"),
+                ("gate_proj", "down_proj", "up_proj"),
+            )
+            if f"{root}.0.{projections[0]}.weight_packed" in stream.shapes
+        ]
+        if len(mappings) != 1:
+            raise UnsupportedReshard("ambiguous MXFP4 checkpoint mapping")
+        root, projections = mappings[0]
         for i in range(experts):
-            for proj in ("w1", "w2", "w3"):
-                rows, cols = (hidden, width) if proj == "w2" else (width, hidden)
+            for proj in projections:
+                rows, cols = (
+                    (hidden, width) if proj == projections[1] else (width, hidden)
+                )
                 for key, pack in (("weight_packed", 2), ("weight_scale", 32)):
                     n = f"{root}.{i}.{proj}.{key}"
                     if (
                         tuple(stream.shapes.get(n, ())) != (rows, cols // pack)
                         or stream.dtypes.get(n) != torch.uint8
                     ):
-                        raise UnsupportedReshard(
-                            f"missing or incompatible Kimi input {n}"
-                        )
+                        raise UnsupportedReshard(f"missing or incompatible input {n}")
                     expected.add(n)
-    if expected != {n for n in stream.shapes if ".block_sparse_moe.experts." in n}:
-        raise UnsupportedReshard("unexpected Kimi expert inputs")
+    if expected != {n for n in stream.shapes if ".experts." in n}:
+        raise UnsupportedReshard("unexpected expert inputs")
     return expected
 
 
-class KimiExperts(ExpertTransfer):
+class Mxfp4Experts(ExpertTransfer):
     replicated = _REPLICAS
 
     def __init__(self, model, stream, rank, tp):
         parts = stream.gpu_parts
-        if tp not in (2, 4, 8) or len(parts) * 2 != tp:
-            raise UnsupportedReshard("Kimi finalized experts require doubled TP")
+        if len(parts) * 2 != tp:
+            raise UnsupportedReshard("finalized experts require doubled TP")
         self.layers, experts, hidden, width = _layers(model, tp)
         self.shapes = _shapes(experts, hidden, 2 * width)
         self.replaced = _inputs(stream, self.layers, experts, hidden, width * tp)
@@ -179,9 +190,8 @@ class KimiExperts(ExpertTransfer):
                     _dtype(key) != torch.float32
                     and getattr(layer, key).data_ptr() != tensor.data_ptr()
                 ):
-                    raise RuntimeError(
-                        f"rebound finalized Kimi parameter {prefix}.{key}"
-                    )
+                    raise RuntimeError(f"rebound finalized parameter {prefix}.{key}")
                 setattr(layer, key, torch.nn.Parameter(tensor, requires_grad=False))
-            layer._situ_routing_bias_bf16 = None
+            if hasattr(layer, "_situ_routing_bias_bf16"):
+                layer._situ_routing_bias_bf16 = None
         return adapter.after_weight_iter_load(result, finalized_modules=self.layers)

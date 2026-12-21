@@ -15,6 +15,17 @@ _PROJECTION = re.compile(
 )
 
 
+_EXPERT_MATRIX = re.compile(
+    r"(?:.+\.)?experts\.\d+\.(?:gate_proj|up_proj|down_proj|w[123])\."
+    r"(?:weight|weight_packed|weight_scale)"
+)
+
+
+def cache_input(name):
+    """Skip likely finalized matrices. The receiver proves actual GPU coverage."""
+    return _EXPERT_MATRIX.fullmatch(name) is None
+
+
 def has_expert_inputs(shapes):
     return any(_PROJECTION.fullmatch(name) for name in shapes)
 

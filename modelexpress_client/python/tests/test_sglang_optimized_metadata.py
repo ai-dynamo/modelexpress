@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+
 from modelexpress.cross_topology import optimized_metadata as meta
 from modelexpress.cross_topology import transfer as ct
 
@@ -102,16 +103,13 @@ def test_fetch_preserves_source_order_and_verifiable_domains(monkeypatch):
     assert all(m["metadata"] == "cpu" for m in manifests)
 
 
-def test_gpu_only_skips_cpu_catalog(monkeypatch):
-    parts, _ = _publish(monkeypatch)
-    manifests, *decoded = meta.fetch(
-        ENDPOINTS, 8192, IDENTITY, reads=ct.CheckpointReads(), gpu_only=True
+def test_frozen_publication_retains_checked_input_catalog(monkeypatch):
+    _publish(monkeypatch)
+    manifests, *_, domains = meta.fetch(
+        ENDPOINTS, 8192, IDENTITY, reads=ct.CheckpointReads()
     )
-    assert not any(decoded)
+    assert domains
     assert all(m["finalized"]["metadata"] == "gpu" for m in manifests)
-    for rank in range(2):
-        header = json.loads(parts[f"{rank}gpu-v2"])
-        assert not header.keys() & {"tensors", "catalog", "bindings", "metadata"}
 
 
 @pytest.mark.parametrize(
@@ -298,10 +296,7 @@ def test_cached_and_host_shards_share_one_transport(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("gpu_only", [False, True])
-def test_compact_fetch_keeps_worker_leases_until_transfer_finishes(
-    monkeypatch, gpu_only
-):
+def test_compact_fetch_keeps_worker_leases_until_transfer_finishes(monkeypatch):
     from contextlib import ExitStack
 
     from modelexpress.metadata.worker_server import WorkerGrpcServer
@@ -316,18 +311,14 @@ def test_compact_fetch_keeps_worker_leases_until_transfer_finishes(
                 [],
                 IDENTITY["group_id"],
                 bind_host="127.0.0.1",
-                checkpoint_manifests={
-                    fmt: parts[f"{rank}{fmt}"] for fmt in ("compact-v2", "gpu-v2")
-                },
+                checkpoint_manifests={"compact-v2": parts[f"{rank}compact-v2"]},
             )
             cleanup.callback(worker.stop)
             endpoints.append(f"127.0.0.1:{worker.start()}")
             workers.append(worker)
         reads = ct.CheckpointReads()
         cleanup.callback(reads.close)
-        manifests, *_ = meta.fetch(
-            endpoints, 8192, IDENTITY, gpu_only=gpu_only, reads=reads
-        )
+        manifests, *_ = meta.fetch(endpoints, 8192, IDENTITY, reads=reads)
         assert [m["rank"] for m in manifests] == [0, 1]
         for worker in workers:
             with pytest.raises(TimeoutError):
@@ -335,3 +326,83 @@ def test_compact_fetch_keeps_worker_leases_until_transfer_finishes(
         reads.close()
         for worker in workers:
             worker.drain_tensor_reads(0)
+
+
+@pytest.mark.parametrize(
+    "proj", ["w1", "w2", "w3", "gate_proj", "down_proj", "up_proj"]
+)
+def test_cache_omits_only_finalized_matrices(monkeypatch, proj):
+    from modelexpress.cross_topology import capture
+    from modelexpress.engines.sglang.expert_rows import cache_input
+
+    monkeypatch.setattr(capture, "_CAPTURE_CHUNK_BYTES", 1024)
+    prefix = f"net.7.ffn.experts.0.{proj}"
+    inputs = [
+        (f"{prefix}.{name}", torch.ones(2))
+        for name in (
+            "weight",
+            "input_scale",
+            "weight_scale",
+            "weight_scale_2",
+            "weight_packed",
+        )
+    ]
+    buf = ct.CheckpointCapture(0, 1, "cpu", 2048, cache_filter=cache_input)
+    list(buf(inputs))
+    assert len(buf.arenas) == 2 and len(buf.cache_arenas) == 1
+    mirror = buf.cache_arenas[0]
+    for name, expected in inputs:
+        shard = buf.shards[name][0]
+        assert torch.equal(shard, expected)
+        in_cache = (
+            mirror.data_ptr() <= shard.data_ptr() < mirror.data_ptr() + mirror.nbytes
+        )
+        assert in_cache == name.endswith(("input_scale", "weight_scale_2"))
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_gpu_only_rejects_partial_coverage_before_direct_writes(monkeypatch, missing):
+    import sys
+    from unittest.mock import Mock
+
+    from modelexpress.engines.sglang import cross_topology as cross
+    from modelexpress.engines.sglang import selective_install
+
+    def mutate(part):
+        part["metadata"] = "YWJj"
+        if not missing or not part["rank"]:
+            host, size = part["regions"][0]
+            part["gpu_cache"] = {"device": 0, "regions": [[host, 4096, size]]}
+
+    _publish(monkeypatch, mutate)
+    manager = Mock()
+    manager.add_remote_agent.side_effect = ["mx-0", "mx-1"]
+    monkeypatch.setattr(ct, "NixlTransferManager", lambda *args: manager)
+    adapter = SimpleNamespace(
+        all_gather_state=lambda state: (state,),
+        get_device_id=lambda: 0,
+        get_target_device=lambda: "cpu",
+    )
+    opts = {
+        "source_endpoints": ENDPOINTS,
+        "optimized_install": True,
+        "optimized_metadata": True,
+        "gpu_only": True,
+    }
+    stream = ct._receive(adapter, opts, IDENTITY)
+    stream.dtypes = dict.fromkeys(stream.shapes, torch.float32)
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.model_loader.weight_utils",
+        SimpleNamespace(default_weight_loader=Mock()),
+    )
+    monkeypatch.setattr(selective_install, "plan_install", lambda *_: ({}, []))
+    write = Mock()
+    monkeypatch.setattr(selective_install, "install", write)
+    if missing:
+        with pytest.raises(RuntimeError, match="GPU coverage"):
+            cross._try_selective_install(adapter, None, stream, None)
+        write.assert_not_called()
+    else:
+        assert cross._try_selective_install(adapter, None, stream, None)
+        write.assert_called_once()

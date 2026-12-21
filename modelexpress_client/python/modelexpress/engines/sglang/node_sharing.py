@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Read each replicated GLM checkpoint window once per four-GPU host."""
+"""Read each replicated checkpoint window once per host."""
 
 import hashlib
 import logging
@@ -12,10 +12,10 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
+
 from modelexpress_rl.refit.reshard.transport.base import ReadDescriptor
 
 logger = logging.getLogger(__name__)
-_WIDTH = 4
 _MIN_BYTES = 1 << 20
 _TIMEOUT = timedelta(seconds=90)
 
@@ -24,10 +24,9 @@ def _membership(adapter, stream):
     # A pod name does not prove physical co-location. Compare both the Linux
     # boot ID and the ordered CUDA devices exposed to each process.
     device = torch.cuda.current_device()
+    width = torch.cuda.device_count()
     if (
-        stream.finalized is None
-        or not stream.placement
-        or stream.placement.direct
+        (stream.placement and stream.placement.direct)
         or stream.windows
         or stream.prefetch
         or stream.verify_checksums
@@ -35,20 +34,18 @@ def _membership(adapter, stream):
         or stream.overlap_reads
         or not stream.generation
         or adapter.get_device_id() != device
-        or torch.cuda.device_count() != _WIDTH
+        or width < 2
         or not all(
             torch.cuda.can_device_access_peer(device, i)
-            for i in range(_WIDTH)
+            for i in range(width)
             if i != device
         )
     ):
         raise ValueError(
-            "node sharing requires hybrid GLM TP8 and local CUDA peer access"
+            "node sharing requires replicated inputs and local CUDA peer access"
         )
     host = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-    devices = tuple(
-        str(torch.cuda.get_device_properties(i).uuid) for i in range(_WIDTH)
-    )
+    devices = tuple(str(torch.cuda.get_device_properties(i).uuid) for i in range(width))
     policy = (
         stream.generation,
         stream.max_batch_bytes,
@@ -59,20 +56,23 @@ def _membership(adapter, stream):
 
 
 def _validate(states):
-    if len(states) != 2 * _WIDTH or any(state is None for state in states):
-        raise ValueError("missing or ineligible TP8 node sharing participant")
+    if not states or any(state is None for state in states):
+        raise ValueError("missing or ineligible node sharing participant")
+    width = len(states[0][1])
+    if width < 2 or len(states) % width:
+        raise ValueError("incomplete node sharing group")
     hosts = set()
     seen = set()
-    for start in (0, _WIDTH):
-        node = states[start : start + _WIDTH]
+    for start in range(0, len(states), width):
+        node = states[start : start + width]
         host, devices, _, _ = node[0]
         if (
             not host
             or host in hosts
-            or len(set(devices)) != _WIDTH
+            or len(set(devices)) != width
             or seen.intersection(devices)
             or any(row[:2] != (host, devices) for row in node)
-            or sorted(row[2] for row in node) != list(range(_WIDTH))
+            or sorted(row[2] for row in node) != list(range(width))
         ):
             raise ValueError("invalid host or GPU membership for node sharing")
         seen.update(devices)
@@ -96,6 +96,7 @@ class _Session:
     group: object
     owner: int
     device: object
+    participants: int
     exchanges: int = 0
     local_bytes: int = 0
     exchange_seconds: float = 0
@@ -119,7 +120,7 @@ class _Session:
 
     def exchange(self, arena, size):
         start = time.perf_counter()
-        width = size // _WIDTH
+        width = size // self.participants
         shard = arena.narrow(0, self.owner * width, width)
         self.reusable = False
         # In-place NCCL AllGather. Each input aliases its output segment.
@@ -139,12 +140,12 @@ class _Session:
             # A padded window could expose uninitialized storage to the peers.
             if (
                 size < _MIN_BYTES
-                or size % _WIDTH
+                or size % self.participants
                 or sum(t.nbytes for t in views.values()) != size
             ):
                 stream._read_views(views.items())
             else:
-                width = size // _WIDTH
+                width = size // self.participants
                 base = arena.data_ptr() + self.owner * width
                 covered = 0
                 for batch in stream._descriptor_batches(views.items()):
@@ -167,14 +168,16 @@ def shared_iterator(stream, adapter):
     except (ValueError, RuntimeError, AttributeError, OSError) as exc:
         logger.warning("Ineligible node sharing participant: %s", exc)
         state = None
-    _validate(adapter.all_gather_state(state))
+    states = adapter.all_gather_state(state)
+    _validate(states)
+    width = len(states[0][1])
     rank = dist.get_rank()
     # All TP ranks create groups in the same order, including nonmembers.
-    for first in (0, _WIDTH):
-        members = list(range(first, first + _WIDTH))
+    for first in range(0, len(states), width):
+        members = list(range(first, first + width))
         group = dist.new_group(members, backend="nccl", timeout=_TIMEOUT)
         if rank in members:
-            session = _Session(group, rank - first, stream.device)
+            session = _Session(group, rank - first, stream.device, width)
     # Keep the group attached to the stream on any exceptional path.
     stream.share_session = session
     ok = False

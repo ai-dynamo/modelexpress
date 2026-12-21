@@ -9,9 +9,9 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 import torch.distributed as dist
+
 from modelexpress.cross_topology import transfer as ct
-from modelexpress.engines.sglang import glm_sharing as sharing
-from modelexpress.engines.sglang.glm_placement import ExpertPlacement
+from modelexpress.engines.sglang import node_sharing as sharing
 from modelexpress_rl.refit.reshard.transport.base import (
     InMemoryReferenceTransport,
     ReadDescriptor,
@@ -31,7 +31,6 @@ def test_sharing_requires_serial_optimized_hybrid():
         {"prefetch": True},
         {"overlap_reads": True},
         {"gpu_only": True},
-        {"finalized_experts": False},
         {"optimized_metadata": False},
     ):
         with pytest.raises(ValueError):
@@ -88,7 +87,7 @@ def test_clip_to_single_owner():
 
 
 def test_failed_vote_marks_group_unusable():
-    session = sharing._Session(None, 0, "cpu")
+    session = sharing._Session(None, 0, "cpu", 4)
     with (
         patch.object(dist, "all_reduce", side_effect=TimeoutError) as vote,
         pytest.raises(TimeoutError),
@@ -121,13 +120,11 @@ def _stream(adapter):
         max_staging_bytes=128,
     )
     stream.transport = InMemoryReferenceTransport()
-    from modelexpress.engines.sglang.glm_sharing import shared_iterator
+    from modelexpress.engines.sglang.node_sharing import shared_iterator
 
     stream.shared_iterator = shared_iterator
     stream.share_adapter = adapter
-    stream.finalized = object()
     stream.generation = "fresh"
-    stream.placement = ExpertPlacement()
     return stream, tensors
 
 
@@ -146,7 +143,7 @@ def test_missing_owner_read(monkeypatch):
         ]
     )
     with pytest.raises(RuntimeError, match="incomplete"):
-        next(sharing._Session(None, 0, "cpu").batches(stream))
+        next(sharing._Session(None, 0, "cpu", 4).batches(stream))
 
 
 def _worker(rank, path):
@@ -232,3 +229,15 @@ def test_two_nodes_share_and_abort(tmp_path):
     torch.multiprocessing.spawn(
         _worker, args=(str(tmp_path / "rendezvous"),), nprocs=8, join=True
     )
+
+
+@pytest.mark.parametrize("width,hosts", [(2, 1), (2, 3), (8, 2)])
+def test_node_membership_uses_reported_devices(width, hosts):
+    states = [
+        (str(host), tuple(f"{host}-{j}" for j in range(width)), device, "fresh")
+        for host in range(hosts)
+        for device in range(width)
+    ]
+    sharing._validate(states)
+    with pytest.raises(ValueError):
+        sharing._validate(states[:-1])

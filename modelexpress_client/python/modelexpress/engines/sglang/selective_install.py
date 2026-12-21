@@ -115,15 +115,23 @@ def plan_install(model, stream, default_loader):
         raise UnsupportedReshard("loader requires concrete weights") from exc
     if _structure(twin) != before:
         raise UnsupportedReshard("loader modifies model state")
-    unused = set(stream.shapes) - {c.src_name for c in trace.copies}
-    # The checkpoint can contain both names even when SGLang only loads
-    # the embedding. Require an actual tied module, not just a config hint.
-    if (
-        unused == {"lm_head.weight"}
-        and "model.embed_tokens.weight" in params
-        and getattr(model, "lm_head", None) is model.model.embed_tokens
-    ):
-        unused.clear()
+    used = {c.src_name for c in trace.copies}
+    unused = set(stream.shapes) - used
+    if unused:
+        # Some loaders skip checkpoint aliases of an already loaded weight.
+        # Require the actual same Parameter and matching checkpoint geometry.
+        aliases = dict(model.named_parameters(remove_duplicate=False))
+        loaded = {
+            (id(aliases[n]), tuple(stream.shapes[n]), stream.dtypes[n])
+            for n in used
+            if n in aliases
+        }
+        unused = {
+            n
+            for n in unused
+            if n not in aliases
+            or (id(aliases[n]), tuple(stream.shapes[n]), stream.dtypes[n]) not in loaded
+        }
     if trace.unsupported or trace.unattributed or unused:
         raise UnsupportedReshard("incomplete source trace")
 

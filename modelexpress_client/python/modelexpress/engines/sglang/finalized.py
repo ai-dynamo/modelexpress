@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 
 @contextmanager
-def publish(model, adapter, identity, sessions, *, packed_down=False, gpu_only=False):
+def publish(model, adapter, identity, sessions, *, packed_down=False):
     """Keep GPU registration provisional until the CPU manifest is serving."""
     from modelexpress.cross_topology.transfer import _rank_phase
 
@@ -31,25 +31,22 @@ def publish(model, adapter, identity, sessions, *, packed_down=False, gpu_only=F
                 raise ValueError("frozen donor requires one node with rank-local GPUs")
             torch.cuda.synchronize()
             if identity["quantization"] == "compressed-tensors":
-                from .kimi_finalized import capture
+                from .mxfp4_finalized import capture
+            elif identity["quantization"] == "modelopt_fp4":
+                from .nvfp4_finalized import capture
             else:
-                from .glm_finalized import capture
-            layout, params = capture(model, identity, tp, gpu_only=gpu_only)
+                raise ValueError("unsupported finalized expert backend")
+            layout, params = capture(model, tp)
             manager = NixlTransferManager(f"final-source-{uuid.uuid4().hex}", device)
             cleanup.callback(manager.shutdown)
             registrations = params.copy()
             extras = {}
-            if packed_down or gpu_only:
+            if packed_down:
                 torch.cuda.empty_cache()
                 logger.info(
                     "CROSS_TOPOLOGY donor free HBM bytes=%d",
                     torch.cuda.mem_get_info()[0],
                 )
-            if gpu_only:
-                from .glm_gpu_only import pack_source
-
-                registrations["mx_dense"], extras["dense"] = pack_source(model)
-            if packed_down:
                 from .expert_down import pack_down, packed_manifest
 
                 packed = pack_down(params, layout=down_layout(params))

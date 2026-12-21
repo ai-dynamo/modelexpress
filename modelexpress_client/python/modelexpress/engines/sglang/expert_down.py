@@ -9,9 +9,8 @@ import time
 import torch
 
 logger = logging.getLogger(__name__)
-# Keep the existing wire format for GLM donors.
-_LAYOUT = "glm53-w2-half-major-tile512-v1"
-_ARENA = "mx_glm53_w2_halves"
+_LAYOUT = "flashinfer-w2-half-major-tile512-v1"
+_ARENA = "mx_flashinfer_w2_halves"
 
 
 def down_layout(prefixes, shapes):
@@ -92,9 +91,6 @@ class PackedDown:
                 raise ValueError("missing or unsupported packed W2 publication")
             addr = pub.get("addr")
             other_regions = list(part["regions"].values())
-            if "dense" in part:
-                dense = part["dense"]
-                other_regions.append((dense["addr"], dense["bytes"]))
             if (
                 type(addr) is not int
                 or addr <= 0

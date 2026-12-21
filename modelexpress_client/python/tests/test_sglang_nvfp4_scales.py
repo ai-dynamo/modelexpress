@@ -5,7 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from modelexpress.engines.sglang import glm_placement as glm
+
+from modelexpress.engines.sglang import nvfp4_placement as nvfp4
 from modelexpress_rl.refit.reshard.types import UnsupportedReshard
 
 
@@ -17,7 +18,7 @@ def _native(param, value, key, *, expert_id, shard_id):
 
 
 def _fixture(reverse=False, shape=()):
-    plan = glm.ExpertPlacement()
+    plan = nvfp4.ExpertPlacement()
     params = {}
     for expert in range(2):
         for shard in ("w1", "w2", "w3"):
@@ -54,7 +55,7 @@ def test_scale_gathers_follow_native_checkpoint_order(reverse, shape):
     for name in stream.shapes:
         _, key, expert, shard = plan.staged[name]
         _native(expected[key], views[name], key, expert_id=expert, shard_id=shard)
-    glm._plan_scales(plan, stream, 2)
+    nvfp4._plan_scales(plan, stream, 2)
     assert all(not torch.count_nonzero(p) for p in params.values())
     assert plan.install_scales(arena, views) == 12
     assert len(plan.scale_batches) == 4
@@ -65,7 +66,7 @@ def test_scale_gathers_follow_native_checkpoint_order(reverse, shape):
 
 def test_tiny_miss_retains_every_callback():
     plan, params, stream, arena, views = _fixture()
-    glm._plan_scales(plan, stream, 2)
+    nvfp4._plan_scales(plan, stream, 2)
     # Even a slot whose value would be overwritten disables the entire group.
     del views["experts.0.w1.input_scale"]
     assert plan.install_scales(arena, views) == 0
@@ -83,7 +84,7 @@ def test_scale_preflight_never_mutates_live_parameters(fault):
     else:
         del stream.shapes["experts.0.w1.weight_scale_2"]
     with pytest.raises(UnsupportedReshard, match="scalar"):
-        glm._plan_scales(plan, stream, 2)
+        nvfp4._plan_scales(plan, stream, 2)
     assert all(not torch.count_nonzero(p) for p in params.values())
 
 
@@ -103,7 +104,7 @@ def test_stream_gathers_all_scales_or_keeps_all_callbacks(
     for name in catalog.shapes:
         _, key, expert, shard = plan.staged[name]
         _native(expected[key], views[name], key, expert_id=expert, shard_id=shard)
-    glm._plan_scales(plan, catalog, 2)
+    nvfp4._plan_scales(plan, catalog, 2)
     plan.load_staged = Mock(wraps=plan.load_staged)
     stream = ReceivedWeights(
         Mock(),

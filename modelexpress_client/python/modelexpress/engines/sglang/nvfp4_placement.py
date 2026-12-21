@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GLM NVFP4 placement into SGLang's pre-shuffle expert parameters."""
+"""NVFP4 placement into SGLang's pre-shuffle expert parameters."""
 
 from dataclasses import dataclass, field
 
@@ -119,16 +119,10 @@ def _plan_scales(plan, stream, count):
         raise UnsupportedReshard("incomplete scalar mapping")
 
 
-def plan_glm_placement(model, stream, windows, rank, tp, *, batch_scales=False):
+def plan_nvfp4_placement(model, stream, windows, rank, tp, *, batch_scales=False):
     from sglang.version import __version__
 
-    # This path bypasses the model's expert mapping entirely. Other loaders
-    # keep their native callbacks and only narrow the inputs.
-    if (
-        __version__.split("+")[0] != "0.5.22"
-        or type(model).__module__ != "sglang.srt.models.glm4_moe"
-        or type(model).__name__ != "GlmMoeDsaForCausalLM"
-    ):
+    if __version__.split("+")[0] != "0.5.22":
         raise UnsupportedReshard("unqualified SGLang expert placement")
 
     from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
@@ -139,17 +133,19 @@ def plan_glm_placement(model, stream, windows, rank, tp, *, batch_scales=False):
 
     # Logical expert indices are only physical slots for unremapped EP1.
     locations = get_global_expert_location_metadata()
-    if model.num_fused_shared_experts:
+    if getattr(model, "num_fused_shared_experts", 0):
         raise UnsupportedReshard("shared expert mapping")
-    count = model.config.n_routed_experts
+    modules = dict(model.named_modules())
+    layers = sorted({name.rsplit(".experts.", 1)[0] for name in windows})
+    if not layers or any(path + ".experts" not in modules for path in layers):
+        raise UnsupportedReshard("unmatched expert paths")
+    count = modules[layers[0] + ".experts"].num_local_experts
     mapping = FusedMoE.make_expert_params_mapping(
         ckpt_gate_proj_name="gate_proj",
         ckpt_down_proj_name="down_proj",
         ckpt_up_proj_name="up_proj",
         num_experts=count,
     )
-    modules = dict(model.named_modules())
-    layers = sorted({name.rsplit(".experts.", 1)[0] for name in windows})
     for path in layers:
         layer = modules[path + ".experts"]
         if locations is not None and any(
@@ -176,12 +172,16 @@ def plan_glm_placement(model, stream, windows, rank, tp, *, batch_scales=False):
             or not method.use_flashinfer_trtllm_weight_layout
             or method.load_up_proj_weight_first
             or not layer.moe_runner_config.is_gated
+            or layer.moe_tp_size != tp
+            or layer.moe_tp_rank != rank
+            or layer.moe_ep_size != 1
+            or layer.use_presharded_weights
             or layer.num_local_experts != count
             or layer._expert_storage_rank != 0
             or layer._num_local_routed != count
             or layer.weight_loader.__func__ is not FusedMoE.weight_loader
         ):
-            raise UnsupportedReshard("unsupported GLM expert backend")
+            raise UnsupportedReshard("unsupported NVFP4 expert backend")
     plan = _plan(modules, layers, mapping, stream, windows, rank, tp, count)
     if batch_scales:
         _plan_scales(plan, stream, count)

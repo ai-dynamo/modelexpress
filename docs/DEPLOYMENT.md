@@ -1861,8 +1861,9 @@ all 296 final tensors and three greedy generations, including log probabilities,
 matched native loading exactly. This does not qualify the full 1.56 TB model.
 All source ranks must consume the same complete HF tensor catalog. Iterator order may differ
 between source ranks. Receivers replay source rank zero's order even if
-the endpoint list is reordered. Deploy both sides together. Manifest v4
-requires a common publication ID and registered CPU arena bounds. Older
+the endpoint list is reordered. Deploy both sides together. Manifest v5
+requires a common publication ID, registered CPU arena bounds and an active
+read lease. The optimized endpoint uses `compact-v2`. Older
 manifests are rejected. Use a fresh group ID for each load on a trusted,
 isolated network because the worker gRPC endpoints expose registration
 metadata without authentication.
@@ -1904,9 +1905,9 @@ Target options in the same JSON control verification and receive batching:
 | Option | Default | Meaning |
 |---|---|---|
 | `verify_checksums` | `false` | Strict JSON boolean; verify each reconstructed source shard before native consumption. Enable for correctness qualification. |
-| `optimized_install` | `false` | Enable selective installation on targets. Also required on sources publishing finalized GLM or Kimi experts. |
-| `batch_scales` | `false` | Target-only JSON boolean. Gather GLM scalar scales from the tiny arena on the optimized fused path. |
-| `finalized_experts` | `false` | Transfer finalized experts from a frozen GLM or Kimi donor. Requires `optimized_install` on each participating side. See restrictions below. |
+| `optimized_install` | `false` | Enable selective installation on targets. Also required on sources publishing finalized expert weights. |
+| `batch_scales` | `false` | Target-only JSON boolean. Gather NVFP4 scalar scales from the tiny arena on the optimized fused path. |
+| `finalized_experts` | `false` | Transfer finalized experts from a frozen donor. Requires `optimized_install` on each participating side. See restrictions below. |
 | `prefetch` | `false` | Target-only JSON boolean. Overlap one read with installation on selective expert paths. |
 | `max_staging_bytes` | `2147483648` | Aggregate target receive-arena capacity, including alignment. |
 | `max_batch_bytes` | `67108864` | Target size for general batches; a larger individual input is allowed if it fits the staging budget. |
@@ -1925,7 +1926,7 @@ The target checks what its loader can consume before selecting a path.
   `up_proj` or `w1` and `w3` under `experts.<index>`. It checks the
   instantiated fused expert's slicing callback before enabling this path.
   Scales and down projections normally use the full native input.
-- **GLM on SGLang 0.5.22 with FlashInfer TRT-LLM** can also place gate/up
+- **ModelOpt NVFP4 on SGLang 0.5.22 with FlashInfer TRT-LLM** can also place gate/up
   weights and block scales directly into fused buffers. MX checks the native
   ordering on scratch tensors first. If the layout is ineligible, the group
   can still use selective rows with native copies. Down projections and
@@ -1947,7 +1948,7 @@ On the ordinary HF path, an unsupported plan on any rank or
 ranks. This does not extend the checkpoint formats listed above. Frozen
 layouts have additional requirements described below.
 A failed read or unexpected expert slice after planning aborts loading.
-Look for `CROSS_TOPOLOGY GLM direct=`, `CROSS_TOPOLOGY direct install`, `CROSS_TOPOLOGY selective expert matrices`
+Look for `CROSS_TOPOLOGY NVFP4 direct=`, `CROSS_TOPOLOGY direct install`, `CROSS_TOPOLOGY selective expert matrices`
 or `CROSS_TOPOLOGY native fallback` in each rank's log.
 
 To qualify a new model, start with `optimized_install: true` on the target
@@ -1983,85 +1984,50 @@ rank. The cache lasts for this publication only. Full checksum verification
 uses the original CPU manifest. Keep `finalized_experts` disabled with
 this option.
 
-**Frozen Kimi expert donor (experimental).** We tested TP1 to TP2 with EP1
-on GB200 using four layers of Kimi-K3.1-Pro MXFP4, SGLang
-`0.0.0.dev1+ge79de62d2.d20261104` and FlashInfer 0.7.2. Use a dedicated
-source that can stay frozen until all reads finish. Keep the checkpoint
-in CPU memory for the native loader. Add these fields to both configurations.
+**GPU-only reads.** Set `optimized_install`, `optimized_metadata` and
+`gpu_only` on both sides. The donor now mirrors every required checkpoint
+arena in HBM. A nonzero `gpu_cache_bytes` caps this allocation. With
+`gpu_only` and no explicit cap, budget for all local checkpoint shards,
+including alignment and arena slack. A partial cache is insufficient.
+The target checks coverage before writing. Disable `verify_checksums` and
+`overlap_reads` when requesting GPU-only reads. Other targets can still
+consume the CPU publication by leaving optimization off.
+
+**Frozen expert donors.** This optional path requires a single source node,
+EP1, target TP twice the source TP, and aligned, uniformly shaped experts.
+MX inspects the installed quantization method and tensor geometry. Check
+the runtime against the two supported storage formats.
+
+| Format | Required runtime |
+| --- | --- |
+| ModelOpt NVFP4 | SGLang 0.5.22 with FlashInfer TRT-LLM fused gated experts |
+| Compressed-tensors MXFP4 | SGLang `0.0.0.dev1+ge79de62d2.d20261104` with FlashInfer 0.7.2 TRT-LLM SM100 |
+
+Add the following options to both source and target JSON.
 
 ```json
-{"optimized_install":true,"finalized_experts":true,"optimized_metadata":true,"packed_down":true}
+{"optimized_install":true,"optimized_metadata":true,"finalized_experts":true}
 ```
 
-Set `prefetch` on the target. Keep `gpu_only` off. SGLang installs the
-remaining weights from the CPU checkpoint. With 896 experts per MoE layer,
-the four-layer test used an extra 15.72 GB of donor GPU memory to pack
-down projections. To avoid this allocation, omit `packed_down` on both
-sides. The target then stages one layer of down projections at a time.
-Check for `finalized GPU experts tensors=27` on each rank for this fixture.
+The source retains the native CPU checkpoint and registers the finalized
+expert tensors. **This donor cannot serve inference.** Wait for
+`frozen GPU donor ready` on every rank. Keep the process and its weights
+unchanged until every reader has finished or exited. Stop the dedicated
+source process to release the registrations.
 
-**Frozen GLM expert donor (experimental).** Use a dedicated TP4 source on
-one GB200 node and a TP8 target on two more, with EP1 and SGLang 0.5.22
-FlashInfer TRT-LLM. The only qualified layout is RadixArk/GLM-5.3-NVFP4 at
-`6e389189d564d9d3e4ea7fa284fe91f136d8ae2a`. Use a fresh group ID on a
-trusted isolated network. Add these fields to the existing source and target
-JSON on every rank.
-
-```json
-{"optimized_install":true,"finalized_experts":true}
-```
-
-The source stays inside the loader after publishing both the original
-CPU shards and the finalized GPU parameters. **It cannot serve inference.**
-Wait for all four `frozen GPU donor ready` lines. Never refit, restart,
-offload or release this source until every reader has completed or exited.
-After a transfer failure, stop the affected target workers before retiring
-the source. Stop the dedicated source process to release the registrations.
-There is no automatic lease service. The revision is operator supplied.
-
-Use batched receive mode. The target can also enable `batch_scales` and
-`prefetch`. Check for `finalized GPU experts tensors=300` on each rank.
-Add the GPU payload to the remaining CPU payload in `CROSS_TOPOLOGY_RECEIVED`.
-With no GPU publication the previous optimized paths remain available.
-Whole-shard verification forces full native reconstruction. Omit
-`finalized_experts` on both sides for normal serving.
-
-**Optional GLM routes.** All switches below are JSON booleans, default
-to false and require `optimized_install=true`. Keep the same explicit
-checkpoint identity, TP4 source URLs, target topology and memory limits
-as the frozen test above. Set the same policy on every rank of a replica.
+By default the target reads the remaining inputs from DRAM. Add
+`gpu_only` on both sides to mirror those inputs in HBM. SGLang still
+processes them. Use the following switches to tune the transfer.
 
 | Switch | Where | Effect |
 | --- | --- | --- |
-| `optimized_metadata` | Source and target | Serve or request the compact metadata endpoint. The original endpoint stays available for native loads. |
-| `packed_down` | Source and target | Read pre-split down projections and tile scales. Requires finalized experts and 33.97 GB extra HBM per source rank. |
-| `gpu_only` | Source and target | Pack or request the remaining parameters in VRAM. Requires compact metadata and finalized experts. Reserve another 11.66 GB per source rank. |
-| `overlap_reads` | Hybrid target | Run finalized expert reads on a separate NIXL agent alongside CPU-backed reads. |
-| `node_sharing` | Hybrid target | Share replicated CPU reads over NVLink within each four-GPU host. Requires finalized experts, compact metadata and batched mode. Disable prefetch and overlap. |
-
-For GPU-only weight reads, merge these fields into both configurations.
-The registered CPU checkpoint stays available for other targets. Budget for
-both packed copies **in addition to** the donor model, CPU arenas and workspace.
-
-```json
-{"optimized_install":true,"optimized_metadata":true,"finalized_experts":true,"packed_down":true,"gpu_only":true}
-```
-
-Use 256 MiB batches on the target (`max_batch_bytes=268435456`).
-The pinned GPU-only target expects 300 finalized matrices and scales plus
-1,629 additional parameters per rank. It rejects missing GPU coverage.
-Check for both `finalized GPU experts` and `dense GPU tensors` in the logs.
-No `CROSS_TOPOLOGY_RECEIVED` checkpoint stream should appear. Whole-shard
-verification selects native CPU inputs even when optimization is requested.
-
-To compare hybrid loading on the same donor, omit `gpu_only` on the
-target and enable `batch_scales`. For serial or overlapping private reads,
-also enable `prefetch`. For native loading, omit `optimized_install` on the
-target. The donor must keep its original publication alive in all cases.
+| `packed_down` | Both | Pre-split down projections and scales on a frozen donor. Reserve extra HBM equal to their local size. |
+| `overlap_reads` | Hybrid target | Read finalized experts on a separate NIXL agent while installing CPU-backed inputs. |
+| `node_sharing` | Target | Divide replicated windows among local GPUs and gather them in place. Requires compact metadata, identical visible device lists and contiguous full-node TP groups. Disable prefetch, checksums, overlap and GPU-only reads. |
 
 #### Optional SGLang target startup
 
-For the experimental GLM path use `python -m modelexpress.engines.sglang.startup`
+For the experimental optimized path use `python -m modelexpress.engines.sglang.startup`
 with the standard SGLang server arguments on both target nodes. SGLang
 resolves graph sizes before it calls the weight loader, so these two options
 need the launcher. The example audit launcher also calls the helper.
@@ -2112,107 +2078,9 @@ installs the tuning tree atomically on each node. A miss leaves the
 engine to tune locally. SGLang also checks its native cache key and rank
 agreement. The archive contains no model weights, CUDA graphs or binaries.
 
-**GLM-5.3 NVFP4 on GB200 with CUDA graphs.** One ready TP4 donor
-supplied GPU weights to a two-node TP8 target. SGLang 0.5.22 ran with
-1,048,576 context, 8,192-token chunks, FP8 KV and full decode graphs at
-batch size one. Each row is the median of three process launches to the
-first successful health response. Fresh pods had no local runtime cache.
-
-| TP8 cache state | Prefill sizes | Prefill capture | Process to health |
-| --- | ---: | ---: | ---: |
-| Fresh pods | 42 | 39.42 s | 213.45 s |
-| Fresh pods | 10 | 10.28 s | 181.90 s |
-| Fresh pods with TP8 tuning JSON | 10 | 10.27 s | 178.93 s |
-| Restart on the same pods with local caches | 10 | 10.18 s | 68.00 s |
-
-For this workload, start with fewer prefill sizes. The 90 KiB snapshot
-brought the median to 180.72 s including staging to both nodes. SGLang
-still built kernels during FlashInfer warmup on fresh pods. A local
-restart reused those builds and other caches. All runs captured new
-CUDA graphs and fetched weights again.
-
-**December 16 GLM-5.3 GB200 results with graphs off.** One TP4 source and one TP8
-target on three four-GPU nodes, EP1, SGLang 0.5.22, NIXL/UCX.
-Target startup runs from launch to health with a ready source. The
-hybrid control and packed GPU-only route are three-run medians from
-alternating warm launches. Other rows are individual diagnostic runs.
-Payload counts requested weight bytes per target rank. The separate
-correctness audits are excluded from timing.
-
-| Target path | GB/rank | MX loading | Target startup |
-| --- | ---: | ---: | ---: |
-| Hybrid finalized experts, batched scales and prefetch | 125.06 | 19.41 s | 68.01 s |
-| Hybrid plus compact metadata | 125.06 | 17.73 s | 66.54 s |
-| Also pack down projections | 108.07 | 16.78 s | 65.52 s |
-| Also overlap GPU and CPU reads | 108.07 | 14.13 s | 62.47 s |
-| GPU-only with normal down projections | 75.35 | 6.82 s | 55.86 s |
-| GPU-only with packed down projections | 58.37 | 5.61 s | 53.86 s |
-
-The packed GPU-only route requested 50.96 GB of expert matrices and scales
-and 7.40 GB of other parameters from GPU memory. No checkpoint weights came
-from CPU memory. Four audits covering packed GPU-only, overlapping hybrid
-and two sharing targets each matched 20,288 native reference hashes.
-All 30 launches matched three prompts including tokens and log probabilities.
-
-On five four-GPU nodes, one TP4 source served two simultaneous TP8 groups.
-With packed hybrid reads and prefetch and overlap disabled, sharing cut
-requested bytes from 108.07 to 65.24 GB/rank. Median first launch to both
-healthy fell from 69.07 to 67.99 s in three pairs, with one slower pair.
-In a separate GPU-only run both targets were healthy within 56.90 s.
-Both reproduced the reference prompts after donor removal and cache flush.
-A native and a GPU-only group also loaded concurrently from the same
-publication. These experiments used a frozen donor with explicit endpoints.
-
-GB200 validation on December 15, 2026 used one frozen TP4 source and one
-TP8 target across three four-GPU nodes, EP1, NIXL/UCX and CUDA graphs off.
-The optimized rows are medians of three alternating warm runs with 256 MiB
-batches, scale batching and prefetch. The native control ran once at 64 MiB.
-Timing excludes the 952 s source preparation and separate hash audit.
-
-| GLM-5.3 NVFP4 target path | Requested GB/rank | MX load | Launch to healthy |
-| --- | ---: | ---: | ---: |
-| Native P2P | 464.80 | 73.42 s | 124.48 s |
-| Direct placement before shuffle | 226.98 | 28.80 s | 79.57 s |
-| Finalized GPU experts | 125.06 | 19.48 s | 69.51 s |
-
-Each target rank requested 67.95 GB from VRAM and 57.11 GB from DRAM.
-These are logical bytes. The GPU route matched the native disk reference
-on all 20,288 parameter and buffer hashes and three greedy prompts, including
-token IDs and log probabilities. The test used a dedicated source and does
-not measure concurrent inference on the donor.
-
-GB200 validation on December 14, 2026 used EP1, batched reads and a separate
-post-install audit against native target disk loading. Each test matched all
-final parameter and buffer hashes, plus text, token IDs and log probabilities
-for three greedy prompts. Bytes below use decimal GB per target rank.
-
-| Checkpoint | TP source → target | Full inputs | Selective reads | Matching hashes across ranks |
-| --- | --- | ---: | ---: | ---: |
-| GLM-5.3 NVFP4, selective rows | 4 → 8 | 464.80 GB | 253.40 GB | 20,288 |
-| GLM-5.3 NVFP4, direct expert placement | 4 → 8 | 464.80 GB | 226.98 GB | 20,288 |
-| Kimi-K3.1-Pro MXFP4, four layers and 32 experts | 1 → 2 | 12.98 GB | 12.45 GB | 598 |
-
-The Kimi fixture checks the loader contract only. Full Kimi and expert-parallel
-targets remain unqualified for selective reads.
-
-For the GLM TP4 → TP8 test on December 15, all target ranks used these
-additional settings with SGLang 0.5.22, EP1, and CUDA graphs disabled.
-
-```json
-{
-  "optimized_install": true,
-  "batch_scales": true,
-  "prefetch": true,
-  "max_batch_bytes": 268435456
-}
-```
-
-Across three warm launches per configuration, median time to healthy fell
-from 91.20 s with direct placement and 64 MiB batches to 78.62 s with these
-settings. Median MX load time fell from 40.33 s to 28.63 s. Both read
-226.98 GB per rank from the same published CPU snapshot. These measurements
-exclude source startup and final hashing. A separate audit matched all
-20,288 hashes and the three greedy responses against native TP8 disk loading.
+Earlier GLM and reduced Kimi runs used model-specific installation code.
+Requalify the current layout on the intended checkpoint and target TP before
+using those measurements for capacity planning.
 
 Source digests remain in the manifest regardless of target verification mode.
 Disabling verification skips target hashing and its GPU-to-CPU copies; it does

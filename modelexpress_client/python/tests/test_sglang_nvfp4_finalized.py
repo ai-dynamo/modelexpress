@@ -10,10 +10,11 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+
 from modelexpress.cross_topology import transfer as ct
 from modelexpress.engines.sglang import finalized
-from modelexpress.engines.sglang import glm_finalized as gpu
-from modelexpress.engines.sglang.glm_placement import ExpertPlacement
+from modelexpress.engines.sglang import nvfp4_finalized as gpu
+from modelexpress.engines.sglang.nvfp4_placement import ExpertPlacement
 
 
 @pytest.mark.parametrize("optimized", [False, True])
@@ -38,16 +39,20 @@ def test_rank_disagreement():
         _target_policy(adapter, {"optimized_install": True, "finalized_experts": True})
 
 
+PREFIXES = ("backbone.layers.1.ffn.experts", "backbone.layers.9.ffn.experts")
+SHAPES = gpu._shapes(5, 512, 256)
+
+
 def publications():
     regions = {}
     addr = 4096
-    for prefix in gpu._PREFIXES:
-        for key, shape in gpu._SHAPES.items():
+    for prefix in PREFIXES:
+        for key, shape in SHAPES.items():
             regions[f"{prefix}.{key}"] = [addr, math.prod(shape)]
             addr += math.prod(shape)
     return {
         i: {
-            "layout": gpu._LAYOUT,
+            "layout": gpu._layout(4),
             "device": i,
             "agents": list("abcd"),
             "regions": dict(regions),
@@ -61,7 +66,7 @@ def publications():
 )
 def test_mixed_or_incomplete_group(case):
     parts = publications()
-    assert gpu._validate_group(parts) == tuple("abcd")
+    assert gpu._validate_group(parts, 4, PREFIXES, SHAPES) == tuple("abcd")
     part = parts[3]
     key = next(iter(part["regions"]))
     if case == "agent":
@@ -77,7 +82,7 @@ def test_mixed_or_incomplete_group(case):
     else:
         part["regions"][key] = [4097, part["regions"][key][1]]
     with pytest.raises(ValueError):
-        gpu._validate_group(parts)
+        gpu._validate_group(parts, 4, PREFIXES, SHAPES)
 
 
 @pytest.mark.parametrize("half", [0, 1])
@@ -97,12 +102,10 @@ def test_tiled_scales(half):
 
 @pytest.fixture
 def fixture(monkeypatch):
-    monkeypatch.setattr(gpu, "_PREFIXES", ("layer",))
-    monkeypatch.setattr(
-        gpu, "_SHAPES", {"w13_weight": (2, 4, 4), "w2_weight": (2, 4, 4)}
-    )
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     plan = object.__new__(gpu.FinalizedExperts)
+    plan.layers = ("layer",)
+    plan.shapes = {"w13_weight": (2, 4, 4), "w2_weight": (2, 4, 4)}
     plan.params = {
         "layer.w13_weight": torch.empty((2, 2, 4), dtype=torch.uint8),
         "layer.w2_weight": torch.empty((2, 4, 2), dtype=torch.uint8),
@@ -168,9 +171,10 @@ def test_failed_read_preserves_storage(fixture, failure):
 
 @pytest.mark.parametrize("case", ["valid", "duplicate", "missing", "rebind"])
 def test_native_postprocess_restored(monkeypatch, case):
-    monkeypatch.setattr(gpu, "_PREFIXES", ("layer",))
     plan = object.__new__(gpu.FinalizedExperts)
-    plan.params = {f"layer.{k}": torch.ones(2) for k in gpu._SHAPES}
+    plan.layers = ("layer",)
+    plan.shapes = SHAPES
+    plan.params = {f"layer.{k}": torch.ones(2) for k in SHAPES}
     native = Mock()
     utils = SimpleNamespace(prepare_static_weights_for_trtllm_fp4_moe=native)
     monkeypatch.setitem(
@@ -213,7 +217,7 @@ def test_suboptions_never_enable_installation(feature):
     [
         {"gpu_only": True},
         {"gpu_only": True, "finalized_experts": True},
-        {"node_sharing": True, "optimized_metadata": True},
+        {"gpu_only": True, "optimized_metadata": True, "verify_checksums": True},
         {
             "node_sharing": True,
             "optimized_metadata": True,
@@ -305,8 +309,11 @@ def test_frozen_registration_lifetime(monkeypatch, failure):
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 4)
     monkeypatch.setattr(finalized, "NixlTransferManager", lambda *_: manager)
-    monkeypatch.setattr(gpu, "_parameters", lambda *args, **kwargs: {})
-    identity = {"checkpoint_revision": gpu._REVISION, "quantization": "modelopt_fp4"}
+    monkeypatch.setattr(gpu, "capture", lambda *args: (gpu._layout(4), {}))
+    identity = {
+        "checkpoint_revision": "arbitrary-revision",
+        "quantization": "modelopt_fp4",
+    }
     sessions = []
 
     def publish():

@@ -70,18 +70,14 @@ def publish(manifest, adapter):
     if rank == 0:
         part["catalog"] = catalog
     # Bind every response to one publication. NIXL agent names are fresh UUIDs.
-    hashes = list(adapter.all_gather_state((_digest(part), _digest(header))))
+    hashes = list(adapter.all_gather_state(_digest(part)))
     if len(hashes) != tp:
         raise ValueError("incomplete compact source group")
-    part["generation"] = [h[0] for h in hashes]
-    responses = {"compact-v2": _encode(part)}
-    if "finalized" in header:
-        header["generation"] = [h[1] for h in hashes]
-        responses["gpu-v2"] = _encode(header)
-    return responses
+    part["generation"] = hashes
+    return {"compact-v2": _encode(part)}
 
 
-def _read(endpoint, limit, identity, gpu_only, deadline, reads):
+def _read(endpoint, limit, identity, deadline, reads):
     started = time.monotonic()
     if started >= deadline:
         raise TimeoutError("metadata deadline elapsed")
@@ -89,7 +85,7 @@ def _read(endpoint, limit, identity, gpu_only, deadline, reads):
         endpoint,
         identity["group_id"],
         limit,
-        "gpu-v2" if gpu_only else "compact-v2",
+        "compact-v2",
         timeout=deadline - started,
     )
     if len(data) > limit:
@@ -103,8 +99,6 @@ def _read(endpoint, limit, identity, gpu_only, deadline, reads):
         raise ValueError("source checkpoint, config or group mismatch")
     if part.get("memory_type") != "DRAM" or part.get("device") != 0:
         raise ValueError("source must publish host checkpoint shards")
-    if gpu_only and not part.get("finalized"):
-        raise ValueError("missing GPU publication")
     generation = part.pop("generation")
     rank = part["rank"]
     if (
@@ -116,9 +110,8 @@ def _read(endpoint, limit, identity, gpu_only, deadline, reads):
     part["generation"] = _digest(generation)
     elapsed = time.monotonic()
     logger.info(
-        "CROSS_TOPOLOGY metadata rank=%d gpu_only=%s bytes=%d fetch_s=%.6f decode_s=%.6f digest_s=%.6f",
+        "CROSS_TOPOLOGY metadata rank=%d bytes=%d fetch_s=%.6f decode_s=%.6f digest_s=%.6f",
         rank,
-        gpu_only,
         len(data),
         received - started,
         decoded - received,
@@ -127,14 +120,14 @@ def _read(endpoint, limit, identity, gpu_only, deadline, reads):
     return part
 
 
-def _fetch_parts(endpoints, limit, identity, gpu_only, reads):
+def _fetch_parts(endpoints, limit, identity, reads):
     if not endpoints or not 0 < limit <= 256 * 1024**2:
         raise ValueError("invalid source endpoints or manifest size limit")
     deadline = time.monotonic() + 15
     pool = ThreadPoolExecutor(max_workers=min(4, len(endpoints)))
     try:
         futures = [
-            pool.submit(_read, url, limit, identity, gpu_only, deadline, reads)
+            pool.submit(_read, url, limit, identity, deadline, reads)
             for url in endpoints
         ]
         parts = [f.result() for f in as_completed(futures, timeout=15)]
@@ -241,18 +234,16 @@ def fetch(
     identity,
     *,
     reads,
-    gpu_only=False,
     max_staging_bytes=2 * 1024**3,
 ):
     """Fetch one publication and validate registration extents before binding."""
     started = time.monotonic()
-    parts = _fetch_parts(endpoints, manifest_limit, identity, gpu_only, reads)
+    parts = _fetch_parts(endpoints, manifest_limit, identity, reads)
     fetched = time.monotonic()
-    result = ({}, {}, {}, {}) if gpu_only else _decode(parts, max_staging_bytes)
+    result = _decode(parts, max_staging_bytes)
     logger.info(
-        "CROSS_TOPOLOGY compact metadata parts=%d gpu_only=%s acquisition_s=%.6f validation_s=%.6f",
+        "CROSS_TOPOLOGY compact metadata parts=%d acquisition_s=%.6f validation_s=%.6f",
         len(parts),
-        gpu_only,
         fetched - started,
         time.monotonic() - fetched,
     )

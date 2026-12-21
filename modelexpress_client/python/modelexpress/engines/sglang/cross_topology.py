@@ -116,16 +116,8 @@ def _try_selective_install(adapter, model, stream, quantization):
     from .expert_rows import ExpertRows, has_expert_inputs, plan_expert_rows
     from .selective_install import install, plan_install
 
-    if stream.gpu_only is True:
-        from .glm_finalized import install_gpu_only
-
-        stream.gpu_read_in_flight = True
-        install_gpu_only(adapter, model, stream, quantization)
-        stream.gpu_read_in_flight = False
-        return True
-
     if stream.share_adapter is not None:
-        from .glm_sharing import shared_iterator
+        from .node_sharing import shared_iterator
 
         stream.shared_iterator = shared_iterator
     stream.wrap_rows = ExpertRows
@@ -134,21 +126,24 @@ def _try_selective_install(adapter, model, stream, quantization):
     try:
         if stream.verify_checksums:
             raise UnsupportedReshard("whole-shard verification requested")
+        if stream.share_adapter is not None and not stream.gpu_parts:
+            # Node peers must consume an identical series of whole HF inputs.
+            raise UnsupportedReshard("node sharing requires replicated inputs")
         if quantization is not None or has_expert_inputs(stream.shapes):
             rank, tp = adapter.get_global_rank(), torch.distributed.get_world_size()
             windows = plan_expert_rows(model, stream, quantization, rank, tp)
             if stream.gpu_parts and quantization == "compressed-tensors":
-                from .kimi_finalized import KimiExperts
+                from .mxfp4_finalized import Mxfp4Experts
 
-                finalized = KimiExperts(model, stream, rank, tp)
+                finalized = Mxfp4Experts(model, stream, rank, tp)
             if (
                 quantization == "modelopt_fp4"
                 and torch.device(stream.device).type == "cuda"
             ):
-                from .glm_placement import plan_glm_placement
+                from .nvfp4_placement import plan_nvfp4_placement
 
                 try:
-                    placement = plan_glm_placement(
+                    placement = plan_nvfp4_placement(
                         model,
                         stream,
                         windows,
@@ -156,15 +151,15 @@ def _try_selective_install(adapter, model, stream, quantization):
                         tp,
                         batch_scales=stream.batch_scales,
                     )
-                    if stream.gpu_parts and tp == 8:
-                        from .glm_finalized import FinalizedExperts
+                    if stream.gpu_parts and len(stream.gpu_parts) * 2 == tp:
+                        from .nvfp4_finalized import FinalizedExperts
 
                         finalized = FinalizedExperts(
                             model,
                             placement,
                             stream.gpu_parts,
                             rank,
-                            stream.revision,
+                            tp,
                             packed_down=stream.packed_down,
                         )
                 except (ImportError, UnsupportedReshard) as exc:
@@ -183,11 +178,17 @@ def _try_selective_install(adapter, model, stream, quantization):
     except Exception as exc:  # noqa: BLE001
         # A peer must not enter the read phase after a local planning failure.
         error = f"{type(exc).__name__}: {exc}"
+    if stream.share_adapter is not None and not finalized and windows:
+        reason = "node sharing requires replicated inputs"
+    if stream.gpu_only is True:
+        replaced = finalized.replaced if finalized else set()
+        if stream.host_inputs - replaced:
+            error = "gpu_only requires GPU coverage of every remaining checkpoint input"
     route = ("direct", 0)
     if windows:
         # Compare keys, not offsets. Each TP rank requests different rows.
         route = (
-            "glm_placement" if placement else "expert_rows",
+            "nvfp4_placement" if placement else "expert_rows",
             bool(placement and placement.scales),
             finalized.agents if finalized else None,
             hashlib.sha256(json.dumps(list(windows)).encode()).hexdigest(),
@@ -200,6 +201,8 @@ def _try_selective_install(adapter, model, stream, quantization):
     if any(r is not None for r in reasons) or any(
         peer != route for _, _, peer in states
     ):
+        if stream.gpu_only is True and stream.host_inputs:
+            raise RuntimeError("gpu_only cannot fall back to missing GPU inputs")
         logger.info("CROSS_TOPOLOGY native fallback states=%s", states)
         return False
     if windows:
@@ -209,7 +212,7 @@ def _try_selective_install(adapter, model, stream, quantization):
             stream.placement = placement
             windows = placement.windows
             logger.info(
-                "CROSS_TOPOLOGY GLM direct=%d staged=%d",
+                "CROSS_TOPOLOGY NVFP4 direct=%d staged=%d",
                 len(placement.direct),
                 len(placement.staged),
             )
@@ -305,8 +308,17 @@ def _install(model, adapter, native_identity, options, identity):
     if options["role"] == "source":
         with _rank_phase(adapter, "source policy"):
             features = transfer._features(options)
+        cache_filter = None
+        if features["gpu_only"] and features["finalized_experts"]:
+            from .expert_rows import cache_input
+
+            cache_filter = cache_input
         result, capture = transfer.capture_native(
-            adapter, result, native_identity.tensor_parallel_size, options
+            adapter,
+            result,
+            native_identity.tensor_parallel_size,
+            options,
+            cache_filter=cache_filter,
         )
         if features["finalized_experts"]:
             from .finalized import publish
@@ -318,7 +330,6 @@ def _install(model, adapter, native_identity, options, identity):
                 identity,
                 frozen_registrations,
                 packed_down=features["packed_down"],
-                gpu_only=features["gpu_only"],
             ) as publication:
                 source = transfer._publish(
                     capture, adapter, options, dict(identity, finalized=publication)
@@ -349,15 +360,9 @@ def _install(model, adapter, native_identity, options, identity):
             finalized = (
                 stream.finalized if transfer._finalized_enabled(options) else None
             )
-            gpu_only = stream.gpu_only is True
         del stream
         with _rank_phase(adapter, "target postprocessing"):
             if finalized:
-                if gpu_only:
-                    from .adapter import capture_tensor_attrs
-
-                    with capture_tensor_attrs(adapter.accelerator_backend):
-                        result = adapter._post_load_weights(result)
                 result = finalized.postprocess(adapter, result)
             else:
                 result = adapter.after_weight_iter_load(result)

@@ -5,8 +5,9 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+
 from modelexpress.cross_topology import transfer as cross
-from modelexpress.engines.sglang import glm_placement as glm
+from modelexpress.engines.sglang import nvfp4_placement as nvfp4
 from modelexpress_rl.refit.reshard.slice_plan import Shard
 from modelexpress_rl.refit.reshard.transport.base import InMemoryReferenceTransport
 from modelexpress_rl.refit.reshard.types import UnsupportedReshard
@@ -95,7 +96,7 @@ def fixture(monkeypatch, rank=0, flip=False):
     stream.transport = InMemoryReferenceTransport()
 
     def prepare():
-        plan = glm._plan(
+        plan = nvfp4._plan(
             {"mlp.experts": layer}, ["mlp"], mapping, stream, {}, rank, 2, 2
         )
         stream.placement = plan
@@ -148,7 +149,7 @@ def test_geometry_rebinds_session_and_addresses():
     cache = {}
     src = torch.arange(48, dtype=torch.uint8).reshape(12, 4)
     dest = torch.empty(6, 4, dtype=src.dtype)
-    window = glm.RowWindow((12, 4), 6, 6)
+    window = nvfp4.RowWindow((12, 4), 6, 6)
     shards = [Shard((0, 0), (12, 4), "first", src.data_ptr(), 1)]
     cross.plan_tensor("first", dest, shards, window, cache)
     other = src + 1
@@ -245,7 +246,7 @@ def _staging_stream(monkeypatch):
         max_staging_bytes=69,
         prefetch=True,
     )
-    stream.placement = glm.ExpertPlacement()
+    stream.placement = nvfp4.ExpertPlacement()
     stream.transport = DeferredTransport()
     return inputs, stream
 

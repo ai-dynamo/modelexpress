@@ -200,29 +200,27 @@ def test_peer_preflight_blocks_writes(monkeypatch, error):
         assert not cross._try_selective_install(adapter, Rank(), stream, None)
 
 
-def test_only_tied_checkpoint_head_can_be_ignored():
+def test_only_tied_checkpoint_alias_can_be_ignored():
     class Tied(torch.nn.Module):
         def __init__(self):
             super().__init__()
             self.model = torch.nn.Module()
-            self.model.embed_tokens = torch.nn.Embedding(2, 2)
-            self.lm_head = self.model.embed_tokens
+            self.model.lookup = torch.nn.Embedding(2, 2)
+            self.readout = self.model.lookup
 
         def load_weights(self, weights):
             for name, value in weights:
-                if name == "model.embed_tokens.weight":
-                    param = self.model.embed_tokens.weight
+                if name == "model.lookup.weight":
+                    param = self.model.lookup.weight
                     param.weight_loader(param, value)
 
     model = Tied()
     src = torch.ones(2, 2)
     stream = SimpleNamespace(
-        shapes={"model.embed_tokens.weight": (2, 2), "lm_head.weight": (2, 2)},
-        dtypes={"model.embed_tokens.weight": src.dtype, "lm_head.weight": src.dtype},
+        shapes={"model.lookup.weight": (2, 2), "readout.weight": (2, 2)},
+        dtypes={"model.lookup.weight": src.dtype, "readout.weight": src.dtype},
         domains={
-            "model.embed_tokens.weight": [
-                Shard((0, 0), (2, 2), "p", src.data_ptr(), 4, "")
-            ]
+            "model.lookup.weight": [Shard((0, 0), (2, 2), "p", src.data_ptr(), 4, "")]
         },
     )
 
@@ -231,7 +229,7 @@ def test_only_tied_checkpoint_head_can_be_ignored():
 
     _, reads = selective.plan_install(model, stream, loader)
     assert sum(d.nbytes for d in reads) == 16
-    model.lm_head = torch.nn.Embedding(2, 2)
+    model.readout = torch.nn.Embedding(2, 2)
     with pytest.raises(UnsupportedReshard, match="incomplete source"):
         selective.plan_install(model, stream, loader)
 

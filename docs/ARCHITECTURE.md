@@ -1610,10 +1610,10 @@ The two general paths select by loader behavior.
 
 If any rank reports an unsupported plan, the group replays the full HF
 stream through SGLang over MX. This requires a compatible checkpoint and a
-published HF stream. Explicit frozen GPU-only transfers have no such stream.
+published HF stream. A strict GPU-only request fails before installation if fallback would need any host reads.
 Transport errors and partial writes abort the load.
 
-For GLM on SGLang 0.5.22, `glm_placement.py` checks FlashInfer TRT-LLM's
+On SGLang 0.5.22, `nvfp4_placement.py` checks FlashInfer TRT-LLM's
 fused expert layout with the native weight loader on scratch storage. For
 identity-mapped EP1 layouts, NIXL can write the selected gate and up rows and
 block scales into registered parameters before SGLang shuffles them. The
@@ -1657,20 +1657,21 @@ and dtypes. MX checks registration bounds, agent identities and the layout
 before reading. All target ranks agree on a route before GPU writes.
 A receiver with `optimized_install` disabled uses the CPU checkpoint.
 
-For Kimi-K3.1, `kimi_finalized.py` supports the FlashInfer 0.7.2 SM100
+`mxfp4_finalized.py` supports the FlashInfer 0.7.2 SM100
 MXFP4 layout on SGLang `0.0.0.dev1+ge79de62d2.d20261104`. It requires EP1,
 doubled TP, a single source node and no expert remapping or padding.
 Each rank reads the finalized matrices, block scales, biases and activation
 constants. MX skips quantization only for the exact expert modules installed.
 SGLang loads attention, vision, shared experts and routing weights from
-the CPU checkpoint and builds the target-specific buffers. This hybrid
-route retains the native loader and does not support `gpu_only`.
+checkpoint inputs and builds the target-specific buffers.
 With `packed_down` on both sides, each target reads just its down-projection
 half, including 512-byte scale tiles. Without it, each receiver stages one
 full source layer of down projections and splits the tiles locally.
 
-For GLM TP4 to TP8, `glm_finalized.py` checks the pinned NVFP4 layout.
-A TP8 rank reads from source rank `rank // 2`. It reads each expert's fused
+`nvfp4_finalized.py` inspects the fused modules and derives layer names,
+expert count, hidden size and partition width from their storage. Both
+formats require unpadded, aligned tiles and a two-way TP split with EP1.
+Each target rank reads from source rank `rank // 2`. It reads each expert's fused
 gate/up half directly, then stages one layer of down weights and scales.
 Scale tiles split on the 512-byte tile axis. The target removes the matching
 checkpoint inputs only after every GPU batch completes. Scalar inputs and
@@ -1687,22 +1688,22 @@ until worker teardown.
 The optional compact path in `cross_topology/optimized_metadata.py` fetches rank
 manifests concurrently. Rank zero supplies the ordered checkpoint catalog.
 Each rank lists bindings against sorted catalog ordinals, with parent arena
-bounds. The GPU-only endpoint omits checkpoint bindings entirely. Targets
+bounds. GPU-only requests use the same checked catalog. Targets
 agree on the publication digests before binding NIXL agents. These digests
 detect mixed publications. They cannot authenticate checkpoint provenance.
 
 `expert_down.py` packs the two halves of each down projection and its
-scale tiles on the frozen source. `glm_gpu_only.py` independently enumerates
-non-expert parameters and scalar inputs on both sides. It packs replicated
-values once and splits row, column and fused gate/up destinations separately.
-Before any GPU-only writes, all target ranks must agree that their layout
-digests and live NIXL peers match and that their largest dense parameter
-fits the staging budget. Each rank then fills its parameters in bounded
-batches and regenerates MLA buffers and derived scales through SGLang.
+scale tiles on the frozen source. For `gpu_only`, the source mirrors the
+canonical checkpoint arenas in GPU memory. With frozen experts enabled,
+the source allocates the expert matrices and scales in separate host arenas
+so it can skip mirroring them. Every target independently checks that
+each input has either a complete GPU mapping or a validated replacement in
+the finalized expert plan. This keeps the same loader and reshard planner
+for dense weights at any TP size. A missing mapping fails the group vote.
 
 The hybrid target can instead overlap a dedicated expert agent with CPU
 reads, joining both lanes before postprocessing. A separate hybrid mode
-in `glm_sharing.py` checks physical host and GPU membership, divides each
+in `node_sharing.py` checks physical host and GPU membership, divides each
 eligible replicated window among local peers and gathers it in place.
 Ranks vote on the window before exchange. Unaligned windows stay private.
 Both modes preserve the registered CPU representation for native receivers.
