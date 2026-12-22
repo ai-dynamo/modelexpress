@@ -45,8 +45,10 @@ and, when a refit fails, name the failing layer and the exact recovery action.
   plugin loaded (automatic unless `VLLM_PLUGINS` filters it out).
 - S3 delta path only: an S3 or S3-compatible bucket (trainers write, generators
   read), the same safetensors seed checkpoint on every trainer and generator
-  host, and node-local disk for the generator checkpoint cache. SGLang needs a
-  build with `--modelexpress-config` and `/update_weights_from_modelexpress`;
+  host, and node-local disk for the generator checkpoint cache. SGLang needs
+  `--modelexpress-config`, `/update_weights_from_modelexpress`, and a weight
+  updater that reuses and closes the client. See the [minimum SGLang
+  revision](../../../docs/rl/S3_DELTA_WEIGHT_REFIT.md#sglang-backend).
   Miles needs its `modelexpress` transfer mode.
 
 ## Instructions

@@ -350,10 +350,16 @@ checkpoint exists, the receiver reconstructs from the full root.
 
 ## SGLang backend
 
-Use an SGLang build with the `/update_weights_from_modelexpress` endpoint and an
-MX build exposing `get_modelexpress_generator()` in
-`modelexpress_rl.inference.engines.sglang`. The ModelExpress package must be
-installed in each SGLang worker's environment.
+Use [SGLang #42103](https://github.com/sgl-project/sglang/pull/42103) at
+[revision `f4c1520cf5`](https://github.com/sgl-project/sglang/commit/f4c1520cf5237605ceb11824bdc4f6cb75bf0947)
+or later on that branch. This is the minimum revision for client reuse and
+shutdown. Earlier builds can expose `/update_weights_from_modelexpress` but
+create a new client on every refit, leaving registration threads and gRPC
+channels running. In compatible builds, each runner's `WeightUpdater` retains
+one client and closes it at scheduler shutdown.
+
+Install an MX build exposing `get_modelexpress_generator()` in
+`modelexpress_rl.inference.engines.sglang` in each SGLang worker's environment.
 
 ### Start SGLang
 
@@ -410,10 +416,11 @@ generator = get_modelexpress_generator(model_runner)
 ```
 
 MX parses the configuration, resolves the seed, validates the READY base version,
-and caches the client on `model_runner.modelexpress_generator`. SGLang closes
-that client during scheduler shutdown. If `seed_checkpoint_path` is omitted or
-`null`, the factory resolves the launch checkpoint through the model runner's
-loader. Use an explicit local seed path to select a different checkpoint.
+and returns a new client on each call. SGLang's weight updater keeps the
+client for later refits and closes it during scheduler shutdown. If
+`seed_checkpoint_path` is omitted or `null`, the factory resolves
+the launch checkpoint through the model runner's loader. Use an explicit local
+seed path to select a different checkpoint.
 
 The shared [seed requirements](#seed_checkpoint_path) and
 [cache settings](#refit_checkpoint_dir) apply. Speculative draft-model refits and

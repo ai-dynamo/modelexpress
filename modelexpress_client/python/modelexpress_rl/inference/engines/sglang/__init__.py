@@ -25,15 +25,10 @@ def _generator_config(model_runner: Any) -> dict:
 
 
 def get_modelexpress_generator(model_runner: Any) -> ModelExpressGeneratorClient:
-    """Create or reuse the runner's refit client from modelexpress_config.
+    """Create a new refit client from the runner's modelexpress_config.
 
-    The client is cached on model_runner.modelexpress_generator; SGLang closes
-    it during scheduler shutdown.
+    The caller owns the client and must close it after the last refit.
     """
-    generator = getattr(model_runner, "modelexpress_generator", None)
-    if generator is not None:
-        return generator
-
     from ....object_storage import ObjectStorageType
     from ...client import ModelExpressGeneratorClient, ModelExpressGeneratorConfig
     from ...receiver import (
@@ -95,7 +90,6 @@ def get_modelexpress_generator(model_runner: Any) -> ModelExpressGeneratorClient
         )
     else:
         raise ValueError("SGLang weight_source must be TRAINER or OBJECT_STORAGE")
-    model_runner.modelexpress_generator = generator
     return generator
 
 

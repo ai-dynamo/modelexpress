@@ -100,7 +100,8 @@ def test_startup_caches_trainer_client_for_update_and_shutdown(monkeypatch):
     from modelexpress_rl.inference.client import ModelExpressGeneratorClient
     from modelexpress_rl.inference.engines.sglang import registration
 
-    initialize = Mock()
+    first, second = Mock(), Mock()
+    initialize = Mock(side_effect=[first, second])
     monkeypatch.setattr(ModelExpressGeneratorClient, "initialize", initialize)
     state = SimpleNamespace(generator=None)
     runner = SimpleNamespace(
@@ -108,9 +109,16 @@ def test_startup_caches_trainer_client_for_update_and_shutdown(monkeypatch):
         weight_updater=SimpleNamespace(_modelexpress=state),
     )
     registration._initialize_trainer_receiver(None, runner)
-    assert state.generator is initialize.return_value
-    assert registration.get_modelexpress_generator(runner) is state.generator
+    registration._initialize_trainer_receiver(None, runner)
+    assert state.generator is first
     initialize.assert_called_once()
+
+    # SGLang closes and clears the updater's client at shutdown.
+    state.generator.close()
+    state.generator = None
+    registration._initialize_trainer_receiver(None, runner)
+    assert state.generator is second
+    assert initialize.call_count == 2
 
 
 def test_sglang_rl_chain_rejects_draft(monkeypatch):
