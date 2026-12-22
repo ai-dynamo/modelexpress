@@ -172,3 +172,66 @@ def test_owner_groups_preserve_order_across_transitive_and_cyclic_links(nodes):
     connected = tuple(node for node in nodes if node != "solo")
     expected = (("solo",), connected) if nodes[0] == "solo" else (connected, ("solo",))
     assert groups == expected
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("rows", [256, 2048])
+def test_column_shards_replay_in_one_read_per_shard(rank, rows):
+    # TP selects half the rows. Each of eight trainers serves all rows of 256 columns.
+    source = torch.randn((rows * 2, 2048), dtype=torch.bfloat16)
+    parts = [t.contiguous() for t in source.chunk(8, dim=1)]
+    shards = [
+        Shard((0, i * 256), tuple(t.shape), str(i), t.data_ptr(), 2)
+        for i, t in reversed(list(enumerate(parts)))
+    ]
+    copy = RecordedCopy(
+        "x", (("narrow", (0, rank * rows, rows), ()),), "packed",
+        2048, (rows, 2048), (2048, 1), source.dtype,
+    )
+    plan = plan_transfer(
+        CaptureResult(copies=[copy], source_replay=True),
+        {"x": SourceInfo(tuple(source.shape), source.dtype, 2, shards)},
+        max_staging_bytes=rows * 2048 * 2,
+    )
+    assert plan.exact_descriptor_count == rows * 8
+    assert plan.descriptor_count() == 8
+    assert plan.bytes_planned() == plan.exact_bytes == rows * 2048 * 2
+    pull, = plan.full_pulls
+    received = torch.empty(pull.global_shape, dtype=pull.dtype)
+    for read in pull.segments:
+        ctypes.memmove(
+            received.data_ptr() + read.dst_byte,
+            shards[read.source_buffer].addr + read.src_byte, read.nbytes,
+        )
+    actual = torch.full((rows + 2, 2048), -1, dtype=source.dtype)
+    write, = pull.copies
+    actual.as_strided(write.dest_shape, write.dest_stride, write.dest_offset).copy_(
+        _replay_ops(received, write.op_chain)
+    )
+    expected = torch.full_like(actual, -1)
+    expected[1:-1] = source.chunk(2)[rank]
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.parametrize("widths,verified,limit", [
+    ((2, 6), False, 64),  # uneven columns
+    ((4, 4), True, 64),   # whole-source digest requires canonical layout
+    ((4, 4), False, 128),  # below the descriptor threshold
+])
+def test_column_replay_preserves_canonical_fallback(widths, verified, limit):
+    source = torch.arange(64 * 8, dtype=torch.float32).reshape(64, 8)
+    parts = [t.contiguous() for t in source.split(widths, dim=1)]
+    shards = [
+        Shard((0, sum(widths[:i])), tuple(t.shape), str(i), t.data_ptr(), 4)
+        for i, t in enumerate(parts)
+    ]
+    copy = RecordedCopy("x", (), "p", 0, (64, 8), (8, 1), source.dtype)
+    plan = plan_transfer(
+        CaptureResult(copies=[copy], source_replay=True),
+        {"x": SourceInfo((64, 8), source.dtype, 4, shards)},
+        verify_full_sources=verified, max_segments_per_copy=limit,
+    )
+    pull, = plan.full_pulls
+    assert pull.copies == (copy,)
+    assert pull.global_shape == (64, 8)
+    assert len(pull.segments) == 128
