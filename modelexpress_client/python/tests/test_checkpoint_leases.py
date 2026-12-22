@@ -217,14 +217,9 @@ def test_failed_release_retains_only_unreleased_lease(monkeypatch, request):
     reads = CheckpointReads()
     for _ in range(2):
         reads.read(endpoint, "group", 2)
-    with pytest.raises(grpc.RpcError):
-        reads.close()
-    assert calls.count(calls[0]) == 3 and len(calls) == 4
-    with pytest.raises(TimeoutError):
-        server.drain_tensor_reads(0)
     reads.close()
-    assert len(calls) == 5 and calls[-1] == calls[0]
-    server.drain_tensor_reads(0)
+    server.drain_tensor_reads(5)
+    assert len(calls) == 5 and calls.count(calls[0]) == 4 and calls[-1] == calls[0]
 
 
 @pytest.mark.parametrize(
@@ -283,3 +278,104 @@ def test_read_preparation_failure_checks_previous_submissions(
         assert not transfer._failed_reads
         manager.shutdown.assert_called_once()
     server.drain_tensor_reads(0)
+
+
+@pytest.mark.parametrize("stage", ["activation", "binding", "completed"])
+def test_loader_retries_outstanding_release_after_outage(monkeypatch, request, stage):
+    from modelexpress.engines.sglang import cross_topology as sg
+    from modelexpress.engines.sglang.loader import MxModelLoader
+
+    service = worker_server.WorkerServiceServicer
+    release = service.ReleaseTensorRead
+    activate = service.ActivateTensorRead
+    calls = []
+    recovered = Event()
+    deferred = Event()
+
+    def offline(self, req, context):
+        calls.append(req.lease_id)
+        if not recovered.is_set():
+            if len(calls) == 4:
+                deferred.set()
+            context.abort(grpc.StatusCode.UNAVAILABLE, "offline")
+        return release(self, req, context)
+
+    def lost_activation(self, req, context):
+        activate(self, req, context)
+        context.abort(grpc.StatusCode.DEADLINE_EXCEEDED, "lost activation reply")
+
+    monkeypatch.setattr(service, "ReleaseTensorRead", offline)
+    if stage == "activation":
+        monkeypatch.setattr(service, "ActivateTensorRead", lost_activation)
+    server, endpoint = request.getfixturevalue("source")
+
+    def metadata(options, identity, settings, reads):
+        reads.read(endpoint, "group", 2)
+        manifest = {
+            "agent": "peer",
+            "device": 0,
+            "memory_type": "DRAM",
+            "metadata": "",
+            "publication_id": "group",
+        }
+        return [manifest], {"w": (1,)}, {"w": torch.float32}, {"w": []}
+
+    def consume(result, inputs):
+        list(inputs)
+        return result
+
+    adapter = Mock()
+    adapter.all_gather_state.side_effect = lambda state: (state,)
+    adapter.build_identity.return_value = SimpleNamespace(
+        pipeline_parallel_size=1, tensor_parallel_size=1
+    )
+    adapter.get_target_device.return_value = "cpu"
+    adapter.apply_weight_iter.side_effect = consume
+    adapter.after_weight_iter_load.side_effect = lambda result: result
+    manager = Mock()
+    manager.add_remote_agent.return_value = "peer"
+    if stage == "binding":
+        manager.initialize.side_effect = RuntimeError("failed binding")
+    transport = Mock(bytes_moved=4)
+    monkeypatch.setattr(sg, "SglangAdapter", lambda *_: adapter)
+    monkeypatch.setattr(sg, "_get_sglang_parallel_context", lambda: None)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(transfer, "_native_metadata", metadata)
+    monkeypatch.setattr(transfer, "NixlTransferManager", lambda *_: manager)
+    monkeypatch.setattr(transfer, "NixlReshardTransport", lambda *a, **kw: transport)
+    monkeypatch.setattr(transfer, "plan_tensor", lambda *_: [object()])
+    monkeypatch.setattr(transfer, "_failed_reads", [])
+    monkeypatch.setenv(
+        "MX_P2P_CROSS_TOPOLOGY",
+        '{"role":"target","checkpoint_revision":"abc","group_id":"group"}',
+    )
+    model = torch.nn.Module()
+    config = SimpleNamespace(
+        hf_config=SimpleNamespace(to_dict=dict), dtype=torch.float32
+    )
+    loader = MxModelLoader(None)
+    try:
+        if stage == "completed":
+            assert (
+                loader.load_model(model=model, model_config=config, device_config=None)
+                is model
+            )
+            transport.read.assert_called_once()
+        else:
+            message = (
+                "failed binding" if stage == "binding" else "lost activation reply"
+            )
+            with pytest.raises(ValueError, match=message):
+                loader.load_model(model=model, model_config=config, device_config=None)
+            transport.read.assert_not_called()
+        assert not transfer._failed_reads
+        assert len(calls) >= 3
+        if stage == "binding":
+            assert deferred.wait(timeout=5)
+        with pytest.raises(TimeoutError):
+            server.drain_tensor_reads(0)
+    finally:
+        recovered.set()
+    server.drain_tensor_reads(5)
+    assert len(calls) >= 4 and len(set(calls)) == 1

@@ -1567,9 +1567,11 @@ The RL refit CI harness and its scenario lifecycle are described in the [RL refi
 
 SGLang's opt-in `MX_P2P_CROSS_TOPOLOGY` path is independent of same-layout
 P2P and the vLLM cold-start election. The POC uses explicitly configured source
-endpoints. The SGLang entry point checks role, checkpoint identity and
-settings across ranks before any worker chooses a role. The engine adapter
-supplies a native iterator hook. The shared `modelexpress/cross_topology/`
+endpoints. Main-model ranks first agree on whether cross-topology loading
+is enabled using SGLang's world CPU group. If only some ranks enable it,
+all ranks fail before either loader starts. Draft loads skip this vote.
+Enabled ranks then check role, checkpoint identity and settings together.
+The engine adapter supplies a native iterator hook. The shared `modelexpress/cross_topology/`
 package owns capture, domain planning, publication and batched reads.
 Only SGLang enables the hook today.
 
@@ -1583,7 +1585,11 @@ existing bounded lifetime.
 The publishing model owns the server and pinned registrations. On unload it
 rejects new readers and keeps release RPCs available until the last lease
 drains. Targets retry transient release errors twice with the same lease ID.
-If those attempts fail, a later close retries only the outstanding leases.
+If those attempts fail, a background worker retries the outstanding release
+with the same source, worker and lease IDs. It uses a fresh channel and
+backs off to 30 seconds between attempts. This also covers lost activation
+replies and errors during source binding. Retries last only as long as the
+receiver process lives.
 
 Both the loader and bulk probe release leases on allocation, registration,
 planning or descriptor preparation failures before submission. If another
