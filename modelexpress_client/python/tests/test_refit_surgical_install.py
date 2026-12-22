@@ -1,9 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 import logging
 import sys
 from contextlib import contextmanager
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import ClassVar
 
@@ -17,7 +19,7 @@ from modelexpress_rl.inference.plan import (
     PreparedStreamingTensors,
 )
 from modelexpress_rl.inference.receiver import DeltaChange, PreparedCheckpoint
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 from torch import nn
 
 LAYERWISE = "vllm.model_executor.model_loader.reload.layerwise"
@@ -259,6 +261,81 @@ def test_failed_install_forgets_the_live_version(fake_vllm, tmp_path):
     )
 
     assert fake_vllm.full == [str(path), str(path)]
+
+
+class _TiedHeadModel(nn.Module):
+    def __init__(self, tied):
+        super().__init__()
+        self.tied = tied
+        self.loaded = {}
+
+    def load_weights(self, weights):
+        # A tied loader that keeps lm_head.weight fills the head from the
+        # embedding, then lets a later alias overwrite it.
+        names = set()
+        for name, tensor in weights:
+            names.add(name)
+            self.loaded[name] = tensor
+            if name == "lm_head.weight" or (
+                self.tied and name == "model.embed_tokens.weight"
+            ):
+                self.loaded["head"] = tensor
+        return names
+
+
+@pytest.mark.parametrize("tied", [True, False])
+@pytest.mark.parametrize("install_path", ["full", "surgical_fallback"])
+def test_checkpoint_install_skips_a_stale_tied_alias(
+    fake_vllm, tmp_path, tied, install_path
+):
+    class DefaultModelLoader:
+        def __init__(self, _load_config):
+            pass
+
+        def get_all_weights(self, model_config, _model):
+            for shard in sorted(Path(model_config.model).glob("*.safetensors")):
+                yield from load_file(shard).items()
+
+        def load_weights(self, model, model_config):
+            model.load_weights(self.get_all_weights(model_config, model))
+
+    sys.modules[
+        "vllm.model_executor.model_loader.default_loader"
+    ].DefaultModelLoader = DefaultModelLoader
+    embedding = torch.tensor([[2.0, 3.0]])
+    # A delta advanced the embedding but left the seed's alias bytes behind.
+    head = torch.tensor([[1.0, 2.0]]) if tied else torch.tensor([[8.0, 9.0]])
+    # The alias shares its shard with a real tensor, so the shard is read.
+    first = {"model.embed_tokens.weight": embedding, "weight": torch.tensor([4.0])}
+    second = {"lm_head.weight": head, "model.norm.weight": torch.tensor([5.0])}
+    path = tmp_path / "checkpoint"
+    path.mkdir()
+    save_file(first, path / "model-00001-of-00002.safetensors")
+    save_file(second, path / "model-00002-of-00002.safetensors")
+    weight_map = {name: "model-00001-of-00002.safetensors" for name in first}
+    weight_map.update({name: "model-00002-of-00002.safetensors" for name in second})
+    (path / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": weight_map})
+    )
+    (path / "config.json").write_text(json.dumps({"tie_word_embeddings": tied}))
+    model = _TiedHeadModel(tied)
+    installer = _installer(model)
+
+    if install_path == "full":
+        installer.install_checkpoint(path)
+    else:
+        installer.install(_prepared(path, "v1"))
+        model.loaded.clear()
+        fake_vllm.incomplete.append(nn.Module())
+        changed = frozenset({"model.embed_tokens.weight"})
+        metrics = installer.install(
+            _prepared(path, "v2", (DeltaChange("v1", "v2", changed),))
+        )
+        assert metrics["perf/mx_receive_surgical_fallback"] == 1
+        assert "model.norm.weight" in model.loaded
+
+    assert torch.equal(model.loaded["head"], embedding if tied else head)
+    assert ("lm_head.weight" in model.loaded) is not tied
 
 
 @pytest.mark.parametrize("kind", ["engine", "runtime", "streaming"])

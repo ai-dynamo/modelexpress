@@ -350,10 +350,16 @@ checkpoint exists, the receiver reconstructs from the full root.
 
 ## SGLang backend
 
-Use an SGLang build with the `/update_weights_from_modelexpress` endpoint and an
-MX build exposing `get_modelexpress_generator()` in
-`modelexpress_rl.inference.engines.sglang`. The ModelExpress package must be
-installed in each SGLang worker's environment.
+Use [SGLang #42103](https://github.com/sgl-project/sglang/pull/42103) at
+[revision `f4c1520cf5`](https://github.com/sgl-project/sglang/commit/f4c1520cf5237605ceb11824bdc4f6cb75bf0947)
+or later on that branch. This is the minimum revision for client reuse and
+shutdown. Earlier builds can expose `/update_weights_from_modelexpress` but
+create a new client on every refit, leaving registration threads and gRPC
+channels running. In compatible builds, each runner's `WeightUpdater` retains
+one client and closes it at scheduler shutdown.
+
+Install an MX build exposing `get_modelexpress_generator()` in
+`modelexpress_rl.inference.engines.sglang` in each SGLang worker's environment.
 
 ### Start SGLang
 
@@ -410,10 +416,11 @@ generator = get_modelexpress_generator(model_runner)
 ```
 
 MX parses the configuration, resolves the seed, validates the READY base version,
-and caches the client on `model_runner.modelexpress_generator`. SGLang closes
-that client during scheduler shutdown. If `seed_checkpoint_path` is omitted or
-`null`, the factory resolves the launch checkpoint through the model runner's
-loader. Use an explicit local seed path to select a different checkpoint.
+and returns a new client on each call. SGLang's weight updater keeps the
+client for later refits and closes it during scheduler shutdown. If
+`seed_checkpoint_path` is omitted or `null`, the factory resolves
+the launch checkpoint through the model runner's loader. Use an explicit local
+seed path to select a different checkpoint.
 
 The shared [seed requirements](#seed_checkpoint_path) and
 [cache settings](#refit_checkpoint_dir) apply. Speculative draft-model refits and
@@ -575,6 +582,37 @@ instead of copying them; only subdirectories are copied. Keep the seed in place
 and unchanged while that version is cached. Deltas rooted at it verify the
 seed's files, and the first of them applies to a
 [working copy](#working-copies) of the seed.
+
+When the seed's `config.json` sets `tie_word_embeddings`, the seed index omits
+the tied alias `lm_head.weight`. The trainer drops that name from every
+published delta and full checkpoint, so trainers may pass it or leave it out.
+They must still pass the canonical embedding, which carries the shared bytes.
+For a single-file seed, the trainer and the generator both read the
+`config.json` beside the file, and the generator links it into
+`full/<initial_base_version_id>/`. A cached seed whose tied names differ from
+the seed's `config.json` is rebuilt from the seed.
+
+Deltas never write the alias, so a working copy of the seed keeps the seed's
+alias bytes on disk after the embedding changes. When a generator reloads a
+prepared checkpoint, it drops tied aliases from the weights it loads, so the
+stale bytes cannot overwrite a head that the model loader filled from the
+embedding. This covers the SGLang installer and, for vLLM, the full checkpoint
+reload, the checkpoint load plan, and the rest of the checkpoint that a
+surgical install falls back to.
+
+For tied models, full checkpoints published by earlier ModelExpress releases can
+contain `lm_head.weight`. Two cases then fail the exact tensor-set check:
+
+- A generator that cold-starts from such a checkpoint keeps the alias in its
+  baseline, so it rejects the next alias-free full checkpoint.
+- An upgraded generator with a single-file seed and a tied `config.json` omits
+  the alias from its baseline, so it rejects an older full checkpoint that
+  still contains it.
+
+To upgrade such a run, upgrade trainers and generators together, publish a new
+alias-free full checkpoint, and start generators from it before resuming deltas.
+Clearing `refit_checkpoint_dir` alone is not enough if cold start downloads the
+old root again.
 
 The backend sections describe how an omitted seed is resolved: vLLM can
 [reuse a cached full root](#reuse-a-cached-seed), while SGLang's factory resolves

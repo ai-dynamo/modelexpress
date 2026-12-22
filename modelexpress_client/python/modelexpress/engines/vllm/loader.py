@@ -47,7 +47,7 @@ from ...load_strategy import (
 from ...load_strategy.draft_gate import DraftPublicationGate
 from ...metrics import enable_metrics, metrics
 from ...nixl_transfer import NixlTransferManager
-from ...tensor_utils import adopt_bare_tensors
+from ...tensor_utils import adopt_bare_tensors, record_symmetric_memory_pointers
 from ...vmm.runtime import log_arena_post_load, maybe_enter_vmm_arena
 from .adapter import (
     _is_speculative_draft,
@@ -273,6 +273,8 @@ class MxModelLoader(BaseModelLoader):
         model: nn.Module,
         prefix: str = "",
         restore: bool = False,
+        *,
+        is_checkpoint_format: bool = True,
     ) -> nn.Module:
         """Reload weights into an already-initialized model.
 
@@ -280,9 +282,8 @@ class MxModelLoader(BaseModelLoader):
         against this existing instance instead of building a fresh one via
         `initialize_model()`. Each strategy decides what a reload changes for
         it: those that stream weights through vLLM's load_weights() run inside
-        `initialize_layerwise_reload`/`finalize_layerwise_reload` to avoid
-        transient double-materialization, while RDMA writes into the existing
-        buffers and must not have them deferred to meta.
+        vLLM's selected reload mode (direct or layerwise), while RDMA writes
+        processed weights into the existing buffers without entering that mode.
 
         Peers must not read weights while they are being overwritten, so P2P
         source-serving stops first unless a prior sleep() already stopped it.
@@ -296,6 +297,10 @@ class MxModelLoader(BaseModelLoader):
         reload comes from storage. After a level-2 sleep, map the weight storage
         back before calling.
         """
+        if not is_checkpoint_format:
+            raise ValueError(
+                "MxModelLoader.reload_model does not support is_checkpoint_format=False"
+            )
         if envs.MX_P2P_COLD_START:
             raise RuntimeError("MX cold start does not support model reload")
         if self._last_sleep_level is None:
@@ -449,7 +454,10 @@ class MxModelLoader(BaseModelLoader):
         # disjoint, so their sum is bounded by the total by construction. The
         # timers only bracket existing calls; nothing here changes load order.
         model_id = ctx.identity.model_name
-        with metrics.time_load("vllm", model_id, model_role):
+        with (
+            metrics.time_load("vllm", model_id, model_role),
+            record_symmetric_memory_pointers(),
+        ):
             # vLLM sleep mode loads inside its own memory pool, where torch
             # before 2.13 cannot destroy the arena's pool on exit.
             release_idle = True

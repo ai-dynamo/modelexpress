@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     MX_REFIT_CHECKPOINT_MAX_SIZE_GB: int
     MX_REFIT_CHECKPOINT_DIR: str | None
     MX_REFIT_DELTA_BUCKET_BYTES: int
+    MX_REFIT_CHECKPOINT_LOAD_PLAN: bool
     MX_REFIT_DELTA_SURGICAL: bool
     MX_REFIT_DEBUG_VALIDATE_PLAN: bool
     MX_REFIT_DEBUG_VALIDATE_GENERATOR_LAYOUT: bool
@@ -57,6 +58,7 @@ if TYPE_CHECKING:
     MX_REFIT_PREFETCH_S3_WATCH: bool
     MX_REFIT_PREFETCH_WORKERS: int
     MX_REFIT_PREFER_PREPARED: bool
+    MX_REFIT_INPLACE: bool
     MX_REFIT_PREFETCH: bool
     MX_REFIT_FULL_STREAMING: bool
     MX_REFIT_STREAM_WINDOW_LAYERS: int
@@ -273,6 +275,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("MX_S3_TCP_KEEPALIVE", "true"),
         "MX_S3_TCP_KEEPALIVE",
     ),
+    # Install materialized checkpoints through the upstream vLLM load plan.
+    "MX_REFIT_CHECKPOINT_LOAD_PLAN": lambda: parse_bool(
+        os.environ.get("MX_REFIT_CHECKPOINT_LOAD_PLAN", "false"),
+        "MX_REFIT_CHECKPOINT_LOAD_PLAN",
+    ),
     # Install a delta by reloading only the modules it changes.
     "MX_REFIT_DELTA_SURGICAL": lambda: parse_bool(
         os.environ.get("MX_REFIT_DELTA_SURGICAL", "false"),
@@ -288,6 +295,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "MX_REFIT_PREFER_PREPARED": lambda: parse_bool(
         os.environ.get("MX_REFIT_PREFER_PREPARED", "false"), "MX_REFIT_PREFER_PREPARED"
+    ),
+    "MX_REFIT_INPLACE": lambda: parse_bool(
+        os.environ.get("MX_REFIT_INPLACE", "false"), "MX_REFIT_INPLACE"
     ),
     "MX_REFIT_PREFETCH": lambda: parse_bool(
         os.environ.get("MX_REFIT_PREFETCH", "false"), "MX_REFIT_PREFETCH"

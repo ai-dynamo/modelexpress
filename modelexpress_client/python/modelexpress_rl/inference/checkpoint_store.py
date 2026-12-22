@@ -235,6 +235,7 @@ class LocalCheckpointStore:
         self.full_cache = self.cache / "full"
         self.delta_cache = self.cache / "deltas"
         self.chain_cache = self.cache / "chains"
+        self.staging_cache = self.cache / "staging"
         self.materialized_cache = self.cache / "materialized"
         self.speculation_path = self.cache / "speculation.json"
         self.state_path = self.cache / "state.json"
@@ -249,6 +250,7 @@ class LocalCheckpointStore:
         for path in (
             self.full_cache,
             self.delta_cache,
+            self.staging_cache,
             self.chain_cache,
             self.materialized_cache,
         ):
@@ -370,6 +372,9 @@ class LocalCheckpointStore:
     def delta_path(self, version: str) -> Path:
         return self._version_path(self.delta_cache, version)
 
+    def staging_path(self, version: str) -> Path:
+        return self._version_path(self.staging_cache, version)
+
     def materialized_path(self, version: str) -> Path:
         return self._version_path(self.materialized_cache, version)
 
@@ -403,7 +408,12 @@ class LocalCheckpointStore:
 
         Callers hold the exclusive cache lock and own the state transition.
         """
-        for path_for in (self.full_path, self.delta_path, self.materialized_path):
+        for path_for in (
+            self.full_path,
+            self.delta_path,
+            self.materialized_path,
+            self.staging_path,
+        ):
             source, target = path_for(old), path_for(new)
             if source.exists():
                 shutil.rmtree(target, ignore_errors=True)
@@ -456,6 +466,7 @@ class LocalCheckpointStore:
             for root in (
                 self.full_cache,
                 self.delta_cache,
+                self.staging_cache,
                 self.materialized_cache,
             )
         )
@@ -468,6 +479,7 @@ class LocalCheckpointStore:
                     self.chain_path(version),
                     self.full_path(version),
                     self.delta_path(version),
+                    self.staging_path(version),
                     self.materialized_path(version),
                 }
             )
@@ -488,6 +500,7 @@ class LocalCheckpointStore:
         groups = (
             self.materialized_cache,
             self.delta_cache,
+            self.staging_cache,
             self.full_cache,
         )
         candidates: list[Path] = []
@@ -506,6 +519,7 @@ class LocalCheckpointStore:
             for root in (
                 self.full_cache,
                 self.delta_cache,
+                self.staging_cache,
                 self.materialized_cache,
             )
         ):

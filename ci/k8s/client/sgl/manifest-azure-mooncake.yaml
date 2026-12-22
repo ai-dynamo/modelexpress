@@ -34,15 +34,15 @@ spec:
       restartPolicy: Never
       imagePullSecrets:
         - name: worker-registry
-      # Pin to a specific GPU node pool rather than leaving the agentpool
-      # open. Other pools in the cluster may have too few active nodes for
-      # source + target anti-affinity to find a peer host, leaving target
-      # Pending forever. The agentpool podAffinity below becomes redundant
-      # (both pods already constrained here) but is kept for self-
-      # documentation + as defense if this nodeSelector is removed.
-      nodeSelector:
-        agentpool: a100a
+      # Restrict placement to domains with enough hosts for cross-host RDMA.
       affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: agentpool
+                    operator: In
+                    values: ${MX_CI_ELIGIBLE_GPU_POOLS}
         # Source and target on different hosts so we exercise true cross-host
         # RDMA over IB, not intra-node loopback through the same NIC.
         podAntiAffinity:
@@ -125,10 +125,10 @@ spec:
             # MOONCAKE_DEVICE is intentionally NOT pinned. The example manifest
             # (examples/.../sglang-test-transfer-engine.yaml) hardcodes
             # mlx5_0..mlx5_11, but those are the NIC names on an 8-GPU H100
-            # node; the a100a single-GPU node pool exposes a different set.
+            # node; CI nodes can expose a different set.
             # Following the NIXL variant's MX_RDMA_NIC_PIN=auto philosophy, we
             # let Mooncake auto-discover. If the first CI run fails on device
-            # discovery, pin MOONCAKE_DEVICE to the a100a node's actual IB NIC.
+            # discovery, pin MOONCAKE_DEVICE to the scheduled node's actual IB NIC.
             - name: HF_TOKEN
               valueFrom:
                 secretKeyRef:

@@ -55,6 +55,35 @@ def safe_checksum(tensor: torch.Tensor) -> str:
         return f"err:{e}"
 
 
+def _register_bare_buffer(module: nn.Module, name: str, value: torch.Tensor) -> None:
+    """Register a non-persistent buffer without shadowing it with a class default."""
+    for cls in type(module).__mro__:
+        if name in vars(cls):
+            default = vars(cls)[name]
+            if not isinstance(default, property):
+                def get_buffer(instance):
+                    buffers = instance._buffers
+                    if name in buffers:
+                        return buffers[name]
+                    if name in instance.__dict__:
+                        return instance.__dict__[name]
+                    getter = getattr(default, "__get__", None)
+                    return getter(instance, type(instance)) if getter is not None else default
+
+                def set_default(instance, new_value):
+                    instance.__dict__[name] = new_value
+
+                def delete_default(instance):
+                    del instance.__dict__[name]
+
+                setattr(type(module), name, property(get_buffer, set_default, delete_default))
+            module._buffers[name] = value
+            module._non_persistent_buffers_set.add(name)
+            break
+    else:
+        module.register_buffer(name, value, persistent=False)
+
+
 @contextmanager
 def capture_tensor_attrs(accelerator_backend: AcceleratorBackend):
     """Intercept bare accelerator tensor assignments during post-load processing.
@@ -77,12 +106,9 @@ def capture_tensor_attrs(accelerator_backend: AcceleratorBackend):
                 and name not in self._parameters
                 and name not in self._buffers
                 and name not in self._modules):
-            if hasattr(self, name):
-                try:
-                    delattr(self, name)
-                except AttributeError:
-                    pass
-            self.register_buffer(name, value, persistent=False)
+            if name in vars(self):
+                delattr(self, name)
+            _register_bare_buffer(self, name, value)
             logger.debug(
                 "Captured bare accelerator tensor: %s.%s (shape=%s, dtype=%s)",
                 type(self).__name__, name, list(value.shape), value.dtype,
@@ -330,7 +356,7 @@ def adopt_bare_tensors(
             ):
                 continue
             delattr(module, name)
-            module.register_buffer(name, value, persistent=False)
+            _register_bare_buffer(module, name, value)
             adopted += 1
     return adopted
 
@@ -419,6 +445,59 @@ def storage_view(tensor: torch.Tensor) -> torch.Tensor:
     return torch.empty(0, dtype=torch.uint8, device=tensor.device).set_(
         tensor.untyped_storage()
     )
+
+
+# Peer addresses that symmetric-memory rendezvous handed to this process.
+_symmetric_memory_pointers: set[int] = set()
+
+# Pointer tables hold a few entries per rank; this bounds the host reads.
+_MAX_POINTER_TABLE_NUMEL = 4096
+
+
+@contextmanager
+def record_symmetric_memory_pointers():
+    """Remember the peer addresses symmetric-memory rendezvous returns.
+
+    The addresses are valid only in the process that ran the rendezvous, so a
+    tensor holding them is process-local state, whatever module owns it.
+    """
+    try:
+        import torch.distributed._symmetric_memory as symm_mem
+    except ImportError:
+        yield
+        return
+
+    rendezvous = symm_mem.rendezvous
+
+    def recording_rendezvous(*args, **kwargs):
+        handle = rendezvous(*args, **kwargs)
+        _symmetric_memory_pointers.update(handle.buffer_ptrs)
+        _symmetric_memory_pointers.update(handle.signal_pad_ptrs)
+        _symmetric_memory_pointers.discard(0)
+        return handle
+
+    symm_mem.rendezvous = recording_rendezvous
+    try:
+        yield
+    finally:
+        symm_mem.rendezvous = rendezvous
+
+
+def symmetric_memory_pointer_tables(model: nn.Module) -> list[torch.Tensor]:
+    """Integer buffers holding peer addresses from this process's rendezvous."""
+    if not _symmetric_memory_pointers:
+        return []
+    tables = [
+        buffer
+        for _, buffer in model.named_buffers()
+        if buffer.dtype == torch.int64
+        and 0 < buffer.numel() <= _MAX_POINTER_TABLE_NUMEL
+        and buffer.is_contiguous()
+        and not _symmetric_memory_pointers.isdisjoint(buffer.flatten().tolist())
+    ]
+    if tables:
+        logger.info("Keeping %d symmetric-memory pointer tables local", len(tables))
+    return tables
 
 
 def collect_module_tensors(

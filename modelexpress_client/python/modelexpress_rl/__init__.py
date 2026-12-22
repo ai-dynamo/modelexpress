@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     )
     from .object_storage import ObjectStorageSource, ObjectStorageType
     from .train import (
+        BufferedTensorSource,
         FSDPTrainerContext,
         MegatronTrainerContext,
         ModelExpressTrainerClient,
@@ -50,6 +51,7 @@ _LAZY = {
     # Configuration fixed when a worker client is initialized.
     "ModelExpressGeneratorConfig": ".inference",
     "ModelExpressTrainerConfig": ".train",
+    "BufferedTensorSource": ".train",
     "FSDPTrainerContext": ".train",
     "MegatronTrainerContext": ".train",
     "ObjectStorageConfig": ".train",
@@ -79,6 +81,7 @@ __all__ = [  # noqa: RUF022 - grouped by public API role, not alphabetically.
     # Configuration fixed when a worker client is initialized.
     "ModelExpressGeneratorConfig",
     "ModelExpressTrainerConfig",
+    "BufferedTensorSource",
     "FSDPTrainerContext",
     "MegatronTrainerContext",
     "ObjectStorageConfig",

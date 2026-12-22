@@ -373,6 +373,11 @@ Key message types: `SourceIdentity` (all fields affecting tensor layout compatib
 
 Rust and Python compute `mx_source_id` from the same normalized, sorted-key JSON encoded as UTF-8, preserving non-ASCII identity strings.
 
+Canonicalization preserves case in model names, revisions, and opaque
+extra parameters, while compatibility labels retain lowercase normalization.
+See [source identity canonicalization](metadata.md#source-identity-and-content-addressed-keys)
+for ID compatibility.
+
 ### p2p.proto - WorkerService (P2P, opt-in)
 
 | RPC | Request | Response | Purpose |
@@ -648,7 +653,7 @@ Loading precedence: CLI args > environment variables > config file > defaults.
 |--------|---------|
 | `__init__.py` | Package init, exports `register_modelexpress_loaders()` for callers to register the `modelexpress` and `mx` loaders with vLLM |
 | `client.py` | `MxClient` - gRPC client wrapping `PublishMetadata`, `ListSources`, `GetMetadata`, and `UpdateStatus` RPCs |
-| `accelerators/` | `AcceleratorBackend` boundary for accelerator-specific torch device control and fast-path capability gates, split into `base.py` (protocol), `cuda.py` (`CudaAcceleratorBackend`), and `xpu.py` (`XpuAcceleratorBackend`). CUDA and XPU are implemented backends; XPU keeps CUDA-only fast paths (pool registration, VMM arena, GDS) disabled, falls back to generic per-tensor NIXL registration, and requires no classic-allocator pool for registered buffers. `tensor_mem_type(tensor)` classifies a tensor as VRAM or DRAM for registration, publication, and receive. Further backends can be added behind the same interface |
+| `accelerators/` | `AcceleratorBackend` boundary for accelerator-specific torch device control and fast-path capability gates, split into `base.py` (protocol), `cuda.py` (`CudaAcceleratorBackend`), and `xpu.py` (`XpuAcceleratorBackend`). CUDA and XPU are implemented backends; XPU keeps CUDA-only fast paths (pool registration, VMM arena, GDS) disabled, falls back to generic per-tensor NIXL registration, and requires no classic-allocator pool for registered buffers. `tensor_mem_type(tensor)` classifies a tensor as VRAM or DRAM for registration, publication, and receive. `accelerator_backend_for(device)` selects a backend from a typed device; `current_accelerator_backend()` selects one from the process's active torch accelerator for callers that hold only a device ordinal. Further backends can be added behind the same interface |
 | `nixl_transfer.py` | `NixlTransferManager` - NIXL agent lifecycle, tensor registration, RDMA transfers |
 | `gds_transfer.py` | GPUDirect Storage availability check and transfer utilities |
 | `gds_loader.py` | `MxGdsLoader` - GDS-based model loader (direct file-to-GPU) |
@@ -672,6 +677,10 @@ Loading precedence: CLI args > environment variables > config file > defaults.
 RL trainers and generators use the optional `modelexpress_rl` namespace from the same Python distribution. See the [RL package guide](rl/README.md) and [RL refit architecture](rl/ARCHITECTURE.md).
 
 Trainer NIXL refit stages ordered source replay batches for engine installation.
+For descriptor-heavy row slices of uniformly column-sharded matrices, the planner
+can stage one contiguous read per shard. The install copy interleaves columns
+through a strided destination view without extra staging. Whole-source digest
+verification retains the canonical layout.
 Direct generator-peer refit owns its donor leases and reads in the runtime-tensor
 update method, borrowing the inference NIXL manager independently of trainer staging.
 
@@ -741,13 +750,15 @@ flowchart LR
 - `on_sleep` calls `unpublish_metadata` (gates discovery) and `nixl_manager.shutdown()` (stops receiving new requests from peers).
 - `on_wake_up` recreates the NIXL agent and calls `publish_metadata` to mark the replica ready for new incoming P2P connections. It does so only after a level-1 sleep: level 2 discards the weights, so this has to happen on `reload_weights()` instead. Waking the weights clears the recorded sleep level after either level.
 - After a level-2 sleep, `reload_weights()` refreshes weight content in place through `reload_model()` (see below), whose strategy chain registers the tensors and republishes the replica, as on any successful load.
+- `reload_model()` accepts vLLM's `is_checkpoint_format=True` keyword. Passing `False` is rejected before stopping P2P serving or changing model state: loading runtime-format tensors through this entry point is unsupported.
 - `reload_model()` without a preceding sleep first stops serving the same way `on_sleep` does, so peers never read weights while they are overwritten.
 - With `MX_VMM_ARENA=1`, a reload neither replaces nor enters the arena: the weights are written into their existing arena-backed storage, so only transient allocations happen. The reload's context reuses the existing arena so registration again produces a single MR.
 - An RDMA reload skips target-side post-processing and keeps state derived at the original load, so RDMA is only eligible when the reload's `SourceIdentity` matches the identity of the weights the model holds (snapshotted when the reload starts, so it follows refits). Otherwise a streaming strategy reprocesses the weights. The check is as strong as the identity's `revision`: an empty or branch revision only proves the same model name.
-- A strategy that fails mid-reload, or an RDMA candidate that does, is not followed by `reinit_for_retry`: the engine keeps serving the model it passed in, so the next strategy or candidate overwrites that same model in place.
+- Streaming reloads use vLLM's `start_reload` / `finish_reload` to honor its selected direct or layerwise mode; older vLLM versions retain the layerwise hooks. Only a successful attempt runs the finish hook. A failed direct attempt clears reload bookkeeping without post-processing incomplete weights; this currently depends on vLLM's private lifecycle state because it exposes no public abort hook.
+- A strategy that fails mid-reload, or an RDMA candidate that does, is not followed by `reinit_for_retry`: the engine retains the model it passed in, so the next strategy or candidate overwrites that same model in full. Abort does not restore the old weights. The caller must keep inference paused until a complete reload succeeds, including when every strategy fails.
 ### SGLang Refit Integration
 
-SGLang obtains its rank-local S3 refit client through the public factory:
+SGLang obtains its rank-local refit client through the public factory:
 
 ```python
 from modelexpress_rl.inference.engines.sglang import get_modelexpress_generator
@@ -756,11 +767,13 @@ generator = get_modelexpress_generator(model_runner)
 ```
 
 The factory reads `model_runner.server_args.modelexpress_config` as JSON or a
-dictionary, resolves the local seed checkpoint when no seed path is supplied,
-and reuses the client cached on `model_runner.modelexpress_generator`. Connection
-settings use `object_storage_endpoint_url` and `object_storage_region_name`,
-matching the vLLM integration. SGLang owns update coordination and closes the
-cached client during scheduler shutdown.
+dictionary and creates a new client on each call. SGLang's weight updater
+keeps one client per runner and reuses it across refits.
+With `weight_source=TRAINER`, each rank pulls packed weights from trainer
+buffers over NIXL. The default `OBJECT_STORAGE` path resolves the seed
+checkpoint locally when needed and uses `object_storage_endpoint_url` and
+`object_storage_region_name` for S3. SGLang coordinates updates and closes
+the client during scheduler shutdown.
 
 ### RL generator installation
 
@@ -1128,6 +1141,21 @@ Before preparing the target, `RdmaStrategy` checks that the source manifest's `a
 
 During transfer, `ManifestMismatchError` is raised if source and target tensor names or sizes don't match (a likely symptom of a rolling update where pods run different image versions). The receive path converts it, like any receive failure, into a `SourceTransferError`. Manifest mismatches during donor-dependent preparation or post-receive validation are also source failures: adaptive loading can recover and try the next candidate or TCP. OOM and other local model errors remain model failures and skip TCP. Before trying the next ranked source, `RdmaStrategy` clears its NIXL state and uses the engine adapter to replace a possibly mutated model with a fresh instance. If the final transfer fails after mutation, the outer strategy chain performs the same cleanup before falling through to the next strategy.
 
+A timed-out model READ retains its requests, prepared descriptors, destination
+tensors and source lease until completion or confirmed non-submission permits
+release. `PROC` and unknown request states block receiver teardown and fallback.
+NIXL 0.10.1 latches `ERR`, so it cannot subsequently report `DONE`; an aggregate
+error can coexist with unfinished UCX writes. Status queries can also raise a
+backend exception instead of returning `ERR`, which blocks cleanup as well.
+An errored READ deliberately keeps its resources until process exit and aborts
+loading. Explicit shutdown propagates cleanup failures to block fallback.
+The `atexit` callback logs a warning if a READ still prevents cleanup.
+Neither process-exit cleanup nor `release_xfer_handle()` proves writes have stopped.
+Completed requests follow the normal recovery path; failure to release their
+source lease is logged and does not block local cleanup. Only the lease owned by
+the pending READ is retained. This adds no cancellation or wait period and does
+not change the separate refit or artifact paths.
+
 After loading by any strategy, the worker starts a `PublisherThread` that owns initial publication retry and then periodically sends `UpdateStatus(READY)` to keep `updated_at` fresh. On clean shutdown, the publisher sends `UpdateStatus(STALE)` via an `atexit` handler. Metadata publish failures are logged and retried in the publisher thread instead of crashing the worker.
 
 Each GPU worker generates a unique `worker_id` (`uuid4().hex[:8]`) at init and publishes independently. The server only accepts a `worker_id` of at most 63 bytes made of lowercase alphanumerics, `-` and `.`, with each dot-separated segment starting and ending alphanumeric, on `PublishMetadata`, `GetMetadata` and `UpdateStatus`. Custom producers emitting anything else, uppercase included, must change their IDs; records a Redis backend stored under such an ID before this check can still be listed but no longer fetched or updated. Workers use `torch.distributed.get_rank()` as their global rank (captures both TP and PP position).
@@ -1146,7 +1174,7 @@ This is more thorough than `named_parameters()` alone, which only finds paramete
 
 Two mechanisms promote tensors that `named_parameters()`/`named_buffers()` would otherwise miss, both gated on `is_accel_tensor()`:
 
-- `capture_tensor_attrs()` wraps `process_weights_after_loading()` and intercepts bare accelerator tensors assigned directly as module attributes, registering each as a non-persistent buffer.
+- `capture_tensor_attrs()` wraps `process_weights_after_loading()` and intercepts bare accelerator tensors assigned directly as module attributes, registering each as a non-persistent buffer. For class-level defaults (such as GLM indexer tensors initialized to `None`), a property reads the current registered buffer and retains the original default for untouched instances. This avoids stale references after reassignment or dtype/device conversion and supports compiled reads on unpromoted instances. Class-level introspection sees the property rather than the original default.
 - `adopt_hidden_tensors()` recursively scans each module's non-Module attributes for accelerator tensors stashed on plain Python objects (e.g. `FusedMoEQuantConfig.a1_gscale`, FlashInfer workspace buffers) and registers them as non-persistent buffers so they appear in the manifest. Without this, the target's quant method objects retain values computed from dummy weights, causing incorrect inference despite all registered tensor bytes matching.
 
 ### VMM Arena (CUDAPluggableAllocator hook)
@@ -1228,6 +1256,8 @@ vLLM's `process_weights_after_loading()` transforms model weights into kernel-fr
 For quant methods with `uses_meta_device`, vLLM's native loader runs `finalize_layerwise_processing()` after loading weights and before `process_weights_after_loading()`. ModelExpress uses the standalone `load_weights()` API inside its strategy chain, so its vLLM adapter mirrors that ordering for native, streamed, and RDMA target loads. For native and streamed checkpoint loading, skipping the layerwise finalizer can leave remaining online-FP8 parameters on the Meta device; Qwen3.5 then fails in `_C::static_scaled_fp8_quant` during post-load processing. Before finalizing online-quantized models, these two paths also run `gc.collect()` and empty the accelerator allocator cache, as native loading does in vLLM 0.32 and later; with InstantTensor this releases the blocks the loader left cached. Checkpoint loads without online quantization skip this cleanup. RDMA target preparation leaves the cache untouched and releases it only after a successful receive.
 
 RDMA target preparation uses `DummyModelLoader`. In the tested vLLM 0.29 online-FP8 path, the dummy loader has already materialized and quantized the online layers before the adapter's finalizer runs, leaving no pending layerwise work. The additional finalizer call leaves parameter and buffer layouts unchanged in this path.
+
+Some vLLM models build target-local tensors in their model-level `process_weights_after_loading()` hook; DeepSeek V4 derives `hc_attn_fn_broadcast` from `hc_attn_fn` there. A source that loaded from a checkpoint builds that tensor inside `load_weights()`, outside tensor capture, and does not publish it. The RDMA target therefore defers those finalizers while it runs post-load processing on dummy data and builds the tensors after the receive, also outside tensor capture, so its registered tensor names match the source manifest before and after the transfer.
 
 The solution: both source and target run `process_weights_after_loading()` first, then `adopt_hidden_tensors()` discovers transferable accelerator tensors on non-Module objects (quant configs, kernel objects), and finally `register_tensors()` collects everything for RDMA. The target runs post-processing on dummy data to establish the correct tensor layout and receives the real data, including hidden quant config tensors, via RDMA.
 
@@ -1425,6 +1455,14 @@ for ownership boundaries, [bounded staging and replay](rl/ARCHITECTURE.md#staged
 and failure handling.
 
 
+The optional vLLM in-place checkpoint path uses `inference/staging.py` to store
+verified nonzero XOR offsets/bytes and `engines/vllm/inplace.py` with
+`sparse_experts.py` to install them while preserving live storage. It reuses the
+shared stage worker and protects cache artifacts through installation. Host
+collection and snapshot budgets select checkpoint reload when staging is too
+large; TP ranks agree before entering in-place collectives. Partial live writes
+require all-rank recovery from a verified checkpoint before serving resumes.
+
 ## Inference CI correctness
 
 `ci/k8s/client/inference_parity.py` runs pinned AIPerf's built-in MMLU
@@ -1504,18 +1542,27 @@ and SGLang. Aggregated and disaggregated serving each exercise worker scaling
 and parity. Standalone SGLang also has cross-node TP2, native DP2, GLM-4.7-Flash EP2,
 and Qwen3.5 EAGLE/MTP lanes. The MTP lane pins the same immutable checkpoint
 revision for the main and draft models and requires both transfers to use RDMA.
+
+Inference GPU CI discovers eligible pools from [AKS node labels and resources](DEPLOYMENT.md#inference-ci-vcluster)
+on PR and nightly runs. RDMA workers use required pod affinity to share one
+InfiniBand domain and hostname anti-affinity to exercise cross-host traffic.
+Cross-node TP2, MLA TP2, DP2, and EP2 also require MIG disabled. Each of those
+jobs needs two full GPUs and two RDMA devices on each of two hosts. The fleet-scale and
+rolling-update workloads share an admission lane and can use hosts across IB
+domains. They transfer weights over TCP.
+
 The SGLang MTP lane disables radix caching because the pinned runtime does not
 support its default Mamba cache strategy with speculative decoding. Dynamo
 image overlays install as root into the engine environment, then restore the
 `dynamo` runtime user. Standalone vLLM Qwen lanes cap concurrent sequences and
 CUDA-graph capture sizes at 16 to keep warmup batches within the small fixed
-cache budget while retaining compilation and cache-reuse checks. The standalone
-vLLM base and MTP lanes set GPU memory utilization to 0.85 so the default
-90% startup reservation does not reject a nearly full 10 GB GPU slice. These
-configured lanes require GPU CI qualification. Readiness polling accepts a
-successful health probe without requiring an immediate duplicate probe. Dynamo
-scenario names are bounded so the combined namespace/deployment Grove label
-fits Kubernetes' 63-character limit.
+cache budget while retaining compilation and cache-reuse checks. The vLLM
+RDMA, fleet, and rolling-update jobs that can use MIG slices have a 70% startup reservation
+and a fixed 1 GiB KV cache to leave headroom on the 10 GB slices. These configured lanes require
+GPU CI qualification. Readiness polling accepts a successful health probe
+without requiring an immediate duplicate probe. Dynamo scenario names are
+bounded so the combined namespace/deployment Grove label fits Kubernetes'
+63-character limit.
 
 After Dynamo scales, worker containers have a separate bounded 900-second
 startup wait before the transfer/startup deadline begins. Scheduling and image
@@ -1556,3 +1603,51 @@ client staging path rather than launching another worker. See the
 ## RL refit CI harness
 
 The RL refit CI harness and its scenario lifecycle are described in the [RL refit architecture](rl/ARCHITECTURE.md#rl-refit-ci-harness).
+
+## Materialized checkpoints through vLLM load plans
+
+The stage process reconstructs the requested version on disk. The engine receives
+a prepared checkpoint through the existing `stage_weight` / `apply_weight` handoff.
+The installation context checks the version and holds the store locks while the
+engine reads the files. Each worker keeps its own plan. GPU pointers never cross
+the stage-process boundary.
+
+When [checkpoint load plans](DEPLOYMENT.md#experimental-vllm-checkpoint-load-plans)
+are enabled, the full-checkpoint branch uses `CheckpointLoadPlanInstaller`.
+In-place deltas retain priority. Streaming, surgical and tensor-transfer routes
+keep their existing installers.
+
+At receiver initialization, MX calls vLLM's `check_plannable` to verify direct
+reload mode and reject EPLB. With load plans enabled, `WeightUpdateSession.apply`
+asks the installer to compare staged artifact types across tensor-parallel ranks
+before entering the method's `installation_context`. This lets a slow rank
+finish bootstrapping the shared cache under an exclusive lock before any rank
+takes a shared installation lock. If one rank chose a generator peer and another
+chose object storage, both fail before the peer read can write live weights.
+
+During a paused full update, each worker performs the following steps.
+
+1. Read the prepared safetensors through vLLM's `DefaultModelLoader`. Check the
+   required names and shapes against the headers at `seed_checkpoint_path`,
+   falling back to `model_config.model` when no seed path is configured. Cache
+   these shapes after the first read. This catches missing parts of a fused
+   parameter on versions that accept partial plans. Require the serving dtype
+   to avoid cloning the entire checkpoint for casting. Tensor-parallel ranks
+   must all pass these checks before any rank calls `start_reload`.
+2. Call `start_reload` to expose the checkpoint layout. Trace vLLM's loader
+   with `plan_loads` on the first update. Reuse the plan only when the ordered
+   source schema and destination layout inside the reload window still match.
+   Comparing only the serving layout would miss changes to destination views.
+3. Call `load_planned` for all source tensors. Native fallback loaders receive
+   private copies because they may mutate inputs. Run `finish_reload` for
+   post-processing and synchronize the device. Check that parameters, buffers
+   and device tensors stored as plain module attributes retain their runtime
+   identities, addresses and geometry because CUDA graphs may reference them.
+4. Agree on the outcome within the tensor-parallel group before recording the
+   new version. If any participating rank reports a reload failure, all retain
+   their sources and block retries. The caller must keep the replica paused
+   and recreate the engine across ranks. This requires all ranks to enter the
+   same path. A lost or hung worker still requires external recovery.
+
+The vLLM adapter still calls stage and apply inside the update. A separate
+stage process alone does not guarantee overlap with inference.

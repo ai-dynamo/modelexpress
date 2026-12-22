@@ -118,6 +118,71 @@ The startup strategy name in telemetry is now `desired_version_object_storage`
 `object_storage_` prefix. Use the same client build on all ranks; mixed old and
 new labels cause a startup phase disagreement.
 
+### SGLang trainer refit
+
+The `TRAINER` path requires CUDA rollout weights and an SGLang build with
+the hook registry and `ModelRunner.init_weight_updater`. XPU rollout ranks
+are unsupported.
+
+Set `MX_TRANSFER_TIMEOUT` (default 900 seconds) on trainer and rollout workers
+to bound each wait for a bucket, including the first pack, and for reader
+acknowledgements. `rpc_timeout_seconds` applies to control-plane calls.
+
+#### Launch with Miles
+
+Set `MX_SERVER_ADDRESS` on trainer and rollout workers. Set `MX_WORKER_HOST`
+on each trainer to an address the rollout workers can reach. Add these flags
+to the Miles launch command.
+
+```bash
+--update-weight-transfer-mode modelexpress \
+--modelexpress-config '{"type":"nixl"}' \
+--sglang-enable-engine-info-bootstrap
+```
+
+Miles sets SGLang's `weight_source` to `TRAINER`, uses the run UUID as the
+model name, and takes the RPC timeout from `--update-weight-engine-request-timeout`.
+Leave `--sglang-modelexpress-config` unset. The bootstrap server supplies
+rank layout information. MX registers the GPU parameters for NIXL reads,
+so this path does not need SGLang's native P2P seed flags.
+
+Use one independent data-parallel replica and one pipeline stage per engine.
+Attention DP partitions the TP ranks within that replica. It requires an
+SGLang build that collects replies from every attention-DP leader for the
+ModelExpress endpoint, including when local control broadcast is enabled.
+
+A frozen speculative draft keeps its startup weights. Training the draft
+alongside the target is unsupported.
+
+Separate engines with matching rank layouts can share a packed group. For block
+quantization, choose a parallel layout that keeps each shard aligned with
+the checkpoint's quantization blocks. Enable `--check-weight-transfer-checksum`
+in Miles or set `MX_RESHARD_PUBLISH_DIGEST` on the trainer to verify each
+bucket before acknowledgement.
+
+#### Implement a buffered trainer source
+
+Miles provides this integration. For another trainer, pass
+`ModelExpressTrainerClient.Config(..., buffered_slots=True)` to
+`ModelExpressTrainerClient.initialize(config)`. Keep the default staging mode
+(`IN_PLACE`) and payload format (`FULL_TENSOR`). Pass a `BufferedTensorSource`
+to `bind_tensors(source)` with these members.
+
+- `buffers` holds stable, contiguous, pinned CPU byte buffers.
+- `readers` is a frozen set of `(endpoint, rank, role)` tuples. Use `None`
+  for a single engine or each engine's `dist_init_addr` for multiple engines.
+  The role is `target` or `draft`.
+- `subscribe(*, on_bucket, on_finish)` stores the callbacks for this version.
+  Start producing groups after subscription returns. Call
+  `on_bucket(readers, pack)` serially. The callback waits for a free slot
+  and calls `pack(slot)` synchronously. Return named views into the slot
+  matching the destination parameter shapes, strides and dtypes, including
+  any quantization scales. Propagate packing errors and call `on_finish()`
+  once when production ends, even on failure.
+
+See [SGLang refit integration](ARCHITECTURE.md#sglang-refit-integration)
+for mesh setup, publication, installation and release.
+
 ### Runnable Azure refit example
 
 [`examples/rl/dynamo_vllm_azure_refit`](../../examples/rl/dynamo_vllm_azure_refit)
@@ -301,7 +366,7 @@ Choose an existing `TrainerStagingMode` explicitly for the integration:
 | Mode | Recommendation | Lifetime and memory cost |
 |---|---|---|
 | `IN_PLACE` | First choice and lowest staging latency for synchronous integrations. Trainers wait for receivers to finish and retire/delete the version before updating its source bytes. | Registers existing contiguous storage without a second weight copy. Addresses must remain stable across updates; bytes must remain immutable while the version can be read. |
-| `COPY_TO_HOST` | First choice when `IN_PLACE` is unavailable, including trainer-side dtype conversion or moving source storage. | Keeps a persistent wire-format copy in pinned host RAM on CUDA hosts. GPU-to-host staging and host-to-receiver transfer add latency, but avoid a persistent second weight copy in VRAM. |
+| `COPY_TO_HOST` | First choice when `IN_PLACE` is unavailable, including trainer-side dtype conversion or moving source storage. | Keeps a persistent wire-format copy in pinned host RAM on CUDA and XPU hosts. GPU-to-host staging and host-to-receiver transfer add latency, but avoid a persistent second weight copy in VRAM. |
 | `COPY_TO_DEVICE` | Explicit exception when measured latency justifies the VRAM cost, typically for small models where `IN_PLACE` is unavailable. | Keeps an additional wire-format copy on the trainer device. It is generally faster than host staging but can consume substantial VRAM; budget all rank-local shards, including replicated tensors. |
 
 `IN_PLACE` cannot perform trainer-side conversion: each source must already have
@@ -312,9 +377,14 @@ to a device copy when these checks fail.
 
 The FSDP adapter supports all three modes for full-tensor payloads. Host staging
 preserves the per-tensor dtype overrides above and registers its persistent CPU
-buffers once. CUDA copy completion is fenced before publication; the served
-snapshot and its registration remain live until version retirement. Conversion
-can still require temporary device workspace; host staging eliminates the
+buffers once. Copy completion is fenced before publication on every accelerator
+device the snapshot touches, using that device's own current stream rather than
+the process current device. `COPY_TO_DEVICE` allocates each arena in the
+registered-buffer scope of its own device, selected by that device's
+`AcceleratorBackend`: the classic-allocation pool on CUDA and the default
+allocator on XPU. The scope applies to the arena's device even when another
+device is current. The served snapshot and its registration remain live until
+version retirement. Conversion can still require temporary device workspace; host staging eliminates the
 persistent wire-format device copy, not every transient allocation. Support for
 arbitrary conversion plugins remains adapter-specific.
 
@@ -377,3 +447,23 @@ delta can require a full checkpoint copy. Budget disk capacity and serving I/O
 accordingly. This path does not enable in-place installation, surgical reload, or
 full-checkpoint streaming. An explicit staging integration should disable
 autonomous discovery when it needs sole control over staging schedules.
+
+`MX_REFIT_INPLACE` (default `false`) stages verified XOR bytes for supported vLLM
+installations. Checkpoint files are still fully materialized before activation.
+The installer selects expert, generic XOR, or target-value reload paths according
+to kernel capabilities; unsupported configurations retain checkpoint reloads.
+GPU/host input placement is automatic. SGLang never stages these artifacts.
+After a failed live install the replica must stop serving and recover every rank
+from a verified checkpoint before accepting more traffic.
+
+Optional XOR collection uses a host-memory budget derived from available memory
+and cgroup limits. Exhaustion discards the entire partial staging result while
+checkpoint materialization continues; installation then uses the verified
+checkpoint reload. Non-expert reload correction keeps its snapshots on the host
+and transfers bounded chunks instead of cloning whole groups on the GPU. If the
+snapshots do not fit the host budget, ranks agree to use checkpoint reload before
+any in-place writes. Ranks also agree on staging availability and validity before
+entering staged-byte collectives and agree again before a post-install reload
+fallback. A fatal installation error fails all participating ranks instead of
+resuming only the successful ones. With `MX_REFIT_INPLACE=false`, these additional
+in-place collectives are skipped.

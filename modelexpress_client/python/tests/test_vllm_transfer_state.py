@@ -333,3 +333,27 @@ def test_dcp_peer_mappings_stay_local(
             assert torch.equal(storage, torch.arange(32, dtype=torch.int32))
             assert torch.count_nonzero(peer_mapping) == 0
             assert pointers.tolist() == [storage.data_ptr(), peer_mapping.data_ptr()]
+
+
+def test_symmetric_memory_pointer_tables_stay_local(
+    monkeypatch: pytest.MonkeyPatch, mock_accelerator_backend_cls: type,
+) -> None:
+    """Peer addresses from a rendezvous are process-local, whatever module owns them."""
+    import torch.distributed._symmetric_memory as symm_mem
+
+    backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+    handle = SimpleNamespace(
+        buffer_ptrs=[0x7F0000000000, 0x7F0000100000], signal_pad_ptrs=[0, 0]
+    )
+    monkeypatch.setattr(symm_mem, "rendezvous", lambda *args, **kwargs: handle)
+    monkeypatch.setattr(tensor_utils, "_symmetric_memory_pointers", set())
+    with tensor_utils.record_symmetric_memory_pointers():
+        symm_mem.rendezvous(torch.empty(0), "group")
+    model, _ = _model()
+    model.register_buffer(
+        "peer_ptrs", torch.tensor(handle.buffer_ptrs), persistent=False
+    )
+    model.register_buffer("token_ids", torch.arange(4), persistent=False)
+    catalog = _discover(model, backend)
+    assert "peer_ptrs" not in catalog
+    assert "token_ids" in catalog

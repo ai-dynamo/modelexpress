@@ -33,6 +33,7 @@ from modelexpress_rl.refit.reshard.slice_plan import (
     _row_major_strides,
     plan_pull,
     pull_metrics,
+    resolve_slice,
 )
 from modelexpress_rl.refit.reshard.transport import ReadDescriptor, Transport
 from modelexpress_rl.refit.reshard.types import (
@@ -181,8 +182,85 @@ def replay_scratch_bytes(full):
     return peak
 
 
+def _column_shard_buffers(
+    source: SourceInfo, buffer_indices: tuple[int, ...], shard_width: int,
+) -> tuple[int, ...] | None:
+    """Return buffers in left-to-right order for a gap-free, equal-width partition."""
+    height, _ = source.global_shape
+    ordered = sorted(
+        zip(source.shards, buffer_indices, strict=True),
+        key=lambda pair: pair[0].shard_offset,
+    )
+    buffers = []
+    for index, (shard, buffer_index) in enumerate(ordered):
+        if shard.shard_offset != (0, index * shard_width):
+            return None
+        if shard.shape != (height, shard_width) or shard.elsize != source.elsize:
+            return None
+        buffers.append(buffer_index)
+    return tuple(buffers)
+
+
+def _packed_column_pull(
+    copy: RecordedCopy, source: SourceInfo, key: tuple, index: int,
+    buffer_indices: tuple[int, ...], descriptor_count: int, nbytes: int,
+) -> FullPullSource | None:
+    """Read each shard once and let the install copy assemble the selected rows.
+
+    For two column shards A and B, staging holds A0, A1, B0, B1. The destination
+    view puts those row fragments into A0, B0, A1, B1 without a temporary tensor.
+    """
+    num_shards = len(source.shards)
+    if num_shards < 2 or len(source.global_shape) != 2 or len(copy.dest_shape) != 2:
+        return None
+
+    # The original plan must read one fragment per shard for every selected row.
+    _, columns = source.global_shape
+    rows, width = copy.dest_shape
+    if width != columns or columns % num_shards or rows < 2:
+        return None
+    if copy.dest_stride != (columns, 1) or descriptor_count != num_shards * rows:
+        return None
+    box, strides = resolve_slice(copy, source.global_shape)
+    if box[1] != (0, columns) or tuple(strides) != (columns, 1):
+        return None
+
+    shard_width = columns // num_shards
+    buffers = _column_shard_buffers(source, buffer_indices, shard_width)
+    if buffers is None:
+        return None
+
+    # Each trainer stores its columns contiguously across the requested rows.
+    first_row = box[0][0]
+    shard_row_bytes = shard_width * source.elsize
+    read_bytes = rows * shard_row_bytes
+    segments = tuple(
+        LogicalRead(
+            source_buffer=buffer_index,
+            src_byte=first_row * shard_row_bytes,
+            param_name=key,
+            dst_byte=shard_index * read_bytes,
+            nbytes=read_bytes,
+        )
+        for shard_index, buffer_index in enumerate(buffers)
+    )
+
+    # Reads already selected the rows. In the destination, [shard, row, col]
+    # maps to [row, shard * shard_width + col]. Strides are in elements.
+    shape = (num_shards, rows, shard_width)
+    write = replace(
+        copy, op_chain=(), dest_shape=shape, dest_stride=(shard_width, columns, 1),
+    )
+    return FullPullSource(
+        src_name=key, global_shape=shape, dtype=source.dtype, elsize=source.elsize,
+        segments=segments, copies=(write,), copy_indices=(index,),
+        exact_descriptor_count=descriptor_count, exact_bytes=nbytes,
+    )
+
+
 def _plan_local_replay(
-    copy, source, index, *, buffer_indices, max_segments_per_copy, max_staging_bytes=None
+    copy, source, index, *, buffer_indices, max_segments_per_copy, max_staging_bytes=None,
+    verify_full_sources=False,
 ):
     """Choose a capacity-safe source prefix, then replay remaining operations locally."""
     import torch
@@ -242,13 +320,24 @@ def _plan_local_replay(
             ),
             default=exact,
         )
-    prefix, candidate, _, _ = selected
+    # Tuple keys cannot collide with trainer names, including across packed owners.
+    key = (copy.src_name, copy.param_name, index)
+    prefix, candidate, count, nbytes = selected
+    # Packed staging changes the byte order. Digests and any remaining replay
+    # operations need the original tensor layout.
+    if (
+        count > max_segments_per_copy
+        and not verify_full_sources
+        and prefix == len(copy.op_chain)
+        and copy.dest_shape == candidate.dest_shape
+    ):
+        packed = _packed_column_pull(copy, source, key, index, buffer_indices, count, nbytes)
+        if packed is not None:
+            return packed
     segments = plan_pull(
         candidate, source.global_shape, source.dtype, source.elsize, source.shards,
         buffer_indices=buffer_indices,
     )
-    # Tuple keys cannot collide with trainer names, including across packed owners.
-    key = (copy.src_name, copy.param_name, index)
     return FullPullSource(
         src_name=key,
         global_shape=candidate.dest_shape,
@@ -459,6 +548,7 @@ def _plan_source_replay(
         pull = _plan_local_replay(
             copy,
             source, index, buffer_indices=source_indices[copy.src_name],
+            verify_full_sources=verify_full_sources,
             max_segments_per_copy=max_segments_per_copy,
             max_staging_bytes=max_staging_bytes,
         )

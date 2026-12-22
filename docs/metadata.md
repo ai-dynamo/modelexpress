@@ -30,7 +30,7 @@ Every source is identified by a `SourceIdentity` proto containing all fields tha
 
 | Field | Example | Purpose |
 |-------|---------|---------|
-| `mx_version` | `"0.8.0"` | Format compatibility across upgrades |
+| `mx_version` | `"0.10.0"` | Format compatibility across upgrades |
 | `mx_source_type` | `WEIGHTS`, `LORA`, `CUDA_GRAPH`, `TORCH_COMPILE_CACHE`, `TRITON_CACHE`, `DEEP_GEMM_CACHE`, `TILELANG_CACHE`, `CUTE_DSL_CACHE`, `FLASHINFER_CACHE` | Type of source metadata being served |
 | `model_name` | `"deepseek-ai/DeepSeek-V3"` | Model identifier |
 | `backend_framework` | `VLLM`, `SGLANG`, `TRT_LLM` | Inference framework |
@@ -42,6 +42,19 @@ Every source is identified by a `SourceIdentity` proto containing all fields tha
 | `extra_parameters` | `{}` | Framework-specific config |
 
 The server computes `mx_source_id = SHA256(canonical_json(identity))[:16]` -- a 16-char hex key used to address all metadata for sources with identical configuration. This is content-addressed: two sources with the same identity hash to the same `mx_source_id`, enabling automatic peer discovery.
+
+Canonicalization preserves `model_name`, `revision`, and all `extra_parameters` keys and
+values exactly, including case. Compatibility labels such as `dtype` and
+`quantization` remain lowercase, and map insertion order does not affect the ID.
+For example, `s3://weights/ModelA` and `s3://weights/modela`, or `Release-A` and
+`release-a`, identify separate source pools.
+
+Upgrading changes the source ID if the model name, revision, or an extra
+parameter key or value contains uppercase letters. New workers miss sources
+stored or served under the old ID and load from storage until the affected
+source workers restart and republish under the new ID.
+Identities whose opaque fields are already lowercase retain their existing IDs.
+The existing `mx_version` field remains part of the hash.
 
 Runtime accelerator compatibility is deliberately not part of `SourceIdentity` or `mx_source_id`. The source worker's active accelerator backend is stored as runtime `WorkerMetadata.accelerator` so rolling upgrades and existing pinned source-ID hash tests remain stable.
 
@@ -275,7 +288,7 @@ No Redis TTL is applied to keys. P2P stale detection and cleanup are handled by 
 ```
 # Source index -- identity stored once, workers as presence markers
 mx:source:a1b2c3d4e5f67890
-  __attributes__  ->  {"model_name":"deepseek-ai/DeepSeek-V3","mx_version":"0.8.0",...}
+  __attributes__  ->  {"model_name":"deepseek-ai/DeepSeek-V3","mx_version":"0.10.0",...}
   f3a2b1c4        ->  "0"    # worker_id f3a2b1c4, global rank 0
   e7d6c5b8        ->  "1"    # worker_id e7d6c5b8, global rank 1
 

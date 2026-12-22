@@ -374,7 +374,7 @@ def _sglang_artifact_ready_fn(
     ready_fn = getattr(ctx, "artifact_ready_fn", None) or (
         lambda: _sglang_health_ready(ctx)
     )
-    return _common_artifacts.artifact_ready_fn(source_roots, ready_fn)
+    return _common_artifacts.ArtifactReadiness(source_roots, ready_fn)
 
 
 def _sglang_health_ready(
