@@ -1070,16 +1070,17 @@ class _CaptureMutationGuard(TorchDispatchMode):
     non-zero write set, since replay would not reproduce what it read.
     """
 
-    def __init__(self, destinations, recorder=None, *, trace_epilogues=False):
+    def __init__(
+        self, destinations, recorder=None, *, trace_epilogues=False, on_zero_fill=None
+    ):
+        self._on_zero_fill = on_zero_fill
         super().__init__()
         self._storages = {
             tensor.untyped_storage()._cdata
             for _, tensor in destinations
             if not tensor.is_meta
         }
-        self._meta = {
-            name: tensor for name, tensor in destinations if tensor.is_meta
-        }
+        self._meta = {name: tensor for name, tensor in destinations if tensor.is_meta}
         self._meta_storages = {
             tensor.untyped_storage()._cdata for tensor in self._meta.values()
         }
@@ -1324,6 +1325,15 @@ class _CaptureMutationGuard(TorchDispatchMode):
                 self._forget_traces(tensor)
                 overwritten = self._overwritten_copy(tensor)
                 if overwritten is None:
+                    if (
+                        self._on_zero_fill is not None
+                        and storage in self._meta_storages
+                        and tensor.numel()
+                    ):
+                        owners = self._owners[storage]
+                        if len(owners) != 1 or not _zero_write(func, args):
+                            raise UnsupportedReshard("untracked destination mutation")
+                        self._on_zero_fill(*owners[0], tensor)
                     # Replay starts every destination from zeros, so only a
                     # non-zero write can leave bytes replay does not reproduce.
                     if storage in self._meta_storages and not _zero_write(func, args):
@@ -1348,6 +1358,7 @@ def capture_weights(
     *,
     source_replay: bool = False,
     strict_order: bool = False,
+    on_zero_fill: Callable | None = None,
 ) -> CaptureResult:
     """Capture per-param slice geometry by dry-running ``load_weights`` with the
     pre-built ``weights`` against ``model`` (ideally a disposable meta twin).
@@ -1364,9 +1375,13 @@ def capture_weights(
             ``default_weight_loader``). Optional.
         strict_order: Trace exactly one loader invocation in checkpoint order.
             An interrupted trace cannot describe a direct installation.
+        on_zero_fill: Observe explicit zero writes to meta destinations in a
+            single strict trace. Reject all unrecorded non-zero writes.
 
     Returns a ``CaptureResult`` (recorded copies + unsupported/unattributed).
     """
+    if on_zero_fill is not None and not strict_order:
+        raise ValueError("zero-fill observation requires a single loader trace")
     recorder = _shared_recorder(weights)
     recorder.destinations = [*model.named_parameters(), *model.named_buffers()]
     previous_source_replay = recorder.source_replay
@@ -1388,7 +1403,10 @@ def capture_weights(
         # Large MoE loaders rebuild model-wide parameter/expert maps on entry.
         # LazyWeights carry their own source identity across one bulk invocation.
         with _CaptureMutationGuard(
-            recorder.destinations, recorder, trace_epilogues=source_replay
+            recorder.destinations,
+            recorder,
+            trace_epilogues=source_replay,
+            on_zero_fill=on_zero_fill,
         ) as guard:
             try:
                 with recorder.attempt():

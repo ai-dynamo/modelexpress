@@ -1611,6 +1611,11 @@ The two general paths select by loader behavior.
   source accounting and exactly one write per destination byte. A trace
   that changes the module structure or requires auxiliary buffer writes
   cannot use direct placement.
+  SGLang can explicitly zero the unused tail rows of a vocabulary shard.
+  MX records a contiguous whole-row zero fill on the shadow model and
+  includes it in the coverage proof. An unexplained gap, an overlap or
+  a nonzero fill still rejects the direct path. Padding is written only
+  after every rank accepts the plan.
 - **Routed experts.** MX matches individual gate and up tensors to local
   fused experts. For each candidate layout it passes a scratch expert and
   a tensor exposing the original checkpoint shape to the runtime weight
@@ -1668,6 +1673,12 @@ and dtypes. MX checks registration bounds, agent identities and the layout
 before reading. All target ranks agree on a route before GPU writes.
 A receiver with `optimized_install` disabled uses the CPU checkpoint.
 
+Each finalized GPU read operation covers at most 1 GiB. Separate operations
+bound the read size even if the transport coalesces neighboring ranges.
+On GB200, some multi-GiB layer reads returned stale W2 bytes immediately
+after completion. The cap mitigates that behavior. Completion counts alone
+do not verify weight contents.
+
 `mxfp4_finalized.py` supports the FlashInfer 0.7.2 SM100
 MXFP4 layout on SGLang `0.0.0.dev1+ge79de62d2.d20261104`. It requires EP1,
 doubled TP, a single source node and no expert remapping or padding.
@@ -1691,10 +1702,35 @@ other weights retain their existing paths.
 During target finalization a scoped wrapper around the SGLang 0.5.22
 FlashInfer preparation helper returns the four installed tensors for each
 matched layer. SGLang still computes scalar metadata and sets aliases.
+The frozen donor accepts the TRT-LLM swizzled scale aliases only when
+each points to its corresponding scale Parameter. The finalized NVFP4
+path also allows ModelOpt's static eight-bit float KV declaration.
+SGLang still handles attention and KV scales. For GPU-only loading, MX
+excludes host-only expert matrices in the declared NextN suffix when
+the target spans exactly the base layers. Every input in the target's
+layer range still requires GPU coverage.
 A missing or repeated transform fails the load. This version-specific
 wrapper needs an engine hook before use with concurrent model loads in one
 process. Failed GPU transfers retain their destination and scratch buffers
 until worker teardown.
+
+With `finalized_parameters`, the NVFP4 donor builds a second inventory in
+`dense_snapshot.py`. Parallel linear layers, embeddings, normalization,
+attention scales, routing weights and expert input scales are classified
+using their runtime owners and dimensions. Each TP-local row or column
+partition splits into two contiguous chunks. Merged projections split
+each projection separately. Replicated parameters occupy a single slot.
+The donor keeps the canonical checkpoint available under its original
+lease protocol.
+
+The target requests the small `mx.finalized.v1` manifest and independently
+derives its expected parameter names, dtypes, shapes, placements and byte
+offsets. The group checks publication generation, catalog digests, expert
+and dense ranges and NIXL peer identities before the first write. The
+receiver stages bounded reads from that same GPU agent and reruns the
+native post-load pass. This avoids rebuilding the HF input plan or issuing
+one remote request per scalar. A failed transfer keeps its scratch and
+destination storage alive until worker teardown.
 
 The optional compact path in `cross_topology/optimized_metadata.py` fetches rank
 manifests concurrently. Rank zero supplies the ordered checkpoint catalog.

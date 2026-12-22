@@ -95,7 +95,43 @@ def _cache_arenas(arenas, registrations, budget, device):
     return regions
 
 
-def _publish(capture, adapter: EngineAdapter, options, identity):
+def _tile_cached_columns(capture, registrations, shapes, parts):
+    """Pack only the mirror. Keep the DRAM checkpoint in original order."""
+    mirrors = {
+        arena.data_ptr(): registrations[f"cache-{i}"]
+        for i, arena in enumerate(capture.cache_arenas)
+        if f"cache-{i}" in registrations
+    }
+    tiles = {}
+    for name, (local, _, full) in capture.shards.items():
+        # Same row count and a TP-local width are a useful hint for choosing
+        # what to pack. The receiver still derives exact slices independently.
+        if (
+            len(full) != 2
+            or not local.is_floating_point()
+            or capture.tp <= 1
+            or full[1] % capture.tp
+            or full[1] % parts
+            or shapes.get(name) != (full[0], full[1] // capture.tp)
+        ):
+            continue
+        host = local.untyped_storage().data_ptr()
+        if host not in mirrors:
+            continue
+        raw = mirrors[host].narrow(0, local.data_ptr() - host, local.nbytes)
+        rows, cols = local.shape
+        packed = (
+            raw.view(rows, parts, cols * local.element_size() // parts)
+            .transpose(0, 1)
+            .contiguous()
+        )
+        raw.copy_(packed.reshape(-1))
+        tiles[name] = parts
+    logger.info("CROSS_TOPOLOGY column_tiles matrices=%d parts=%d", len(tiles), parts)
+    return tiles
+
+
+def _publish(capture, adapter: EngineAdapter, options, identity, *, model=None):
     rank = adapter.get_worker_rank()
     tp = capture.tp
     shards = capture.shards
@@ -118,11 +154,17 @@ def _publish(capture, adapter: EngineAdapter, options, identity):
                     raise ValueError("gpu_only exceeds GPU cache budget")
                 budget = needed
             cache = []
+            tiles = {}
             if budget:
                 device = torch.device("cuda", adapter.get_device_id())
                 cache = _cache_arenas(
                     capture.cache_arenas, registrations, budget, device
                 )
+                if features["gpu_cache_target_tp"]:
+                    shapes = {k: tuple(v.shape) for k, v in model.named_parameters()}
+                    tiles = _tile_cached_columns(
+                        capture, registrations, shapes, features["gpu_cache_target_tp"]
+                    )
                 torch.cuda.synchronize(device)
                 logger.info(
                     "CROSS_TOPOLOGY cached_bytes=%d rank=%d",
@@ -170,6 +212,8 @@ def _publish(capture, adapter: EngineAdapter, options, identity):
                     "device": adapter.get_device_id(),
                     "regions": cache,
                 }
+                if tiles:
+                    manifest["gpu_cache"]["column_tiles"] = tiles
             responses.update(optimized_metadata.publish(manifest, adapter))
 
         with _rank_phase(adapter, "source listener"):
@@ -350,7 +394,18 @@ def _bind(adapter, options, identity, reads):
         features = _features(options)
         compact = features["optimized_metadata"] and not settings["verify_checksums"]
         gpu_only = compact and features["gpu_only"]
-        if compact:
+        if features["finalized_parameters"]:
+            from .optimized_metadata import fetch_snapshot
+
+            manifests = fetch_snapshot(
+                options.get("source_endpoints", []),
+                int(options.get("max_manifest_bytes", 8 * 1024**2)),
+                identity,
+                reads,
+            )
+            shapes, dtypes, domains = {}, {}, {}
+            generation = manifests[0]["generation"]
+        elif compact:
             from .optimized_metadata import cache_session, fetch
 
             manifests, _, shapes, dtypes, domains = fetch(
@@ -406,6 +461,9 @@ def _bind(adapter, options, identity, reads):
             agents, devices, memory = {}, {}, {}
             manager.initialize()
             for manifest in manifests:
+                if features["finalized_parameters"]:
+                    # Only the expert GPU agent owns the finalized arena.
+                    continue
                 expected = manifest["agent"]
                 peer = manager.add_remote_agent(
                     base64.b64decode(manifest["metadata"], validate=True)
@@ -846,6 +904,7 @@ def _features(options):
         key: _feature(options, key)
         for key in (
             "finalized_experts",
+            "finalized_parameters",
             "optimized_metadata",
             "gpu_only",
             "packed_down",
@@ -858,6 +917,10 @@ def _features(options):
         and not flags["finalized_experts"]
     ):
         raise ValueError("GPU options require finalized_experts")
+    if flags["finalized_parameters"] and not (
+        flags["gpu_only"] and flags["finalized_experts"]
+    ):
+        raise ValueError("finalized_parameters requires gpu_only and finalized_experts")
     if flags["gpu_only"] and (
         not flags["optimized_metadata"]
         or flags["overlap_reads"]
@@ -888,5 +951,23 @@ def _features(options):
         raise ValueError(
             "gpu_cache_bytes requires compact metadata and gpu_only for finalized experts"
         )
+    parts = (
+        options.get("gpu_cache_target_tp", 0)
+        if options.get("optimized_install") is True
+        else 0
+    )
+    if type(parts) is not int or (parts != 0 and not 2 <= parts <= 64):
+        raise ValueError(
+            "gpu_cache_target_tp must be zero or an integer between 2 and 64"
+        )
+    if parts and (
+        options.get("role") != "source"
+        or flags["finalized_experts"]
+        or not (cache or flags["gpu_only"])
+    ):
+        raise ValueError(
+            "gpu_cache_target_tp requires a source checkpoint cache without finalized experts"
+        )
+    flags["gpu_cache_target_tp"] = parts
     flags["gpu_cache_bytes"] = cache
     return flags

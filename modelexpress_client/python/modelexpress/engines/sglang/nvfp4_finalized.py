@@ -89,7 +89,14 @@ def capture(model, tp):
     if width % 256:
         raise ValueError("NVFP4 donor cannot split into two aligned tiles")
     params = _parameters(layers, _shapes(experts, hidden, width))
-    check_storage(model, params)
+    # The TRTLLM post-load hook replaces the two swizzled placeholders
+    # with the original scale Parameters on the frozen donor.
+    aliases = {
+        f"{prefix}.{proj}_blockscale_swizzled": f"{prefix}.{proj}_weight_scale"
+        for prefix in layers
+        for proj in ("w13", "w2")
+    }
+    check_storage(model, params, aliases=aliases)
     return _layout(tp), params
 
 
@@ -100,6 +107,34 @@ def _validate_group(parts, tp, layers, shapes):
         for key, shape in shapes.items()
     }
     return validate_group(parts, tp, _layout(tp), sizes)
+
+
+def _unused_prediction_inputs(model, names):
+    """Match only the declared NextN suffix beyond the base model's layers."""
+    from .expert_rows import cache_input
+
+    config = getattr(model, "config", None)
+    base = getattr(config, "num_hidden_layers", None)
+    extra = getattr(config, "num_nextn_predict_layers", None)
+    trunk = getattr(model, "model", None)
+    if (
+        type(base) is not int
+        or base <= 0
+        or type(extra) is not int
+        or extra <= 0
+        or getattr(trunk, "start_layer", None) != 0
+        or getattr(trunk, "end_layer", None) != base
+        or len(getattr(trunk, "layers", ())) != base
+    ):
+        return set()
+    unused = set()
+    for name in names:
+        if not name.startswith("model.layers.") or cache_input(name):
+            continue
+        index, sep, tail = name[len("model.layers.") :].partition(".")
+        if sep and tail and index.isdecimal() and base <= int(index) < base + extra:
+            unused.add(name)
+    return unused
 
 
 class FinalizedExperts(ExpertTransfer):
@@ -124,6 +159,10 @@ class FinalizedExperts(ExpertTransfer):
                 layout=down_layout(self.layers, self.shapes),
                 tp=tp // 2,
             )
+        if placement is None:
+            # The dense snapshot validates the remaining parameter inventory.
+            self.replaced = set()
+            return
         self.replaced = set(placement.direct)
         self.replaced.update(
             name
@@ -184,3 +223,29 @@ class FinalizedExperts(ExpertTransfer):
         if pending:
             raise RuntimeError("incomplete finalized expert postprocessing")
         return result
+
+
+def install_snapshot(adapter, model, stream):
+    """Vote on both inventories and the NIXL peer before writing any weights."""
+    from modelexpress.cross_topology.transfer import _rank_phase
+
+    from .dense_snapshot import DenseWeights
+
+    with _rank_phase(adapter, "finalized parameter planning"):
+        rank = adapter.get_global_rank()
+        tp = torch.distributed.get_world_size()
+        experts = FinalizedExperts(
+            model, None, stream.gpu_parts, rank, tp, packed_down=stream.packed_down
+        )
+        dense = DenseWeights(model, stream.gpu_parts, rank, tp)
+        peer = experts.bind_peer(stream.manager)
+        dense.prepare(stream, peer)
+    # The receive session retains both plans and their allocations if a
+    # posted read fails before we can prove completion.
+    stream.finalized = experts
+    experts.dense = dense
+    stream.gpu_read_in_flight = True
+    experts.transfer(stream.manager, stream.device, peer=peer)
+    dense.install(stream)
+    stream.gpu_read_in_flight = False
+    stream.complete = True

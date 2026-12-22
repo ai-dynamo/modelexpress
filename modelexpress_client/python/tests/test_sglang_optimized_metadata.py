@@ -59,7 +59,9 @@ def _publish(monkeypatch, mutate=None):
         def gather(state):
             group[rank] = state
             barrier.wait()
-            return group
+            result = group.copy()
+            barrier.wait()
+            return result
 
         adapter = SimpleNamespace(all_gather_state=gather)
         before = json.dumps(manifest)
@@ -396,7 +398,7 @@ def test_gpu_only_rejects_partial_coverage_before_direct_writes(monkeypatch, mis
         "sglang.srt.model_loader.weight_utils",
         SimpleNamespace(default_weight_loader=Mock()),
     )
-    monkeypatch.setattr(selective_install, "plan_install", lambda *_: ({}, []))
+    monkeypatch.setattr(selective_install, "plan_install", lambda *_: ({}, [], {}))
     write = Mock()
     monkeypatch.setattr(selective_install, "install", write)
     if missing:
@@ -406,3 +408,154 @@ def test_gpu_only_rejects_partial_coverage_before_direct_writes(monkeypatch, mis
     else:
         assert cross._try_selective_install(adapter, None, stream, None)
         write.assert_called_once()
+
+
+@pytest.mark.parametrize("tp", [2, 4, 8])
+def test_tiled_cache_preserves_cpu_and_slices(tp):
+    from unittest.mock import Mock
+
+    from modelexpress.engines.sglang import selective_install
+    from modelexpress_rl.refit.reshard.transport.base import InMemoryReferenceTransport
+
+    w = torch.arange(13 * 16, dtype=torch.float32).view(13, 16)
+    refs = []
+    parts = []
+    for rank in range(2):
+        buf = ct.CheckpointCapture(rank, 2, "cpu", 4096)
+        list(buf([("matrix", w)]))
+        regs = {}
+        regions = ct._cache_arenas(buf.cache_arenas, regs, 4096, "cpu")
+        tiles = ct._tile_cached_columns(buf, regs, {"matrix": (13, 8)}, 4)
+        assert tiles == {"matrix": 4}
+        local, offset, _ = buf.shards["matrix"]
+        assert torch.equal(local, w.narrow(0, offset[0], local.shape[0]))
+        refs.append((buf, regs))
+        parts.append(
+            {
+                "rank": rank,
+                "agent": f"agent{rank}",
+                "catalog": list(buf.catalog.items()),
+                "catalog_hash": meta._digest(list(buf.catalog.items())),
+                "regions": [[a.data_ptr(), a.nbytes] for a in buf.arenas],
+                "bindings": [[0, local.data_ptr(), None]],
+                "gpu_cache": {
+                    "device": rank,
+                    "regions": regions,
+                    "column_tiles": tiles,
+                },
+            }
+        )
+    _, shapes, dtypes, domains = meta._decode(parts, 4096)
+    for rank in range(tp):
+
+        class RowParallel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.matrix = torch.nn.Parameter(
+                    torch.zeros(13, 16 // tp), requires_grad=False
+                )
+
+            def load_weights(self, weights, rank=rank):
+                for name, x in weights:
+                    self.matrix.weight_loader(
+                        self.matrix, x.narrow(1, rank * (16 // tp), 16 // tp)
+                    )
+
+        def load(param, x):
+            param.data.copy_(x)
+
+        model = RowParallel()
+        stream = ct.ReceivedWeights(Mock(), shapes, dtypes, domains)
+        stream.transport = InMemoryReferenceTransport()
+        _, reads, padding = selective_install.plan_install(model, stream, load)
+        if tp == 4:
+            assert len(reads) == 2
+        assert not padding
+        stream.transport.read(reads)
+        assert stream.transport.bytes_moved == w.nbytes // tp
+        assert torch.equal(model.matrix, w.chunk(tp, dim=1)[rank])
+
+
+@pytest.mark.parametrize(
+    "bad", [None, {"w": True}, {"w": 3}, {"s": 2}, {"w": 0}, {"unknown": 2}]
+)
+def test_invalid_tiling(monkeypatch, bad):
+    def mutate(part):
+        host, size = part["regions"][0]
+        part["gpu_cache"] = {
+            "device": 0,
+            "regions": [[host, 8192, size]],
+            "column_tiles": bad,
+        }
+
+    _publish(monkeypatch, mutate)
+    with pytest.raises((ValueError, TypeError), match="column"):
+        meta.fetch(ENDPOINTS, 8192, IDENTITY, reads=ct.CheckpointReads())
+
+
+@pytest.mark.parametrize("value", [1, True, 65, -1, 2.5, "4"])
+def test_column_tiling_is_opt_in_for_source_gpu_cache(value):
+    opts = {
+        "role": "source",
+        "optimized_install": True,
+        "optimized_metadata": True,
+        "gpu_cache_bytes": 4096,
+        "gpu_cache_target_tp": value,
+    }
+    with pytest.raises(ValueError, match="gpu_cache_target_tp"):
+        ct._features(opts)
+    opts.update(gpu_cache_target_tp=4)
+    assert ct._features(opts)["gpu_cache_target_tp"] == 4
+    with pytest.raises(ValueError, match="gpu_cache_target_tp"):
+        ct._features(dict(opts, role="target"))
+    with pytest.raises(ValueError, match="gpu_cache_target_tp"):
+        ct._features(dict(opts, gpu_cache_bytes=0))
+    assert ct._features(dict(opts, optimized_install=False))["gpu_cache_target_tp"] == 0
+
+
+def test_finalized_inventory_omits_raw_catalog_and_binds_generation(monkeypatch):
+    def finalize(manifest):
+        manifest["finalized"]["dense"] = {"digest": "destination-layout"}
+        manifest["publication_id"] = "run-1"
+
+    parts, _ = _publish(monkeypatch, finalize)
+    manifests = meta.fetch_snapshot(
+        ENDPOINTS[::-1], 8192, IDENTITY, ct.CheckpointReads()
+    )
+    assert [m["rank"] for m in manifests] == [0, 1]
+    for part in manifests:
+        assert part["finalized"]["dense"]["digest"] == "destination-layout"
+        assert not set(part) & {
+            "regions",
+            "bindings",
+            "catalog",
+            "metadata",
+            "gpu_cache",
+        }
+    assert json.loads(parts["0compact-v2"])["catalog"]
+    key = "0" + meta._SNAPSHOT
+    corrupted = json.loads(parts[key])
+    corrupted["finalized"]["dense"]["digest"] = "changed"
+    parts[key] = json.dumps(corrupted).encode()
+    with pytest.raises(ValueError, match="publication digest"):
+        meta.fetch_snapshot(ENDPOINTS, 8192, IDENTITY, ct.CheckpointReads())
+
+
+def test_finalized_inventory_requires_explicit_opt_in():
+    opts = {
+        "optimized_install": True,
+        "optimized_metadata": True,
+        "gpu_only": True,
+        "finalized_experts": True,
+        "finalized_parameters": True,
+    }
+    assert ct._features(opts)["finalized_parameters"]
+    for key in ("optimized_install", "finalized_parameters"):
+        assert not ct._features(dict(opts, **{key: False}))["finalized_parameters"]
+    for key in ("gpu_only", "optimized_metadata", "finalized_experts"):
+        with pytest.raises(ValueError):
+            ct._features(dict(opts, **{key: False}))
+    with pytest.raises(ValueError):
+        ct._features(dict(opts, verify_checksums=True))
+    with pytest.raises(TypeError):
+        ct._features(dict(opts, finalized_parameters="true"))

@@ -136,7 +136,7 @@ def test_native_route_for_default_and_fallback(monkeypatch, options):
     monkeypatch.setattr(cross, "SglangAdapter", lambda *args: adapter)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
-    monkeypatch.setattr(cross, "checkpoint_quantization", lambda config: None)
+    monkeypatch.setattr(cross, "checkpoint_quantization", lambda config, **kwargs: None)
     model = Rank()
     config = SimpleNamespace(
         hf_config=SimpleNamespace(to_dict=dict), dtype=torch.bfloat16
@@ -227,7 +227,7 @@ def test_only_tied_checkpoint_alias_can_be_ignored():
     def loader(param, weight):
         param.data.copy_(weight)
 
-    _, reads = selective.plan_install(model, stream, loader)
+    _, reads, _ = selective.plan_install(model, stream, loader)
     assert sum(d.nbytes for d in reads) == 16
     model.readout = torch.nn.Embedding(2, 2)
     with pytest.raises(UnsupportedReshard, match="incomplete source"):
@@ -527,3 +527,49 @@ def test_dense_transpose_skips_elementwise_reads(dense_adapter, inputs):
     _, stream = inputs
     assert not cross._try_selective_install(dense_adapter, Transposed(), stream, None)
     stream.manager.register_additional_tensors.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "mode", ["zero", "fill", "hole", "nonzero", "overlap", "partial", "negative_zero"]
+)
+def test_observed_padding_only(inputs, mode):
+    src, stream = inputs
+    del stream.shapes["b"]
+
+    class Padded(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.table = torch.nn.Parameter(
+                torch.full((6, 4), 123.0), requires_grad=False
+            )
+
+        def load_weights(self, weights):
+            for _, value in weights:
+                self.table.weight_loader(self.table, value)
+
+    def load(param, value):
+        param[:4].data.copy_(value)
+        if mode == "fill":
+            param[4:].data.fill_(0)
+        elif mode == "zero":
+            param[4:].zero_()
+        elif mode == "nonzero":
+            param[4:].fill_(1)
+        elif mode == "overlap":
+            param[3:].data.fill_(0)
+        elif mode == "partial":
+            param[4:, 1:].zero_()
+        elif mode == "negative_zero":
+            param[4:].fill_(-0.0)
+
+    model = Padded()
+    if mode in ("fill", "zero"):
+        plan = selective.plan_install(model, stream, load)
+        assert torch.all(model.table == 123)
+        selective.install(stream, *plan)
+        assert torch.equal(model.table[:4], src["a"])
+        assert not model.table[4:].count_nonzero()
+    else:
+        with pytest.raises(UnsupportedReshard):
+            selective.plan_install(model, stream, load)
+        assert torch.all(model.table == 123)

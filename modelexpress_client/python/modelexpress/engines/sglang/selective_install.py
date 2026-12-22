@@ -91,12 +91,35 @@ def plan_install(model, stream, default_loader):
     buffers = {b.untyped_storage().data_ptr() for b in model.buffers() if not b.is_meta}
     if len(set(owners)) != len(owners) or buffers.intersection(owners):
         raise UnsupportedReshard("aliased destination storage")
+    padding = {}
+
+    def zero_tail(name, owner, view):
+        # A padded embedding writes its real rows, then explicitly zeroes
+        # the remaining whole rows. Never infer padding from a coverage hole.
+        if (
+            name not in params
+            or name in padding
+            or owner.ndim != 2
+            or view.ndim != 2
+            or view.dtype != owner.dtype
+            or not view.is_contiguous()
+            or view.shape[1] != owner.shape[1]
+            or view.shape[0] >= owner.shape[0]
+            or view.storage_offset() + view.numel() != owner.numel()
+        ):
+            raise UnsupportedReshard("unsupported loader zero fill")
+        padding[name] = view.shape[0]
+
     manifest = [(n, stream.dtypes[n], shape) for n, shape in stream.shapes.items()]
     try:
         twin = _shadow(model, {})
         before = _structure(twin)
         trace = capture_weights(
-            twin, build_lazy_weights(manifest), default_loader, strict_order=True
+            twin,
+            build_lazy_weights(manifest),
+            default_loader,
+            strict_order=True,
+            on_zero_fill=zero_tail,
         )
     except (
         AttributeError,
@@ -178,7 +201,12 @@ def plan_install(model, stream, default_loader):
                 )
             )
 
-    # Reject padding, holes and multiple writes before registering live parameters.
+    for name, rows in padding.items():
+        param = params[name]
+        size = rows * param.shape[1] * param.element_size()
+        ranges[name].append((param.nbytes - size, size))
+
+    # Every byte must come from one read or one observed zero fill.
     for name, param in params.items():
         cursor = 0
         for offset, size in sorted(ranges[name]):
@@ -187,14 +215,17 @@ def plan_install(model, stream, default_loader):
             cursor += size
         if cursor != param.numel() * param.element_size():
             raise UnsupportedReshard("incomplete destination coverage")
-    return params, reads
+    return params, reads, padding
 
 
-def install(stream, params, reads):
+@torch.no_grad()
+def install(stream, params, reads, padding):
     # Keep the destinations reachable through the session on uncertain completion.
     stream.pending = params
     torch.cuda.synchronize()
     stream.manager.register_additional_tensors(params)
+    for name, rows in padding.items():
+        params[name][-rows:].zero_()
     for i in range(0, len(reads), stream.max_batch_descriptors):
         stream._read_batch(reads[i : i + stream.max_batch_descriptors])
     torch.cuda.synchronize()

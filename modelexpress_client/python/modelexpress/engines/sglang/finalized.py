@@ -18,7 +18,9 @@ logger = logging.getLogger(__name__)
 
 
 @contextmanager
-def publish(model, adapter, identity, sessions, *, packed_down=False):
+def publish(
+    model, adapter, identity, sessions, *, packed_down=False, finalized_parameters=False
+):
     """Keep GPU registration provisional until the CPU manifest is serving."""
     from modelexpress.cross_topology.transfer import _rank_phase
 
@@ -52,6 +54,11 @@ def publish(model, adapter, identity, sessions, *, packed_down=False):
                 packed = pack_down(params, layout=down_layout(params))
                 registrations.update(packed)
                 extras["packed_down"] = packed_manifest(packed)
+            if finalized_parameters:
+                from .dense_snapshot import pack_source
+
+                arena, extras["dense"] = pack_source(model, tp)
+                registrations["mx_dense_snapshot"] = arena
             manager.initialize()
             metadata = manager.register_tensors(registrations, force_per_tensor=True)
         agents = adapter.all_gather_state(manager.agent_name)
@@ -116,6 +123,28 @@ def _read_ranges(src, dst, half, device):
     ]
 
 
+def _read_batches(ranges, limit=1 << 30):
+    """Keep the total per NIXL operation bounded, even after range coalescing."""
+    if limit <= 0:
+        raise ValueError("read limit must be positive")
+    batch = []
+    used = 0
+    for remote, local, size, device in ranges:
+        while size:
+            length = min(size, limit - used)
+            batch.append((remote, local, length, device))
+            used += length
+            if used == limit:
+                yield batch
+                batch = []
+                used = 0
+            remote += length
+            local += length
+            size -= length
+    if batch:
+        yield batch
+
+
 def _split_down(src, out, half, *, scale):
     from .expert_down import down_halves
 
@@ -151,7 +180,7 @@ def capture_parameters(layers, shapes, dtype_for, *, bind=getattr):
     return params
 
 
-def check_storage(model, params):
+def check_storage(model, params, *, aliases=None):
     owners = {p.untyped_storage().data_ptr() for p in params.values()}
     if len(owners) != len(params):
         raise ValueError("aliased finalized experts")
@@ -160,7 +189,9 @@ def check_storage(model, params):
         model.named_buffers(remove_duplicate=False),
     ):
         if name not in params and tensor.untyped_storage().data_ptr() in owners:
-            raise ValueError("aliased finalized experts")
+            if aliases and tensor is params.get(aliases.get(name)):
+                continue
+            raise ValueError(f"aliased finalized experts: {name}")
 
 
 class ExpertTransfer:
@@ -242,13 +273,16 @@ class ExpertTransfer:
                     ranges.extend(
                         _read_ranges(addr, self.params[name], self.half, self.device)
                     )
-            posted = manager.post_read_batch(
-                peer, ranges, mem_type="VRAM", local_mem_type="VRAM"
-            )
-            nbytes, count, _ = manager.await_read_batches([posted], timeout_seconds=60)
-            if count != len(ranges) or nbytes != sum(r[2] for r in ranges):
-                raise RuntimeError("incomplete finalized expert batch")
-            moved += nbytes
+            for batch in _read_batches(ranges):
+                posted = manager.post_read_batch(
+                    peer, batch, mem_type="VRAM", local_mem_type="VRAM"
+                )
+                nbytes, count, _ = manager.await_read_batches(
+                    [posted], timeout_seconds=60
+                )
+                if count != len(batch) or nbytes != sum(r[2] for r in batch):
+                    raise RuntimeError("incomplete finalized expert batch")
+                moved += nbytes
             for family, src in self.scratch.items():
                 dst = self.params[f"{prefix}.{family}"].detach().view(torch.uint8)
                 _split_down(src, dst, self.half, scale=family.endswith("scale"))

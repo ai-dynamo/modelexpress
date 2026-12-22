@@ -1993,6 +1993,19 @@ The target checks coverage before writing. Disable `verify_checksums` and
 `overlap_reads` when requesting GPU-only reads. Other targets can still
 consume the CPU publication by leaving optimization off.
 
+**Optional column tiling for dense layers.** When using the GPU checkpoint
+cache, set `gpu_cache_target_tp` on the source to the expected receiver TP
+(for example, 4 for TP2 to TP4). Both sides need `optimized_install` and
+`optimized_metadata`. Use a positive `gpu_cache_bytes` or `gpu_only` on
+the source. Leave `finalized_experts` disabled. Zero disables tiling.
+
+The source rearranges matching GPU mirrors so a receiver can read a
+column slice in one contiguous transfer per source. It needs temporary
+HBM for the largest local matrix being rearranged. The registered CPU
+checkpoint remains in its original order. Receivers with a different TP
+still plan from the published domains and can require more descriptors.
+Both endpoints need support for the compact column tile format.
+
 **Frozen expert donors.** This optional path requires a single source node,
 EP1, target TP twice the source TP, and aligned, uniformly shaped experts.
 MX inspects the installed quantization method and tensor geometry. Check
@@ -2014,6 +2027,23 @@ expert tensors. **This donor cannot serve inference.** Wait for
 `frozen GPU donor ready` on every rank. Keep the process and its weights
 unchanged until every reader has finished or exited. Stop the dedicated
 source process to release the registrations.
+
+**Finalized parameters on NVFP4.** For supported doubled-TP layouts,
+a frozen donor can also pack the remaining parameters and expert input
+scales. Use the same settings on both sides.
+
+```json
+{"optimized_install":true,"optimized_metadata":true,"finalized_experts":true,"gpu_only":true,"packed_down":true,"finalized_parameters":true}
+```
+
+This route needs SGLang 0.5.22, a compatible ModelOpt NVFP4 layout, and
+additional donor HBM for a packed copy of the local dense weights and
+scales. Replicas are packed once per source rank. Each target parameter
+must fit in the smaller of the staging budget and 1 GiB. The target reads
+only the frozen inventory. A missing inventory or unrecognized module
+fails the requested route before installation. Start a fresh receiver with
+compatible options if a different route is needed. For other quantization
+formats leave `finalized_parameters` off.
 
 By default the target reads the remaining inputs from DRAM. Add
 `gpu_only` on both sides to mirror those inputs in HBM. SGLang still

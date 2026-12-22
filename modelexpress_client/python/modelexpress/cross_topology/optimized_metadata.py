@@ -13,7 +13,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from modelexpress_rl.refit.reshard.slice_plan import Shard
 
 logger = logging.getLogger(__name__)
+_SNAPSHOT = "mx.finalized.v1"
 _FORMAT = "mx.row-shards.v1"
+_TILED = "mx.column-tiles.v1"
+
+
+def _format(part):
+    return _TILED if "column_tiles" in part.get("gpu_cache", {}) else _FORMAT
 
 
 def _encode(value):
@@ -60,7 +66,7 @@ def publish(manifest, adapter):
         for k, v in manifest.items()
         if k not in ("catalog", "tensors", "metadata", "regions")
     }
-    header.update(format=_FORMAT, catalog_hash=_digest(ordered))
+    header.update(format=_format(header), catalog_hash=_digest(ordered))
     part = dict(
         header,
         metadata=manifest["metadata"],
@@ -74,10 +80,21 @@ def publish(manifest, adapter):
     if len(hashes) != tp:
         raise ValueError("incomplete compact source group")
     part["generation"] = hashes
-    return {"compact-v2": _encode(part)}
+    responses = {"compact-v2": _encode(part)}
+    if "dense" in manifest.get("finalized", {}):
+        # A finalized receiver computes its own inventory. Retain the same
+        # source identity and lease, but omit all raw checkpoint bindings.
+        snapshot = dict(header, format=_SNAPSHOT)
+        snapshot.pop("gpu_cache", None)
+        hashes = list(adapter.all_gather_state(_digest(snapshot)))
+        if len(hashes) != tp:
+            raise ValueError("incomplete finalized source group")
+        snapshot["generation"] = hashes
+        responses[_SNAPSHOT] = _encode(snapshot)
+    return responses
 
 
-def _read(endpoint, limit, identity, deadline, reads):
+def _read(endpoint, limit, identity, deadline, reads, snapshot=False):
     started = time.monotonic()
     if started >= deadline:
         raise TimeoutError("metadata deadline elapsed")
@@ -85,7 +102,7 @@ def _read(endpoint, limit, identity, deadline, reads):
         endpoint,
         identity["group_id"],
         limit,
-        "compact-v2",
+        _SNAPSHOT if snapshot else "compact-v2",
         timeout=deadline - started,
     )
     if len(data) > limit:
@@ -93,7 +110,8 @@ def _read(endpoint, limit, identity, deadline, reads):
     received = time.monotonic()
     part = json.loads(data)
     decoded = time.monotonic()
-    if part.get("format") != _FORMAT or any(
+    expected = _SNAPSHOT if snapshot else _format(part)
+    if part.get("format") != expected or any(
         k not in part or part[k] != v for k, v in identity.items()
     ):
         raise ValueError("source checkpoint, config or group mismatch")
@@ -103,6 +121,7 @@ def _read(endpoint, limit, identity, deadline, reads):
     rank = part["rank"]
     if (
         type(rank) is not int
+        or len(generation) != part["tp"]
         or not 0 <= rank < len(generation)
         or generation[rank] != _digest(part)
     ):
@@ -120,14 +139,14 @@ def _read(endpoint, limit, identity, deadline, reads):
     return part
 
 
-def _fetch_parts(endpoints, limit, identity, reads):
+def _fetch_parts(endpoints, limit, identity, reads, *, snapshot=False):
     if not endpoints or not 0 < limit <= 256 * 1024**2:
         raise ValueError("invalid source endpoints or manifest size limit")
     deadline = time.monotonic() + 15
     pool = ThreadPoolExecutor(max_workers=min(4, len(endpoints)))
     try:
         futures = [
-            pool.submit(_read, url, limit, identity, deadline, reads)
+            pool.submit(_read, url, limit, identity, deadline, reads, snapshot)
             for url in endpoints
         ]
         parts = [f.result() for f in as_completed(futures, timeout=15)]
@@ -139,6 +158,7 @@ def _fetch_parts(endpoints, limit, identity, reads):
         or p["tp"] != len(parts)
         or p["generation"] != parts[0]["generation"]
         or p["catalog_hash"] != parts[0]["catalog_hash"]
+        or p.get("publication_id") != parts[0].get("publication_id")
         for i, p in enumerate(parts)
     ) or len({p["agent"] for p in parts}) != len(parts):
         raise ValueError("mixed or incomplete compact checkpoint publication")
@@ -201,6 +221,10 @@ def _decode(parts, budget):
         mirrors = _cache_regions(part, regions)
         if mirrors and any(p["agent"] == cache_session(part["agent"]) for p in parts):
             raise ValueError("checkpoint cache session collision")
+        tiles = part.get("gpu_cache", {}).get("column_tiles", {})
+        if not isinstance(tiles, dict):
+            raise TypeError("invalid column tile catalog")
+        tiles = tiles.copy()
         previous = -1
         cache = {}
         for ordinal, addr, digest in part.pop("bindings"):
@@ -221,11 +245,43 @@ def _decode(parts, budget):
             if base in mirrors:
                 addr = mirrors[base] + (addr - base)
                 session = cache_session(session)
-            domains[name].append(Shard(offset, local, session, addr, size, digest))
+            if name not in tiles:
+                domains[name].append(Shard(offset, local, session, addr, size, digest))
+                continue
+            count = tiles.pop(name)
+            if (
+                base not in mirrors
+                or len(local) != 2
+                or type(count) is not int
+                or not 2 <= count <= 64
+                or local[1] % count
+            ):
+                raise ValueError("invalid cached column partition")
+            rows, width = local[0], local[1] // count
+            for i in range(count):
+                domains[name].append(
+                    Shard(
+                        (offset[0], i * width),
+                        (rows, width),
+                        session,
+                        addr + i * rows * width * size,
+                        size,
+                    )
+                )
+        if tiles:
+            raise ValueError("unbound cached column partition")
     checked = set()
     for name, shape in shapes.items():
         validate_domains(shape, domains[name], dtypes[name].itemsize, checked=checked)
     return specs, shapes, dtypes, domains
+
+
+def fetch_snapshot(endpoints, limit, identity, reads):
+    """Read only the frozen GPU inventory under the normal source leases."""
+    parts = _fetch_parts(endpoints, limit, identity, reads, snapshot=True)
+    if any("dense" not in part.get("finalized", {}) for part in parts):
+        raise ValueError("incomplete finalized parameter group")
+    return parts
 
 
 def fetch(

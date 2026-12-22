@@ -54,7 +54,19 @@ def _serialized_mxfp4(checkpoint):
     return True
 
 
-def checkpoint_quantization(model_config):
+def _static_fp8_kv(scheme):
+    # ModelOpt can declare static FP8 attention while serializing NVFP4
+    # experts. Only expert transforms are bypassed. SGLang initializes KV.
+    return (
+        isinstance(scheme, dict)
+        and scheme.keys() == {"dynamic", "num_bits", "type"}
+        and scheme["dynamic"] is False
+        and scheme["num_bits"] == 8
+        and scheme["type"] == "float"
+    )
+
+
+def checkpoint_quantization(model_config, *, finalized_experts=False):
     quantization = getattr(model_config, "quantization", None)
     config = model_config.hf_config
     checkpoint = getattr(config, "quantization_config", None)
@@ -77,7 +89,13 @@ def checkpoint_quantization(model_config):
             quantization == "modelopt_fp4"
             and checkpoint.get("quant_method") in ("modelopt", "modelopt_fp4")
             and checkpoint.get("quant_algo") == "NVFP4"
-            and checkpoint.get("kv_cache_scheme") in (None, "auto")
+            and (
+                checkpoint.get("kv_cache_scheme") in (None, "auto")
+                or (
+                    finalized_experts
+                    and _static_fp8_kv(checkpoint.get("kv_cache_scheme"))
+                )
+            )
             and checkpoint.get("kv_cache_quant_algo") in (None, "auto")
         ):
             return quantization
@@ -152,7 +170,10 @@ def _try_selective_install(adapter, model, stream, quantization):
                         batch_scales=stream.batch_scales,
                     )
                     if stream.gpu_parts and len(stream.gpu_parts) * 2 == tp:
-                        from .nvfp4_finalized import FinalizedExperts
+                        from .nvfp4_finalized import (
+                            FinalizedExperts,
+                            _unused_prediction_inputs,
+                        )
 
                         finalized = FinalizedExperts(
                             model,
@@ -162,6 +183,14 @@ def _try_selective_install(adapter, model, stream, quantization):
                             tp,
                             packed_down=stream.packed_down,
                         )
+                        if stream.gpu_only and stream.host_inputs:
+                            unused = _unused_prediction_inputs(
+                                model, stream.host_inputs - finalized.replaced
+                            )
+                            logger.info(
+                                "CROSS_TOPOLOGY skipped NextN inputs=%d", len(unused)
+                            )
+                            finalized.replaced.update(unused)
                 except (ImportError, UnsupportedReshard) as exc:
                     logger.info("CROSS_TOPOLOGY keeping native expert copies: %s", exc)
         elif stream.shapes and all(
@@ -182,8 +211,12 @@ def _try_selective_install(adapter, model, stream, quantization):
         reason = "node sharing requires replicated inputs"
     if stream.gpu_only is True:
         replaced = finalized.replaced if finalized else set()
-        if stream.host_inputs - replaced:
-            error = "gpu_only requires GPU coverage of every remaining checkpoint input"
+        missing = stream.host_inputs - replaced
+        if missing and error is None:
+            error = reason or (
+                "gpu_only requires GPU coverage of every remaining checkpoint input"
+                f" (first missing: {min(missing)})"
+            )
     route = ("direct", 0)
     if windows:
         # Compare keys, not offsets. Each TP rank requests different rows.
@@ -232,9 +265,10 @@ def _try_selective_install(adapter, model, stream, quantization):
         return False
     install(stream, *plan)
     logger.info(
-        "CROSS_TOPOLOGY direct install bytes=%d descriptors=%d",
+        "CROSS_TOPOLOGY direct install bytes=%d descriptors=%d padded_rows=%d",
         stream.transport.bytes_moved,
         len(plan[1]),
+        sum(plan[2].values()),
     )
     return True
 
@@ -290,7 +324,9 @@ def load_cross_topology(model, load_config, model_config, device_config, raw_opt
             "checkpoint_revision": options["checkpoint_revision"],
             "group_id": options["group_id"],
             "model_dtype": str(model_config.dtype),
-            "quantization": checkpoint_quantization(model_config),
+            "quantization": checkpoint_quantization(
+                model_config, finalized_experts=transfer._finalized_enabled(options)
+            ),
         }
 
     # A worker can bind its own interface, but all ranks must enter the
@@ -308,6 +344,11 @@ def _install(model, adapter, native_identity, options, identity):
     if options["role"] == "source":
         with _rank_phase(adapter, "source policy"):
             features = transfer._features(options)
+            if (
+                features["finalized_parameters"]
+                and identity["quantization"] != "modelopt_fp4"
+            ):
+                raise ValueError("finalized_parameters requires ModelOpt NVFP4")
         cache_filter = None
         if features["gpu_only"] and features["finalized_experts"]:
             from .expert_rows import cache_input
@@ -330,6 +371,7 @@ def _install(model, adapter, native_identity, options, identity):
                 identity,
                 frozen_registrations,
                 packed_down=features["packed_down"],
+                finalized_parameters=features["finalized_parameters"],
             ) as publication:
                 source = transfer._publish(
                     capture, adapter, options, dict(identity, finalized=publication)
@@ -339,7 +381,9 @@ def _install(model, adapter, native_identity, options, identity):
             logger.info("CROSS_TOPOLOGY frozen GPU donor ready")
             threading.Event().wait()
         else:
-            source = transfer._publish(capture, adapter, options, identity)
+            source = transfer._publish(
+                capture, adapter, options, identity, model=result.model
+            )
             source.attach(result.model)
     else:
         optimized = _target_policy(adapter, options)
@@ -347,7 +391,12 @@ def _install(model, adapter, native_identity, options, identity):
             _rank_phase(adapter, "target receive"),
             transfer.receiving(adapter, options, identity) as stream,
         ):
-            if not optimized or not _try_selective_install(
+            snapshot = transfer._feature(options, "finalized_parameters")
+            if snapshot:
+                from .nvfp4_finalized import install_snapshot
+
+                install_snapshot(adapter, result.model, stream)
+            elif not optimized or not _try_selective_install(
                 adapter, result.model, stream, identity["quantization"]
             ):
                 overlap = (
@@ -362,6 +411,13 @@ def _install(model, adapter, native_identity, options, identity):
             )
         del stream
         with _rank_phase(adapter, "target postprocessing"):
+            if snapshot:
+                # Direct copies bypass model.load_weights, including its hook
+                # that derives attention buffers before quantization.
+                from .adapter import capture_tensor_attrs
+
+                with capture_tensor_attrs(adapter.accelerator_backend):
+                    result = adapter._post_load_weights(result)
             if finalized:
                 result = finalized.postprocess(adapter, result)
             else:

@@ -380,3 +380,111 @@ def test_layout_from_runtime_without_model_config(
     layer.intermediate_size_per_partition -= 1
     with pytest.raises(ValueError, match="unqualified"):
         gpu._layers(model, tp)
+
+
+def test_frozen_donor_accepts_only_exact_swizzled_scale_aliases(monkeypatch):
+    model = torch.nn.Module()
+    layer = model.experts = torch.nn.Module()
+    params = {}
+    for proj in ("w13", "w2"):
+        scale = torch.nn.Parameter(torch.ones(4), requires_grad=False)
+        setattr(layer, f"{proj}_weight_scale", scale)
+        setattr(layer, f"{proj}_blockscale_swizzled", scale)
+        params[f"experts.{proj}_weight_scale"] = scale
+    monkeypatch.setattr(gpu, "_layers", lambda *_: ({"experts": layer}, 5, 512, 256))
+    monkeypatch.setattr(gpu, "_parameters", lambda *_: params)
+    assert gpu.capture(model, 4)[1] == params
+    with pytest.raises(ValueError, match="aliased"):
+        finalized.check_storage(model, params)
+    layer.w2_blockscale_swizzled = layer.w13_weight_scale
+    with pytest.raises(ValueError, match="aliased"):
+        gpu.capture(model, 4)
+    layer.w2_blockscale_swizzled = torch.nn.Parameter(layer.w2_weight_scale.view(-1))
+    with pytest.raises(ValueError, match="aliased"):
+        gpu.capture(model, 4)
+
+
+def test_read_batches_preserve_source_and_destination_offsets():
+    ranges = [(100, 20, 3, 1), (103, 23, 15, 1), (300, 500, 6, 2)]
+    assert list(finalized._read_batches(ranges, limit=8)) == [
+        [(100, 20, 3, 1), (103, 23, 5, 1)],
+        [(108, 28, 8, 1)],
+        [(116, 36, 2, 1), (300, 500, 6, 2)],
+    ]
+
+
+def test_large_expert_read_uses_separate_operations():
+    gib = 1 << 30
+    ranges = [(100, 200, 2 * gib + 1, 0)]
+    batches = list(finalized._read_batches(ranges))
+    assert [sum(r[2] for r in batch) for batch in batches] == [gib, gib, 1]
+    assert batches[-1] == [(100 + 2 * gib, 200 + 2 * gib, 1, 0)]
+
+
+def test_gpu_coverage_excludes_only_declared_nextn_suffix():
+    model = SimpleNamespace(
+        config=SimpleNamespace(num_hidden_layers=2, num_nextn_predict_layers=1),
+        model=SimpleNamespace(start_layer=0, end_layer=2, layers=[None, None]),
+    )
+    names = {f"model.layers.{i}.mlp.experts.0.up_proj.weight" for i in range(4)}
+    names.update({"model.layers.2", "other.layers.2.input", "model.layers.foo.input"})
+    assert gpu._unused_prediction_inputs(model, names) == {
+        "model.layers.2.mlp.experts.0.up_proj.weight"
+    }
+    model.model.layers.append(None)
+    assert not gpu._unused_prediction_inputs(model, names)
+    model.model.layers.pop()
+    model.model.end_layer = 1
+    assert not gpu._unused_prediction_inputs(model, names)
+    model.model.end_layer = 2
+    model.config.num_nextn_predict_layers = 0
+    assert not gpu._unused_prediction_inputs(model, names)
+
+
+@pytest.mark.parametrize("failure", ["peer", "dense", "expert", None])
+def test_full_inventory_voted_before_writes_and_retained_on_failure(
+    monkeypatch, failure
+):
+    from modelexpress.engines.sglang import dense_snapshot
+
+    expert = Mock()
+    dense = Mock()
+    adapter = Mock()
+    adapter.all_gather_state.side_effect = lambda x: [
+        x,
+        "remote planning error" if failure == "peer" else None,
+    ]
+    stream = SimpleNamespace(
+        manager=Mock(),
+        device="cpu",
+        packed_down=True,
+        gpu_parts={},
+        gpu_read_in_flight=False,
+        complete=False,
+        finalized=None,
+    )
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+    monkeypatch.setattr(gpu, "FinalizedExperts", lambda *a, **k: expert)
+    monkeypatch.setattr(dense_snapshot, "DenseWeights", lambda *a: dense)
+    if failure == "peer":
+        with pytest.raises(ValueError, match="remote planning error"):
+            gpu.install_snapshot(adapter, Mock(), stream)
+        expert.transfer.assert_not_called()
+        dense.install.assert_not_called()
+        assert not stream.gpu_read_in_flight and not stream.complete
+    elif failure:
+        if failure == "expert":
+            expert.transfer.side_effect = TimeoutError
+        else:
+            dense.install.side_effect = TimeoutError
+        with pytest.raises(TimeoutError):
+            gpu.install_snapshot(adapter, Mock(), stream)
+        assert stream.finalized is expert and expert.dense is dense
+        assert stream.gpu_read_in_flight and not stream.complete
+    else:
+        gpu.install_snapshot(adapter, Mock(), stream)
+        expert.transfer.assert_called_once_with(
+            stream.manager, stream.device, peer=expert.bind_peer.return_value
+        )
+        dense.install.assert_called_once_with(stream)
+        assert stream.complete and not stream.gpu_read_in_flight
