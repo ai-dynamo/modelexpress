@@ -829,7 +829,8 @@ class _VllmInstaller(EngineInstaller):
             execution.finish()
             self._tied_input_peak_bytes = execution.tied_input_peak_bytes
 
-        self._reload(load)
+        with refit_span("installation", duration_key="mapped_replay_and_reload_s"):
+            self._reload(load)
         # Synchronization is paid once per install, separately from per-layer work.
         with refit_span("post_install"):
             self._synchronize()

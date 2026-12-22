@@ -26,6 +26,7 @@ from contextlib import nullcontext
 from typing import Any
 
 from .. import refit_collective_pb2 as pb
+from ..refit.timing import refit_span
 from . import envs
 from .backend import (
     _QUARANTINED_REFIT_BUFFERS,
@@ -1018,7 +1019,11 @@ class RefitClientGenerator(_RefitClientBase):
 
     def _install_oldest(self, half: NcclM2nReceiver) -> None:
         layer_group_id = self._unfinished.popleft()
-        half.wait_weights(layer_group_id)
+        with refit_span(
+            "receive_sync", duration_key="collective_receive_wait_s",
+            accumulate_metadata=True,
+        ):
+            half.wait_weights(layer_group_id)
         self._loader.install(layer_group_id)
 
     def update_weights(
@@ -1028,7 +1033,12 @@ class RefitClientGenerator(_RefitClientBase):
         if self._loader is None:
             raise RuntimeError("initialize must run before update_weights")
         try:
-            half.issue_weights(layer_group_id)
+            with refit_span(
+                "wire_transfer", duration_key="collective_issue_s",
+                accumulate_metadata=True,
+                metadata={"scope": "host submission, including window drains; not pure NIC time"},
+            ):
+                half.issue_weights(layer_group_id)
             self._unfinished.append(layer_group_id)
             while len(self._unfinished) >= self._pipeline_depth:
                 self._install_oldest(half)

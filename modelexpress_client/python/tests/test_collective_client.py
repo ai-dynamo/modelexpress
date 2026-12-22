@@ -1108,6 +1108,8 @@ class TestRefitRound:
         assert ("start", "v1") in engine.calls
 
     def test_a_generator_round_installs_each_group_then_finishes(self, fake_nccl):
+        from modelexpress_rl.refit.timing import RefitTimingRecorder, use_refit_timing
+
         engine = FakeEngine()
         client = RefitClientGenerator(
             rendezvous=FakeRendezvous(),
@@ -1122,8 +1124,13 @@ class TestRefitRound:
         client.initialize(engine)
         client.compute_plan()
         client.start_weight_update("v1", "op1")
-        client.update_weights("v1")
-        client.finish_weight_update("v1")
+        timing = RefitTimingRecorder(backend="nccl_m2n", version="v1")
+        with use_refit_timing(timing):
+            client.update_weights("v1")
+            client.finish_weight_update("v1")
+        stages = timing.as_dict()["stages"]
+        assert stages["wire_transfer"]["count"] == 1
+        assert stages["receive_sync"]["count"] == 1
         assert ("install", 0) in engine.calls
         assert ("finish",) in engine.calls
         assert fake_nccl == ["reshard", "broadcast"]

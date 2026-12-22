@@ -70,19 +70,48 @@ The `LocalParamSpec` objects remain stable while their buffers change. Call
 Geometry or source-dtype changes require a new group. CPU staging, multi-axis
 meshes, partial and strided placements are rejected.
 
-`VllmCollectiveLoader` receives full source tensors on every generator and uses
+`VllmCollectiveLoader` captures the source slices needed by each generator and uses
 the existing MX vLLM source-replay installer, including native-to-HF conversion,
 coverage checks, layerwise reload and graph-bound storage preservation. This
-avoids maintaining another vLLM loader in the framework. Every generator needs
-GPU memory for the entire logical update; `max_receive_bytes` rejects updates
-that exceed the requested budget. It does not enable bounded streaming.
+avoids maintaining another vLLM loader in the framework.
+
+For selective receives, construct loaders with their pool-wide `rank` and
+`defer_allocation=True`. Collect `describe_receives()` from every worker and call
+`VllmCollectiveLoader.negotiate_receives(source_layout, descriptions)`. Pass the
+result to `configure_receives()` on every publisher and loader **before** session
+preparation. All ranks then digest the same destination placements. Missing,
+duplicate or stale descriptions fail negotiation; a loader also verifies that
+its receive region contains every captured source read before allocating memory.
+
+Negotiation selects regular one-axis shards, including TP slices across grouped
+expert tensors and replicated TP pools. Contiguous groups of replicated KV heads
+are representable as well. Sources that do not fit a regular placement retain
+replicated receives, so unsupported selectivity cannot omit weights. Without
+negotiation, receives remain fully replicated. `max_receive_bytes` applies to the
+actual local buffers, including any replicated sources. Buffers and captured
+source views are reused across updates; changing the plan requires a new group.
+This is full-update staging, not bounded streaming or direct placement into live
+kernel tensors. The installer retains post-load processing and graph-address
+restoration. It skips initialization only for contiguous load buffers whose
+captured writes prove complete, disjoint coverage, with no epilogues or overlapping
+aliases. Other buffers retain zeroing, including padding.
+
 Quantized models are rejected. Use exactly one layer group containing all names.
 
 These are initial full-update adapters, not a qualification of every FSDP/vLLM
 model or topology. Frameworks must keep engines paused through installation,
 use fixed membership, dispatch all ranks concurrently and qualify their model
-before deployment. Selective receive shards, bounded buffers and Megatron
-layouts remain separate work.
+before deployment. Bounded buffers, arbitrary rank permutations and multi-axis
+selective receives remain separate work. The selective path needs model-level GPU
+qualification before deployment.
+
+With a `RefitTimingRecorder` active, collective submission contributes to
+`wire_transfer` and completion waits to `receive_sync`. Their sum measures the
+host-observed transfer stage, including submission and window drains; it is not
+pure NIC time. The mapped replay and layerwise reload contribute to `installation`,
+and the final device synchronization to `post_install`. Their sum measures completed
+installation. These boundaries do not overlap. Report the logical local receive
+bytes separately from NIC counters and keep cold negotiation outside warm timings.
 
 ## Refit service and version model
 

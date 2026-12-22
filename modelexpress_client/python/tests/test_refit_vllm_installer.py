@@ -2701,6 +2701,28 @@ def test_layer_replay_processes_weights_and_preserves_storage(monkeypatch, strea
     assert events == ["process", "commit", "reset"]
 
 
+@pytest.mark.parametrize("case", ["full", "split", "padding", "overlap", "epilogue", "alias", "strided"])
+def test_zero_elision_requires_complete_disjoint_destination_writes(case):
+    from modelexpress_rl.inference.engines.vllm.install_plan import _full_overwrites
+    from modelexpress_rl.refit.reshard.types import CaptureResult, RecordedCopy
+
+    first = RecordedCopy("source", (), "weight", 0, (2, 4), (4, 1), torch.float32)
+    capture = CaptureResult(copies=[first], destination_layouts={"weight": ((2, 4), (4, 1))})
+    groups = ()
+    if case in ("split", "padding", "overlap"):
+        first.dest_shape = (2, 2)
+        if case != "padding":
+            capture.copies.append(RecordedCopy("source2", (), "weight", 2 if case == "split" else 0,
+                                               (2, 2), (4, 1), torch.float32))
+    elif case == "epilogue":
+        first.epilogue = (("reads_unwritten_destination", (), ()),)
+    elif case == "alias":
+        groups = (("weight", "alias"),)
+    elif case == "strided":
+        capture.destination_layouts["weight"] = ((2, 4), (8, 1))
+    assert _full_overwrites(capture, groups) == (frozenset({"weight"}) if case in ("full", "split") else frozenset())
+
+
 def test_staged_rejects_incomplete_live_coverage_before_copy(monkeypatch):
     _install_fake_vllm(monkeypatch, lambda _model: None)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda _device: None)

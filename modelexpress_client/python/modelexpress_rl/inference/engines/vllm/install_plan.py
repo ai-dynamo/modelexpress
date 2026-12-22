@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import copy
+from math import prod
 from dataclasses import dataclass, field
 from collections.abc import Callable
 
@@ -21,6 +22,12 @@ from weakref import ref
 from uuid import UUID
 
 from modelexpress_rl.refit.reshard.types import _connected_groups
+from modelexpress_rl.refit.reshard.slice_plan import (
+    _row_major_strides,
+    _view_to_box_perm,
+    intersect,
+)
+from modelexpress_rl.refit.reshard.types import UnsupportedReshard
 
 if TYPE_CHECKING:
     from .installer import _ParameterAliases
@@ -34,6 +41,44 @@ def _tensor_geometry(tensor):
         tensor.device,
         tensor.data_ptr(),
     )
+
+
+def _full_overwrites(capture, overlap_groups=()):
+    """Prove complete, disjoint writes before omitting load-buffer zeroing.
+
+    Padding, overlapping aliases, epilogues and non-contiguous owners retain
+    their existing initialization. The proof runs once with geometry capture.
+    """
+    excluded = {name for group in overlap_groups for name in group}
+    writes = {}
+    for recorded in capture.copies:
+        writes.setdefault(recorded.param_name, []).append(recorded)
+    complete = set()
+    for name, copies in writes.items():
+        if name in excluded or any(item.epilogue for item in copies):
+            continue
+        layout = capture.destination_layouts.get(name)
+        if layout is None:
+            continue
+        shape, stride = layout
+        if tuple(stride) != tuple(_row_major_strides(shape)):
+            continue
+        if sum(prod(item.dest_shape) for item in copies) != prod(shape):
+            continue
+        boxes = []
+        for item in copies:
+            try:
+                box, _ = _view_to_box_perm(
+                    item.dest_offset, item.dest_shape, item.dest_stride, shape
+                )
+            except UnsupportedReshard:
+                break
+            if any(intersect(box, previous) is not None for previous in boxes):
+                break
+            boxes.append(box)
+        else:
+            complete.add(name)
+    return frozenset(complete)
 
 
 @dataclass(frozen=True, eq=False)
@@ -157,6 +202,7 @@ class SourceInstallPlan:
     persistent_names: frozenset[str]
     cache_key: tuple
     capture_result: tuple
+    full_overwrites: frozenset[str] = frozenset()
 
     @classmethod
     def compile(
@@ -188,6 +234,7 @@ class SourceInstallPlan:
             persistent_names,
             cache_key,
             copy.deepcopy(capture_result),
+            _full_overwrites(capture, engine.runtime.overlap_groups),
         )
 
     def new_execution(
@@ -424,7 +471,17 @@ class _InstallExecution:
         targets = {leaf: getattr(layer, leaf) for _, leaf, _ in owner.parameters}
         for name, leaf, canonical in owner.parameters:
             if name == canonical and canonical not in self._captured.persistent_names:
-                targets[leaf].data.zero_()
+                target = targets[leaf]
+                layout = (
+                    self._captured.capture_result[0].destination_layouts.get(name)
+                    if self._captured.capture_result else None
+                )
+                overwritten = (
+                    name in self._captured.full_overwrites
+                    and layout == (tuple(target.shape), tuple(target.stride()))
+                )
+                if not overwritten:
+                    target.data.zero_()
         self._replay_started[owner] = (persistent, targets)
 
     def _process_owner(self, owner, persistent):
