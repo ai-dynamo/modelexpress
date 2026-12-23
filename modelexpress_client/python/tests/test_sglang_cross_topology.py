@@ -937,13 +937,13 @@ def test_static_fp8_kv_requires_finalized_nvfp4(change):
         quantization="modelopt_fp4",
         hf_config=SimpleNamespace(quantization_config=checkpoint),
     )
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="serialized ModelOpt NVFP4"):
         checkpoint_quantization(config)
-    if not change:
-        assert checkpoint_quantization(config, finalized_experts=True) == "modelopt_fp4"
-    else:
-        with pytest.raises(ValueError):
+    if change:
+        with pytest.raises(ValueError, match="serialized ModelOpt NVFP4"):
             checkpoint_quantization(config, finalized_experts=True)
-    checkpoint["kv_cache_quant_algo"] = "NVFP4"
-    with pytest.raises(ValueError):
-        checkpoint_quantization(config, finalized_experts=True)
+    else:
+        assert checkpoint_quantization(config, finalized_experts=True) == "modelopt_fp4"
+        checkpoint["kv_cache_quant_algo"] = "NVFP4"
+        with pytest.raises(ValueError, match="serialized ModelOpt NVFP4"):
+            checkpoint_quantization(config, finalized_experts=True)

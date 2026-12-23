@@ -1654,8 +1654,10 @@ layout. Each read binds the current source session and destination address.
 With target `prefetch` enabled, selective expert reads can post one batch while
 SGLang installs the preceding batch. Two aligned windows share the receive
 arena. A large input uses the arena alone. The read deadline includes time
-spent installing the previous batch. Early exit drains the pending read and
-keeps the session and registrations alive if installation is incomplete.
+spent installing the previous batch. MX polls for completion before timing
+out any remaining handles. Early exit drains pending reads. A preparation
+failure releases the lease if no DMA is outstanding. An unconfirmed READ
+keeps the lease, registrations and buffers alive.
 
 An optional `gpu_cache_bytes` source budget mirrors immutable checkpoint
 arenas in VRAM. MX registers both memory types under the same NIXL agent
@@ -1673,7 +1675,8 @@ and dtypes. MX checks registration bounds, agent identities and the layout
 before reading. All target ranks agree on a route before GPU writes.
 A receiver with `optimized_install` disabled uses the CPU checkpoint.
 
-Each finalized GPU read operation covers at most 1 GiB. Separate operations
+`cross_topology/gpu_reads.py` bounds each finalized expert or dense GPU
+read by both `max_batch_descriptors` and 1 GiB. Separate operations
 bound the read size even if the transport coalesces neighboring ranges.
 On GB200, some multi-GiB layer reads returned stale W2 bytes immediately
 after completion. The cap mitigates that behavior. Completion counts alone
@@ -1750,9 +1753,10 @@ for dense weights at any TP size. A missing mapping fails the group vote.
 
 The hybrid target can instead overlap a dedicated expert agent with CPU
 reads, joining both lanes before postprocessing. A separate hybrid mode
-in `node_sharing.py` checks physical host and GPU membership, divides each
+in `cross_topology/node_sharing.py` checks physical host and GPU membership, divides each
 eligible replicated window among local peers and gathers it in place.
-Ranks vote on the window before exchange. Unaligned windows stay private.
+Ranks agree on expert installation before entering node collectives and
+vote on each window before exchange. Unaligned windows stay private.
 Both modes preserve the registered CPU representation for native receivers.
 
 There is no source weight all-gather. See the

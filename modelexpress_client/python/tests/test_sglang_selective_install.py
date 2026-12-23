@@ -573,3 +573,27 @@ def test_observed_padding_only(inputs, mode):
         with pytest.raises(UnsupportedReshard):
             selective.plan_install(model, stream, load)
         assert torch.all(model.table == 123)
+
+
+def test_nested_loader_state_requires_native_replay(inputs, dense_adapter):
+    class Stateful(Rank):
+        def load_weights(self, weights):
+            super().load_weights(weights)
+            self.cache["state"][0]["ready"] = True
+
+    model = Stateful()
+    model.cache = {"state": ({"ready": False},)}
+    model.cache["cycle"] = model.cache
+    _, stream = inputs
+    assert not cross._try_selective_install(dense_adapter, model, stream, None)
+    assert not model.cache["state"][0]["ready"]
+    assert not stream.started and not stream.transport.bytes_moved
+
+
+def test_padded_experts_keep_full_checkpoint(monkeypatch):
+    stream, prepare, _, experts, _, _ = _packed_expert(monkeypatch, rank=1)
+    loader = experts.w13_weight.weight_loader
+    experts.w13_weight = torch.zeros(4, 16, 4, dtype=torch.uint8)
+    experts.w13_weight.weight_loader = loader
+    prepare()
+    assert not stream.windows and not stream.started

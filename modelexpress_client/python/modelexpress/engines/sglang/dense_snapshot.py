@@ -265,56 +265,43 @@ class DenseWeights:
 
     @torch.no_grad()
     def install(self, stream):
-        from modelexpress_rl.refit.reshard.transport.base import ReadDescriptor
-        from modelexpress_rl.refit.reshard.transport.nixl import NixlReshardTransport
+        from modelexpress.cross_topology.gpu_reads import (
+            read_gpu_ranges,
+            registered_destinations,
+        )
 
         started = time.perf_counter()
         manager = stream.manager
-        transport = NixlReshardTransport(
-            manager,
-            {self.agent: self.peer},
-            {self.agent: self.device},
-            mem_type="VRAM",
-            local_mem_type="VRAM",
-            timeout_seconds=60,
-        )
+        moved = 0
         cap = self.capacity
         self.scratch = torch.empty(cap, device=stream.device, dtype=torch.uint8)
         torch.cuda.synchronize()
-        manager.register_additional_tensors({"mx-dense-window": self.scratch})
         batches = 0
-        for batch in _batches(
-            self.entries, self.half, cap, stream.max_batch_descriptors
-        ):
-            reads = [
-                ReadDescriptor(
-                    self.agent,
-                    self.addr + remote,
-                    self.scratch.data_ptr() + offset,
-                    size,
-                )
-                for _, remote, offset, size in batch
-            ]
-            expected = transport.bytes_moved + sum(x.nbytes for x in reads)
-            expected_reads = transport.reads_issued + len(reads)
-            transport.read(reads)
-            if (
-                transport.bytes_moved != expected
-                or transport.reads_issued != expected_reads
+        with registered_destinations(manager, {"mx-dense-window": self.scratch}):
+            for batch in _batches(
+                self.entries, self.half, cap, stream.max_batch_descriptors
             ):
-                raise RuntimeError("incomplete dense GPU read")
-            for tensor, _, offset, size in batch:
-                view = self.scratch.narrow(0, offset, size).view(tensor.dtype)
-                tensor.copy_(view.view_as(tensor))
-            torch.cuda.synchronize()
-            batches += 1
-        manager.deregister_tensors(["mx-dense-window"])
+                reads = [
+                    (
+                        self.addr + remote,
+                        self.scratch.data_ptr() + offset,
+                        size,
+                        self.device,
+                    )
+                    for _, remote, offset, size in batch
+                ]
+                moved += read_gpu_ranges(stream, manager, self.peer, reads)
+                for tensor, _, offset, size in batch:
+                    view = self.scratch.narrow(0, offset, size).view(tensor.dtype)
+                    tensor.copy_(view.view_as(tensor))
+                torch.cuda.synchronize()
+                batches += 1
         self.scratch = None
         logger.info(
             "CROSS_TOPOLOGY dense GPU tensors=%d bytes=%d batches=%d seconds=%.6f",
             len(self.entries),
-            transport.bytes_moved,
+            moved,
             batches,
             time.perf_counter() - started,
         )
-        return transport.bytes_moved
+        return moved

@@ -27,15 +27,13 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from . import envs
-from . import p2p_pb2
-from . import ucx_utils
-from .metrics import metrics as transfer_metrics
+from . import envs, p2p_pb2, ucx_utils
 from ._nixl import load_nixl_api
 from .accelerators import (
     AcceleratorBackend,
     CudaAcceleratorBackend,
 )
+from .metrics import metrics as transfer_metrics
 from .types import ManifestMismatchError, TensorDescriptor
 
 if TYPE_CHECKING:
@@ -1049,19 +1047,6 @@ class NixlTransferManager:
         waited_on_something = bool(pending)
         wait_start = time.perf_counter()
         while pending:
-            if (
-                timeout_seconds is not None
-                and time.perf_counter() - wait_start >= timeout_seconds
-            ):
-                self._data_plane_error = (
-                    f"{label} timed out after {timeout_seconds:.1f}s with "
-                    f"{len(pending)} transfer(s) outstanding and no error status "
-                    f"from NIXL"
-                )
-                transfer_metrics.record_nixl_error("timeout")
-                raise TimeoutError(
-                    f"{label} timed out with {len(pending)} transfer(s) outstanding"
-                )
             still_pending = []
             for handle in pending:
                 status = self._agent.check_xfer_state(handle)
@@ -1072,6 +1057,21 @@ class NixlTransferManager:
                     transfer_metrics.record_nixl_error("status_error")
                     raise RuntimeError(f"{label} failed with status {status}")
                 still_pending.append(handle)
+            # A prefetch may already be complete when its caller resumes.
+            if (
+                still_pending
+                and timeout_seconds is not None
+                and time.perf_counter() - wait_start >= timeout_seconds
+            ):
+                self._data_plane_error = (
+                    f"{label} timed out after {timeout_seconds:.1f}s with "
+                    f"{len(still_pending)} transfer(s) outstanding and no error status "
+                    f"from NIXL"
+                )
+                transfer_metrics.record_nixl_error("timeout")
+                raise TimeoutError(
+                    f"{label} timed out with {len(still_pending)} transfer(s) outstanding"
+                )
             if len(still_pending) == len(pending):
                 time.sleep(0.001)
             pending = still_pending
@@ -1191,7 +1191,7 @@ class NixlTransferManager:
             return False
         try:
             self._agent.remove_remote_agent(remote_agent_name)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - best-effort peer teardown
             # NOT_FOUND is expected if the peer was already invalidated, e.g. it
             # sent us NIXLCOMM:INVL on its way out.
             logger.warning(

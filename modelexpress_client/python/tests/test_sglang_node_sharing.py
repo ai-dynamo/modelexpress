@@ -10,8 +10,8 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from modelexpress.cross_topology import node_sharing as sharing
 from modelexpress.cross_topology import transfer as ct
-from modelexpress.engines.sglang import node_sharing as sharing
 from modelexpress_rl.refit.reshard.transport.base import (
     InMemoryReferenceTransport,
     ReadDescriptor,
@@ -120,9 +120,6 @@ def _stream(adapter):
         max_staging_bytes=128,
     )
     stream.transport = InMemoryReferenceTransport()
-    from modelexpress.engines.sglang.node_sharing import shared_iterator
-
-    stream.shared_iterator = shared_iterator
     stream.share_adapter = adapter
     stream.generation = "fresh"
     return stream, tensors

@@ -23,6 +23,8 @@ logger = logging.getLogger(__name__)
 
 _PREFILL_BUCKETS = ("4", "8", "12", "24", "64", "128", "256", "512", "1024", "2048")
 _GRAPH_OVERRIDES = {
+    # Let SGLang resolve its own file settings without a CLI override.
+    "--config",
     "--cuda-graph-bs-prefill",
     "--cuda-graph-max-bs-prefill",
     "--cuda-graph-config",

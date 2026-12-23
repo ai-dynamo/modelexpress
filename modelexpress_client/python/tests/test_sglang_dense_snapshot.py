@@ -121,7 +121,7 @@ def source(runtime, tp):
 def receiver():
     manager = Mock()
 
-    def read(*, ranges, remote_agent_name, **kwargs):
+    def read(remote_agent_name, ranges, **kwargs):
         for src, dst, n, dev in ranges:
             assert remote_agent_name == f"rank{dev}"
             ctypes.memmove(dst, src, n)

@@ -47,7 +47,7 @@ def _probe(module, path, shard, window, dtype):
         or not isinstance(param, torch.Tensor)
         or param.ndim != 3
         or not param.size(0)
-        or param.shape[1] < 2 * window.count
+        or param.shape[1] != 2 * window.count
         or param.shape[2] != window.shape[1]
         or getattr(param, "is_transposed", False)
     ):

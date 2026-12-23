@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from modelexpress.engines.sglang import finalized
+from modelexpress.cross_topology import gpu_reads
 from modelexpress.engines.sglang.mxfp4_finalized import Mxfp4Experts
 
 
@@ -23,7 +23,12 @@ def transfer(monkeypatch):
     plan.part = {"metadata": "YQ==", "regions": {}}
     manager = Mock()
     manager.add_remote_agent.return_value = "donor"
-    stream = SimpleNamespace(manager=manager, device="cpu", shapes={"expert": (1,)})
+    stream = SimpleNamespace(
+        manager=manager,
+        device="cpu",
+        max_batch_descriptors=4096,
+        shapes={"expert": (1,)},
+    )
     return plan, stream
 
 
@@ -66,8 +71,10 @@ def test_unpacked_w2_consumes_scratch_only_after_all_reads(
     transfer, monkeypatch, failure
 ):
     plan, stream = transfer
-    split = finalized._read_batches
-    monkeypatch.setattr(finalized, "_read_batches", lambda ranges: split(ranges, 13))
+    split = gpu_reads._read_batches
+    monkeypatch.setattr(
+        gpu_reads, "_read_batches", lambda ranges, **kw: split(ranges, 13, **kw)
+    )
     src = torch.arange(32, dtype=torch.uint8)
     dst = torch.full((2, 4, 2), 99, dtype=torch.uint8)
     plan.shapes = {"w2_weight": (2, 4, 4)}
@@ -101,3 +108,62 @@ def test_unpacked_w2_consumes_scratch_only_after_all_reads(
         assert torch.equal(dst, src.view(2, 4, 4)[:, :, 2:])
         stream.manager.deregister_tensors.assert_called_once()
         assert not plan.scratch and not stream.shapes
+
+
+def test_descriptor_limit_even_when_ranges_can_coalesce():
+    ranges = [(i, i + 64, 1, 0) for i in range(7)]
+    batches = list(gpu_reads._read_batches(ranges, max_descriptors=3))
+    assert [len(batch) for batch in batches] == [3, 3, 1]
+    assert [item for batch in batches for item in batch] == ranges
+
+
+@pytest.mark.parametrize(
+    "failure", ["allocation", "registration", "prepare", "submit", "wait", None]
+)
+def test_gpu_lease_lifetime(monkeypatch, failure):
+    from modelexpress.cross_topology import transfer
+
+    manager = Mock()
+    stream = transfer.ReceivedWeights(manager, {}, {}, {})
+    stream.reads = Mock()
+    stream.max_batch_descriptors = 1
+    monkeypatch.setattr(transfer, "_receive", lambda *_: stream)
+    monkeypatch.setattr(transfer, "_failed_reads", [])
+    manager.await_read_batches.return_value = (4, 1, 0)
+    if failure == "registration":
+        manager.register_additional_tensors.side_effect = RuntimeError("registration")
+    elif failure == "prepare":
+        # The first batch completed before the next descriptor prep failed.
+        manager.post_read_batch.side_effect = [
+            object(),
+            gpu_reads.ReadPreparationError("prepare"),
+        ]
+    elif failure == "submit":
+        manager.post_read_batch.side_effect = RuntimeError("submit")
+    elif failure == "wait":
+        manager.await_read_batches.side_effect = TimeoutError("wait")
+
+    def run():
+        with transfer.receive_session(None, {}, {}) as receive:
+            if failure == "allocation":
+                raise MemoryError("allocation")
+            with gpu_reads.registered_destinations(manager, {"dst": object()}):
+                moved = gpu_reads.read_gpu_ranges(
+                    receive, manager, "peer", [(100, 200, 4, 0), (104, 204, 4, 0)]
+                )
+                assert moved == 8
+
+    if failure:
+        with pytest.raises((RuntimeError, MemoryError, TimeoutError), match=failure):
+            run()
+    else:
+        run()
+        manager.deregister_tensors.assert_called_once_with(["dst"])
+    if failure in ("submit", "wait"):
+        assert transfer._failed_reads == [stream]
+        manager.shutdown.assert_not_called()
+        stream.reads.close.assert_not_called()
+    else:
+        assert not transfer._failed_reads
+        manager.shutdown.assert_called_once()
+        stream.reads.close.assert_called_once()

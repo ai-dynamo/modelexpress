@@ -246,6 +246,7 @@ def test_cache_rejects_bad_ranges(monkeypatch, case):
 
 
 def test_cached_and_host_shards_share_one_transport(monkeypatch):
+    monkeypatch.delenv("MX_RESHARD_SERIAL_READS", raising=False)
     import ctypes
     from unittest.mock import Mock
 
@@ -559,3 +560,46 @@ def test_finalized_inventory_requires_explicit_opt_in():
         ct._features(dict(opts, verify_checksums=True))
     with pytest.raises(TypeError):
         ct._features(dict(opts, finalized_parameters="true"))
+
+
+@pytest.mark.parametrize("failure", ["geometry", "encoding", "snapshot"])
+def test_publish_votes_before_each_collective(monkeypatch, failure):
+    def mutate(manifest):
+        if manifest["rank"] == 1:
+            if failure == "geometry":
+                manifest["tensors"]["w"]["offset"] = (99, 0)
+            elif failure == "snapshot":
+                manifest["finalized"]["dense"] = {"digest": "partial"}
+
+    encode = meta._encode
+
+    def fail_on_response(value):
+        if (
+            failure == "encoding"
+            and isinstance(value, dict)
+            and value.get("rank") == 1
+            and "generation" in value
+        ):
+            raise ValueError("cannot encode response")
+        return encode(value)
+
+    monkeypatch.setattr(meta, "_encode", fail_on_response)
+
+    with pytest.raises(ValueError, match="compact source (planning|encoding) failed"):
+        _publish(monkeypatch, mutate)
+
+
+def test_snapshot_donor_can_skip_raw_mirror():
+    opts = {
+        "role": "source",
+        "optimized_install": True,
+        "optimized_metadata": True,
+        "finalized_experts": True,
+        "finalized_parameters": True,
+    }
+    policy = ct._features(opts)
+    assert not policy["gpu_only"] and not policy["gpu_cache_bytes"]
+    with pytest.raises(ValueError, match="gpu_only"):
+        ct._features(dict(opts, role="target"))
+    with pytest.raises(ValueError, match="optimized_metadata"):
+        ct._features(dict(opts, optimized_metadata=False))

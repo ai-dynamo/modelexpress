@@ -80,7 +80,11 @@ def test_transfer_and_finalize(monkeypatch, rank, packed):
         0,
     )
     stream.manager, stream.device = manager, "cpu"
+    stream.max_batch_descriptors = 2
     plan.install(stream, None)
+    assert all(
+        len(call.args[1]) <= 2 for call in manager.post_read_batch.call_args_list
+    )
     assert stream.shapes == {"dense": (1,)}
     adapter = Mock()
     result = object()

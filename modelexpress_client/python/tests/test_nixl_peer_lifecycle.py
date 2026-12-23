@@ -314,6 +314,18 @@ class TestHealthReflectsTheBatchDataPlane:
     is the path that pulls whole checkpoints across the fabric.
     """
 
+    def test_expired_prefetch_polls_before_timeout(self):
+        class Agent:
+            def check_xfer_state(self, handle):
+                return handle
+
+        mgr = _manager(agent=Agent())
+        mgr._wait_for_xfers(["DONE", "SUCCESS"], 0, "prefetch")
+        assert mgr.is_healthy()
+        with pytest.raises(TimeoutError, match="1 transfer"):
+            mgr._wait_for_xfers(["DONE", "PROC"], 0, "prefetch")
+        assert not mgr.is_healthy()
+
     def test_a_batch_timeout_makes_the_agent_unhealthy(self):
         class Stuck:
             def check_xfer_state(self, handle):

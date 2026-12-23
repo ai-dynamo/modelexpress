@@ -15,10 +15,17 @@ Run: pytest tests/test_reshard_refit_nixl_transport.py
 from dataclasses import dataclass
 
 import pytest
+
 from modelexpress_rl.refit.reshard.transport import (
     NixlReshardTransport,
     ReadDescriptor,
 )
+
+
+@pytest.fixture(autouse=True)
+def _default_read_mode(monkeypatch):
+    # Serial cases explicitly opt in after the fixture has cleared the shell setting.
+    monkeypatch.delenv("MX_RESHARD_SERIAL_READS", raising=False)
 
 
 @dataclass

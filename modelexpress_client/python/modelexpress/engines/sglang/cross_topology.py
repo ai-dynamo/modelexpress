@@ -134,10 +134,6 @@ def _try_selective_install(adapter, model, stream, quantization):
     from .expert_rows import ExpertRows, has_expert_inputs, plan_expert_rows
     from .selective_install import install, plan_install
 
-    if stream.share_adapter is not None:
-        from .node_sharing import shared_iterator
-
-        stream.shared_iterator = shared_iterator
     stream.wrap_rows = ExpertRows
     plan = windows = placement = finalized = None
     error = reason = None
@@ -250,15 +246,20 @@ def _try_selective_install(adapter, model, stream, quantization):
                 len(placement.staged),
             )
         if finalized:
-            stream.finalized = finalized
-            if stream.overlap_reads:
-                finalized.exclude_inputs(stream, placement)
-            else:
-                stream.gpu_read_in_flight = True
-                finalized.install(stream, placement)
-                stream.gpu_read_in_flight = False
-            if placement is None:
-                windows = {}
+            # Node sharing enters a new collective at the first iterator step.
+            # No peer may start it while another is unwinding a failed READ.
+            with (
+                _rank_phase(adapter, "finalized expert installation")
+                if stream.share_adapter is not None
+                else nullcontext()
+            ):
+                stream.finalized = finalized
+                if stream.overlap_reads:
+                    finalized.exclude_inputs(stream, placement)
+                else:
+                    finalized.install(stream, placement)
+                if placement is None:
+                    windows = {}
         stream.geometry = {}
         stream.windows = windows
         logger.info("CROSS_TOPOLOGY selective expert matrices=%d", len(windows))

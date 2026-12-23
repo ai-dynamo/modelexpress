@@ -244,8 +244,6 @@ def install_snapshot(adapter, model, stream):
     # posted read fails before we can prove completion.
     stream.finalized = experts
     experts.dense = dense
-    stream.gpu_read_in_flight = True
-    experts.transfer(stream.manager, stream.device, peer=peer)
+    experts.transfer(stream.manager, stream, peer=peer)
     dense.install(stream)
-    stream.gpu_read_in_flight = False
     stream.complete = True

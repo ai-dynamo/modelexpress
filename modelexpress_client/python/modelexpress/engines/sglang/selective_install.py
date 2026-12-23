@@ -58,12 +58,19 @@ def _shadow(module, memo):
 def _structure(model):
     """Direct placement cannot reproduce loader-created state."""
 
+    seen = set()
+
     def identity(value):
+        # Follow nested caches without recursing through cycles or tensors.
+        key = id(value)
+        if not isinstance(value, (dict, tuple, list, set, frozenset)) or key in seen:
+            return key
+        seen.add(key)
         if isinstance(value, dict):
-            return [(key, id(item)) for key, item in value.items()]
-        if isinstance(value, (tuple, list, set)):
-            return tuple(map(id, value))
-        return id(value)
+            return key, tuple((id(k), identity(v)) for k, v in value.items())
+        if isinstance(value, (set, frozenset)):
+            return key, frozenset(map(id, value))
+        return key, tuple(map(identity, value))
 
     return [
         (id(module), {k: identity(v) for k, v in vars(module).items()})

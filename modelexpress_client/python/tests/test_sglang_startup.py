@@ -139,3 +139,11 @@ def test_target_tp_must_match(monkeypatch, snapshot, tmp_path):
     for args in ([], ["--tp", "4"], ["--tensor-parallel-size=16"]):
         assert launch(monkeypatch, args, tuning_snapshot=snapshot) == args
         assert not (tmp_path / "target").exists()
+
+
+@pytest.mark.parametrize("joined", [True, False])
+def test_config_file_keeps_prefill_policy(monkeypatch, tmp_path, joined):
+    path = tmp_path / "target.yaml"
+    path.write_text("cuda-graph-bs-prefill: [64]\n")
+    args = [f"--config={path}"] if joined else ["--config", str(path)]
+    assert launch(monkeypatch, args, reduced_prefill_graphs=True) == args

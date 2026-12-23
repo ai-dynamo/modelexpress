@@ -307,3 +307,14 @@ def test_layout_hit_still_checks_live_registration():
             cross.validate_domains(
                 (4,), [Shard((0,), (4,), "s", addr, size)], checked=checked
             )
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+def test_prefetch_cleanup_requires_known_completion(monkeypatch, prepared):
+    inputs, stream = _staging_stream(monkeypatch)
+    error = TimeoutError if prepared else cross.ReadPreparationError
+    stream.transport.post_reads = Mock(side_effect=error("post failed"))
+    with pytest.raises(error, match="post failed"):
+        list(stream)
+    assert stream.read_in_flight is prepared
+    assert inputs and not stream.complete

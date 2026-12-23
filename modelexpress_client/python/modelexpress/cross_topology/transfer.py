@@ -204,9 +204,6 @@ def _publish(capture, adapter: EngineAdapter, options, identity, *, model=None):
                 },
             )
             responses = {CHECKPOINT_FORMAT: json.dumps(manifest).encode()}
-        if _feature(options, "optimized_metadata"):
-            from . import optimized_metadata
-
             if cache:
                 manifest["gpu_cache"] = {
                     "device": adapter.get_device_id(),
@@ -214,6 +211,9 @@ def _publish(capture, adapter: EngineAdapter, options, identity, *, model=None):
                 }
                 if tiles:
                     manifest["gpu_cache"]["column_tiles"] = tiles
+        if features["optimized_metadata"]:
+            from . import optimized_metadata
+
             responses.update(optimized_metadata.publish(manifest, adapter))
 
         with _rank_phase(adapter, "source listener"):
@@ -545,7 +545,6 @@ class ReceivedWeights:
         self.gpu_parts = {}
         self.host_inputs = set()
         self.share_adapter = None
-        self.shared_iterator = None
         self.wrap_rows = None
         self.finalized = None
         self.arena_names = {}
@@ -708,7 +707,11 @@ class ReceivedWeights:
             self._read_batch(descriptors)
             descriptors = following
         self.read_in_flight = True
-        handles = self.transport.post_reads(descriptors)
+        try:
+            handles = self.transport.post_reads(descriptors)
+        except ReadPreparationError:
+            self.read_in_flight = False
+            raise
         self.read_batches += 1
         self.prefetched_batches += bool(handles)
         return views, handles
@@ -785,7 +788,9 @@ class ReceivedWeights:
 
     def __iter__(self):
         if self.share_adapter is not None:
-            yield from self.shared_iterator(self, self.share_adapter)
+            from .node_sharing import shared_iterator
+
+            yield from shared_iterator(self, self.share_adapter)
             return
         yield from self._iterate(self._batches)
 
@@ -918,16 +923,19 @@ def _features(options):
     ):
         raise ValueError("GPU options require finalized_experts")
     if flags["finalized_parameters"] and not (
-        flags["gpu_only"] and flags["finalized_experts"]
+        flags["finalized_experts"]
+        and (flags["gpu_only"] or options.get("role") == "source")
     ):
-        raise ValueError("finalized_parameters requires gpu_only and finalized_experts")
-    if flags["gpu_only"] and (
+        raise ValueError(
+            "finalized_parameters requires finalized_experts and a gpu_only target"
+        )
+    if (flags["gpu_only"] or flags["finalized_parameters"]) and (
         not flags["optimized_metadata"]
         or flags["overlap_reads"]
         or options.get("verify_checksums", False)
     ):
         raise ValueError(
-            "gpu_only requires optimized_metadata without checksums or overlap"
+            "GPU loading requires optimized_metadata without checksums or overlap"
         )
     if flags["node_sharing"] and (
         not flags["optimized_metadata"]

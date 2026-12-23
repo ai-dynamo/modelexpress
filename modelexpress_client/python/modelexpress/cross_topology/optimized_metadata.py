@@ -40,8 +40,7 @@ def _partition(shape, rank, tp):
     return (start,) + (0,) * (len(shape) - 1), (stop - start, *shape[1:])
 
 
-def publish(manifest, adapter):
-    """Keep the original manifest available. Serve one catalog across all ranks."""
+def _parts(manifest):
     rank, tp = manifest["rank"], manifest["tp"]
     catalog = manifest["catalog"]
     ordered = sorted(catalog, key=lambda row: row[0])
@@ -75,22 +74,33 @@ def publish(manifest, adapter):
     )
     if rank == 0:
         part["catalog"] = catalog
-    # Bind every response to one publication. NIXL agent names are fresh UUIDs.
-    hashes = list(adapter.all_gather_state(_digest(part)))
-    if len(hashes) != tp:
-        raise ValueError("incomplete compact source group")
-    part["generation"] = hashes
-    responses = {"compact-v2": _encode(part)}
+    parts = {"compact-v2": part}
     if "dense" in manifest.get("finalized", {}):
         # A finalized receiver computes its own inventory. Retain the same
         # source identity and lease, but omit all raw checkpoint bindings.
         snapshot = dict(header, format=_SNAPSHOT)
         snapshot.pop("gpu_cache", None)
-        hashes = list(adapter.all_gather_state(_digest(snapshot)))
-        if len(hashes) != tp:
-            raise ValueError("incomplete finalized source group")
-        snapshot["generation"] = hashes
-        responses[_SNAPSHOT] = _encode(snapshot)
+        parts[_SNAPSHOT] = snapshot
+    return parts
+
+
+def publish(manifest, adapter):
+    """Bind every representation to one source group before serving any of them."""
+    from .transfer import _rank_phase
+
+    with _rank_phase(adapter, "compact source planning"):
+        parts = _parts(manifest)
+        digests = {name: _digest(part) for name, part in parts.items()}
+    group = adapter.all_gather_state(digests)
+    with _rank_phase(adapter, "compact source encoding"):
+        if len(group) != manifest["tp"] or any(
+            item.keys() != parts.keys() for item in group
+        ):
+            raise ValueError("incomplete compact source group")
+        responses = {
+            name: _encode(dict(part, generation=[item[name] for item in group]))
+            for name, part in parts.items()
+        }
     return responses
 
 

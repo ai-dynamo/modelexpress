@@ -12,6 +12,10 @@ from contextlib import ExitStack, contextmanager
 
 import torch
 
+from modelexpress.cross_topology.gpu_reads import (
+    read_gpu_ranges,
+    registered_destinations,
+)
 from modelexpress.nixl_transfer import NixlTransferManager
 
 logger = logging.getLogger(__name__)
@@ -62,20 +66,24 @@ def publish(
             manager.initialize()
             metadata = manager.register_tensors(registrations, force_per_tensor=True)
         agents = adapter.all_gather_state(manager.agent_name)
-        if (
-            len(agents) != tp
-            or len(set(agents)) != tp
-            or agents[rank] != manager.agent_name
-        ):
-            raise RuntimeError("incomplete frozen donor group")
-        yield {
-            **extras,
-            "layout": layout,
-            "agents": list(agents),
-            "device": device,
-            "regions": {name: [p.data_ptr(), p.nbytes] for name, p in params.items()},
-            "metadata": base64.b64encode(metadata).decode(),
-        }
+        with _rank_phase(adapter, "frozen donor metadata"):
+            if (
+                len(agents) != tp
+                or len(set(agents)) != tp
+                or agents[rank] != manager.agent_name
+            ):
+                raise RuntimeError("incomplete frozen donor group")
+            publication = {
+                **extras,
+                "layout": layout,
+                "agents": list(agents),
+                "device": device,
+                "regions": {
+                    name: [p.data_ptr(), p.nbytes] for name, p in params.items()
+                },
+                "metadata": base64.b64encode(metadata).decode(),
+            }
+        yield publication
         sessions.append((manager, registrations))
         cleanup.pop_all()
 
@@ -121,28 +129,6 @@ def _read_ranges(src, dst, half, device):
         (src + (2 * i + half) * width, dst.data_ptr() + i * width, width, device)
         for i in range(len(dst))
     ]
-
-
-def _read_batches(ranges, limit=1 << 30):
-    """Keep the total per NIXL operation bounded, even after range coalescing."""
-    if limit <= 0:
-        raise ValueError("read limit must be positive")
-    batch = []
-    used = 0
-    for remote, local, size, device in ranges:
-        while size:
-            length = min(size, limit - used)
-            batch.append((remote, local, length, device))
-            used += length
-            if used == limit:
-                yield batch
-                batch = []
-                used = 0
-            remote += length
-            local += length
-            size -= length
-    if batch:
-        yield batch
 
 
 def _split_down(src, out, half, *, scale):
@@ -199,7 +185,7 @@ class ExpertTransfer:
     replicated = ()
 
     def install(self, stream, placement):
-        self.transfer(stream.manager, stream.device)
+        self.transfer(stream.manager, stream)
         self.exclude_inputs(stream, placement)
 
     @contextmanager
@@ -209,16 +195,14 @@ class ExpertTransfer:
         device = torch.cuda.current_device()
         torch.cuda.synchronize()
         with ThreadPoolExecutor(max_workers=1) as pool:
-            stream.gpu_read_in_flight = True
-            future = pool.submit(self._read_worker, device)
+            future = pool.submit(self._read_worker, device, stream)
             try:
                 yield
             finally:
                 future.result()
-                stream.gpu_read_in_flight = False
 
     @torch.inference_mode()
-    def _read_worker(self, device):
+    def _read_worker(self, device, stream):
         with (
             torch.cuda.device(device),
             torch.cuda.stream(torch.cuda.Stream(device=device)),
@@ -226,9 +210,12 @@ class ExpertTransfer:
             self.worker_manager = NixlTransferManager(
                 f"final-overlap-{uuid.uuid4().hex}", device
             )
-            self.worker_manager.initialize()
-            self.transfer(self.worker_manager, torch.device("cuda", device))
-            self.worker_manager.shutdown()
+            try:
+                self.worker_manager.initialize()
+                self.transfer(self.worker_manager, stream)
+            finally:
+                if not stream.gpu_read_in_flight:
+                    self.worker_manager.shutdown()
 
     def bind_peer(self, manager):
         peer = manager.add_remote_agent(
@@ -239,55 +226,47 @@ class ExpertTransfer:
             raise ValueError("stale NIXL GPU registration")
         return peer
 
-    def transfer(self, manager, device, *, peer=None):
+    def transfer(self, manager, stream, *, peer=None):
         start = time.perf_counter()
         if peer is None:
             peer = self.bind_peer(manager)
         # Keep scratch and destinations reachable through the stream on failure.
         prefixes, shapes = self.expert_layout()
         self.scratch = {
-            k: torch.empty(v, device=device, dtype=torch.uint8)
+            k: torch.empty(v, device=stream.device, dtype=torch.uint8)
             for k, v in shapes.items()
             if self.down is None and k in DOWN
         }
         torch.cuda.synchronize()
         registered = {**self.scratch, **self.params}
-        manager.register_additional_tensors(registered)
         moved = 0
-        for prefix in prefixes:
-            ranges = []
-            for family in shapes:
-                name = f"{prefix}.{family}"
-                addr, size = self.part["regions"][name]
-                if self.down is not None and family in DOWN:
-                    ranges.append(self.down.read(name))
-                elif family in self.scratch:
-                    ranges.append(
-                        (addr, self.scratch[family].data_ptr(), size, self.device)
-                    )
-                elif family in self.replicated:
-                    ranges.append(
-                        (addr, self.params[name].data_ptr(), size, self.device)
-                    )
-                else:
-                    ranges.extend(
-                        _read_ranges(addr, self.params[name], self.half, self.device)
-                    )
-            for batch in _read_batches(ranges):
-                posted = manager.post_read_batch(
-                    peer, batch, mem_type="VRAM", local_mem_type="VRAM"
-                )
-                nbytes, count, _ = manager.await_read_batches(
-                    [posted], timeout_seconds=60
-                )
-                if count != len(batch) or nbytes != sum(r[2] for r in batch):
-                    raise RuntimeError("incomplete finalized expert batch")
-                moved += nbytes
-            for family, src in self.scratch.items():
-                dst = self.params[f"{prefix}.{family}"].detach().view(torch.uint8)
-                _split_down(src, dst, self.half, scale=family.endswith("scale"))
-            torch.cuda.synchronize()
-        manager.deregister_tensors(list(registered))
+        with registered_destinations(manager, registered):
+            for prefix in prefixes:
+                ranges = []
+                for family in shapes:
+                    name = f"{prefix}.{family}"
+                    addr, size = self.part["regions"][name]
+                    if self.down is not None and family in DOWN:
+                        ranges.append(self.down.read(name))
+                    elif family in self.scratch:
+                        ranges.append(
+                            (addr, self.scratch[family].data_ptr(), size, self.device)
+                        )
+                    elif family in self.replicated:
+                        ranges.append(
+                            (addr, self.params[name].data_ptr(), size, self.device)
+                        )
+                    else:
+                        ranges.extend(
+                            _read_ranges(
+                                addr, self.params[name], self.half, self.device
+                            )
+                        )
+                moved += read_gpu_ranges(stream, manager, peer, ranges)
+                for family, src in self.scratch.items():
+                    dst = self.params[f"{prefix}.{family}"].detach().view(torch.uint8)
+                    _split_down(src, dst, self.half, scale=family.endswith("scale"))
+                torch.cuda.synchronize()
         self.scratch.clear()
         logger.info(
             "CROSS_TOPOLOGY finalized GPU experts tensors=%d bytes=%d seconds=%.6f",

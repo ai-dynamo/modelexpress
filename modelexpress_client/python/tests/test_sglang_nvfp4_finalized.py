@@ -11,6 +11,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from modelexpress.cross_topology import gpu_reads
 from modelexpress.cross_topology import transfer as ct
 from modelexpress.engines.sglang import finalized
 from modelexpress.engines.sglang import nvfp4_finalized as gpu
@@ -130,7 +131,10 @@ def fixture(monkeypatch):
     manager.post_read_batch.side_effect = read
     manager.await_read_batches.return_value = (48, 3, 0.01)
     stream = SimpleNamespace(
-        manager=manager, device="cpu", shapes={"weight": (4,), "scale": ()}
+        manager=manager,
+        device="cpu",
+        max_batch_descriptors=4096,
+        shapes={"weight": (4,), "scale": ()},
     )
     return plan, raw, stream
 
@@ -248,7 +252,7 @@ def test_overlap_joins_before_return(monkeypatch, failure):
     installed = threading.Event()
     done = threading.Event()
 
-    def worker(device):
+    def worker(device, stream):
         assert device == 0
         entered.set()
         assert installed.wait(timeout=3)
@@ -304,6 +308,7 @@ def test_frozen_registration_lifetime(monkeypatch, failure):
     adapter.all_gather_state.side_effect = [
         (None, error, None, None),
         tuple(f"agent-{rank}" for rank in range(4)),
+        (None,) * 4,
     ]
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
@@ -406,7 +411,7 @@ def test_frozen_donor_accepts_only_exact_swizzled_scale_aliases(monkeypatch):
 
 def test_read_batches_preserve_source_and_destination_offsets():
     ranges = [(100, 20, 3, 1), (103, 23, 15, 1), (300, 500, 6, 2)]
-    assert list(finalized._read_batches(ranges, limit=8)) == [
+    assert list(gpu_reads._read_batches(ranges, limit=8)) == [
         [(100, 20, 3, 1), (103, 23, 5, 1)],
         [(108, 28, 8, 1)],
         [(116, 36, 2, 1), (300, 500, 6, 2)],
@@ -416,7 +421,7 @@ def test_read_batches_preserve_source_and_destination_offsets():
 def test_large_expert_read_uses_separate_operations():
     gib = 1 << 30
     ranges = [(100, 200, 2 * gib + 1, 0)]
-    batches = list(finalized._read_batches(ranges))
+    batches = list(gpu_reads._read_batches(ranges))
     assert [sum(r[2] for r in batch) for batch in batches] == [gib, gib, 1]
     assert batches[-1] == [(100 + 2 * gib, 200 + 2 * gib, 1, 0)]
 
@@ -473,10 +478,15 @@ def test_full_inventory_voted_before_writes_and_retained_on_failure(
         dense.install.assert_not_called()
         assert not stream.gpu_read_in_flight and not stream.complete
     elif failure:
+
+        def timeout(*args, **kwargs):
+            stream.gpu_read_in_flight = True
+            raise TimeoutError
+
         if failure == "expert":
-            expert.transfer.side_effect = TimeoutError
+            expert.transfer.side_effect = timeout
         else:
-            dense.install.side_effect = TimeoutError
+            dense.install.side_effect = timeout
         with pytest.raises(TimeoutError):
             gpu.install_snapshot(adapter, Mock(), stream)
         assert stream.finalized is expert and expert.dense is dense
@@ -484,7 +494,7 @@ def test_full_inventory_voted_before_writes_and_retained_on_failure(
     else:
         gpu.install_snapshot(adapter, Mock(), stream)
         expert.transfer.assert_called_once_with(
-            stream.manager, stream.device, peer=expert.bind_peer.return_value
+            stream.manager, stream, peer=expert.bind_peer.return_value
         )
         dense.install.assert_called_once_with(stream)
         assert stream.complete and not stream.gpu_read_in_flight
