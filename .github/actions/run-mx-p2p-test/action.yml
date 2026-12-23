@@ -100,7 +100,7 @@ inputs:
     description: |
       Tensor-parallel size of the target deployment. Forwarded to pytest as
       --tp-size; the test asserts exactly this many rank-distinct
-      `[Worker N] ... RDMA transfer complete` lines appear in mx-target logs.
+      `[Worker N] ... P2P transfer complete` lines appear in mx-target logs.
       Catches silent TP collapse and rank-pairing regressions.
     required: false
     default: '1'

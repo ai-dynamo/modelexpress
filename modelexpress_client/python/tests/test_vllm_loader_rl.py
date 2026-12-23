@@ -50,7 +50,7 @@ def test_rl_drafter_loads_through_the_shared_draft_pass():
     ) as build_context, pytest.raises(_Stop):
         loader.load_model(vllm_config, model_config)
 
-    build_context.assert_called_once_with(vllm_config, model_config)
+    build_context.assert_called_once_with(vllm_config, model_config, "")
 
 
 def _speculative_vllm_config(pp_size, draft_load_format=None):
@@ -103,7 +103,7 @@ def test_rl_loader_allows_draft_without_pipeline_parallel_mx_pass(
     ) as build_context, pytest.raises(_Stop):
         loader.load_model(vllm_config, model_config)
 
-    build_context.assert_called_once_with(vllm_config, model_config)
+    build_context.assert_called_once_with(vllm_config, model_config, "")
 
 
 def test_rl_mtp_draft_keeps_same_checkpoint_p2p_after_desired_version_load(

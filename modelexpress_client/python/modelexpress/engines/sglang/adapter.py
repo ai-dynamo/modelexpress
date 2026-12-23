@@ -42,6 +42,8 @@ if TYPE_CHECKING:
 class SglangAdapter(EngineAdapter):
     """Adapter that maps strategy hooks onto SGLang's native loader APIs."""
 
+    supports_adaptive_p2p = True
+
     def __init__(
         self,
         load_config: LoadConfig,

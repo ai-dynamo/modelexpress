@@ -17,6 +17,6 @@ Start with the [example README](../../../examples/p2p_transfer_k8s/client/trtllm
 
 The current adapter exposes P2P and the native loader. Server cache, InstantTensor, ModelStreamer, and GDS are not eligible because the adapter does not implement their hooks.
 
-Wait for the first worker to become ready before scaling. Target logs should include `Eligible loaders: ['rdma', 'default']`, `Trying strategy: rdma`, and `RDMA transfer complete`. If only `default` is eligible, check the server address, source identity, NIXL availability, and RDMA resources.
+Wait for the first worker to become ready before scaling. Target logs should include `Eligible loaders: ['rdma', 'default']`, `Trying strategy: rdma`, and `P2P transfer complete`. If only `default` is eligible, check the server address, source identity, NIXL availability, and RDMA resources.
 
 TensorRT-LLM is not currently part of the active ModelExpress GPU CI matrix. Validate the upstream MX integration and target GPU/fabric combination before production use.

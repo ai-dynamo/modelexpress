@@ -30,8 +30,7 @@ Invoked by the workflow as:
       [--expected-max-total-tokens N] \
       [--expect-mtp]
 
---p2p-marker defaults:
-  vLLM: "RDMA transfer complete" (emitted by vLLM's RdmaStrategy)
+--p2p-marker defaults to "P2P transfer complete" for NIXL transfers.
 
 With the default TP=1 and DP=1, the target connects to one agent per session.
 SGLang MTP uses separate main and draft sessions.
@@ -104,7 +103,7 @@ def _all_pod_logs(namespace: str, job_name: str, container: str) -> str:
     `--distributed-executor-backend=ray` on vLLM, rank-1's worker process
     lives in pod-1 and Ray doesn't forward worker stdout to the head
     pod's container logs by default. So lines like rank-1's
-    `[Worker 1] RDMA transfer complete` or remote-agent load logs only
+    `[Worker 1] [TIMING] P2P transfer complete` or remote-agent load logs only
     appear in pod-1's logs, not pod-0's.
 
     For single-pod Jobs (existing TP=1 / single-node TP>=2 cases) this
@@ -163,7 +162,7 @@ def _ready_artifact_source_types(namespace: str) -> set[str]:
 def test_rdma_transfer_logged(namespace: str, p2p_marker: str) -> None:
     """Target pod logs must contain the framework's P2P transfer marker.
 
-    Absence means the target loaded weights via a fallback path, not RDMA.
+    Absence means the target did not confirm a successful P2P transfer.
     """
     # Concat logs across every pod under the job/StatefulSet label so the
     # marker is found regardless of which rank/replica emitted it. For
@@ -204,19 +203,20 @@ def _deduplicate_log_handlers(lines: list[str]) -> list[str]:
     return result
 
 
-def test_mtp_load_phases(namespace: str, expect_mtp: bool, tp_size: int) -> None:
-    """Every target rank must finish main and draft loads through RDMA."""
+def test_mtp_load_phases(
+    namespace: str, expect_mtp: bool, tp_size: int, p2p_marker: str
+) -> None:
+    """Every target rank must finish main and draft loads through P2P."""
     if not expect_mtp:
         pytest.skip("MTP phase assertion not enabled")
 
     logs = _all_pod_logs(namespace, "mx-target", "mx-target")
-    transfer_marker = "RDMA transfer complete"
     start_marker = "MxModelLoader starting"
     complete_marker = "MxModelLoader.load_model() COMPLETE"
     phase_lines = [
         line
         for line in logs.splitlines()
-        if any(marker in line for marker in (start_marker, transfer_marker, complete_marker))
+        if any(marker in line for marker in (start_marker, p2p_marker, complete_marker))
     ]
     print("[mx-target] MTP load phases:\n" + "\n".join(phase_lines))
     for rank in range(tp_size):
@@ -237,7 +237,7 @@ def test_mtp_load_phases(namespace: str, expect_mtp: bool, tp_size: int) -> None
             assert phase.count(start_marker) == 1, (
                 f"Rank {rank}: another load started before {role} completed"
             )
-            assert transfer_marker in phase, f"Rank {rank}: no {role} RDMA transfer"
+            assert p2p_marker in phase, f"Rank {rank}: no {role} P2P transfer"
             assert "Streaming weights from" not in phase, (
                 f"Rank {rank}: {role} fell back to ModelStreamer"
             )
