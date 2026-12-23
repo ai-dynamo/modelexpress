@@ -15,6 +15,10 @@ import torch
 from modelexpress import p2p_pb2
 from modelexpress_rl import ObjectStorageType, WeightPayloadFormat, WeightSource
 from modelexpress_rl.inference.adapter import GeneratorEngineContext
+from modelexpress_rl.inference.methods.load_time_tensor import (
+    InstallTimeTensorNixlUpdateMethod,
+    LoadTimeTensorNixlUpdateMethod,
+)
 from modelexpress_rl.inference.plan import (
     EngineCapabilities,
     EngineInstaller,
@@ -142,6 +146,7 @@ def _full_tensor_engine(
     *,
     runtime_tensors=_DEFAULT_RUNTIME_TENSORS,
     nixl_manager=_DEFAULT_NIXL_MANAGER,
+    trainer_update_method=LoadTimeTensorNixlUpdateMethod,
 ):
     if runtime_tensors is _DEFAULT_RUNTIME_TENSORS:
         runtime_tensors = {"weight": torch.ones(1)}
@@ -167,6 +172,7 @@ def _full_tensor_engine(
                 revision=version_id,
             ),
             nixl_manager=nixl_manager,
+            trainer_update_method=trainer_update_method,
         ),
     )
 
@@ -194,7 +200,7 @@ def test_object_storage_runtime_preserves_source_order(
     monkeypatch.setattr(
         engines_module,
         "_create_engine_runtime",
-        lambda received: _full_tensor_engine(),
+        lambda received, *, source_order: _full_tensor_engine(),
     )
     p2p = _P2P(server_url="mx:8000")
     monkeypatch.setattr(runtime_module, "MxClient", lambda **_kwargs: p2p)
@@ -289,7 +295,7 @@ def test_missing_inference_context_uses_object_storage_without_p2p(
     monkeypatch.setattr(
         engines_module,
         "_create_engine_runtime",
-        lambda received: _full_tensor_engine(
+        lambda received, *, source_order: _full_tensor_engine(
             runtime_tensors=runtime_tensors,
             nixl_manager=nixl_manager,
         ),
@@ -362,6 +368,10 @@ def test_missing_inference_context_uses_object_storage_without_p2p(
     runtime.close()
 
 
+@pytest.mark.parametrize(
+    "trainer_update_method",
+    [LoadTimeTensorNixlUpdateMethod, InstallTimeTensorNixlUpdateMethod],
+)
 @pytest.mark.parametrize("bounded", [False, True])
 @pytest.mark.parametrize(
     "artifacts",
@@ -374,14 +384,14 @@ def test_missing_inference_context_uses_object_storage_without_p2p(
 )
 @pytest.mark.parametrize("source_kind", [WeightSource.TRAINER, WeightSource.GENERATOR])
 def test_runtime_validates_streaming_support_before_allocating_transfers(
-    monkeypatch, bounded, artifacts, source_kind
+    monkeypatch, bounded, artifacts, source_kind, trainer_update_method
 ) -> None:
     installer = Mock(capabilities=EngineCapabilities(frozenset(artifacts)))
-    engine = _full_tensor_engine()
+    engine = _full_tensor_engine(trainer_update_method=trainer_update_method)
     monkeypatch.setattr(
         engines_module,
         "_create_engine_runtime",
-        lambda _context: EngineRuntime(
+        lambda _context, *, source_order: EngineRuntime(
             model_name=engine.model_name,
             installer=installer,
             full_tensor=engine.full_tensor,
@@ -402,7 +412,11 @@ def test_runtime_validates_streaming_support_before_allocating_transfers(
         start_lease=lambda _version_id: pytest.fail("initialization must not acquire leases"),
         streaming=StreamingSettings(512) if bounded else None,
     )
-    expected = PreparedStreamingTensors if bounded else PreparedEngineTensors
+    expected = (
+        PreparedStreamingTensors
+        if bounded or trainer_update_method is InstallTimeTensorNixlUpdateMethod
+        else PreparedEngineTensors
+    )
     if source_kind is WeightSource.TRAINER and expected not in artifacts:
         mode = "bounded streaming" if bounded else "full-copy"
         with pytest.raises(ValueError, match=f"does not support {mode}"):
@@ -412,6 +426,7 @@ def test_runtime_validates_streaming_support_before_allocating_transfers(
         runtime = initialize_generator_runtime(**kwargs)
         runtime.close()
         if source_kind is WeightSource.TRAINER:
+            assert type(runtime.methods[0]) is trainer_update_method
             assert runtime.methods[0].capabilities.artifact_type is expected
             create_transfer.return_value.close.assert_called_once_with()
         else:
@@ -432,7 +447,7 @@ def test_packed_trainer_runtime_accepts_direct_installation(monkeypatch):
     monkeypatch.setattr(
         engines_module,
         "_create_engine_runtime",
-        lambda _context: EngineRuntime(
+        lambda _context, *, source_order: EngineRuntime(
             model_name=engine.model_name,
             installer=installer,
             buffered_trainer=runtime_module.BufferedTrainerCapability(0, "3", dict),
@@ -460,45 +475,38 @@ def test_packed_trainer_runtime_accepts_direct_installation(monkeypatch):
         runtime.close()
 
 
-def test_trainer_only_runtime_does_not_open_generator_listener(monkeypatch):
+@pytest.mark.parametrize("source_order", [None, (WeightSource.TRAINER,)])
+def test_trainer_runtime_without_peers_does_not_open_listener(monkeypatch, source_order):
     context = GeneratorEngineContext()
-    monkeypatch.setattr(
-        engines_module, "_create_engine_runtime", lambda received: _full_tensor_engine()
+    create_engine = Mock(
+        return_value=_full_tensor_engine(runtime_tensors=None)
+        if source_order is None
+        else _full_tensor_engine()
     )
+    monkeypatch.setattr(engines_module, "_create_engine_runtime", create_engine)
     transfer_kwargs = {}
 
     def create_transfer(**kwargs):
         transfer_kwargs.update(kwargs)
-        return object()
+        return Mock(bounded_staging=False)
 
     monkeypatch.setattr(runtime_module, "_NixlStagedTransfer", create_transfer)
-    method_kwargs = {}
-
-    class Method(_Method):
-        capabilities_for = staticmethod(
-            runtime_module.LoadTimeTensorNixlUpdateMethod.capabilities_for
-        )
-
-        def __init__(self, **kwargs) -> None:
-            method_kwargs.update(kwargs)
-            super().__init__({WeightSource.GENERATOR, WeightSource.TRAINER})
-
-    monkeypatch.setattr(runtime_module, "LoadTimeTensorNixlUpdateMethod", Method)
 
     runtime = initialize_generator_runtime(
         engine_context=context,
         worker_id="generator-3",
         server_url="mx:8000",
         object_storage=None,
-        source_order=(WeightSource.TRAINER,),
+        source_order=source_order,
         max_transfer_attempts=3,
         rpc_timeout_seconds=30,
         service=lambda: object(),
         start_lease=lambda _version_id: object(),
     )
 
+    assert WeightSource.TRAINER in create_engine.call_args.kwargs["source_order"]
+    assert runtime.session.source_order == (WeightSource.TRAINER,)
     assert transfer_kwargs["listen_port"] is None
-    assert set(method_kwargs) == {"transfer"}
     assert callable(transfer_kwargs["capture_layout"])
     assert callable(transfer_kwargs["generator_fingerprint"])
     assert runtime.p2p_client is None
@@ -513,7 +521,7 @@ def test_object_storage_runtime_survives_p2p_initialization_failure(
     monkeypatch.setattr(
         engines_module,
         "_create_engine_runtime",
-        lambda received: _full_tensor_engine(),
+        lambda received, *, source_order: _full_tensor_engine(),
     )
     p2p = _P2P(server_url="mx:8000")
     monkeypatch.setattr(runtime_module, "MxClient", lambda **_kwargs: p2p)
@@ -562,7 +570,7 @@ def test_generator_runtime_closes_resources_when_resolver_creation_fails(
 ):
     context = GeneratorEngineContext()
     monkeypatch.setattr(
-        engines_module, "_create_engine_runtime", lambda received: _full_tensor_engine()
+        engines_module, "_create_engine_runtime", lambda received, *, source_order: _full_tensor_engine()
     )
     p2p = _P2P(server_url="mx:8000")
     monkeypatch.setattr(runtime_module, "MxClient", lambda **_kwargs: p2p)
@@ -663,7 +671,7 @@ def test_streaming_requires_opt_in_and_engine_capability(
     monkeypatch.setattr(
         engines_module,
         "_create_engine_runtime",
-        lambda context: replace(engine, installer=installer),
+        lambda context, *, source_order: replace(engine, installer=installer),
     )
     canonical = _Method({WeightSource.OBJECT_STORAGE})
     constructor = Mock(return_value=canonical)

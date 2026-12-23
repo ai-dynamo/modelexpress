@@ -1413,6 +1413,14 @@ weights at the engine's safe point. See the [RL refit architecture](rl/ARCHITECT
 for ownership boundaries, [bounded staging and replay](rl/ARCHITECTURE.md#staged-transfer-caching-and-failure-handling),
 and failure handling.
 
+The vLLM refit adapter selects a pair of planning and reload implementations
+through the shared `_VllmInstaller` contract. Checkpoint reloads skip trainer
+geometry capture. For trainer NIXL, `layerwise.py` pairs LazyWeight capture
+with layerwise reload. Eligible trainer refits automatically use `load_plan.py`,
+which combines native direct reload and vLLM-owned
+destination geometry while reusing trainer-shard planning and NIXL execution.
+See [vLLM load-plan installation](rl/ARCHITECTURE.md#vllm-load-plan-installation).
+
 
 The optional vLLM in-place checkpoint path uses `inference/staging.py` to store
 verified nonzero XOR offsets/bytes and `engines/vllm/inplace.py` with

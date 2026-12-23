@@ -276,7 +276,10 @@ flowchart TD
     N -->|Owns physical selection| SB
     T -->|Creates bounded artifact| B
     I -->|Consumes through callback| B
-    I -->|Owns captured plan| R
+    L["_LazyWeightLayerwiseInstaller"] -.->|Implements| I
+    D["_LoadPlanDirectInstaller"] -.->|Implements| I
+    L -->|Owns captured plan| R
+    D -->|Plans inside direct reload| V["vLLM Load Plan"]
     R -->|Creates per-update execution| X
     N -->|Owns| TM
     P -->|Borrows| EM
@@ -318,6 +321,11 @@ enforced by initialization, reconstruction, and activation.
 `ModelExpressTrainerClient` selects the runtime at initialization. Megatron,
 FSDP and buffered sources share the same `bind_tensors()`, `publish_version()`
 and `release_version()` calls and full-tensor NIXL publication method.
+
+The FSDP adapter caches DTensor local shapes and global offsets by global
+shape, device mesh and placements. Each publication reads the current local
+tensors and validates their layout before staging. This avoids rebuilding
+row indices for large strided embeddings on every update.
 
 For streaming, start with
 [`_BufferedTrainer`](../../modelexpress_client/python/modelexpress_rl/train/engines/buffered/trainer.py).
@@ -934,18 +942,101 @@ complete `ModelExpressGeneratorClient.stage_weight()` wall-clock call.
 preparation lock, which another rank's preparation, a streamed full checkpoint's
 cache writer, or the background seed copy may hold.
 
-The active vLLM refit installer lives in
-`modelexpress_rl.inference.engines.vllm.installer`. It captures canonical
-load-time destinations and aliases once for the generator client's lifetime,
-then installs updates into the live model. Checkpoint reloads use vLLM's
-layerwise loader and post-load processing so quantized and graph-bound weights
-retain their engine-owned behavior. Replacing the engine or changing its loader
-semantics requires a new client.
+The vLLM adapter selects one implementation of the internal `_VllmInstaller`
+contract at engine initialization. Both implement `capture()` for trainer
+geometry and `install_streaming()` for applying the resulting slices. Each
+installer declares its own `trainer_update_method` so that planning occurs
+while the corresponding model layout is available.
+
+| Implementation | Geometry | Reload | When MX prepares the transfer |
+|---|---|---|---|
+| `layerwise.py` · `_LazyWeightLayerwiseInstaller` | LazyWeight | Layerwise | During staging |
+| `load_plan.py` · `_LoadPlanDirectInstaller` | vLLM Load Plan | Direct | During application, after direct reload starts |
+
+The planner and reload lifecycle change together because their destination
+views depend on the model layout. Both implementations share the trainer
+shard planner, NIXL transfer, and runtime peer installation. Checkpoint and
+surgical delta installation remain specific to the layerwise implementation.
+Replacing the engine or changing its loader semantics requires a new client.
 
 RL refit timing and transfer planning live under `modelexpress_rl.refit`.
 The RL-specific `MX_REFIT_*` and `MX_RESHARD_*` settings are registered in
 `modelexpress_rl.envs`; shared client configuration remains in
 `modelexpress.envs`.
+
+### vLLM load-plan installation
+
+MX probes the trainer Load Plan APIs when the generator uses trainer NIXL as
+a weight source. With `MX_REFIT_VLLM_ENABLE_LOAD_PLAN=1` (the default), MX
+checks the APIs and calls `check_plannable(model)` once during initialization.
+The model needs direct-reload metadata from cold start. Missing APIs or an
+ineligible model select LazyWeight and layerwise reload for trainer updates.
+
+A generator peer can be the preferred source in front of either trainer NIXL
+or object storage. Peer updates always install runtime tensors directly.
+Peer-only and object-storage clients skip the trainer probe. Checkpoint
+installation uses layerwise reload by default and has its own independent
+`MX_REFIT_CHECKPOINT_LOAD_PLAN` setting. A single generator client cannot
+combine trainer NIXL and object storage.
+
+Set `MX_REFIT_VLLM_ENABLE_LOAD_PLAN=0` to skip the probe and use LazyWeight.
+The override does not change vLLM's own reload mode.
+Configure `VLLM_RELOAD_MODE=direct` before model construction if vLLM's
+automatic policy would otherwise select layerwise reload. Planning or
+transfer failures during an update never trigger a switch of installers.
+
+The adapter selects install-time NIXL preparation with the load-plan installer.
+`stage_weight()` selects the source and holds its version leases. Inside the
+caller's paused `apply_weight()` safe point, MX records any trainer-to-HF
+conversion on LazyWeight placeholders before starting direct reload. This
+preserves operations such as casts, contiguous copies and zeroing. Unsupported
+conversions fail before vLLM changes the live layout. HF-native sources skip
+this step. MX sorts checkpoint names, asks vLLM for its rank-local load plan,
+and maps each requested box back to the published tensors. When a conversion
+concatenates weights, MX splits a box crossing a source boundary into matching
+source and destination views. For example, a fused gate/up projection can read
+both trainer tensors directly into their respective output slices. vLLM owns loader
+geometry. MX does not run vLLM loaders on LazyWeight placeholders.
+Cached updates start direct reload before installing the first batch.
+
+The existing NIXL executor intersects the required regions with trainer shards,
+manages registered receive buffers, and supplies source batches.
+Bounded mode retains the configured arena budget, placement, and buffer count;
+without a staging budget the transfer uses full-copy receive storage during
+application. MX requests each distinct box of a checkpoint tensor once per
+rank and copies the received slice into every corresponding destination view
+with tensor conversion semantics. After all slices arrive, MX marks the
+parameters named by vLLM's plan as loaded. Sharing storage with a destination
+does not by itself mark another parameter as loaded. Names vLLM marks as
+fallbacks are received in full and passed through native `model.load_weights`.
+Their independent input copies remain alive through finalization and consume
+memory in addition to the receive arena budget.
+
+`finish_reload()` owns coverage checks and post-load processing. An incomplete
+transfer never runs finish or commits the serving version. All source writes
+must be quiescent before retry or cleanup; uncertain stream cleanup retains the
+existing resources and leases. Plans are reused while the source schema and
+model storage remain compatible. Moved model parameter storage requires an
+engine restart. Compatible inference-peer runtime-tensor copies retain their
+separate installation path; object-storage checkpoint installation is not
+supported by the direct installer.
+
+```mermaid
+sequenceDiagram
+    participant C as Paused caller
+    participant M as MX installer and transport
+    participant V as vLLM reload API
+    participant T as Trainer shards
+    C->>M: apply_weight(staged)
+    M->>V: start_reload(model)
+    M->>V: plan_loads(metadata), first compatible update
+    V-->>M: checkpoint boxes and destination views
+    M->>T: NIXL reads into receive arenas
+    T-->>M: required source slices
+    M->>V: copy destination views, load native fallbacks
+    M->>V: mark_loaded, finish_reload
+    V-->>C: successful installation
+```
 
 ### No-gather Refit Resharding
 
@@ -990,8 +1081,8 @@ Megatron and FSDP use this shared lifecycle.
 validation. `inference/nixl_staged_transfer.py` owns trainer source staging buffers,
 physical transport and verification. Direct generator-peer reads
 and donor lease cleanup belong to `inference/methods/runtime_tensor.py`. The
-vLLM-specific
-`installer.py` captures trainer load-time geometry through layerwise reload and
+LazyWeight installer in
+`layerwise.py` captures trainer load-time geometry through layerwise reload and
 installs it through `process_weights_after_loading`. For tensor and checkpoint
 reloads, vLLM owns quantization-aware refresh of MLA's `W_UV` and `W_UK_T`;
 ModelExpress preserves their graph-bound storage when post-load processing
@@ -1175,28 +1266,34 @@ Basic integer, slice, ellipsis and new-axis indexing remain supported. Grouped
 plans inherit the complete plan's full-source verification policy.
 `plan_transfer_groups` remains available to general planner callers. The trainer
 receiver accepts ordered source replay only and batches consecutive writes
-without regrouping by owner. Each write stages a representable source-view
-prefix, then the installer locally replays the remaining operations. Full-copy
-and bounded staging both produce `SourceReplayBatch`; the receiver does not
-reconstruct a second representation of complete destination tensors.
+without regrouping by owner. Each write stages a source region, then the
+installer locally replays the remaining operations. Both full-copy and bounded
+staging produce `SourceReplayBatch`. The receiver does not reconstruct a
+second representation of complete destination tensors.
 Before each bounded read, the receiver clears the used arena region once,
 preserving zero-filled gaps without a separate clear for each source write.
 Ordered replay digest verification leaves the normal reads and staging layout
 unchanged. It checks the current version's whole-shard digests only when those
-reads already stage the complete source before local replay. If a replay read
-stages a source-view prefix, enabling verification rejects the plan before
-transfer: a whole-shard digest cannot verify that partial or rearranged view.
+reads already stage the complete source before local replay. A whole-shard
+digest cannot verify a partial or rearranged view, so verification rejects
+those plans before transfer.
 Verification does not substitute a separate full-source transfer plan or claim
 to validate the final installed tensor.
-When an exact prefix exceeds `MX_RESHARD_MAX_SEGMENTS_PER_COPY`, the planner
-considers representable earlier prefixes within the aligned per-arena capacity,
-including noncontiguous views that can be staged with fewer descriptors.
-It chooses the least wire overhead that meets the descriptor target, or the
-greatest available reduction when fragmentation prevents meeting it. Arithmetic
-cost counting avoids constructing discarded descriptor lists. Preparation reports
+When a replay read exceeds `MX_RESHARD_MAX_SEGMENTS_PER_COPY`, the planner
+derives the requested box from the source view. It tries staging the box in
+source order, then widens slices from the innermost axis out. Candidates must
+fit the aligned arena budget and transfer at most eight times the exact wire
+bytes so TP4 and TP8 column slices can use contiguous reads. Widening stops
+at a single selected index, keeping packed experts separate.
+For eligible column-sharded matrices, both installers can read one contiguous
+region per trainer and interleave the columns at installation. Direct reload
+preserves the strides of vLLM destination views.
+The planner selects the smallest region that meets the descriptor target.
+If none does, it keeps the best descriptor reduction within those bounds,
+or the exact read when widening would not help. The installer applies the
+remaining slices, layout changes and conversions locally. Preparation reports
 exact and planned descriptor counts, descriptor savings and extra wire bytes,
-including on warm updates. If no eligible prefix reduces descriptors, exact
-reads remain.
+including on warm updates.
 
 The combined capture is the reusable capture artifact; ordered replay planning
 consumes it directly and does not separately compose trainer conversion with an

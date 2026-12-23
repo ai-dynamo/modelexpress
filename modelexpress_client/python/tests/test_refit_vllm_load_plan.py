@@ -1,0 +1,553 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import sys
+from contextlib import nullcontext
+from types import ModuleType, SimpleNamespace
+from uuid import uuid4
+
+import pytest
+import torch
+
+from modelexpress_rl.inference.methods.load_time_tensor import (
+    InstallTimeTensorNixlUpdateMethod,
+)
+from modelexpress_rl.inference.plan import (
+    PreparedStreamingTensors,
+    ResolvedTrainerSource,
+    SourceReplayBatch,
+    StreamingSettings,
+    WeightSource,
+)
+from modelexpress_rl.inference.trainer_plan import TrainerTransferPlan
+from modelexpress_rl.refit.reshard.slice_plan import Shard
+from modelexpress_rl.refit.reshard.transfer_plan import SourceInfo
+from modelexpress_rl.version import MeshIdentity
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+def test_deferred_transfer_prepares_only_during_application(bounded):
+    events = []
+    values = {"weight": torch.arange(4.0)}
+
+    class Transfer:
+        bounded_staging = bounded
+
+        def prepare(self, **kwargs):
+            events.append("prepare")
+            return SimpleNamespace(metrics={"plan_cache_hits": 0}, replay_id=uuid4())
+
+        def stage(self, prepared):
+            events.append("read")
+            return SimpleNamespace(tensors=values, metrics={"bytes_received": 16})
+
+        def iter_bounded(self, prepared, metrics):
+            yield self.stage(prepared).tensors
+
+    method = InstallTimeTensorNixlUpdateMethod(transfer=Transfer())
+    prepared = method.prepare(
+        version=SimpleNamespace(version_id="v1"),
+        source=ResolvedTrainerSource(SimpleNamespace()),
+    )
+    assert events == []
+    assert isinstance(prepared, PreparedStreamingTensors)
+    installed = []
+    with prepared.consume(lambda: None):
+        prepared.apply(lambda batch: installed.append(batch["weight"].clone()))
+    assert events == ["prepare", "read"]
+    torch.testing.assert_close(installed[0], torch.tensor([0.0, 1.0, 2.0, 3.0]))
+    method.release(prepared)
+
+
+@pytest.fixture
+def planned_engine(monkeypatch):
+    events = []
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.qkv = torch.nn.Parameter(torch.zeros(12, 4), requires_grad=False)
+            self.router = torch.nn.Parameter(
+                torch.zeros(4, dtype=torch.float64), requires_grad=False
+            )
+            self.bias = torch.nn.Parameter(torch.zeros(4), requires_grad=False)
+            self.loaded = set()
+            self.active = False
+            self.plannable = True
+            self.derived = 0.0
+
+        def load_weights(self, weights):
+            for name, value in weights:
+                if name != "bias":
+                    raise AssertionError(f"unexpected loader fallback {name}")
+                self.bias.copy_(value * 2)
+                self.loaded.add("bias")
+
+    model = Model()
+
+    def check_plannable(model):
+        if not model.plannable:
+            raise RuntimeError("unsupported configuration")
+
+    def start_reload(model):
+        events.append("start")
+        model.active = True
+        model.loaded.clear()
+
+    def finish_reload(model, config, device):
+        required = {"qkv", "router", "bias"}
+        if hasattr(model, "scale"):
+            required.add("scale")
+        if hasattr(model, "mirror"):
+            required.add("mirror.weight")
+        if model.loaded != required:
+            raise RuntimeError("incomplete update")
+        events.append("finish")
+        model.derived = model.qkv.sum().item()
+        model.active = False
+
+    class Plan:
+        def get_boxes(self, name):
+            if name == "unused":
+                return None
+            return (((4, 8), (0, 4)),) if name in ("q", "k", "v") else (((0, 4),),)
+
+        def get_dest(self, name):
+            if name in ("q", "k", "v"):
+                offset = {"q": 0, "k": 4, "v": 8}[name]
+                box = self.get_boxes(name)[0]
+                destinations = [(box, model.qkv[offset : offset + 4])]
+                if name == "q" and hasattr(model, "mirror"):
+                    destinations.append((box, model.mirror.weight))
+                return destinations
+            if name == "router":
+                return [(self.get_boxes(name)[0], model.router)]
+            if name == "scale":
+                return [(self.get_boxes(name)[0], model.scale)]
+            if name == "unused":
+                return []
+            return None
+
+    def plan_loads(model, metadata):
+        assert model.active
+        events.append("plan")
+        expected = {"q", "k", "v", "router", "bias", "unused"}
+        if hasattr(model, "scale"):
+            expected.add("scale")
+        assert {m.name for m in metadata} == expected
+        plan = Plan()
+        plan.entries = {}
+        for name in expected:
+            destinations = plan.get_dest(name)
+            writes = None
+            if destinations is not None:
+                writes = []
+                for _, tensor in destinations:
+                    if hasattr(model, "mirror") and tensor is model.mirror.weight:
+                        writes.append(SimpleNamespace(module="mirror", tensor="weight"))
+                    else:
+                        target = "qkv" if name in ("q", "k", "v") else name
+                        writes.append(SimpleNamespace(module="", tensor=target))
+            plan.entries[name] = SimpleNamespace(writes=writes)
+        return plan
+
+    reload_module = ModuleType("vllm.model_executor.model_loader.reload")
+    reload_module.LoadPlan = Plan
+    reload_module.check_plannable = check_plannable
+    reload_module.start_reload = start_reload
+    reload_module.finish_reload = finish_reload
+    reload_module.plan_loads = plan_loads
+    monkeypatch.setitem(sys.modules, reload_module.__name__, reload_module)
+    direct_module = ModuleType("vllm.model_executor.model_loader.reload.direct")
+    direct_module.mark_loaded = lambda model, name: model.loaded.add(name)
+    monkeypatch.setitem(sys.modules, direct_module.__name__, direct_module)
+    base_module = ModuleType("vllm.distributed.weight_transfer.base")
+    base_module.ParamMeta = lambda name, dtype, shape: SimpleNamespace(
+        name=name, dtype=dtype, shape=shape
+    )
+    monkeypatch.setitem(sys.modules, base_module.__name__, base_module)
+    config_module = ModuleType("vllm.config")
+    config_module.set_current_vllm_config = lambda config: nullcontext()
+    monkeypatch.setitem(sys.modules, config_module.__name__, config_module)
+
+    def convert(weights):
+        stack = weights.pop("stack")
+        weights.update({name: stack[i] for i, name in enumerate(("q", "k", "v"))})
+        return weights
+
+    from modelexpress_rl.inference.engines.vllm.load_plan import (
+        _LoadPlanDirectInstaller,
+    )
+
+    installer = _LoadPlanDirectInstaller(
+        model=model,
+        vllm_config=SimpleNamespace(),
+        model_config=SimpleNamespace(enforce_eager=False),
+        device=torch.device("cpu"),
+        convert_native_to_hf=convert,
+    )
+    return installer, model, events
+
+
+@pytest.mark.parametrize("enabled", [None, "1", "0"])
+@pytest.mark.parametrize(
+    "sources, support, expected",
+    [
+        ((WeightSource.TRAINER,), "supported", "direct"),
+        ((WeightSource.GENERATOR, WeightSource.TRAINER), "supported", "direct"),
+        ((WeightSource.TRAINER,), "missing", "layerwise"),
+        ((WeightSource.TRAINER,), "partial", "layerwise"),
+        ((WeightSource.TRAINER,), "unsupported", "layerwise"),
+        ((WeightSource.GENERATOR,), "supported", "layerwise"),
+        ((WeightSource.OBJECT_STORAGE,), "supported", "layerwise"),
+        (
+            (WeightSource.GENERATOR, WeightSource.OBJECT_STORAGE),
+            "supported",
+            "layerwise",
+        ),
+    ],
+)
+def test_installer_selection(
+    planned_engine, monkeypatch, enabled, sources, support, expected
+):
+    from modelexpress_rl.inference.engines.vllm import _create_installer
+    from modelexpress_rl.inference.engines.vllm.layerwise import (
+        _LazyWeightLayerwiseInstaller,
+    )
+    from modelexpress_rl.inference.engines.vllm.load_plan import (
+        _LoadPlanDirectInstaller,
+    )
+
+    _, model, events = planned_engine
+    key = "MX_REFIT_VLLM_ENABLE_LOAD_PLAN"
+    if enabled is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, enabled)
+    reload_api = sys.modules["vllm.model_executor.model_loader.reload"]
+    if support == "missing":
+        monkeypatch.delattr(reload_api, "start_reload")
+    elif support == "partial":
+        monkeypatch.delattr(reload_api.LoadPlan, "get_dest")
+    elif support == "unsupported":
+        model.plannable = False
+    if enabled == "0" or WeightSource.TRAINER not in sources:
+        monkeypatch.setattr(
+            reload_api, "check_plannable", lambda _: pytest.fail("unexpected probe")
+        )
+
+    installer = _create_installer(
+        source_order=sources,
+        model=model,
+        vllm_config=SimpleNamespace(),
+        model_config=SimpleNamespace(),
+        device=torch.device("cpu"),
+    )
+    assert type(installer) is (
+        _LoadPlanDirectInstaller
+        if expected == "direct" and enabled != "0"
+        else _LazyWeightLayerwiseInstaller
+    )
+    assert events == []
+
+
+def apply_values(installer, sources, *, fail=False, corrupt_replay=False, plans=None):
+    def batches():
+        capture, layout = installer.capture(
+            [
+                (name, value.dtype, tuple(value.shape))
+                for name, value in sorted(sources.items())
+            ]
+        )
+        if plans is not None:
+            source_info, source_bytes = {}, {}
+            for name, value in sources.items():
+                shards = []
+                axis = 1 if value.ndim == 2 else 0
+                for rank, part in enumerate(value.chunk(2, dim=axis)):
+                    part = part.contiguous()
+                    offset = [0] * value.ndim
+                    offset[axis] = rank * ((value.shape[axis] + 1) // 2)
+                    origin = tuple(offset)
+                    session = f"rank{rank}"
+                    shards.append(
+                        Shard(
+                            origin,
+                            tuple(part.shape),
+                            session,
+                            part.data_ptr(),
+                            part.element_size(),
+                        )
+                    )
+                    source_bytes[session, name] = part.view(torch.uint8).flatten()
+                source_info[name] = SourceInfo(
+                    tuple(value.shape), value.dtype, value.element_size(), shards
+                )
+            compiled = TrainerTransferPlan.compile(
+                mesh_identity=MeshIdentity("trainer", 1),
+                capture=capture,
+                parameter_layout=layout,
+                sources=source_info,
+                streaming=StreamingSettings(1024, staging_buffers=2),
+            )
+            plans.append(compiled)
+            for batch in compiled.batches:
+                writes = []
+                for pull in batch.transfer_plan.full_pulls:
+                    staged = torch.zeros(pull.global_shape, dtype=pull.dtype)
+                    target = staged.view(torch.uint8).flatten()
+                    for read in pull.segments:
+                        buffer = compiled.transfer_plan.source_buffers[
+                            read.source_buffer
+                        ]
+                        raw = source_bytes[buffer.source_slot_id, buffer.src_name]
+                        target[read.dst_byte : read.dst_byte + read.nbytes].copy_(
+                            raw[read.src_byte : read.src_byte + read.nbytes]
+                        )
+                    writes.extend(
+                        zip(pull.copy_indices, pull.copies, [staged] * len(pull.copies))
+                    )
+                yield SourceReplayBatch(tuple(writes), capture.replay_id)
+            return
+        for index, recorded in enumerate(capture.copies):
+            if fail and index == 1:
+                raise RuntimeError("read failed")
+            yield SourceReplayBatch(
+                writes=((index, recorded, sources[recorded.src_name]),),
+                replay_id=uuid4() if corrupt_replay else capture.replay_id,
+            )
+
+    prepared = PreparedStreamingTensors(batches, uuid4(), {})
+    return installer.install(prepared)
+
+
+def source_values(offset=0):
+    return {
+        "stack": torch.arange(96.0).reshape(3, 8, 4) + offset,
+        "router": torch.tensor([0.25, 0.5, 0.75, 1.0]) + offset,
+        "bias": torch.tensor([1.0, 2.0, 3.0, 4.0]) + offset,
+        "unused": torch.ones(4),
+    }
+
+
+def test_load_plan_installs_native_shards_casts_and_loader_fallback(planned_engine):
+    installer, model, events = planned_engine
+    addresses = [p.data_ptr() for p in model.parameters()]
+    for offset in (0, 100, 0):
+        sources = source_values(offset)
+        apply_values(installer, sources)
+        torch.testing.assert_close(
+            model.qkv, sources["stack"][:, 4:8, :].reshape(12, 4)
+        )
+        torch.testing.assert_close(model.router, sources["router"].double())
+        torch.testing.assert_close(model.bias, sources["bias"] * 2)
+        assert model.derived == model.qkv.sum().item()
+        assert [p.data_ptr() for p in model.parameters()] == addresses
+    assert events.count("plan") == 1
+    assert events.count("start") == events.count("finish") == 3
+
+
+def test_load_plan_rejects_capture_outside_reload(planned_engine):
+    installer, _, events = planned_engine
+    with pytest.raises(RuntimeError, match="reload"):
+        installer.capture([])
+    assert events == []
+
+
+def test_load_plan_refuses_unsupported_model_before_mutation(planned_engine):
+    installer, model, events = planned_engine
+    model.plannable = False
+    with pytest.raises(RuntimeError, match="unsupported"):
+        apply_values(installer, source_values())
+    assert events == []
+    assert torch.count_nonzero(model.qkv) == 0
+
+
+@pytest.mark.parametrize("corrupt_replay", [False, True])
+def test_load_plan_failure_never_finalizes_partial_weights(
+    planned_engine, corrupt_replay
+):
+    installer, model, events = planned_engine
+    with pytest.raises(RuntimeError):
+        apply_values(
+            installer,
+            source_values(),
+            fail=not corrupt_replay,
+            corrupt_replay=corrupt_replay,
+        )
+    assert "finish" not in events
+    assert model.derived == 0
+
+
+def test_load_plan_rejects_moved_destination_storage(planned_engine):
+    installer, model, events = planned_engine
+    apply_values(installer, source_values())
+    model.qkv.data = model.qkv.clone()
+    with pytest.raises(RuntimeError, match="storage|layout"):
+        apply_values(installer, source_values(100))
+    assert events.count("finish") == 1
+
+
+def test_load_plan_reuses_bounded_trainer_shard_geometry(planned_engine):
+    installer, model, _ = planned_engine
+    # A noncontiguous live destination must retain its storage and strides.
+    model.qkv.data = torch.zeros(4, 12).t()
+    address = model.qkv.data_ptr()
+    plans = []
+    sources = source_values()
+    apply_values(installer, sources, plans=plans)
+    torch.testing.assert_close(model.qkv, sources["stack"][:, 4:8, :].reshape(12, 4))
+    torch.testing.assert_close(model.router, sources["router"].double())
+    assert model.qkv.data_ptr() == address
+    assert model.qkv.stride() == (1, 12)
+    assert plans[0].transfer_plan.bytes_planned() == 224
+    assert plans[0].arena_bytes <= 512
+    names = [s.checkpoint_name for s in installer._load_plan.slices]
+    assert names == ["bias", "k", "q", "router", "v"]
+
+
+def test_load_plan_coarsens_column_reads_within_each_packed_weight(
+    planned_engine, monkeypatch
+):
+    monkeypatch.setenv("MX_RESHARD_MAX_SEGMENTS_PER_COPY", "2")
+    installer, model, _ = planned_engine
+    sources = source_values()
+    # The entire stack fits in the arena, but only rows 4:8 of each weight
+    # should be fetched when the four column reads exceed the descriptor limit.
+    stack = sources["stack"] = torch.arange(120.0).reshape(3, 8, 5)
+    plans = []
+    apply_values(installer, sources, plans=plans)
+
+    torch.testing.assert_close(model.qkv, stack[:, 4:8, :4].reshape(12, 4))
+    expected = stack[:, 4:8].nbytes + sources["router"].nbytes + sources["bias"].nbytes
+    assert plans[0].transfer_plan.bytes_planned() == expected
+
+
+def test_load_plan_rejects_value_changing_trainer_conversion(planned_engine):
+    installer, _, events = planned_engine
+    original = installer._convert_native_to_hf
+    installer._convert_native_to_hf = lambda values: {
+        name: value + 1 for name, value in original(values).items()
+    }
+    with pytest.raises(RuntimeError, match="unsupported|Unsupported"):
+        apply_values(installer, source_values())
+    assert events == []
+
+
+def test_load_plan_install_does_not_record_autograd_operations(planned_engine):
+    installer, model, events = planned_engine
+    model.qkv.requires_grad_(True)
+    apply_values(installer, source_values())
+    assert model.qkv.grad_fn is None
+    assert "finish" in events
+
+
+def test_load_plan_replays_trainer_conversion_before_box_selection(planned_engine):
+    installer, model, events = planned_engine
+    original = installer._convert_native_to_hf
+
+    def convert(values):
+        values["stack"] = values["stack"].transpose(1, 2).contiguous()
+        values["router"] = values["router"].half()
+        values["bias"].zero_()
+        return original(values)
+
+    installer._convert_native_to_hf = convert
+    sources = source_values()
+    sources["stack"] = torch.arange(96.0).reshape(3, 4, 8)
+    sources["router"][0] = 0.123456
+    apply_values(installer, sources, plans=[])
+    expected = sources["stack"].transpose(1, 2)[:, 4:8].reshape(12, 4)
+    torch.testing.assert_close(model.qkv, expected)
+    torch.testing.assert_close(model.router, sources["router"].half().double())
+    assert torch.count_nonzero(model.bias) == 0
+    assert torch.count_nonzero(sources["bias"]) == 4
+    assert events == ["start", "plan", "finish"]
+
+
+def test_load_plan_accounts_for_persistent_buffers(planned_engine):
+    installer, model, events = planned_engine
+    model.register_buffer("scale", torch.zeros(4))
+    sources = {**source_values(), "scale": torch.tensor([0.5, 1.0, 1.5, 2.0])}
+    apply_values(installer, sources)
+    torch.testing.assert_close(model.scale, sources["scale"])
+    model.scale = model.scale.clone()
+    with pytest.raises(RuntimeError, match="storage|layout"):
+        apply_values(installer, sources)
+    assert events.count("finish") == 1
+
+
+def test_load_plan_reads_shared_box_once_and_marks_only_planned_names(planned_engine):
+    installer, model, events = planned_engine
+    model.mirror = torch.nn.Linear(4, 4, bias=False, dtype=torch.float64)
+    model.register_buffer("alias", model.qkv.detach())
+    plans = []
+    for offset in (0, 100):
+        sources = source_values(offset)
+        apply_values(installer, sources, plans=plans)
+        expected = sources["stack"][0, 4:8]
+        torch.testing.assert_close(model.qkv[:4], expected)
+        torch.testing.assert_close(model.mirror.weight, expected.double())
+        assert plans[-1].transfer_plan.bytes_planned() == 224
+        assert "alias" not in model.loaded
+    assert events.count("plan") == 1
+
+
+def test_cached_transfer_starts_reload_without_recapture(planned_engine):
+    installer, model, events = planned_engine
+    apply_values(installer, source_values())
+    capture = installer._load_plan.capture
+    sources = source_values(100)
+    writes = tuple(
+        (i, copy, sources[copy.src_name]) for i, copy in enumerate(capture.copies)
+    )
+    batch = SourceReplayBatch(writes, capture.replay_id)
+    installer.install(PreparedStreamingTensors(lambda: iter([batch]), None, {}))
+    assert events == ["start", "plan", "finish", "start", "finish"]
+    torch.testing.assert_close(model.qkv, sources["stack"][:, 4:8].reshape(12, 4))
+
+
+@pytest.mark.parametrize("transposed", [False, True])
+def test_direct_replay_interleaves_packed_trainer_columns(
+    planned_engine, monkeypatch, transposed
+):
+    monkeypatch.setenv("MX_RESHARD_MAX_SEGMENTS_PER_COPY", "2")
+    installer, model, _ = planned_engine
+    installer._convert_native_to_hf = None
+    if transposed:
+        model.qkv.data = torch.zeros(4, 12).t()
+    sources = source_values()
+    stack = sources.pop("stack")
+    sources.update(zip(("q", "k", "v"), stack.unbind()))
+    plans = []
+    apply_values(installer, sources, plans=plans)
+    pulls = plans[0].transfer_plan.full_pulls
+    assert sum(pull.global_shape == (2, 4, 2) for pull in pulls) == 3
+    torch.testing.assert_close(model.qkv, stack[:, 4:8].reshape(12, 4))
+
+
+@pytest.mark.parametrize(("axis", "split"), [(0, 4), (0, 6), (1, 2)])
+def test_load_plan_resolves_concatenated_trainer_sources(planned_engine, axis, split):
+    installer, model, events = planned_engine
+    model.qkv.data = torch.zeros(4, 12).t()
+    original = installer._convert_native_to_hf
+
+    def convert(values):
+        values = original(values)
+        values["q"] = torch.cat([values.pop("left"), values.pop("right")], dim=axis)
+        values["bias"] = torch.cat([values.pop("a"), values.pop("b")])
+        return values
+
+    installer._convert_native_to_hf = convert
+    for offset in (0, 100):
+        sources = source_values(offset)
+        q = torch.arange(32.0).reshape(8, 4) + offset
+        sources["left"], sources["right"] = q.tensor_split([split], dim=axis)
+        bias = sources.pop("bias")
+        sources["a"], sources["b"] = bias.chunk(2)
+        plans = []
+        apply_values(installer, sources, plans=plans)
+        torch.testing.assert_close(model.qkv[:4], q[4:])
+        torch.testing.assert_close(model.bias, bias * 2)
+        assert plans[0].transfer_plan.bytes_planned() == 224
+    assert events.count("plan") == 1

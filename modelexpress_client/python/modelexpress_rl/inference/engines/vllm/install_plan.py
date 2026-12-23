@@ -6,24 +6,24 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass, field
 from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+from uuid import UUID
+from weakref import ref
 
 import torch
+
 from modelexpress_rl.inference.plan import SourceReplayBatch
 from modelexpress_rl.refit.reshard.types import (
     CaptureResult,
     IncompleteRefit,
+    _connected_groups,
     run_epilogue,
 )
-from typing import TYPE_CHECKING
-from weakref import ref
-from uuid import UUID
-
-from modelexpress_rl.refit.reshard.types import _connected_groups
 
 if TYPE_CHECKING:
-    from .installer import _ParameterAliases
+    from .layerwise import _ParameterAliases
 
 
 def _tensor_geometry(tensor):

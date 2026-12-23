@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     MX_REFIT_STAGE_RECORD: bool
+    MX_REFIT_VLLM_ENABLE_LOAD_PLAN: bool
     MX_REFIT_PACK_MODULES: bool
     MX_REFIT_PREFETCH_REPLICA_METADATA: bool
     MX_REFIT_DEBUG_VALIDATE_REPLICAS: bool
@@ -86,6 +87,10 @@ if TYPE_CHECKING:
 
 
 environment_variables: dict[str, Callable[[], Any]] = {
+    "MX_REFIT_VLLM_ENABLE_LOAD_PLAN": lambda: parse_bool(
+        os.environ.get("MX_REFIT_VLLM_ENABLE_LOAD_PLAN", "1"),
+        "MX_REFIT_VLLM_ENABLE_LOAD_PLAN",
+    ),
     # One JSON stage record per refit. On by default: the timings are already
     # computed, and at INFO they were never captured by a benchmark run.
     "MX_REFIT_STAGE_RECORD": lambda: _env_bool("MX_REFIT_STAGE_RECORD", True),

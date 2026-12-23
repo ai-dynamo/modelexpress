@@ -62,6 +62,9 @@ class FullTensorEngineCapability:
     publish_runtime_tensors: Callable[[str], None]
     build_identity: Callable[[str], p2p_pb2.SourceIdentity]
     nixl_manager: Any | None = None
+    trainer_update_method: type[LoadTimeTensorNixlUpdateMethod] = (
+        LoadTimeTensorNixlUpdateMethod
+    )
 
 
 @dataclass(frozen=True)
@@ -130,38 +133,6 @@ class GeneratorRuntime:
         self._closed = True
 
 
-def _resolve_source_order(
-    *,
-    engine: EngineRuntime,
-    object_storage: ObjectStorageGeneratorConfig | None,
-    source_order: tuple[WeightSource, ...] | None,
-) -> tuple[WeightSource, ...]:
-    if source_order is not None:
-        if (
-            WeightSource.GENERATOR in source_order
-            and not engine.supports_generator_p2p
-            and WeightSource.OBJECT_STORAGE in source_order
-        ):
-            logger.warning(
-                "inference P2P state is unavailable; using object storage only"
-            )
-            return tuple(
-                source
-                for source in source_order
-                if source is not WeightSource.GENERATOR
-            )
-        return source_order
-    if object_storage is not None:
-        if engine.supports_generator_p2p:
-            return (WeightSource.GENERATOR, WeightSource.OBJECT_STORAGE)
-        return (WeightSource.OBJECT_STORAGE,)
-    defaults = []
-    if engine.supports_generator_p2p:
-        defaults.append(WeightSource.GENERATOR)
-    defaults.append(WeightSource.TRAINER)
-    return tuple(defaults)
-
-
 def _validate_source_order(
     *,
     engine_context: GeneratorEngineContext,
@@ -202,7 +173,8 @@ def _trainer_method_factory(
         )
 
     bounded = streaming is not None
-    artifact = LoadTimeTensorNixlUpdateMethod.capabilities_for(bounded).artifact_type
+    method = engine.full_tensor.trainer_update_method
+    artifact = method.capabilities_for(bounded).artifact_type
     if artifact not in supported:
         mode = "bounded streaming" if bounded else "full-copy"
         raise ValueError(f"engine does not support {mode} installation")
@@ -228,9 +200,7 @@ def _create_load_time_tensor_method(
         capture_layout=capability.capture_layout,
         generator_fingerprint=capability.generator_fingerprint,
     )
-    return LoadTimeTensorNixlUpdateMethod(
-        transfer=transfer,
-    )
+    return capability.trainer_update_method(transfer=transfer)
 
 
 def _create_runtime_tensor_method(
@@ -328,12 +298,21 @@ def initialize_generator_runtime(
     """Resolve construction policy and build one rank-local runtime."""
     from .engines import _create_engine_runtime
 
-    engine = _create_engine_runtime(engine_context)
-    resolved_source_order = _resolve_source_order(
-        engine=engine,
-        object_storage=object_storage,
-        source_order=source_order,
+    resolved_source_order = source_order or (
+        WeightSource.GENERATOR,
+        WeightSource.OBJECT_STORAGE if object_storage is not None else WeightSource.TRAINER,
     )
+    engine = _create_engine_runtime(engine_context, source_order=resolved_source_order)
+    if (
+        not engine.supports_generator_p2p
+        and WeightSource.GENERATOR in resolved_source_order
+        and (source_order is None or WeightSource.OBJECT_STORAGE in resolved_source_order)
+    ):
+        if source_order is not None:
+            logger.warning("inference P2P state is unavailable; using object storage only")
+        resolved_source_order = tuple(
+            source for source in resolved_source_order if source is not WeightSource.GENERATOR
+        )
     _validate_source_order(
         engine_context=engine_context,
         engine=engine,

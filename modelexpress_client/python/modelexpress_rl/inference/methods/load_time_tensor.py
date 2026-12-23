@@ -68,7 +68,10 @@ class LoadTimeTensorNixlUpdateMethod(UpdateMethod):
             raise RuntimeError("release the active update before preparing another")
         if not isinstance(source, ResolvedTrainerSource):
             raise TypeError("load-time tensor method requires a trainer source")
-        is_streaming = self._transfer.bounded_staging
+        self._active = self._prepare_source(source)
+        return self._active
+
+    def _prepare_transfer(self, source: ResolvedTrainerSource):
         with refit_span("transfer_planning", accumulate_metadata=True) as counters:
             prepared = self._transfer.prepare(
                 trainer_snapshot=source.snapshot,
@@ -76,19 +79,22 @@ class LoadTimeTensorNixlUpdateMethod(UpdateMethod):
             )
             counters.update(prepared.metrics)
         set_refit_cold(not bool(prepared.metrics.get("plan_cache_hits")))
-        if is_streaming:
+        return prepared
+
+    def _prepare_source(
+        self, source: ResolvedTrainerSource
+    ) -> PreparedEngineTensors | PreparedStreamingTensors:
+        prepared = self._prepare_transfer(source)
+        if self._transfer.bounded_staging:
             metrics = dict(prepared.metrics)
-            streamed = PreparedStreamingTensors(
+            return PreparedStreamingTensors(
                 _batch_factory=lambda: self._transfer.iter_bounded(prepared, metrics),
                 replay_id=prepared.replay_id,
                 transfer_metrics=metrics,
             )
-            self._active = streamed
-            return streamed
         staged = self._transfer.stage(prepared)
         _attribute_transfer(staged.metrics)
-        self._active = PreparedEngineTensors(staged=staged)
-        return self._active
+        return PreparedEngineTensors(staged=staged)
 
     def recover_preparation(self, error: BaseException) -> None:
         if not self._transfer.bounded_staging:
@@ -127,6 +133,33 @@ class LoadTimeTensorNixlUpdateMethod(UpdateMethod):
         self._transfer.close()
 
 
+class InstallTimeTensorNixlUpdateMethod(LoadTimeTensorNixlUpdateMethod):
+    """Plan trainer reads inside the installer's native reload window."""
+
+    @staticmethod
+    def capabilities_for(bounded: bool) -> MethodCapabilities:
+        return LoadTimeTensorNixlUpdateMethod.capabilities_for(True)
+
+    def _prepare_source(self, source: ResolvedTrainerSource) -> PreparedStreamingTensors:
+        metrics = {}
+
+        def batches():
+            prepared = self._prepare_transfer(source)
+            metrics.update(prepared.metrics)
+            if self._transfer.bounded_staging:
+                yield from self._transfer.iter_bounded(prepared, metrics)
+            else:
+                staged = self._transfer.stage(prepared)
+                metrics.update(staged.metrics)
+                yield staged.tensors
+
+        return PreparedStreamingTensors(
+            _batch_factory=batches,
+            replay_id=None,
+            transfer_metrics=metrics,
+        )
+
+
 def _attribute_transfer(metrics: dict[str, float]) -> None:
     add_refit_bytes(metrics.get("bytes_received", 0))
     if "wire_s" in metrics:
@@ -135,4 +168,4 @@ def _attribute_transfer(metrics: dict[str, float]) -> None:
         add_refit_duration("receive_sync", metrics["reconstruct_s"])
 
 
-__all__ = ["LoadTimeTensorNixlUpdateMethod"]
+__all__ = ["InstallTimeTensorNixlUpdateMethod", "LoadTimeTensorNixlUpdateMethod"]

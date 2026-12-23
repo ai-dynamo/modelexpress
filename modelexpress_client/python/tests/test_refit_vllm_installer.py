@@ -12,10 +12,10 @@ import torch
 from modelexpress.engines.vllm.host_quantization import (
     refresh_host_quantization_state,
 )
-from modelexpress_rl.inference.engines.vllm.installer import (
+from modelexpress_rl.inference.engines.vllm.layerwise import (
     _standard_module_access,
     _standard_parameter_writes,
-    _VllmInstaller,
+    _LazyWeightLayerwiseInstaller,
 )
 from modelexpress_rl.inference.plan import (
     PreparedCheckpointArtifact,
@@ -30,7 +30,7 @@ from torch import nn
 
 
 def _cpu_installer(model, *, vllm_config=None):
-    return _VllmInstaller(
+    return _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=vllm_config if vllm_config is not None else object(),
         model_config=object(),
@@ -263,7 +263,7 @@ def test_installer_resolves_load_time_parameters_after_layerwise_reload(monkeypa
         target.packed = original
 
     layerwise.finalize_layerwise_reload = finalize
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -288,7 +288,7 @@ def test_installer_rejects_parameters_left_on_meta(monkeypatch):
         )
 
     _install_fake_vllm(monkeypatch, initialize)
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -341,7 +341,7 @@ def test_installer_loads_prepared_checkpoint_inside_vllm_config(monkeypatch, tmp
     ].DefaultModelLoader = DefaultModelLoader
     synchronized = []
     monkeypatch.setattr(
-        _VllmInstaller, "_synchronize", lambda self: synchronized.append(self._device)
+        _LazyWeightLayerwiseInstaller, "_synchronize", lambda self: synchronized.append(self._device)
     )
 
     model = nn.Linear(1, 1, bias=False)
@@ -350,7 +350,7 @@ def test_installer_loads_prepared_checkpoint_inside_vllm_config(monkeypatch, tmp
         load_config=SimpleNamespace(load_format="modelexpress"),
         quant_config=None,
     )
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=vllm_config,
         model_config=model_config,
@@ -399,7 +399,7 @@ def test_bounded_install_reports_transfer_and_apply_without_install_only_metric(
 
     _install_fake_vllm(monkeypatch, lambda _model: None)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda _device: None)
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -418,7 +418,7 @@ def test_bounded_install_reports_transfer_and_apply_without_install_only_metric(
 
 
 def test_installer_includes_prepared_engine_tensor_metrics(monkeypatch):
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=nn.Module(),
         vllm_config=object(),
         model_config=object(),
@@ -460,7 +460,7 @@ def test_installer_restores_runtime_buffer_created_after_reload_metadata(monkeyp
             target.register_buffer(name, buffer)
 
     layerwise.finalize_layerwise_reload = finalize
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -479,7 +479,7 @@ def test_installer_accepts_runtime_tensors_written_directly_in_place():
         "runtime_buffer": torch.tensor([9.0]),
     }
     original_pointers = {name: tensor.data_ptr() for name, tensor in live.items()}
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=nn.Module(),
         vllm_config=object(),
         model_config=object(),
@@ -500,7 +500,7 @@ def test_installer_accepts_runtime_tensors_written_directly_in_place():
 
 def test_installer_rejects_a_runtime_staging_copy():
     live = {"weight": torch.tensor([1.0])}
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=nn.Module(),
         vllm_config=object(),
         model_config=object(),
@@ -542,7 +542,7 @@ def warm_runtime_install(monkeypatch, mock_accelerator_backend_cls):
         cache_config=SimpleNamespace(cache_dtype="fp8_e4m3"),
     )
     live = dict(model.named_buffers())
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=config,
         model_config=config.model_config,
@@ -684,9 +684,9 @@ def test_installer_preserves_engine_derived_storage(
     ].DefaultModelLoader = DefaultModelLoader
     synchronized = []
     monkeypatch.setattr(
-        _VllmInstaller, "_synchronize", lambda self: synchronized.append(self._device)
+        _LazyWeightLayerwiseInstaller, "_synchronize", lambda self: synchronized.append(self._device)
     )
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=SimpleNamespace(
             quant_config=object() if quantized else None,
@@ -731,7 +731,7 @@ def test_reload_rejects_incompatible_graph_bound_tensor(monkeypatch, change):
             target.derived.data = torch.ones(2)
 
     layerwise.finalize_layerwise_reload = finalize
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -750,7 +750,7 @@ def test_reload_accepts_in_place_engine_post_load(monkeypatch):
     layerwise.finalize_layerwise_reload = lambda target, _config: target.derived.fill_(
         7
     )
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -780,7 +780,7 @@ def test_reload_allows_native_host_bookkeeping_changes(
         target.host_helper = value if representation == "tensor" else value.item()
 
     layerwise.finalize_layerwise_reload = finalize
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -910,7 +910,7 @@ def test_materialization_preserves_intra_owner_alias_before_post_load(monkeypatc
     model.quant_method = Hook()
     layerwise._copy_and_restore_kernel_tensors = commit
     monkeypatch.setattr(torch.cuda, "synchronize", lambda _device: None)
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -934,7 +934,7 @@ def test_streaming_accepts_independent_empty_tensors(monkeypatch):
     model = nn.Module()
     model.weight = nn.Parameter(torch.empty(0))
     source = torch.empty(0)
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -957,7 +957,7 @@ def test_streaming_rejects_aliasing_source_before_any_batch_copy(monkeypatch):
     model.first = nn.Parameter(torch.zeros(2))
     model.second = nn.Parameter(torch.zeros(2))
     source = {"first": torch.ones(2), "second": model.second.detach()}
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -1052,7 +1052,7 @@ def test_streaming_uses_engine_processing_and_defers_attention(
     layerwise._copy_and_restore_kernel_tensors = commit
     layerwise.finalize_layerwise_reload = finalize
     monkeypatch.setattr(torch.cuda, "synchronize", lambda _device: None)
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=SimpleNamespace(quant_config=object() if quantized else None),
         model_config=object(),
@@ -1112,7 +1112,7 @@ def test_streaming_preserves_storage_and_propagates_partial_failure(
         yield {"1.weight": arena}
         arena.fill_(3)
 
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -1152,7 +1152,7 @@ def test_streaming_walks_live_owners_without_arena_scans(monkeypatch):
             for start in range(0, 6, batch_size):
                 yield {f"{i}.weight": arena for i in range(start, start + batch_size)}
 
-        installer = _VllmInstaller(
+        installer = _LazyWeightLayerwiseInstaller(
             model=model,
             vllm_config=object(),
             model_config=object(),
@@ -1228,7 +1228,7 @@ def test_streaming_hooks_retain_owned_values_across_arena_reuse(monkeypatch, mod
         arena.fill_(2)
         yield {"second.weight": arena}
 
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -1307,7 +1307,7 @@ def test_added_live_parameter_invalidates_captured_owner_completeness(monkeypatc
         yield {"first.weight": torch.ones(2, 2)}
         yield {"second.weight": torch.full((2, 2), 2.0)}
 
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -1339,7 +1339,7 @@ def test_streaming_rejects_uninstalled_or_rebound_shared_bias(
             model.experts.bias = model.gate.bias
         yield {"experts.weight": torch.ones(2, 2)}
 
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -1361,7 +1361,7 @@ def test_alias_restoration_rejects_detached_owners(owner, mutation):
     model.alias_owner = nn.Module()
     model.alias_owner.bias = model.gate.bias
     original = model.gate.bias
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -1390,7 +1390,7 @@ def test_alias_restoration_tracks_each_path_to_a_shared_module(replace_alias_own
     model.a = nn.Linear(2, 2, bias=False)
     model.b = model.a
     original = model.a.weight
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -1472,7 +1472,7 @@ def test_streaming_managed_shared_bias_values_reach_dependent_hook(
             yield gate
             yield experts
 
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -1534,7 +1534,7 @@ def test_alias_validation_deduplicates_edges_but_checks_every_boundary(
             f"weight_{index}", nn.Parameter(torch.zeros(1))
         )
     model.right = model.left
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -1550,7 +1550,7 @@ def test_alias_validation_deduplicates_edges_but_checks_every_boundary(
         return original_getattr(module, name, *default)
 
     monkeypatch.setattr(
-        sys.modules[_VllmInstaller.__module__], "getattr", counted, raising=False
+        sys.modules[_LazyWeightLayerwiseInstaller.__module__], "getattr", counted, raising=False
     )
     installer._validate_alias_owners(aliases)
     installer._validate_alias_owners(aliases)
@@ -1566,7 +1566,7 @@ def test_alias_restoration_writes_only_distinct_changed_slots(monkeypatch):
     model.same_owner = model.a
     model.b = nn.Module()
     model.b.weight = model.a.weight
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -1580,7 +1580,7 @@ def test_alias_restoration_writes_only_distinct_changed_slots(monkeypatch):
         original_setattr(module, name, value)
 
     monkeypatch.setattr(
-        sys.modules[_VllmInstaller.__module__], "setattr", counted, raising=False
+        sys.modules[_LazyWeightLayerwiseInstaller.__module__], "setattr", counted, raising=False
     )
     installer._restore_parameter_aliases(aliases)
     assert writes == []
@@ -1613,7 +1613,7 @@ def test_alias_restoration_preserves_custom_parameter_assignment(monkeypatch, cu
     model.same_owner = model.a
     model.b = Layer()
     model.b.weight = model.a.weight
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -1628,7 +1628,7 @@ def test_alias_restoration_preserves_custom_parameter_assignment(monkeypatch, cu
         original_setattr(module, name, value)
 
     monkeypatch.setattr(
-        sys.modules[_VllmInstaller.__module__], "setattr", counted, raising=False
+        sys.modules[_LazyWeightLayerwiseInstaller.__module__], "setattr", counted, raising=False
     )
     if custom == "setattr":
         monkeypatch.setattr(
@@ -1681,7 +1681,7 @@ def test_alias_validation_guards_all_ancestors_before_using_cached_owner(mutatio
     model.branch = nn.Module()
     model.branch.leaf = nn.Linear(1, 1, bias=False)
     model.alias = model.branch.leaf
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -1714,7 +1714,7 @@ def test_custom_get_submodule_preserves_repeated_path_fallback():
     model = Model()
     model.a = nn.Linear(1, 1)
     model.b = model.a
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -1729,7 +1729,7 @@ def test_base_module_get_submodule_override_uses_original_path_validation(monkey
     model = nn.Module()
     model.a = nn.Linear(1, 1, bias=False)
     model.b = model.a
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -1751,7 +1751,7 @@ def test_base_module_override_preserves_original_assignment_behavior(
     model = nn.Module()
     model.a = nn.Linear(1, 1, bias=False)
     model.b = model.a
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -1770,7 +1770,7 @@ def test_base_module_override_preserves_original_assignment_behavior(
         original_setattr(module, name, value)
 
     monkeypatch.setattr(
-        sys.modules[_VllmInstaller.__module__], "setattr", counted, raising=False
+        sys.modules[_LazyWeightLayerwiseInstaller.__module__], "setattr", counted, raising=False
     )
     installer._restore_parameter_aliases(aliases)
     assert writes == [(id(model.a), "weight")]
@@ -1798,7 +1798,7 @@ def test_alias_validation_falls_back_for_nonstandard_module_traversal(
     else:
         entries = [("branch.leaf", leaf), ("alias", leaf)]
     monkeypatch.setattr(model, "named_modules", lambda **kwargs: iter(entries))
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -1847,7 +1847,7 @@ def test_alias_validation_preserves_dynamic_attribute_lookup(monkeypatch, access
     model.parent = Parent()
     model.parent._modules["leaf"] = nn.Linear(1, 1, bias=False)
     model.alias = model.parent._modules["leaf"]
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -1872,7 +1872,7 @@ def test_alias_validation_rejects_custom_paths_with_empty_components(monkeypatch
         "named_modules",
         lambda **kwargs: iter((("", model), (path, model.a), ("alias", model.a))),
     )
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -1900,7 +1900,7 @@ def test_alias_validation_rejects_conflicting_children_on_one_physical_edge(
         ("b.child", detached),
     ]
     monkeypatch.setattr(model, "named_modules", lambda **kwargs: iter(entries))
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -1949,7 +1949,7 @@ def test_unrelated_alias_mutation_is_validated_at_update_boundary(monkeypatch, r
         name: model._modules[name] for name in ("branch", "alias", "first", "second")
     }
     monkeypatch.setattr(torch.cuda, "synchronize", lambda _device: None)
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -1982,7 +1982,7 @@ def test_capture_key_unwraps_reload_loaders_but_guards_original_and_receiver(
 
     layerwise._get_original_loader = original_loader
     model = nn.Linear(2, 2, bias=False)
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -2049,7 +2049,7 @@ def test_original_loader_reports_missing_layerwise_api_before_mutation(
     model = nn.Linear(2, 2, bias=False)
     parameter = model.weight
     before = parameter.detach().clone()
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -2142,7 +2142,7 @@ def test_layerwise_capture_cache_and_streaming_preserve_tied_parameters(
     model = Model()
     original = model.embedding.weight.detach().clone()
     address = model.embedding.weight.data_ptr()
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -2257,7 +2257,7 @@ def test_hook_replacing_a_submodule_never_leaves_the_live_child_stale(
             yield parent
             yield child
 
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -2358,7 +2358,7 @@ def test_streaming_install_error_is_not_replaced_by_a_failed_prefetch_drain(
     model.a = Owner(torch.float64)  # the first batch cannot be committed
     model.b = Owner(torch.float32)
     names = frozenset(dict(model.named_parameters()))
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -2390,7 +2390,7 @@ def test_streaming_checks_fresh_owner_coverage_each_batch(monkeypatch):
         model.third.bias = nn.Parameter(torch.zeros(2))
         yield {"third.weight": torch.ones(2, 2)}
 
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -2461,7 +2461,7 @@ def test_checkpoint_reload_distinguishes_wna16_runtime_aliases(
         "vllm.model_executor.model_loader.default_loader"
     ].DefaultModelLoader = DefaultModelLoader
     monkeypatch.setattr(torch.cuda, "synchronize", lambda _device: None)
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=SimpleNamespace(
             quant_config=object(), load_config=SimpleNamespace(load_format="modelexpress")
@@ -2482,7 +2482,7 @@ def test_load_time_alias_restoration_does_not_ignore_missing_ties(recorded):
     model = nn.Module()
     model.weight = nn.Parameter(torch.zeros(2))
     model.tied = model.weight
-    installer = object.__new__(_VllmInstaller)
+    installer = object.__new__(_LazyWeightLayerwiseInstaller)
     installer._model = model
     info = {model: SimpleNamespace(restore_metadata=(dict(model._parameters), {}))}
     aliases = installer._load_time_parameter_aliases(
@@ -2509,7 +2509,7 @@ def test_installer_synchronizes_through_the_device_backend(
         "synchronize",
         lambda *_args: pytest.fail("the installer must not reach torch.cuda"),
     )
-    installer = object.__new__(_VllmInstaller)
+    installer = object.__new__(_LazyWeightLayerwiseInstaller)
     installer._device = device
 
     installer._synchronize()
@@ -2541,7 +2541,7 @@ def test_streamed_checkpoint_uses_graph_safe_reload_and_closes_iterator(
         sys.modules, "vllm.model_executor.model_loader.weight_utils", weight_utils
     )
     monkeypatch.setattr(
-        _VllmInstaller, "_synchronize", lambda self: events.append("sync")
+        _LazyWeightLayerwiseInstaller, "_synchronize", lambda self: events.append("sync")
     )
     monkeypatch.setenv("MX_MS_DISTRIBUTED", "1")
     monkeypatch.setenv("MX_REFIT_STREAM_WINDOW_LAYERS", window_layers)
@@ -2584,7 +2584,7 @@ def test_streamed_checkpoint_uses_graph_safe_reload_and_closes_iterator(
         yield from iterator(files, False, is_distributed)
         paths[-1] = "windowed"
 
-    import modelexpress_rl.inference.engines.vllm.installer as installer_module
+    import modelexpress_rl.inference.engines.vllm.layerwise as installer_module
 
     monkeypatch.setattr(installer_module, "windowed_weights", windowed)
     monkeypatch.setattr(
@@ -2616,7 +2616,7 @@ def test_streamed_checkpoint_uses_graph_safe_reload_and_closes_iterator(
         tensor_metadata={"weight": {"dtype": "F32", "shape": [2], "byte_size": 8}},
         store=Mock(),
     )
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=SimpleNamespace(
             load_config=SimpleNamespace(
@@ -3141,7 +3141,7 @@ def test_reload_preserves_registered_buffer_storage_after_deferred_hook(
         target.register_buffer("scale_inv", torch.full((1,), value), **kwargs)
 
     layerwise.finalize_layerwise_reload = finalize
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model, vllm_config=object(), model_config=object(), device=torch.device("cpu")
     )
     for value in (4.0, 7.0):
@@ -3253,7 +3253,7 @@ def test_reload_keeps_a_plain_attribute_that_holds_another_modules_parameter(
     model.gate.table = nn.Parameter(torch.tensor([3, 1]), requires_grad=False)
     model.experts = nn.Module()
     object.__setattr__(model.experts, "hash_indices_table", model.gate.table)
-    installer = _VllmInstaller(
+    installer = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),

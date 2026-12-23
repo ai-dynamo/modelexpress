@@ -5,14 +5,14 @@
 
 import pytest
 import torch
-from modelexpress_rl.inference.engines.vllm import installer as api
+from modelexpress_rl.inference.engines.vllm import layerwise as api
 
 
 def _fixture():
     model = torch.nn.Module()
     model.branch = torch.nn.Linear(2, 2)
     model.alias = model.branch
-    installer = api._VllmInstaller(
+    installer = api._LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -148,7 +148,7 @@ def test_alias_validation_observes_custom_ancestor_lookup(monkeypatch):
 
     model = Root()
     model.branch = model.alias = torch.nn.Linear(2, 2)
-    installer = api._VllmInstaller(
+    installer = api._LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -177,7 +177,7 @@ def test_alias_validation_accepts_mixins_and_observes_custom_dictionary():
 
     model = Root()
     model.branch = model.alias = torch.nn.Linear(2, 2)
-    installer = api._VllmInstaller(
+    installer = api._LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
@@ -210,13 +210,13 @@ def test_owner_views_preserve_ties_with_custom_hashing(custom):
     model.branch = model.alias = Owner(2, 2)
     model.other = model.other_alias = Owner(2, 2)
     model.other.weight = model.branch.weight
-    aliases = api._VllmInstaller._parameter_aliases(model)
+    aliases = api._LazyWeightLayerwiseInstaller._parameter_aliases(model)
     views = aliases.by_owner
     assert set(views) == {model.branch, model.other}
     assert aliases.by_owner is views
     replacement = torch.nn.Parameter(torch.ones(2, 2))
     model.branch.weight = replacement
-    installer = api._VllmInstaller(
+    installer = api._LazyWeightLayerwiseInstaller(
         model=model, vllm_config=object(), model_config=object(),
         device=torch.device("cpu"),
     )
@@ -231,13 +231,13 @@ def _reordered_alias_fixture(*, tie_weight=False):
     model.other.bias = model.primary.bias
     if tie_weight:
         model.other.weight = model.primary.weight
-    installer = api._VllmInstaller(
+    installer = api._LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),
         device=torch.device("cpu"),
     )
-    initial = api._VllmInstaller._parameter_aliases(model)
+    initial = api._LazyWeightLayerwiseInstaller._parameter_aliases(model)
     # Re-registering a materialized weight after a retained bias changes only
     # parameter iteration order, as an engine reload can do.
     for module in (model.primary, model.other):
@@ -250,8 +250,8 @@ def test_fresh_alias_plan_preserves_true_tie_geometry_callback_order():
     from torch.overrides import TorchFunctionMode
 
     model, installer, initial = _reordered_alias_fixture(tie_weight=True)
-    fresh = api._VllmInstaller._parameter_aliases(model)
-    aligned = api._VllmInstaller._parameter_aliases(model)
+    fresh = api._LazyWeightLayerwiseInstaller._parameter_aliases(model)
+    aligned = api._LazyWeightLayerwiseInstaller._parameter_aliases(model)
     names = {id(model.primary.weight): "weight", id(model.primary.bias): "bias"}
 
     class Observe(TorchFunctionMode):
@@ -276,8 +276,8 @@ def test_fresh_alias_plan_preserves_true_tie_geometry_callback_order():
 
 def test_fresh_alias_plan_preserves_later_custom_lookup_and_setter_order(monkeypatch):
     model, installer, initial = _reordered_alias_fixture(tie_weight=True)
-    aligned = api._VllmInstaller._parameter_aliases(model)
-    fresh = api._VllmInstaller._parameter_aliases(model)
+    aligned = api._LazyWeightLayerwiseInstaller._parameter_aliases(model)
+    fresh = api._LazyWeightLayerwiseInstaller._parameter_aliases(model)
     calls = []
     original_lookup = model.get_submodule
     original_set = torch.nn.LayerNorm.__setattr__
@@ -303,7 +303,7 @@ def test_reused_plan_keeps_complete_ties_in_owner_views():
     model, installer = _fixture()
     model.other = torch.nn.Linear(2, 2)
     model.other.weight = model.branch.weight
-    plan = api._VllmInstaller._parameter_aliases(model)
+    plan = api._LazyWeightLayerwiseInstaller._parameter_aliases(model)
     views = plan.by_owner
     assert plan.by_owner is views
     # Native materialization replaces the canonical parameter object. A view

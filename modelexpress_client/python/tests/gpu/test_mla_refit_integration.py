@@ -26,7 +26,7 @@ def test_quantized_mla_checkpoint_refit():
             from vllm.model_executor.layers.quantization.utils.quant_utils import (
                 get_and_maybe_dequant_weights,
             )
-            from modelexpress_rl.inference.engines.vllm.installer import _VllmInstaller
+            from modelexpress_rl.inference.engines.vllm.layerwise import _LazyWeightLayerwiseInstaller
 
             assert torch.cuda.is_available(), "a CUDA GPU is required"
             llm = LLM(
@@ -53,7 +53,7 @@ def test_quantized_mla_checkpoint_refit():
                     })
                     for layer in layers
                 ]
-                installer = _VllmInstaller(
+                installer = _LazyWeightLayerwiseInstaller(
                     model=model,
                     vllm_config=config,
                     model_config=config.model_config,
