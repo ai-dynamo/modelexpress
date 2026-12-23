@@ -125,12 +125,12 @@ ARTIFACT_KINDS = (
 #: phase -- the remainder is the network.
 #:
 #:   validate  a Python pass over every tar member, rejecting unsafe paths
-#:   extract   ``tar -xf`` into the engine's cache directory
+#:   extract   ``tarfile`` extraction into the engine's cache directory
 ARTIFACT_INSTALL_STEPS = ("validate", "extract")
 
 #: Sub-second floor, minutes ceiling. A compile cache is tens of MiB to a few
 #: GiB of small files, so a healthy extract is well under a second and a
-#: pathological one (slow overlay filesystem, tar in D state) is minutes.
+#: pathological one (slow overlay filesystem, writes stuck in D state) is minutes.
 _ARTIFACT_STEP_BUCKETS = (0.1, 0.25, 0.5, 1, 2.5, 5, 15, 30, 60, 120, 300)
 
 #: The phases of one P2P source attempt, in the order they run. A source attempt
