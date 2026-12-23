@@ -524,3 +524,30 @@ def test_direct_replay_interleaves_packed_trainer_columns(
     pulls = plans[0].transfer_plan.full_pulls
     assert sum(pull.global_shape == (2, 4, 2) for pull in pulls) == 3
     torch.testing.assert_close(model.qkv, stack[:, 4:8].reshape(12, 4))
+
+
+@pytest.mark.parametrize(("axis", "split"), [(0, 4), (0, 6), (1, 2)])
+def test_load_plan_resolves_concatenated_trainer_sources(planned_engine, axis, split):
+    installer, model, events = planned_engine
+    model.qkv.data = torch.zeros(4, 12).t()
+    original = installer._convert_native_to_hf
+
+    def convert(values):
+        values = original(values)
+        values["q"] = torch.cat([values.pop("left"), values.pop("right")], dim=axis)
+        values["bias"] = torch.cat([values.pop("a"), values.pop("b")])
+        return values
+
+    installer._convert_native_to_hf = convert
+    for offset in (0, 100):
+        sources = source_values(offset)
+        q = torch.arange(32.0).reshape(8, 4) + offset
+        sources["left"], sources["right"] = q.tensor_split([split], dim=axis)
+        bias = sources.pop("bias")
+        sources["a"], sources["b"] = bias.chunk(2)
+        plans = []
+        apply_values(installer, sources, plans=plans)
+        torch.testing.assert_close(model.qkv[:4], q[4:])
+        torch.testing.assert_close(model.bias, bias * 2)
+        assert plans[0].transfer_plan.bytes_planned() == 224
+    assert events.count("plan") == 1

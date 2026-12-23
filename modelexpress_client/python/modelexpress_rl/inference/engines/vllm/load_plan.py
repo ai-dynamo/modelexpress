@@ -43,7 +43,27 @@ def _model_targets(model):
 @dataclass(frozen=True)
 class _SourceSlice:
     checkpoint_name: str
-    destinations: tuple[torch.Tensor, ...] | None
+    destinations: tuple[torch.Tensor, ...]
+    loader_shape: tuple[int, ...] | None = None
+
+
+def _source_slices(name, part, targets):
+    # A loader fallback needs one owned tensor, even across multiple batches.
+    loader_shape = None
+    if not targets:
+        loader_shape = tuple(part.shape)
+        targets = [torch.empty(loader_shape, device="meta", dtype=part.dtype)]
+    if part._concat is None:
+        yield part, _SourceSlice(name, tuple(targets), loader_shape)
+        return
+
+    # Split the requested box, preserving each destination's physical strides.
+    groups = [part._copy_pieces(target.view(part.shape)) for target in targets]
+    for pieces in zip(*groups, strict=True):
+        yield (
+            pieces[0][0],
+            _SourceSlice(name, tuple(target for _, target in pieces), loader_shape),
+        )
 
 
 @dataclass(frozen=True)
@@ -127,31 +147,23 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
             return self._load_plan.capture, self._load_plan.input_layout
 
         # Record trainer operations before vLLM mutates the live model layout.
-        if self._convert_native_to_hf is None:
-            weights = [(name, name, dtype, shape, ()) for name, dtype, shape in schema]
-        else:
-            converted = convert_source_weights(self._convert_native_to_hf, schema)
-            weights = [
-                (name, value._name, value.dtype, tuple(value.shape), value._ops)
-                for name, value in converted.items()
-            ]
-        weights.sort(key=lambda item: item[0])
+        weights = convert_source_weights(self._convert_native_to_hf, schema)
         metadata = [
-            self._param_meta(name=name, dtype=dtype, shape=shape)
-            for name, _, dtype, shape, _ in weights
+            self._param_meta(name=name, dtype=value.dtype, shape=tuple(value.shape))
+            for name, value in sorted(weights.items())
         ]
         self._ensure_reload()
         started = time.perf_counter()
         plan = self._plan_loads(self._model, metadata)
         capture = CaptureResult(source_replay=True)
         slices, layout = [], {}
-        for name, source, dtype, full_shape, operations in weights:
+        for name, weight in sorted(weights.items()):
             boxes = plan.get_boxes(name)
             if boxes is None:
                 continue
             destinations = plan.get_dest(name)
             by_box = {box: [] for box in boxes}
-            full_box = tuple((0, size) for size in full_shape)
+            full_box = tuple((0, size) for size in weight.shape)
             if destinations is None:
                 if boxes != (full_box,):
                     raise IncompleteRefit(
@@ -164,28 +176,28 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
                             f"{name}: destination outside planned boxes"
                         )
                     by_box[box].append(target)
-            for index, (box, targets) in enumerate(by_box.items()):
+            for box, targets in by_box.items():
                 if destinations is not None and not targets:
                     raise IncompleteRefit(f"{name}: missing load-plan destination")
-                shape = tuple(stop - start for start, stop in box)
-                ops = operations
+                part = weight
                 if box != full_box:
-                    selection = tuple(slice(start, stop) for start, stop in box)
-                    ops += (("__getitem__", (selection,), ()),)
-                slot = f"{name}.__mx_load_plan_{index}"
-                capture.copies.append(
-                    RecordedCopy(
-                        src_name=source,
-                        op_chain=ops,
-                        param_name=slot,
-                        dest_offset=0,
-                        dest_shape=shape,
-                        dest_stride=tuple(_row_major_strides(shape)),
-                        dest_dtype=dtype,
+                    part = weight[tuple(slice(start, stop) for start, stop in box)]
+                for source, item in _source_slices(name, part, targets):
+                    slot = f"{name}.__mx_load_plan_{len(slices)}"
+                    shape = tuple(source.shape)
+                    capture.copies.append(
+                        RecordedCopy(
+                            src_name=source._name,
+                            op_chain=source._ops,
+                            param_name=slot,
+                            dest_offset=0,
+                            dest_shape=shape,
+                            dest_stride=tuple(_row_major_strides(shape)),
+                            dest_dtype=source.dtype,
+                        )
                     )
-                )
-                slices.append(_SourceSlice(name, tuple(targets) if targets else None))
-                layout[slot] = (shape, dtype)
+                    slices.append(item)
+                    layout[slot] = (shape, source.dtype)
         # Match vLLM's completeness accounting even when parameters share storage.
         target_names = {
             f"{write.module}.{write.tensor}" if write.module else write.tensor
@@ -199,7 +211,13 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
         logger.info(
             "ModelExpress vLLM load plan: %d slices, %d loader fallbacks, %.3fs",
             len(slices),
-            sum(item.destinations is None for item in slices),
+            len(
+                {
+                    item.checkpoint_name
+                    for item in slices
+                    if item.loader_shape is not None
+                }
+            ),
             time.perf_counter() - started,
         )
         return capture, layout
@@ -216,7 +234,7 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
         ):
             raise IncompleteRefit("vLLM load-plan storage changed; restart the engine")
         next_write = 0
-        fallbacks = []
+        fallbacks = {}
 
         # A cached transfer skips capture and enters here at the first batch.
         @cache
@@ -245,11 +263,16 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
                     value = getattr(value, operation)(*args, **dict(kwargs))
                 shape = plan.capture.copies[index].dest_shape
                 destinations = item.destinations
-                if destinations is None:
-                    # A native loader may retain its input after returning.
-                    owned = value.new_empty(shape)
-                    fallbacks.append((item.checkpoint_name, owned))
-                    destinations = (owned,)
+                if item.loader_shape is not None:
+                    name = item.checkpoint_name
+                    if name not in fallbacks:
+                        fallbacks[name] = value.new_empty(item.loader_shape)
+                    (view,) = destinations
+                    destinations = (
+                        fallbacks[name].as_strided(
+                            view.shape, view.stride(), view.storage_offset()
+                        ),
+                    )
                 for destination in destinations:
                     if recorded.dest_shape == shape:
                         destination.copy_(value.reshape(destination.shape))
@@ -260,7 +283,9 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
                         ).copy_(value)
                     else:
                         # A vLLM view may already have its own physical strides.
-                        destination.copy_(value.transpose(0, 1).reshape(destination.shape))
+                        destination.copy_(
+                            value.transpose(0, 1).reshape(destination.shape)
+                        )
                 next_write += 1
 
         with (
@@ -276,7 +301,7 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
                     )
                 ensure_reload()
                 if fallbacks:
-                    self._model.load_weights(fallbacks)
+                    self._model.load_weights(fallbacks.items())
                 for name in self._load_plan.target_names:
                     self._mark_loaded(self._model, name)
                 self._finish_reload(self._model, self._model_config, self._device)

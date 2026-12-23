@@ -27,7 +27,7 @@ import time
 from dataclasses import dataclass
 
 import torch
-from torch.distributed.tensor import DTensor
+from torch.distributed.tensor import DTensor, DeviceMesh, Placement
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 
 from modelexpress.nixl_transfer import NIXL_DRAM_MEM_TYPE, NIXL_VRAM_MEM_TYPE
@@ -71,6 +71,12 @@ class LocalTensorShard:
         )
 
 
+_ShardGeometryCache = dict[
+    tuple[torch.Size, DeviceMesh, tuple[Placement, ...]],
+    tuple[tuple[int, ...], tuple[int, ...]],
+]
+
+
 def capture_local_shards(
     state_dict: dict[str, torch.Tensor],
 ) -> list[LocalTensorShard]:
@@ -81,6 +87,12 @@ def capture_local_shards(
     across ranks; deduping them to one shard per box is handled upstream of
     the transfer planner (merge_shard_tables), not here.
     """
+    return _capture_local_shards(state_dict, {})
+
+
+def _capture_local_shards(
+    state_dict: dict[str, torch.Tensor], geometry: _ShardGeometryCache
+) -> list[LocalTensorShard]:
     shards: list[LocalTensorShard] = []
     for name, value in state_dict.items():
         full_shape = tuple(value.shape)
@@ -104,9 +116,11 @@ def capture_local_shards(
             continue
 
         placements = value.placements
-        local_shape, global_offset = compute_local_shape_and_global_offset(
-            value.shape, value.device_mesh, placements
-        )
+        # PyTorch may materialize every row index for strided placements.
+        key = (value.shape, value.device_mesh, placements)
+        if key not in geometry:
+            geometry[key] = compute_local_shape_and_global_offset(*key)
+        local_shape, global_offset = geometry[key]
         local = value.to_local().detach()
         if tuple(local.shape) != tuple(local_shape):
             local = local[tuple(slice(size) for size in local_shape)]

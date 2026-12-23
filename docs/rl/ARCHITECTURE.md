@@ -322,6 +322,11 @@ enforced by initialization, reconstruction, and activation.
 FSDP and buffered sources share the same `bind_tensors()`, `publish_version()`
 and `release_version()` calls and full-tensor NIXL publication method.
 
+The FSDP adapter caches DTensor local shapes and global offsets by global
+shape, device mesh and placements. Each publication reads the current local
+tensors and validates their layout before staging. This avoids rebuilding
+row indices for large strided embeddings on every update.
+
 For streaming, start with
 [`_BufferedTrainer`](../../modelexpress_client/python/modelexpress_rl/train/engines/buffered/trainer.py).
 It implements the trainer runtime for any framework that supplies a
@@ -987,7 +992,10 @@ conversion on LazyWeight placeholders before starting direct reload. This
 preserves operations such as casts, contiguous copies and zeroing. Unsupported
 conversions fail before vLLM changes the live layout. HF-native sources skip
 this step. MX sorts checkpoint names, asks vLLM for its rank-local load plan,
-and appends each requested box to the trainer operations. vLLM owns loader
+and maps each requested box back to the published tensors. When a conversion
+concatenates weights, MX splits a box crossing a source boundary into matching
+source and destination views. For example, a fused gate/up projection can read
+both trainer tensors directly into their respective output slices. vLLM owns loader
 geometry. MX does not run vLLM loaders on LazyWeight placeholders.
 Cached updates start direct reload before installing the first batch.
 
