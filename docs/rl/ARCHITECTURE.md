@@ -908,8 +908,10 @@ The original buffer persistence setting is restored even if a hook changes it
 or re-registers a buffer without specifying `persistent`.
 
 The ModelExpress vLLM plugin registers one `modelexpress` native weight-transfer
-backend for both paths. An empty initialization payload preserves the existing
-NIXL path. The payload can override the logical ModelExpress model name when it
+backend for every path. An empty initialization payload preserves the existing
+NIXL path. `transport: "nccl_m2n"` joins a collective refit group instead; see
+[the vLLM receiver](../NCCL_M2N_REFIT.md#vllm-receiver). The rest of this section
+describes the default `nixl` transport. The payload can override the logical ModelExpress model name when it
 differs from vLLM's model path. Supplying `object_storage_type` with the READY
 seed-base version ID, seed checkpoint path, and refit checkpoint directory
 selects the object-storage path, which accepts `S3` or `AZURE`. The payload

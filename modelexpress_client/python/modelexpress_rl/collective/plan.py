@@ -22,8 +22,17 @@ from __future__ import annotations
 import hashlib
 import re
 from collections import Counter
+from typing import Any
 
-from .types import MESH_MAX_NDIM, MeshSpec, MiscParam, ParamPlan, Placement, ReshardPlan
+from .types import (
+    MESH_MAX_NDIM,
+    MeshSpec,
+    MiscParam,
+    ParamPlan,
+    Placement,
+    PlacementKind,
+    ReshardPlan,
+)
 
 # FFN projection weights. Column-parallel projections shard the output dim,
 # the row-parallel one shards the input dim.
@@ -223,6 +232,87 @@ def plan_digest(
             hasher.update(f"{lane}|{src_mesh}|{dst_mesh}|{len(run)}\0".encode())
 
     return hasher.hexdigest()
+
+
+def plan_to_dict(plan: ReshardPlan) -> dict[str, Any]:
+    """Encode a plan as plain JSON types, for a control plane that carries JSON.
+
+    Entry order is preserved: both sides walk it as the wire sequence.
+    """
+
+    def mesh(spec: MeshSpec) -> dict[str, Any]:
+        return {"shape": list(spec.shape), "rank_offset": spec.rank_offset}
+
+    def placements(values: tuple[Placement, ...]) -> list[int | None]:
+        return [p.dim if p.kind is PlacementKind.SHARD else None for p in values]
+
+    return {
+        "source_partition_count": plan.source_partition_count,
+        "bulk": [
+            {
+                "name": entry.name,
+                "global_shape": list(entry.global_shape),
+                "dtype": entry.dtype,
+                "partition_id": entry.partition_id,
+                "src_mesh": mesh(entry.src_mesh),
+                "src_placements": placements(entry.src_placements),
+                "dst_mesh": mesh(entry.dst_mesh),
+                "dst_placements": placements(entry.dst_placements),
+                "group_key": entry.group_key,
+            }
+            for entry in plan.bulk
+        ],
+        "misc": [
+            {
+                "name": entry.name,
+                "global_shape": list(entry.global_shape),
+                "dtype": entry.dtype,
+            }
+            for entry in plan.misc
+        ],
+    }
+
+
+def plan_from_dict(payload: dict[str, Any]) -> ReshardPlan:
+    """Decode :func:`plan_to_dict`. The result has the same digest as the source."""
+
+    def mesh(value: dict[str, Any]) -> MeshSpec:
+        return MeshSpec(shape=tuple(value["shape"]), rank_offset=value["rank_offset"])
+
+    def placements(values: list[int | None]) -> tuple[Placement, ...]:
+        return tuple(
+            Placement.replicate() if dim is None else Placement.shard(dim)
+            for dim in values
+        )
+
+    try:
+        return ReshardPlan(
+            bulk=[
+                ParamPlan(
+                    name=entry["name"],
+                    global_shape=tuple(entry["global_shape"]),
+                    dtype=entry["dtype"],
+                    partition_id=entry["partition_id"],
+                    src_mesh=mesh(entry["src_mesh"]),
+                    src_placements=placements(entry["src_placements"]),
+                    dst_mesh=mesh(entry["dst_mesh"]),
+                    dst_placements=placements(entry["dst_placements"]),
+                    group_key=entry.get("group_key"),
+                )
+                for entry in payload["bulk"]
+            ],
+            misc=[
+                MiscParam(
+                    name=entry["name"],
+                    global_shape=tuple(entry["global_shape"]),
+                    dtype=entry["dtype"],
+                )
+                for entry in payload.get("misc", ())
+            ],
+            source_partition_count=payload["source_partition_count"],
+        )
+    except (KeyError, TypeError) as error:
+        raise ValueError(f"malformed reshard plan: {error!r}") from error
 
 
 def validate_layer_groups(plan: ReshardPlan, groupings: list[list[str]]) -> None:
