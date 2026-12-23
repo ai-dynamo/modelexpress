@@ -184,8 +184,8 @@ def shared_iterator(stream, adapter):
     try:
         try:
             yield from stream._iterate(lambda: session.batches(stream))
-            if not stream.complete or not session.exchanges:
-                raise RuntimeError("empty or incomplete node sharing installation")
+            if not stream.complete:
+                raise RuntimeError("incomplete node sharing installation")
             session.agree(("finished", session.exchanges))
         except BaseException:
             if session.reusable:

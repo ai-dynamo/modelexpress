@@ -1615,7 +1615,9 @@ The two general paths select by loader behavior.
   MX records a contiguous whole-row zero fill on the shadow model and
   includes it in the coverage proof. An unexplained gap, an overlap or
   a nonzero fill still rejects the direct path. Padding is written only
-  after every rank accepts the plan.
+  after every rank accepts the plan. The shared receiver executes that
+  plan in `ReceivedWeights.install_direct` and marks it complete after
+  device synchronization and deregistration.
 - **Routed experts.** MX matches individual gate and up tensors to local
   fused experts. For each candidate layout it passes a scratch expert and
   a tensor exposing the original checkpoint shape to the runtime weight
@@ -1756,7 +1758,9 @@ reads, joining both lanes before postprocessing. A separate hybrid mode
 in `cross_topology/node_sharing.py` checks physical host and GPU membership, divides each
 eligible replicated window among local peers and gathers it in place.
 Ranks agree on expert installation before entering node collectives and
-vote on each window before exchange. Unaligned windows stay private.
+vote on each window before exchange. If every window is too small or
+unaligned, each rank reads its inputs independently. All ranks still
+confirm completion before the loader returns.
 Both modes preserve the registered CPU representation for native receivers.
 
 There is no source weight all-gather. See the

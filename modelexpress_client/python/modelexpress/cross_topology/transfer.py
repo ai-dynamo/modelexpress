@@ -24,6 +24,7 @@ from modelexpress_rl.refit.reshard.slice_plan import Shard
 from modelexpress_rl.refit.reshard.transport.nixl import NixlReshardTransport
 
 from .capture import CheckpointCapture, checkpoint_dtype, tensor_digest
+from .gpu_reads import registered_destinations
 from .planner import plan_tensor, validate_domains
 from .session import CHECKPOINT_FORMAT, CheckpointReads, SourceSession
 
@@ -549,6 +550,7 @@ class ReceivedWeights:
         self.finalized = None
         self.arena_names = {}
         self.started = self.complete = False
+        self.pending = None
         self.read_in_flight = False
         self.gpu_read_in_flight = False
         self.peak_registered_bytes = 0
@@ -659,6 +661,23 @@ class ReceivedWeights:
     def _read_views(self, items):
         for descriptors in self._descriptor_batches(items):
             self._read_batch(descriptors)
+
+    @torch.no_grad()
+    def install_direct(self, params, reads, padding):
+        """Install a validated plan and retain destinations on uncertain completion."""
+        if self.started:
+            raise RuntimeError("checkpoint stream can only be consumed once")
+        self.started = True
+        self.pending = params
+        torch.cuda.synchronize()
+        with registered_destinations(self.manager, params):
+            for name, rows in padding.items():
+                params[name][-rows:].zero_()
+            for i in range(0, len(reads), self.max_batch_descriptors):
+                self._read_batch(reads[i : i + self.max_batch_descriptors])
+            torch.cuda.synchronize()
+        self.pending = None
+        self.complete = True
 
     def _read_batch(self, descriptors):
         # If read raises, NIXL may still be writing into the registered arena.

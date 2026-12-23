@@ -401,7 +401,7 @@ def test_gpu_only_rejects_partial_coverage_before_direct_writes(monkeypatch, mis
     )
     monkeypatch.setattr(selective_install, "plan_install", lambda *_: ({}, [], {}))
     write = Mock()
-    monkeypatch.setattr(selective_install, "install", write)
+    monkeypatch.setattr(stream, "install_direct", write)
     if missing:
         with pytest.raises(RuntimeError, match="GPU coverage"):
             cross._try_selective_install(adapter, None, stream, None)

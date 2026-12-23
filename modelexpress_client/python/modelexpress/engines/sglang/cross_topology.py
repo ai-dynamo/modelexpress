@@ -132,7 +132,7 @@ def _try_selective_install(adapter, model, stream, quantization):
     from modelexpress_rl.refit.reshard.types import UnsupportedReshard
 
     from .expert_rows import ExpertRows, has_expert_inputs, plan_expert_rows
-    from .selective_install import install, plan_install
+    from .selective_install import plan_install
 
     stream.wrap_rows = ExpertRows
     plan = windows = placement = finalized = None
@@ -264,7 +264,7 @@ def _try_selective_install(adapter, model, stream, quantization):
         stream.windows = windows
         logger.info("CROSS_TOPOLOGY selective expert matrices=%d", len(windows))
         return False
-    install(stream, *plan)
+    stream.install_direct(*plan)
     logger.info(
         "CROSS_TOPOLOGY direct install bytes=%d descriptors=%d padded_rows=%d",
         stream.transport.bytes_moved,

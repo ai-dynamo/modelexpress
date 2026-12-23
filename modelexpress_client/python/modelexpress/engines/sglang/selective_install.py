@@ -223,19 +223,3 @@ def plan_install(model, stream, default_loader):
         if cursor != param.numel() * param.element_size():
             raise UnsupportedReshard("incomplete destination coverage")
     return params, reads, padding
-
-
-@torch.no_grad()
-def install(stream, params, reads, padding):
-    # Keep the destinations reachable through the session on uncertain completion.
-    stream.pending = params
-    torch.cuda.synchronize()
-    stream.manager.register_additional_tensors(params)
-    for name, rows in padding.items():
-        params[name][-rows:].zero_()
-    for i in range(0, len(reads), stream.max_batch_descriptors):
-        stream._read_batch(reads[i : i + stream.max_batch_descriptors])
-    torch.cuda.synchronize()
-    stream.manager.deregister_tensors(list(params))
-    stream.pending = None
-    stream.complete = True

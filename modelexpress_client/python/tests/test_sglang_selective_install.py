@@ -84,13 +84,32 @@ def test_selective_fused_shards(inputs):
     model = Rank()
     plan = selective.plan_install(model, stream, None)
     assert not model.fused.count_nonzero()
-    selective.install(stream, *plan)
+    stream.install_direct(*plan)
     expected = Rank()
     expected.load_weights(src.items())
     torch.testing.assert_close(model.fused, expected.fused)
     assert stream.transport.bytes_moved == 32
     assert stream.complete
     stream.manager.deregister_tensors.assert_called_once()
+
+
+@pytest.mark.parametrize("stage", ["sync", "deregister"])
+def test_direct_install_must_finish_before_completion(inputs, monkeypatch, stage):
+    _, stream = inputs
+    model = Rank()
+    plan = selective.plan_install(model, stream, None)
+    if stage == "sync":
+        monkeypatch.setattr(
+            torch.cuda, "synchronize", Mock(side_effect=[None, RuntimeError(stage)])
+        )
+    else:
+        stream.manager.deregister_tensors.side_effect = RuntimeError(stage)
+    with pytest.raises(RuntimeError, match=stage):
+        stream.install_direct(*plan)
+    assert not stream.complete
+    assert stream.pending["fused"] is model.fused
+    with pytest.raises(RuntimeError, match="only be consumed once"):
+        stream.install_direct(*plan)
 
 
 def test_incomplete_destination_rejected(inputs):
@@ -109,7 +128,7 @@ def test_uncertain_read_retains_model(inputs):
     plan = selective.plan_install(model, stream, None)
     stream.transport.read = Mock(side_effect=TimeoutError)
     with pytest.raises(TimeoutError):
-        selective.install(stream, *plan)
+        stream.install_direct(*plan)
     assert stream.pending["fused"] is model.fused
     assert not stream.complete
     stream.manager.deregister_tensors.assert_not_called()
@@ -183,21 +202,20 @@ def test_shadow_keeps_tied_head_without_aliasing_live_weights():
 
 
 @pytest.mark.parametrize("error", [None, "peer trace failed"])
-def test_peer_preflight_blocks_writes(monkeypatch, error):
-    adapter = Mock()
-    adapter.all_gather_state.return_value = [
-        (None, None, ("direct", 0)),
+def test_peer_preflight_blocks_writes(inputs, dense_adapter, error):
+    _, stream = inputs
+    adapter = dense_adapter
+    adapter.all_gather_state.side_effect = lambda local: [
+        local,
         (error, "unsupported", ("direct", 0)),
     ]
-    stream = Mock(verify_checksums=False, shapes={}, dtypes={})
-    monkeypatch.setattr(
-        selective, "install", lambda *args: pytest.fail("unexpected write")
-    )
     if error:
         with pytest.raises(RuntimeError, match=error):
             cross._try_selective_install(adapter, Rank(), stream, None)
     else:
         assert not cross._try_selective_install(adapter, Rank(), stream, None)
+    stream.manager.register_additional_tensors.assert_not_called()
+    assert not stream.started
 
 
 def test_only_tied_checkpoint_alias_can_be_ignored():
@@ -566,7 +584,7 @@ def test_observed_padding_only(inputs, mode):
     if mode in ("fill", "zero"):
         plan = selective.plan_install(model, stream, load)
         assert torch.all(model.table == 123)
-        selective.install(stream, *plan)
+        stream.install_direct(*plan)
         assert torch.equal(model.table[:4], src["a"])
         assert not model.table[4:].count_nonzero()
     else:

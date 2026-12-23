@@ -172,7 +172,6 @@ def _worker(rank, path):
         host, devices, local, _ = _node(rank)
         with (
             torch.inference_mode(),
-            patch.object(sharing, "_MIN_BYTES", 4),
             patch.object(sharing.Path, "read_text", return_value=host),
             patch.object(torch.cuda, "current_device", return_value=local),
             patch.object(torch.cuda, "device_count", return_value=4),
@@ -185,40 +184,52 @@ def _worker(rank, path):
             patch.object(torch.cuda, "synchronize", return_value=None),
             patch.object(dist, "new_group", side_effect=new_group),
         ):
-            for case in ("ok", "epoch", "owner", "early", "ok"):
-                stream, tensors = _stream(Adapter())
-                if case == "epoch" and rank == 3:
-                    stream.generation = "changed"
-                if case == "owner" and rank == 1:
-                    stream.transport.read = Mock(side_effect=RuntimeError("lost peer"))
-                if case == "ok":
-                    actual = dict(stream)
-                    assert stream.complete
-                    assert stream.transport.bytes_moved == 16 + 32 + 15
-                    assert actual.keys() == tensors.keys()
-                    for k, v in actual.items():
-                        assert torch.equal(v, tensors[k])
-                elif case == "epoch":
-                    with pytest.raises(ValueError, match="publication"):
-                        dict(stream)
-                    assert not stream.started
-                elif case == "early" and rank == 0:
-                    it = iter(stream)
-                    assert next(it)[0] == "a"
-                    it.close()
-                    assert not stream.complete
-                    stream.manager.deregister_tensors.assert_not_called()
-                else:
-                    with pytest.raises(
-                        RuntimeError, match="lost peer|another node|node peer"
-                    ):
-                        dict(stream)
-                    assert not stream.complete
-                    if rank < 4:
-                        stream.manager.deregister_tensors.assert_not_called()
-                dist.barrier()
+            # Every window is below the production sharing threshold.
+            stream, tensors = _stream(Adapter())
+            actual = dict(stream)
+            assert stream.complete
+            assert stream.transport.bytes_moved == sum(
+                t.nbytes for t in tensors.values()
+            )
+            for name, tensor in tensors.items():
+                assert torch.equal(actual[name], tensor)
+            with patch.object(sharing, "_MIN_BYTES", 4):
+                _exercise_shared_windows(rank, Adapter())
     finally:
         dist.destroy_process_group()
+
+
+def _exercise_shared_windows(rank, adapter):
+    for case in ("ok", "epoch", "owner", "early", "ok"):
+        stream, tensors = _stream(adapter)
+        if case == "epoch" and rank == 3:
+            stream.generation = "changed"
+        if case == "owner" and rank == 1:
+            stream.transport.read = Mock(side_effect=RuntimeError("lost peer"))
+        if case == "ok":
+            actual = dict(stream)
+            assert stream.complete
+            assert stream.transport.bytes_moved == 16 + 32 + 15
+            assert actual.keys() == tensors.keys()
+            for k, v in actual.items():
+                assert torch.equal(v, tensors[k])
+        elif case == "epoch":
+            with pytest.raises(ValueError, match="publication"):
+                dict(stream)
+            assert not stream.started
+        elif case == "early" and rank == 0:
+            it = iter(stream)
+            assert next(it)[0] == "a"
+            it.close()
+            assert not stream.complete
+            stream.manager.deregister_tensors.assert_not_called()
+        else:
+            with pytest.raises(RuntimeError, match="lost peer|another node|node peer"):
+                dict(stream)
+            assert not stream.complete
+            if rank < 4:
+                stream.manager.deregister_tensors.assert_not_called()
+        dist.barrier()
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires CPU Gloo")
