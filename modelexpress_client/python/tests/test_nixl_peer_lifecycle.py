@@ -470,17 +470,30 @@ class TestHealthReflectsTheBatchDataPlane:
     is the path that pulls whole checkpoints across the fabric.
     """
 
-    def test_expired_prefetch_polls_before_timeout(self):
-        class Agent:
-            def check_xfer_state(self, handle):
-                return handle
+    def test_expired_prefetch_polls_before_timeout(self, mock_accelerator_backend_cls):
+        from unittest.mock import MagicMock
 
-        mgr = _manager(agent=Agent())
-        mgr._wait_for_xfers(["DONE", "SUCCESS"], 0, "prefetch")
+        from modelexpress.nixl_transfer import PostedRead
+
+        agent = MagicMock()
+        agent.check_xfer_state.side_effect = ["DONE", "SUCCESS", "DONE", "PROC"]
+        mgr = _manager(agent=agent, accelerator=mock_accelerator_backend_cls())
+        reads = [PostedRead(i, "source", 16, 1) for i in range(4)]
+        mgr.await_read_batches(reads[:2], timeout_seconds=0)
         assert mgr.is_healthy()
         with pytest.raises(TimeoutError, match="1 transfer"):
-            mgr._wait_for_xfers(["DONE", "PROC"], 0, "prefetch")
+            mgr.await_read_batches(reads[2:], timeout_seconds=0)
         assert not mgr.is_healthy()
+        assert agent.release_xfer_handle.call_count == 4
+
+    def test_expired_model_read_times_out_before_polling(self):
+        from unittest.mock import MagicMock
+
+        agent = MagicMock()
+        mgr = _manager(agent=agent)
+        with pytest.raises(TimeoutError, match="1 transfer"):
+            mgr._wait_for_xfers([object()], 0, "Transfer")
+        agent.check_xfer_state.assert_not_called()
 
     def test_a_batch_timeout_makes_the_agent_unhealthy(self):
         class Stuck:

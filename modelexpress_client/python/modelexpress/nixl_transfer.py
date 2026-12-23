@@ -1053,6 +1053,8 @@ class NixlTransferManager:
         handles: list,
         timeout_seconds: float | None,
         label: str,
+        *,
+        poll_before_timeout: bool = False,
     ) -> None:
         """Poll several NIXL handles until all complete or one fails.
 
@@ -1070,6 +1072,21 @@ class NixlTransferManager:
         waited_on_something = bool(pending)
         wait_start = time.perf_counter()
         while pending:
+            if (
+                not poll_before_timeout
+                and timeout_seconds is not None
+                and time.perf_counter() - wait_start >= timeout_seconds
+            ):
+                self._data_plane_error = (
+                    f"{label} timed out after {timeout_seconds:.1f}s with "
+                    f"{len(pending)} transfer(s) outstanding and no error status "
+                    f"from NIXL"
+                )
+                transfer_metrics.record_nixl_error("timeout")
+                raise TimeoutError(
+                    f"{label} timed out with {len(pending)} transfer(s) outstanding"
+                )
+            poll_before_timeout = False
             still_pending = []
             for handle in pending:
                 status = self._agent.check_xfer_state(handle)
@@ -1080,21 +1097,6 @@ class NixlTransferManager:
                     transfer_metrics.record_nixl_error("status_error")
                     raise RuntimeError(f"{label} failed with status {status}")
                 still_pending.append(handle)
-            # A prefetch may already be complete when its caller resumes.
-            if (
-                still_pending
-                and timeout_seconds is not None
-                and time.perf_counter() - wait_start >= timeout_seconds
-            ):
-                self._data_plane_error = (
-                    f"{label} timed out after {timeout_seconds:.1f}s with "
-                    f"{len(still_pending)} transfer(s) outstanding and no error status "
-                    f"from NIXL"
-                )
-                transfer_metrics.record_nixl_error("timeout")
-                raise TimeoutError(
-                    f"{label} timed out with {len(still_pending)} transfer(s) outstanding"
-                )
             if len(still_pending) == len(pending):
                 time.sleep(0.001)
             pending = still_pending
@@ -1708,6 +1710,8 @@ class NixlTransferManager:
                 [p.handle for p in batches],
                 timeout_seconds,
                 "NIXL reshard READ batch",
+                # Prefetched reads may have completed while the caller was busy.
+                poll_before_timeout=True,
             )
         finally:
             for batch in batches:
