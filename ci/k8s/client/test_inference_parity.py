@@ -179,6 +179,7 @@ def test_output_changes_preserve_diagnostic_without_failing(tmp_path, records, f
 def test_dynamo_profiles_only_the_new_worker_and_checks_routing(monkeypatch, tmp_path, initial_ids):
     monkeypatch.setattr(test_dynamo_p2p, "artifact_dir", lambda _: tmp_path)
     monkeypatch.setattr(test_dynamo_p2p, "port_forward", lambda *a, **k: nullcontext(18000))
+    monkeypatch.setattr(test_dynamo_p2p, "_frontend_pods", lambda *a: {"frontend": {"ready": True, "deleting": False}})
     discovered = iter([initial_ids, initial_ids | {43}])
     monkeypatch.setattr(test_dynamo_p2p, "_discovered_worker_ids", lambda *a: next(discovered))
     monkeypatch.setattr(test_dynamo_p2p.time, "sleep", lambda _: None)
@@ -258,6 +259,7 @@ def test_dynamo_rejects_source_only_routing(monkeypatch, tmp_path):
     monkeypatch.setattr(test_dynamo_p2p, "artifact_dir", lambda _: tmp_path)
     monkeypatch.setattr(test_dynamo_p2p, "port_forward", lambda *a, **k: nullcontext(18000))
     monkeypatch.setattr(test_dynamo_p2p, "_discovered_worker_ids", lambda *a: {42})
+    monkeypatch.setattr(test_dynamo_p2p, "_frontend_pods", lambda *a: {"frontend": {"ready": True, "deleting": False}})
     monkeypatch.setattr(test_dynamo_p2p.time, "sleep", lambda _: None)
     (tmp_path / "initial-workers.json").write_text("[42]")
     monkeypatch.setattr(test_dynamo_p2p, "read_responses", lambda *a, **k: {"case": {"messages": [], "task": "fixture", "expected": "A", "actual": "A", "unparsed": False, "passed": True}})
@@ -506,6 +508,7 @@ def test_invalid_baseline_stops_before_running_remaining_subjects(monkeypatch, t
 def test_dynamo_source_waits_for_frontend_discovery(monkeypatch, tmp_path):
     monkeypatch.setattr(test_dynamo_p2p, "artifact_dir", lambda _: tmp_path)
     monkeypatch.setattr(test_dynamo_p2p, "port_forward", lambda *a, **k: nullcontext(18000))
+    monkeypatch.setattr(test_dynamo_p2p, "_frontend_pods", lambda *a: {"frontend": {"ready": True, "deleting": False}})
     attempts = []
 
     def response(request):
