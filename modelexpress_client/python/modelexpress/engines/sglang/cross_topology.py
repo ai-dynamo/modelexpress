@@ -56,7 +56,7 @@ def _serialized_mxfp4(checkpoint):
 
 def _static_fp8_kv(scheme):
     # ModelOpt can declare static FP8 attention while serializing NVFP4
-    # experts. Only expert transforms are bypassed. SGLang initializes KV.
+    # experts. SGLang initializes KV on both installation paths.
     return (
         isinstance(scheme, dict)
         and scheme.keys() == {"dynamic", "num_bits", "type"}
@@ -66,7 +66,7 @@ def _static_fp8_kv(scheme):
     )
 
 
-def checkpoint_quantization(model_config, *, finalized_experts=False):
+def checkpoint_quantization(model_config):
     quantization = getattr(model_config, "quantization", None)
     config = model_config.hf_config
     checkpoint = getattr(config, "quantization_config", None)
@@ -91,10 +91,7 @@ def checkpoint_quantization(model_config, *, finalized_experts=False):
             and checkpoint.get("quant_algo") == "NVFP4"
             and (
                 checkpoint.get("kv_cache_scheme") in (None, "auto")
-                or (
-                    finalized_experts
-                    and _static_fp8_kv(checkpoint.get("kv_cache_scheme"))
-                )
+                or _static_fp8_kv(checkpoint.get("kv_cache_scheme"))
             )
             and checkpoint.get("kv_cache_quant_algo") in (None, "auto")
         ):
@@ -325,9 +322,7 @@ def load_cross_topology(model, load_config, model_config, device_config, raw_opt
             "checkpoint_revision": options["checkpoint_revision"],
             "group_id": options["group_id"],
             "model_dtype": str(model_config.dtype),
-            "quantization": checkpoint_quantization(
-                model_config, finalized_experts=transfer._finalized_enabled(options)
-            ),
+            "quantization": checkpoint_quantization(model_config),
         }
 
     # A worker can bind its own interface, but all ranks must enter the

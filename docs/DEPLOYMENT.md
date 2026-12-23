@@ -1852,7 +1852,7 @@ with groups of 32). Packed weights and scales are captured before native
 transforms and replayed through the target native loader; MX does not repack
 them. Nested text-model quantization is checked for multimodal configurations.
 Online quantization and FP8 weight checkpoints remain excluded. The
-finalized NVFP4 path accepts ModelOpt's static FP8 KV scheme with exactly
+native and optimized NVFP4 paths accept ModelOpt's static FP8 KV scheme with exactly
 `{"dynamic":false,"num_bits":8,"type":"float"}`. SGLang initializes the
 attention scales. Other explicit KV quantization settings are unsupported.
 Kimi-K3.1 requires a runtime that registers

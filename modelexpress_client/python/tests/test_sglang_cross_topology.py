@@ -923,7 +923,7 @@ def test_batch_waits_for_each_copy_stream_once(monkeypatch):
     "change",
     [None, {"dynamic": True}, {"num_bits": 4}, {"type": "int"}, {"other": True}],
 )
-def test_static_fp8_kv_requires_finalized_nvfp4(change):
+def test_only_exact_static_fp8_kv_scheme_is_supported_with_nvfp4(change):
     from modelexpress.engines.sglang.cross_topology import checkpoint_quantization
 
     scheme = {"dynamic": False, "num_bits": 8, "type": "float"}
@@ -937,13 +937,11 @@ def test_static_fp8_kv_requires_finalized_nvfp4(change):
         quantization="modelopt_fp4",
         hf_config=SimpleNamespace(quantization_config=checkpoint),
     )
-    with pytest.raises(ValueError, match="serialized ModelOpt NVFP4"):
-        checkpoint_quantization(config)
     if change:
         with pytest.raises(ValueError, match="serialized ModelOpt NVFP4"):
-            checkpoint_quantization(config, finalized_experts=True)
+            checkpoint_quantization(config)
     else:
-        assert checkpoint_quantization(config, finalized_experts=True) == "modelopt_fp4"
+        assert checkpoint_quantization(config) == "modelopt_fp4"
         checkpoint["kv_cache_quant_algo"] = "NVFP4"
         with pytest.raises(ValueError, match="serialized ModelOpt NVFP4"):
-            checkpoint_quantization(config, finalized_experts=True)
+            checkpoint_quantization(config)
