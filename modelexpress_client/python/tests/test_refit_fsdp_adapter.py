@@ -692,3 +692,47 @@ def test_accelerator_host_snapshot_fences_nondefault_stream_and_preserves_fp32(
             assert current == addresses
         addresses = current
     assert len(manager.registered) == 1
+
+
+@pytest.mark.parametrize("change", ["shape", "mesh", "placements"])
+def test_dtensor_geometry_cache_refreshes_weights_and_checks_layout(
+    dist_ready, monkeypatch, change
+):
+    from torch.distributed.tensor import DTensor, Shard
+
+    from modelexpress_rl.train.engines.fsdp import publisher
+
+    geometry = Mock(return_value=((2, 2), (0, 0)))
+    monkeypatch.setattr(publisher, "compute_local_shape_and_global_offset", geometry)
+    mesh = object()
+
+    def weight(value):
+        tensor = Mock(spec=DTensor)
+        tensor.shape = torch.Size((4, 2))
+        tensor.device_mesh = mesh
+        tensor.placements = (Shard(0),)
+        tensor.to_local.return_value = torch.full((2, 2), value, dtype=torch.bfloat16)
+        return tensor
+
+    manager = _Manager()
+    adapter = _adapter(manager)
+    adapter.bind_tensors({"w": weight(0)})
+    for value in (1, 2):
+        staged = _stage(adapter, {"w": weight(value)}, TrainerStagingMode.COPY_TO_DEVICE)
+        staged.publish_ready.wait()
+        arena = next(iter(manager.registered[0].values()))
+        assert torch.all(arena == value)
+    geometry.assert_called_once()
+
+    changed = weight(3)
+    if change == "shape":
+        changed.shape = torch.Size((6, 2))
+    elif change == "mesh":
+        changed.device_mesh = object()
+    else:
+        changed.placements = (Shard(1),)
+    geometry.return_value = ((2, 2), (2, 0))
+    with pytest.raises(ValueError, match="geometry changed"):
+        _stage(adapter, {"w": changed}, TrainerStagingMode.COPY_TO_DEVICE)
+    assert geometry.call_count == 2
+    assert torch.all(arena == 2)
