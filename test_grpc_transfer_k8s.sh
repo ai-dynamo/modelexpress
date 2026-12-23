@@ -161,8 +161,19 @@ build_and_load_image() {
     log_info "Building Docker image..."
     cd "$(dirname "$0")"
 
-    # Build the image locally
-    docker build -f docker/Dockerfile -t "${IMAGE_NAME}:${IMAGE_TAG}" . 2>&1 | tail -5
+    # Build the image locally. On failure, print the end of the build log so the
+    # cause, for example an apt error, shows in the job log.
+    local build_log
+    build_log=$(mktemp)
+    if ! docker build --build-arg "UBUNTU_MIRROR=${UBUNTU_MIRROR:-}" \
+        -f docker/Dockerfile -t "${IMAGE_NAME}:${IMAGE_TAG}" . >"${build_log}" 2>&1; then
+        tail -n 40 "${build_log}"
+        rm -f "${build_log}"
+        log_error "Docker build failed"
+        exit 1
+    fi
+    tail -n 5 "${build_log}"
+    rm -f "${build_log}"
 
     # Load into kind cluster
     log_info "Loading image into kind cluster..."
