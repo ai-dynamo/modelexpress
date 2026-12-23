@@ -1841,6 +1841,10 @@ matching the initial model, especially when starting from a Hub ID or a peer.
 If omitted, MX reads the headers from `model_config.model`, which must then be
 a local directory. Keep the files available through the first full update.
 
+When an in-place delta falls back to the load plan with `MX_REFIT_STAGED_LAYERS`
+enabled, the loader applies all staged deltas to the checkpoint tensors before
+validating and installing them. The on-disk base stays unchanged.
+
 The prepared checkpoint must contain the required seed weights with matching
 shapes. Each source tensor must match the resolved serving dtype (unquantized
 BF16, FP16 or FP32). For example, an FP32 checkpoint served in FP16 under

@@ -6,11 +6,10 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from functools import cached_property
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import torch
 
@@ -18,10 +17,8 @@ from modelexpress_rl.refit.reshard.types import IncompleteRefit
 from modelexpress_rl.refit.timing import refit_span
 from modelexpress_rl.utils import index_checkpoint_tensors, tied_tensor_names
 
+from .inplace import Peers, with_staged_deltas
 from .install_plan import _tensor_geometry
-
-if TYPE_CHECKING:
-    from .inplace import Peers
 
 
 def checkpoint_loader(load_config, path: str | Path):
@@ -175,7 +172,9 @@ class CheckpointLoadPlanInstaller:
         return schema
 
     @torch.no_grad()
-    def install(self, path: str | Path, *, peers: Peers | None) -> None:
+    def install(
+        self, path: str | Path, *, peers: Peers | None, overlay: Sequence[Path] = ()
+    ) -> None:
         self.check_healthy()
         from vllm.config import set_current_vllm_config
 
@@ -200,7 +199,8 @@ class CheckpointLoadPlanInstaller:
                 object.__setattr__(model_config, "revision", None)
                 loader = checkpoint_loader(load_config, path)
                 # Keep source storage, including mmap views, until synchronization.
-                sources = list(loader.get_all_weights(model_config, self._model))
+                weights = loader.get_all_weights(model_config, self._model)
+                sources = list(with_staged_deltas(weights, overlay))
                 schema = self._validate_sources(sources)
                 runtime_layout = _layout(self._model, self._device)
             held = []
