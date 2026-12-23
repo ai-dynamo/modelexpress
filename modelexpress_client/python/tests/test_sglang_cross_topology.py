@@ -917,3 +917,33 @@ def test_batch_waits_for_each_copy_stream_once(monkeypatch):
     stream._wait_for_copies()
     cuda_stream.record_event.assert_called_once()
     cuda_stream.record_event.return_value.synchronize.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [None, {"dynamic": True}, {"num_bits": 4}, {"type": "int"}, {"other": True}],
+)
+def test_static_fp8_kv_requires_finalized_nvfp4(change):
+    from modelexpress.engines.sglang.cross_topology import checkpoint_quantization
+
+    scheme = {"dynamic": False, "num_bits": 8, "type": "float"}
+    scheme.update(change or {})
+    checkpoint = {
+        "quant_method": "modelopt",
+        "quant_algo": "NVFP4",
+        "kv_cache_scheme": scheme,
+    }
+    config = SimpleNamespace(
+        quantization="modelopt_fp4",
+        hf_config=SimpleNamespace(quantization_config=checkpoint),
+    )
+    with pytest.raises(ValueError, match="serialized ModelOpt NVFP4"):
+        checkpoint_quantization(config)
+    if change:
+        with pytest.raises(ValueError, match="serialized ModelOpt NVFP4"):
+            checkpoint_quantization(config, finalized_experts=True)
+    else:
+        assert checkpoint_quantization(config, finalized_experts=True) == "modelopt_fp4"
+        checkpoint["kv_cache_quant_algo"] = "NVFP4"
+        with pytest.raises(ValueError, match="serialized ModelOpt NVFP4"):
+            checkpoint_quantization(config, finalized_experts=True)

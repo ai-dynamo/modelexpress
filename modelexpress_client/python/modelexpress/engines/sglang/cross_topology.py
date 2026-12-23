@@ -8,6 +8,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
+from contextlib import closing, nullcontext
 
 import torch
 
@@ -52,7 +54,19 @@ def _serialized_mxfp4(checkpoint):
     return True
 
 
-def checkpoint_quantization(model_config):
+def _static_fp8_kv(scheme):
+    # ModelOpt can declare static FP8 attention while serializing NVFP4
+    # experts. Only expert transforms are bypassed. SGLang initializes KV.
+    return (
+        isinstance(scheme, dict)
+        and scheme.keys() == {"dynamic", "num_bits", "type"}
+        and scheme["dynamic"] is False
+        and scheme["num_bits"] == 8
+        and scheme["type"] == "float"
+    )
+
+
+def checkpoint_quantization(model_config, *, finalized_experts=False):
     quantization = getattr(model_config, "quantization", None)
     config = model_config.hf_config
     checkpoint = getattr(config, "quantization_config", None)
@@ -75,7 +89,13 @@ def checkpoint_quantization(model_config):
             quantization == "modelopt_fp4"
             and checkpoint.get("quant_method") in ("modelopt", "modelopt_fp4")
             and checkpoint.get("quant_algo") == "NVFP4"
-            and checkpoint.get("kv_cache_scheme") in (None, "auto")
+            and (
+                checkpoint.get("kv_cache_scheme") in (None, "auto")
+                or (
+                    finalized_experts
+                    and _static_fp8_kv(checkpoint.get("kv_cache_scheme"))
+                )
+            )
             and checkpoint.get("kv_cache_quant_algo") in (None, "auto")
         ):
             return quantization
@@ -85,6 +105,173 @@ def checkpoint_quantization(model_config):
         "cross-topology POC supports unquantized, serialized ModelOpt NVFP4, "
         "or serialized compressed-tensors MXFP4 checkpoints"
     )
+
+
+def _target_policy(adapter, options):
+    optimized = options.get("optimized_install", False)
+    try:
+        if type(optimized) is not bool:
+            raise TypeError("optimized_install must be a JSON boolean")
+        policy = dict(
+            receive_settings(options),
+            optimized_install=optimized,
+            **transfer._features(options),
+        )
+    except (TypeError, ValueError) as exc:
+        policy = {"error": str(exc)}
+    states = adapter.all_gather_state(policy)
+    for state in states:
+        if "error" in state:
+            raise ValueError(state["error"])
+    if any(state != policy for state in states):
+        raise ValueError("target receive settings differ across ranks")
+    return optimized
+
+
+def _try_selective_install(adapter, model, stream, quantization):
+    from modelexpress_rl.refit.reshard.types import UnsupportedReshard
+
+    from .expert_rows import ExpertRows, has_expert_inputs, plan_expert_rows
+    from .selective_install import plan_install
+
+    stream.wrap_rows = ExpertRows
+    plan = windows = placement = finalized = None
+    error = reason = None
+    try:
+        if stream.verify_checksums:
+            raise UnsupportedReshard("whole-shard verification requested")
+        if stream.share_adapter is not None and not stream.gpu_parts:
+            # Node peers must consume an identical series of whole HF inputs.
+            raise UnsupportedReshard("node sharing requires replicated inputs")
+        if quantization is not None or has_expert_inputs(stream.shapes):
+            rank, tp = adapter.get_global_rank(), torch.distributed.get_world_size()
+            windows = plan_expert_rows(model, stream, quantization, rank, tp)
+            if stream.gpu_parts and quantization == "compressed-tensors":
+                from .mxfp4_finalized import Mxfp4Experts
+
+                finalized = Mxfp4Experts(model, stream, rank, tp)
+            if (
+                quantization == "modelopt_fp4"
+                and torch.device(stream.device).type == "cuda"
+            ):
+                from .nvfp4_placement import plan_nvfp4_placement
+
+                try:
+                    placement = plan_nvfp4_placement(
+                        model,
+                        stream,
+                        windows,
+                        rank,
+                        tp,
+                        batch_scales=stream.batch_scales,
+                    )
+                    if stream.gpu_parts and len(stream.gpu_parts) * 2 == tp:
+                        from .nvfp4_finalized import (
+                            FinalizedExperts,
+                            _unused_prediction_inputs,
+                        )
+
+                        finalized = FinalizedExperts(
+                            model,
+                            placement,
+                            stream.gpu_parts,
+                            rank,
+                            tp,
+                            packed_down=stream.packed_down,
+                        )
+                        if stream.gpu_only and stream.host_inputs:
+                            unused = _unused_prediction_inputs(
+                                model, stream.host_inputs - finalized.replaced
+                            )
+                            logger.info(
+                                "CROSS_TOPOLOGY skipped NextN inputs=%d", len(unused)
+                            )
+                            finalized.replaced.update(unused)
+                except (ImportError, UnsupportedReshard) as exc:
+                    logger.info("CROSS_TOPOLOGY keeping native expert copies: %s", exc)
+        elif stream.shapes and all(
+            dtype in (torch.float16, torch.bfloat16, torch.float32)
+            for dtype in stream.dtypes.values()
+        ):
+            from sglang.srt.model_loader.weight_utils import default_weight_loader
+
+            plan = plan_install(model, stream, default_weight_loader)
+        else:
+            raise UnsupportedReshard("unsupported loader or dtype")
+    except UnsupportedReshard as exc:
+        reason = str(exc)
+    except Exception as exc:  # noqa: BLE001
+        # A peer must not enter the read phase after a local planning failure.
+        error = f"{type(exc).__name__}: {exc}"
+    if stream.share_adapter is not None and not finalized and windows:
+        reason = "node sharing requires replicated inputs"
+    if stream.gpu_only is True:
+        replaced = finalized.replaced if finalized else set()
+        missing = stream.host_inputs - replaced
+        if missing and error is None:
+            error = reason or (
+                "gpu_only requires GPU coverage of every remaining checkpoint input"
+                f" (first missing: {min(missing)})"
+            )
+    route = ("direct", 0)
+    if windows:
+        # Compare keys, not offsets. Each TP rank requests different rows.
+        route = (
+            "nvfp4_placement" if placement else "expert_rows",
+            bool(placement and placement.scales),
+            finalized.agents if finalized else None,
+            hashlib.sha256(json.dumps(list(windows)).encode()).hexdigest(),
+        )
+    states = adapter.all_gather_state((error, reason, route))
+    for failure, _, _ in states:
+        if failure is not None:
+            raise RuntimeError(f"selective installation planning failed: {failure}")
+    reasons = [reason for _, reason, _ in states]
+    if any(r is not None for r in reasons) or any(
+        peer != route for _, _, peer in states
+    ):
+        if stream.gpu_only is True and stream.host_inputs:
+            raise RuntimeError("gpu_only cannot fall back to missing GPU inputs")
+        logger.info("CROSS_TOPOLOGY native fallback states=%s", states)
+        return False
+    if windows:
+        # Keep the native iterator and quantization hooks. Only the receive
+        # buffers shrink. The planner still uses the original source domains.
+        if placement:
+            stream.placement = placement
+            windows = placement.windows
+            logger.info(
+                "CROSS_TOPOLOGY NVFP4 direct=%d staged=%d",
+                len(placement.direct),
+                len(placement.staged),
+            )
+        if finalized:
+            # Node sharing enters a new collective at the first iterator step.
+            # No peer may start it while another is unwinding a failed READ.
+            with (
+                _rank_phase(adapter, "finalized expert installation")
+                if stream.share_adapter is not None
+                else nullcontext()
+            ):
+                stream.finalized = finalized
+                if stream.overlap_reads:
+                    finalized.exclude_inputs(stream, placement)
+                else:
+                    finalized.install(stream, placement)
+                if placement is None:
+                    windows = {}
+        stream.geometry = {}
+        stream.windows = windows
+        logger.info("CROSS_TOPOLOGY selective expert matrices=%d", len(windows))
+        return False
+    stream.install_direct(*plan)
+    logger.info(
+        "CROSS_TOPOLOGY direct install bytes=%d descriptors=%d padded_rows=%d",
+        stream.transport.bytes_moved,
+        len(plan[1]),
+        sum(plan[2].values()),
+    )
+    return True
 
 
 def load_cross_topology(model, load_config, model_config, device_config, raw_options):
@@ -138,7 +325,9 @@ def load_cross_topology(model, load_config, model_config, device_config, raw_opt
             "checkpoint_revision": options["checkpoint_revision"],
             "group_id": options["group_id"],
             "model_dtype": str(model_config.dtype),
-            "quantization": checkpoint_quantization(model_config),
+            "quantization": checkpoint_quantization(
+                model_config, finalized_experts=transfer._finalized_enabled(options)
+            ),
         }
 
     # A worker can bind its own interface, but all ranks must enter the
@@ -154,20 +343,86 @@ def load_cross_topology(model, load_config, model_config, device_config, raw_opt
 def _install(model, adapter, native_identity, options, identity):
     result = LoadResult(value=model, model=model)
     if options["role"] == "source":
+        with _rank_phase(adapter, "source policy"):
+            features = transfer._features(options)
+            if (
+                features["finalized_parameters"]
+                and identity["quantization"] != "modelopt_fp4"
+            ):
+                raise ValueError("finalized_parameters requires ModelOpt NVFP4")
+        cache_filter = None
+        if features["gpu_only"] and features["finalized_experts"]:
+            from .expert_rows import cache_input
+
+            cache_filter = cache_input
         result, capture = transfer.capture_native(
-            adapter, result, native_identity.tensor_parallel_size, options
+            adapter,
+            result,
+            native_identity.tensor_parallel_size,
+            options,
+            cache_filter=cache_filter,
         )
-        session = transfer._publish(capture, adapter, options, identity)
-        session.attach(result.model)
+        if features["finalized_experts"]:
+            from .finalized import publish
+
+            frozen_registrations = []
+            with publish(
+                result.model,
+                adapter,
+                identity,
+                frozen_registrations,
+                packed_down=features["packed_down"],
+                finalized_parameters=features["finalized_parameters"],
+            ) as publication:
+                source = transfer._publish(
+                    capture, adapter, options, dict(identity, finalized=publication)
+                )
+            # Frozen storage must never be handed to a serving engine that
+            # can mutate, refit or offload it. Keep both registrations alive.
+            logger.info("CROSS_TOPOLOGY frozen GPU donor ready")
+            threading.Event().wait()
+        else:
+            source = transfer._publish(
+                capture, adapter, options, identity, model=result.model
+            )
+            source.attach(result.model)
     else:
+        optimized = _target_policy(adapter, options)
         with (
             _rank_phase(adapter, "target receive"),
             transfer.receiving(adapter, options, identity) as stream,
         ):
-            result = adapter.apply_weight_iter(result, iter(stream))
+            snapshot = transfer._feature(options, "finalized_parameters")
+            if snapshot:
+                from .nvfp4_finalized import install_snapshot
+
+                install_snapshot(adapter, result.model, stream)
+            elif not optimized or not _try_selective_install(
+                adapter, result.model, stream, identity["quantization"]
+            ):
+                overlap = (
+                    stream.finalized.overlap(stream)
+                    if optimized and stream.overlap_reads is True and stream.finalized
+                    else nullcontext()
+                )
+                with overlap, closing(iter(stream)) as inputs:
+                    result = adapter.apply_weight_iter(result, inputs)
+            finalized = (
+                stream.finalized if transfer._finalized_enabled(options) else None
+            )
         del stream
         with _rank_phase(adapter, "target postprocessing"):
-            result = adapter.after_weight_iter_load(result)
+            if snapshot:
+                # Direct copies bypass model.load_weights, including its hook
+                # that derives attention buffers before quantization.
+                from .adapter import capture_tensor_attrs
+
+                with capture_tensor_attrs(adapter.accelerator_backend):
+                    result = adapter._post_load_weights(result)
+            if finalized:
+                result = finalized.postprocess(adapter, result)
+            else:
+                result = adapter.after_weight_iter_load(result)
             torch.cuda.synchronize()
         logger.info(
             "CROSS_TOPOLOGY_INSTALLED rank=%d tp=%d",

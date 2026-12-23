@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from collections import defaultdict
 from typing import Any
 
@@ -164,12 +165,19 @@ class NixlReshardTransport:
             raise
         return posted
 
-    def await_reads(self, posted: list) -> None:
+    def await_reads(self, posted: list, *, from_post: bool = False) -> None:
         """Complete batches returned by :meth:`post_reads` and release them."""
         if not posted:
             return
+        timeout = self._timeout
+        if from_post and timeout is not None:
+            # A prefetched read can already have spent its entire budget
+            # while the previous batch was being installed.
+            now = time.perf_counter()
+            first = min((p.posted_at for p in posted if p is not None), default=now)
+            timeout = max(0.0, timeout - (now - first))
         total_bytes, num_reads, _duration = self._manager.await_read_batches(
-            posted, timeout_seconds=self._timeout
+            posted, timeout_seconds=timeout
         )
         self.bytes_moved += total_bytes
         self.reads_issued += num_reads

@@ -332,6 +332,8 @@ def test_target_constructor_failure_releases_peer(pair, monkeypatch):
         ("{", "checkpoint configuration failed: rank 1"),
         ({"role": "target"}, "identity, role or policy"),
         ({"group_id": "other"}, "identity, role or policy"),
+        ({"optimized_install": True}, "identity, role or policy"),
+        ({"node_sharing": True}, "identity, role or policy"),
         ({"checkpoint_revision": "other"}, "identity, role or policy"),
         ({"max_staging_bytes": -1}, "checkpoint configuration failed: rank 1"),
     ],
@@ -356,4 +358,48 @@ def test_completed_read_releases_lease_on_late_install_failure(monkeypatch):
     ):
         raise RuntimeError("after last input")
     stream.release.assert_called_once()
+    assert not cross._failed_reads
+
+
+def test_finalized_failure_aborts_all_ranks_before_node_sharing(pair, monkeypatch):
+    from modelexpress.engines.sglang import expert_rows, mxfp4_finalized
+
+    adapters, run = pair
+    managers = [Mock(), Mock()]
+
+    def receive(adapter, *_):
+        rank = adapter.get_worker_rank()
+        stream = cross.ReceivedWeights(managers[rank], {}, {}, {})
+        stream.gpu_parts = {0: {}}
+        stream.share_adapter = adapter
+        return stream
+
+    def experts(model, stream, rank, tp):
+        plan = Mock(agents=("donor",))
+        if rank == 1:
+            plan.install.side_effect = cross.ReadPreparationError("expert prep failed")
+        return plan
+
+    for rank, adapter in enumerate(adapters):
+        adapter.get_global_rank.return_value = rank
+    monkeypatch.setattr(
+        sg, "checkpoint_quantization", lambda *a, **kw: "compressed-tensors"
+    )
+    monkeypatch.setattr(cross, "_receive", receive)
+    monkeypatch.setattr(expert_rows, "plan_expert_rows", lambda *a: {"weight": None})
+    monkeypatch.setattr(mxfp4_finalized, "Mxfp4Experts", experts)
+    options = {
+        "optimized_install": True,
+        "optimized_metadata": True,
+        "finalized_experts": True,
+        "node_sharing": True,
+    }
+    run(
+        "target",
+        "finalized expert installation failed.*expert prep failed",
+        [options] * 2,
+    )
+    for adapter, manager in zip(adapters, managers, strict=True):
+        adapter.apply_weight_iter.assert_not_called()
+        manager.shutdown.assert_called_once()
     assert not cross._failed_reads

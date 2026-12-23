@@ -26,7 +26,9 @@ def checkpoint_dtype(name):
 class CheckpointCapture:
     """Retain disjoint copies before the native loader can mutate its inputs."""
 
-    def __init__(self, rank, tp, device, max_bytes, *, pin_memory=False):
+    def __init__(
+        self, rank, tp, device, max_bytes, *, pin_memory=False, cache_filter=None
+    ):
         if not 0 <= rank < tp:
             raise ValueError("invalid source TP rank")
         self.rank, self.tp, self.device = rank, tp, device
@@ -36,7 +38,11 @@ class CheckpointCapture:
         self.shards = {}
         self.arenas = []
         self.allocated_bytes = 0
-        self._arena_used = 0
+        # Separate cacheable inputs from matrices already served by another
+        # registration so a GPU mirror never duplicates an entire expert bank.
+        self.cache_filter = cache_filter
+        self.cache_arenas = []
+        self._pools = {}
         self.bytes = 0
         self.complete = False
         self.failure = None
@@ -82,30 +88,30 @@ class CheckpointCapture:
             if self.bytes > self.max_bytes:
                 raise ValueError("captured source shards exceed staging budget")
             # Copy before the native loader can mutate the original input.
-            retained = self._allocate(view.shape, view.dtype)
+            cacheable = self.cache_filter is None or self.cache_filter(name)
+            retained = self._allocate(view.shape, view.dtype, cacheable)
             retained.copy_(view.detach())
             self.shards[name] = (retained, tuple(offset), shape)
 
-    def _allocate(self, shape, dtype):
+    def _allocate(self, shape, dtype, cacheable):
         nbytes = math.prod(shape) * torch.empty((), dtype=dtype).element_size()
-        offset = (self._arena_used + 255) // 256 * 256
-        if not self.arenas or offset + nbytes > self.arenas[-1].numel():
+        arena, used = self._pools.get(cacheable, (None, 0))
+        offset = (used + 255) // 256 * 256
+        if arena is None or offset + nbytes > arena.numel():
             available = self.max_bytes - self.allocated_bytes
             if nbytes > available:
                 raise ValueError("source capture allocation exceeds staging budget")
             size = min(max(_CAPTURE_CHUNK_BYTES, nbytes), available)
-            self.arenas.append(
-                torch.empty(
-                    size,
-                    dtype=torch.uint8,
-                    device=self.device,
-                    pin_memory=self.pin_memory,
-                )
+            arena = torch.empty(
+                size, dtype=torch.uint8, device=self.device, pin_memory=self.pin_memory
             )
+            self.arenas.append(arena)
+            if cacheable:
+                self.cache_arenas.append(arena)
             self.allocated_bytes += size
             offset = 0
-        self._arena_used = offset + nbytes
-        return self.arenas[-1][offset : self._arena_used].view(dtype).reshape(shape)
+        self._pools[cacheable] = arena, offset + nbytes
+        return arena[offset : offset + nbytes].view(dtype).reshape(shape)
 
     def validate_group(self, adapter):
         state = (self.complete, self.catalog)

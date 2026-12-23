@@ -105,9 +105,11 @@ class LoadingProfile:
     @contextmanager
     def instrument(self):
         import torch
+
         from modelexpress import nixl_transfer
         from modelexpress.cross_topology import capture
         from modelexpress.cross_topology import transfer as ct
+        from modelexpress.engines.sglang import nvfp4_placement
         from modelexpress.engines.sglang.adapter import SglangAdapter
 
         manager = nixl_transfer.NixlTransferManager
@@ -177,6 +179,8 @@ class LoadingProfile:
         hooks = [
             (ct, "_receive", "manifest_setup"),
             (ct, "plan_tensor", "planning"),
+            (nvfp4_placement, "plan_nvfp4_placement", "expert_planning"),
+            (nvfp4_placement.ExpertPlacement, "load_staged", "expert_install"),
             (ct, "tensor_digest", "checksum"),
             (ct.ReceivedWeights, "_copy_owned", "handoff_copy"),
             (manager, "initialize", "agent_init"),

@@ -292,14 +292,21 @@ class SglangAdapter(EngineAdapter):
         _set_load_config_attr(it_config, "model_loader_extra_config", extra_config)
         return DefaultModelLoader(it_config)._get_all_weights(self.model_config, model)
 
-    def after_weight_iter_load(self, result: LoadResult) -> LoadResult:
+    def after_weight_iter_load(
+        self,
+        result: LoadResult,
+        *,
+        finalized_modules: dict[str, torch.nn.Module] | None = None,
+    ) -> LoadResult:
         # Release the loader's cached staging memory before post-processing, as
         # SGLang's DefaultModelLoader.load_weights_only does. Otherwise tensors
         # created by process_weights_after_loading can land in those cached
         # segments and keep them reserved, shrinking the KV cache.
         self.accelerator_backend.empty_cache()
         with capture_tensor_attrs(self.accelerator_backend):
-            return self._process_weights_after_loading(result)
+            if finalized_modules is None:
+                return self._process_weights_after_loading(result)
+            return self._process_weights_after_loading(result, finalized_modules)
 
     def load_with_checkpoint_capture(self, result: LoadResult, transform) -> LoadResult:
         return self.load_via_native(result, weight_iter_transform=transform)
@@ -402,17 +409,28 @@ class SglangAdapter(EngineAdapter):
         result.metadata = metadata
         return result
 
-    def _process_weights_after_loading(self, result: LoadResult) -> LoadResult:
+    def _process_weights_after_loading(
+        self,
+        result: LoadResult,
+        finalized_modules: dict[str, torch.nn.Module] | None = None,
+    ) -> LoadResult:
         if result.model is None:
             raise RuntimeError("SGLang post-load processing requires result.model")
 
         from sglang.srt.model_loader.loader import device_loading_context
 
-        for _, module in result.model.named_modules():
+        pending = dict(finalized_modules or {})
+        for name, module in result.model.named_modules():
+            if name in pending:
+                if pending.pop(name) is not module:
+                    raise RuntimeError(f"replaced finalized module {name}")
+                continue
             quant_method = getattr(module, "quant_method", None)
             if quant_method is not None:
                 with device_loading_context(module, self.target_device):
                     quant_method.process_weights_after_loading(module)
+        if pending:
+            raise RuntimeError("missing finalized modules")
         return result
 
     def _post_load_weights(self, result: LoadResult) -> LoadResult:

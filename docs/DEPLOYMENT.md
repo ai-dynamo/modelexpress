@@ -1851,8 +1851,11 @@ MXFP4 checkpoints (`mxfp4-pack-quantized`, static symmetric 4-bit float weights
 with groups of 32). Packed weights and scales are captured before native
 transforms and replayed through the target native loader; MX does not repack
 them. Nested text-model quantization is checked for multimodal configurations.
-Online quantization, FP8, activation/KV quantization and other mixed-precision
-checkpoint modes remain excluded. Kimi-K3.1 requires a runtime that registers
+Online quantization and FP8 weight checkpoints remain excluded. The
+finalized NVFP4 path accepts ModelOpt's static FP8 KV scheme with exactly
+`{"dynamic":false,"num_bits":8,"type":"float"}`. SGLang initializes the
+attention scales. Other explicit KV quantization settings are unsupported.
+Kimi-K3.1 requires a runtime that registers
 `KimiK31ForConditionalGeneration`; a generic Transformers fallback is not a
 qualified substitute. Format support alone does not qualify every model or
 parallel layout. A reduced Kimi-K3.1-Pro checkpoint (four layers, 32 experts)
@@ -1861,8 +1864,9 @@ all 296 final tensors and three greedy generations, including log probabilities,
 matched native loading exactly. This does not qualify the full 1.56 TB model.
 All source ranks must consume the same complete HF tensor catalog. Iterator order may differ
 between source ranks. Receivers replay source rank zero's order even if
-the endpoint list is reordered. Deploy both sides together. Manifest v4
-requires a common publication ID and registered CPU arena bounds. Older
+the endpoint list is reordered. Deploy both sides together. Manifest v5
+requires a common publication ID, registered CPU arena bounds and an active
+read lease. The optimized endpoint uses `compact-v2`. Older
 manifests are rejected. Use a fresh group ID for each load on a trusted,
 isolated network because the worker gRPC endpoints expose registration
 metadata without authentication.
@@ -1893,7 +1897,7 @@ can fuse, shard, cast or mutate it. Each source rank retains a disjoint slice
 along dimension zero (scalars live on rank zero), independent of the runtime
 TP layout. Names, shapes, dtypes and order come from that captured stream;
 there is no model-specific tensor catalog or reverse-fusion code. Target ranks reuse MX's domain intersection
-planner and NIXL reshard transport to reconstruct full HF tensors. SGLang's
+planner and NIXL reshard transport to reconstruct full HF tensors by default. SGLang's
 native loader then handles the target layout. Source config, tensor catalog,
 and domain coverage are always checked before installation. Optional shard
 SHA-256 validation is controlled by `verify_checksums`.
@@ -1904,9 +1908,218 @@ Target options in the same JSON control verification and receive batching:
 | Option | Default | Meaning |
 |---|---|---|
 | `verify_checksums` | `false` | Strict JSON boolean; verify each reconstructed source shard before native consumption. Enable for correctness qualification. |
+| `optimized_install` | `false` | Enable selective installation on targets. Also required on sources publishing finalized expert weights. |
+| `batch_scales` | `false` | Target-only JSON boolean. Gather NVFP4 scalar scales from the tiny arena on the optimized fused path. |
+| `finalized_experts` | `false` | Transfer finalized experts from a frozen donor. Requires `optimized_install` on each participating side. See restrictions below. |
+| `prefetch` | `false` | Target-only JSON boolean. Overlap one read with installation on selective expert paths. |
 | `max_staging_bytes` | `2147483648` | Aggregate target receive-arena capacity, including alignment. |
 | `max_batch_bytes` | `67108864` | Target size for general batches; a larger individual input is allowed if it fits the staging budget. |
 | `max_batch_descriptors` | `4096` | Maximum descriptor ranges per read set, from 1 to 65536. |
+
+With `optimized_install` omitted or false, the full HF stream goes through
+SGLang's native loader. With it enabled, all ranks must agree before writing.
+The target checks what its loader can consume before selecting a path.
+
+- **Dense models** can read directly into registered GPU parameters when
+  the loader trace covers each parameter exactly once. Supported inputs
+  are unquantized FP16, BF16 and FP32 with matching target dtypes.
+  `max_batch_descriptors` bounds each read submission.
+- **MoE models** with TP greater than one and EP1 can load just the local
+  rows of per-expert gate and up matrices. MX recognizes `gate_proj` and
+  `up_proj` or `w1` and `w3` under `experts.<index>`. It checks the
+  instantiated fused expert's slicing callback before enabling this path.
+  Scales and down projections normally use the full native input.
+- **ModelOpt NVFP4 on SGLang 0.5.22 with FlashInfer TRT-LLM** can also place gate/up
+  weights and block scales directly into fused buffers. MX checks the native
+  ordering on scratch tensors first. If the layout is ineligible, the group
+  can still use selective rows with native copies. Down projections and
+  scalar scales use the runtime's expert callbacks. SGLang still runs its
+  normal postprocessing. The registration metric includes the existing model
+  buffers, which are outside the receive staging budget.
+  On this path, `batch_scales` groups scalar writes by parameter after a
+  scratch check of the native layout. The log reports the number of replaced
+  callbacks under `batched_scales`. Missing tiny slots keep the native callbacks.
+
+For selective expert reads, set `optimized_install` and `prefetch` to true on
+the target to overlap batched reads with installation. Two windows share
+the existing receive arena. Oversized inputs transfer synchronously.
+`prefetched_batches` counts batches posted ahead of consumption. Serial
+reads and native fallback report zero.
+
+On the ordinary HF path, an unsupported plan on any rank or
+`verify_checksums: true` selects full native installation over MX for all
+ranks. This does not extend the checkpoint formats listed above. Frozen
+layouts have additional requirements described below.
+A failed read or unexpected expert slice after planning aborts loading.
+Look for `CROSS_TOPOLOGY NVFP4 direct=`, `CROSS_TOPOLOGY direct install`, `CROSS_TOPOLOGY selective expert matrices`
+or `CROSS_TOPOLOGY native fallback` in each rank's log.
+
+To qualify a new model, start with `optimized_install: true` on the target
+and leave frozen donor options off. Check the selected path on every rank,
+then compare the installed tensors and greedy generations against a disk
+load at the **target** TP size. A healthy endpoint alone cannot establish
+which path ran. On GB200 the Llama loader for SmolLM2-135M-Instruct used
+direct reads at TP1 to TP3. Both TP3 controls used SGLang's fallback logits
+collective because its Triton kernel required a power-of-two group. A
+two-layer BF16 Mixtral fixture with four experts used selective rows at
+TP1 to TP2. These tests cover the loader contracts for those layouts.
+
+**GPU checkpoint cache (experimental).** For any supported checkpoint
+format, the source can keep a bounded copy of raw checkpoint data on
+the GPU. The CPU copy remains available for native loads. Unlike finalized
+experts, cached inputs retain their checkpoint layout, so SGLang still
+applies the model's normal quantization and packing on each target.
+
+For example, add these options to the source JSON to reserve up to 8 GiB
+of extra GPU memory per source rank.
+
+```json
+{"optimized_install":true,"optimized_metadata":true,"gpu_cache_bytes":8589934592}
+```
+
+On the target, set `optimized_install` and `optimized_metadata` to true.
+Each read uses VRAM when its whole source arena fits the cache and DRAM
+otherwise. The source fills arenas in capture order, skipping any that
+exceed the remaining budget. The default budget is zero. Allow room for
+the serving engine and KV cache. A failed allocation or registration
+aborts publication. Check `CROSS_TOPOLOGY cached_bytes` on each source
+rank. The cache lasts for this publication only. Full checksum verification
+uses the original CPU manifest. Keep `finalized_experts` disabled with
+this option.
+
+**GPU-only reads.** Set `optimized_install`, `optimized_metadata` and
+`gpu_only` on both sides. The donor now mirrors every required checkpoint
+arena in HBM. A nonzero `gpu_cache_bytes` caps this allocation. With
+`gpu_only` and no explicit cap, budget for all local checkpoint shards,
+including alignment and arena slack. A partial cache is insufficient.
+The target checks coverage before writing. Disable `verify_checksums` and
+`overlap_reads` when requesting GPU-only reads. Other targets can still
+consume the CPU publication by leaving optimization off.
+
+**Optional column tiling for dense layers.** When using the GPU checkpoint
+cache, set `gpu_cache_target_tp` on the source to the expected receiver TP
+(for example, 4 for TP2 to TP4). Both sides need `optimized_install` and
+`optimized_metadata`. Use a positive `gpu_cache_bytes` or `gpu_only` on
+the source. Leave `finalized_experts` disabled. Zero disables tiling.
+
+The source rearranges matching GPU mirrors so a receiver can read a
+column slice in one contiguous transfer per source. It needs temporary
+HBM for the largest local matrix being rearranged. The registered CPU
+checkpoint remains in its original order. Receivers with a different TP
+still plan from the published domains and can require more descriptors.
+Both endpoints need support for the compact column tile format.
+
+**Frozen expert donors.** This optional path requires a single source node,
+EP1, target TP twice the source TP, and aligned, uniformly shaped experts.
+MX inspects the installed quantization method and tensor geometry. Check
+the runtime against the two supported storage formats.
+
+| Format | Required runtime |
+| --- | --- |
+| ModelOpt NVFP4 | SGLang 0.5.22 with FlashInfer TRT-LLM fused gated experts |
+| Compressed-tensors MXFP4 | SGLang `0.0.0.dev1+ge79de62d2.d20261104` with FlashInfer 0.7.2 TRT-LLM SM100 |
+
+Add the following options to both source and target JSON.
+
+```json
+{"optimized_install":true,"optimized_metadata":true,"finalized_experts":true}
+```
+
+The source retains the native CPU checkpoint and registers the finalized
+expert tensors. **This donor cannot serve inference.** Wait for
+`frozen GPU donor ready` on every rank. Keep the process and its weights
+unchanged until every reader has finished or exited. Stop the dedicated
+source process to release the registrations.
+
+**Finalized parameters on NVFP4.** For supported doubled-TP layouts,
+a frozen donor can also pack the remaining parameters and expert input
+scales. The following settings support both snapshot and raw GPU readers.
+
+```json
+{"optimized_install":true,"optimized_metadata":true,"finalized_experts":true,"gpu_only":true,"packed_down":true,"finalized_parameters":true}
+```
+
+For a donor serving only snapshots and native CPU readers, omit `gpu_only`
+on the source to avoid a second GPU copy of raw checkpoint inputs.
+Keep `gpu_only` on the snapshot target. Raw GPU readers still need the
+donor mirror.
+
+This route needs SGLang 0.5.22, a compatible ModelOpt NVFP4 layout, and
+additional donor HBM for a packed copy of the local dense weights and
+scales. Replicas are packed once per source rank. Each target parameter
+must fit in the smaller of the staging budget and 1 GiB. The target reads
+only the frozen inventory. A missing inventory or unrecognized module
+fails the requested route before installation. Start a fresh receiver with
+compatible options if a different route is needed. For other quantization
+formats leave `finalized_parameters` off.
+
+By default the target reads the remaining inputs from DRAM. Add
+`gpu_only` on both sides to mirror those inputs in HBM. SGLang still
+processes them. Use the following switches to tune the transfer.
+
+| Switch | Where | Effect |
+| --- | --- | --- |
+| `packed_down` | Both | Pre-split down projections and scales on a frozen donor. Reserve extra HBM equal to their local size. |
+| `overlap_reads` | Hybrid target | Read finalized experts on a separate NIXL agent while installing CPU-backed inputs. |
+| `node_sharing` | Target | Divide replicated windows among local GPUs and gather them in place. Requires compact metadata, identical visible device lists and contiguous full-node TP groups. Disable prefetch, checksums, overlap and GPU-only reads. |
+
+#### Optional SGLang target startup
+
+For the experimental optimized path use `python -m modelexpress.engines.sglang.startup`
+with the standard SGLang server arguments on both target nodes. SGLang
+resolves graph sizes before it calls the weight loader, so these two options
+need the launcher. The example audit launcher also calls the helper.
+Running the ordinary SGLang entry point leaves its graph and cache policy unchanged.
+
+Set these fields in the existing `MX_P2P_CROSS_TOPOLOGY` target JSON.
+Both options default off and require `"optimized_install": true`. Sources,
+native targets and whole-shard verification skip both.
+
+- `"reduced_prefill_graphs": true` requests prefill sizes 4, 8, 12, 24, 64,
+  128, 256, 512, 1024 and 2048. Explicit prefill or global graph settings
+  take precedence. When launching through `--config`, set the prefill
+  sizes in the configuration file. MX leaves that file in control.
+  Decode settings are unchanged. Larger prefill chunks still run eagerly.
+- `"tuning_snapshot": {...}` restores FlashInfer tuning JSON generated by
+  a previous compatible **target**. Keep an explicit matching `--tp` and
+  a private, writable `SGLANG_CACHE_DIR` on each node. Enable normal
+  FlashInfer autotuning. An existing local autotune directory takes precedence.
+
+Use a trusted producer. Set `MX_ARTIFACT_COMPILE_CONFIG_DIGEST` to the same
+nonempty digest of the target recipe on the producer and consumers. Include
+the checkpoint revision, model path, image and GPU, parallel layout, engine
+and kernel versions, quantization, backends, context and graph settings.
+Exclude worker rank, peer addresses and the private cache path.
+
+After a successful target warmup, gather the contents of each node's
+`$SGLANG_CACHE_DIR/flashinfer/autotune` into one clean directory, preserving
+the relative paths. For TP8, PP1 and DP1 this must contain all eight
+`rank_tp*_pp0_dp0.json` files from one tuning key. Use a fresh bundle directory.
+
+```python
+from pathlib import Path
+
+from modelexpress.engines.sglang.startup import seal_tuning_snapshot
+
+snapshot = seal_tuning_snapshot(
+    Path("/staging/autotune"), Path("/staging/bundle"), tp_size=8
+)
+```
+
+Stage the returned `snapshot["path"]` archive on both target nodes. Pass
+the returned dictionary as `tuning_snapshot`, updating only its path to
+the local file. The operator provides the archive and trusted descriptor.
+This experimental launcher uses MX's FlashInfer archive format. It does
+not require or perform artifact discovery from the weight donor.
+
+The launcher checks the recipe digest, TP, SHA-256 and rank set, then
+installs the tuning tree atomically on each node. A miss leaves the
+engine to tune locally. SGLang also checks its native cache key and rank
+agreement. The archive contains no model weights, CUDA graphs or binaries.
+
+Earlier GLM and reduced Kimi runs used model-specific installation code.
+Requalify the current layout on the intended checkpoint and target TP before
+using those measurements for capacity planning.
 
 Source digests remain in the manifest regardless of target verification mode.
 Disabling verification skips target hashing and its GPU-to-CPU copies; it does
@@ -1914,14 +2127,13 @@ not disable revision/config/group identity, domain coverage, transfer completion
 or installation agreement. Receive logs report the effective verification mode.
 All target ranks must use the same receive settings.
 
-Tiny inputs occupy disjoint slots in a persistent registered GPU arena. Other
+On the native path, tiny inputs occupy disjoint slots in a persistent registered GPU arena. Other
 inputs are read in bounded batches into a reusable registered arena, then copied
 into independently owned GPU tensors before native handoff. SGLang receives the
 original catalog order and may retain or mutate those inputs. Staging reuse waits
 for GPU copies/consumers; uncertain transfers retain all potentially live arenas.
 The existing completion polling policy is unchanged: batching reduces the number
-of separate read/wait sets. The path still sends a full model to every target rank;
-it is not a minimal-byte resharding path.
+of separate read/wait sets. With optimization off, every target rank still reads the entire model.
 
 The staging cap does not include independently owned handoff tensors, inputs
 retained by the native loader, GPU model destinations or postprocessing workspace.
