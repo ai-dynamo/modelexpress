@@ -133,7 +133,7 @@ spec:
         - {name: nvcr-imagepullsecret}
         containers:
         - name: main
-          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend-nightly:20260909-c3e05f0
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.5.1
           env:
           - {name: DYN_ENABLE_RL, value: "true"}
           ports:
