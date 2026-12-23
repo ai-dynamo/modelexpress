@@ -202,6 +202,12 @@ class EngineAdapter:
         """
         return False
 
+    def ignored_undiscovered_parameters(self, model: Any) -> frozenset[str]:
+        """Return parameter names intentionally left unmaterialized on ``meta``
+        (e.g. stubbed multimodal towers under ``--language-model-only``)."""
+        del model
+        return frozenset()
+
     def begin_streaming_reload(self, result: LoadResult) -> None:
         """Enter the engine's layerwise reload before a streaming reload.
 
