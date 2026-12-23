@@ -5,7 +5,7 @@
 
 A missing baseline (first nightly, expired artifacts) is recorded as unavailable.
 Any API or download error fails the job instead of producing an all-added diff.
-A 5xx response is retried twice first.
+A 5xx response or a dropped connection is retried twice first.
 """
 
 import argparse
@@ -47,7 +47,12 @@ def get(url: str, token: str, raw: bool = False):
             if exc.code < 500 or attempt == ATTEMPTS:
                 raise
             print(f"HTTP {exc.code} for {urllib.parse.urlsplit(url).path}, retrying", file=sys.stderr)
-            time.sleep(5 * attempt)
+        except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError) as exc:
+            # A dropped or timed-out connection has no HTTP status. It is retried like a 5xx.
+            if attempt == ATTEMPTS:
+                raise
+            print(f"{type(exc).__name__} for {urllib.parse.urlsplit(url).path}, retrying", file=sys.stderr)
+        time.sleep(5 * attempt)
 
 
 def unavailable(args: argparse.Namespace, checked: int) -> dict:
