@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from modelexpress_rl import WeightVersionRef
-from modelexpress_rl.inference.engines.vllm.installer import _VllmInstaller
+from modelexpress_rl.inference.engines.vllm.layerwise import _LazyWeightLayerwiseInstaller
 from modelexpress_rl.refit.reshard.types import IncompleteRefit
 
 from tests import test_refit_stage_process as staging
@@ -30,7 +30,7 @@ def _build_rig(harness, monkeypatch, stage_process):
             leaf,
             torch.nn.Parameter(torch.from_numpy(value.copy()), requires_grad=False),
         )
-    target = _VllmInstaller(
+    target = _LazyWeightLayerwiseInstaller(
         model=model,
         device=torch.device("cpu"),
         vllm_config=SimpleNamespace(quant_config=None, load_config=SimpleNamespace()),

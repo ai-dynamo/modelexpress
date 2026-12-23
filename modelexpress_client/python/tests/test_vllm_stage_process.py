@@ -120,7 +120,7 @@ class _Rig:
         monkeypatch.setattr(
             engines_module,
             "_create_engine_runtime",
-            lambda _context: EngineRuntime(
+            lambda _context, *, source_order: EngineRuntime(
                 model_name=STORE_KEY, installer=self.installer
             ),
         )

@@ -209,7 +209,8 @@ class PreparedStreamingTensors(PreparedArtifact):
     """
 
     _batch_factory: Callable[[], Iterator[dict[str, Any] | SourceReplayBatch]]
-    replay_id: UUID
+    # Install-time planning only assigns a replay ID to the batches it produces.
+    replay_id: UUID | None
     transfer_metrics: dict[str, float]
     _iterator: Iterator | None = field(default=None, init=False, repr=False)
     _batch: Any = field(default=None, init=False, repr=False)

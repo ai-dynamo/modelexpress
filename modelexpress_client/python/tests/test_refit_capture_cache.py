@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import pytest
 import torch
-from modelexpress_rl.inference.engines.vllm import installer as module
+from modelexpress_rl.inference.engines.vllm import layerwise as module
 from torch import nn
 
 
@@ -51,7 +51,7 @@ def capture_installer(monkeypatch):
                 self.weight.weight_loader(self.weight, weight[:2, :2])
 
     model = Model()
-    installer = module._VllmInstaller(
+    installer = module._LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=object(),
         model_config=object(),

@@ -11,7 +11,7 @@ from typing import ClassVar
 
 import pytest
 import torch
-from modelexpress_rl.inference.engines.vllm.installer import _VllmInstaller
+from modelexpress_rl.inference.engines.vllm.layerwise import _LazyWeightLayerwiseInstaller
 from modelexpress_rl.inference.plan import (
     PreparedCheckpointArtifact,
     PreparedEngineTensors,
@@ -132,7 +132,7 @@ def _installer(model):
         load_config=SimpleNamespace(load_format="modelexpress"),
         quant_config=None,
     )
-    return _VllmInstaller(
+    return _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=config,
         model_config=SimpleNamespace(model="/launch", revision=None),

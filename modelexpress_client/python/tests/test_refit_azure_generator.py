@@ -97,7 +97,7 @@ def azure_runtime(sdk, azure_control, checkpoint_store, monkeypatch, tmp_path, r
     monkeypatch.setattr(
         engines_module,
         "_create_engine_runtime",
-        lambda _context: EngineRuntime(model_name="test/model", installer=installer),
+        lambda _context, *, source_order: EngineRuntime(model_name="test/model", installer=installer),
     )
     runtime = initialize_generator_runtime(
         engine_context=GeneratorEngineContext(),

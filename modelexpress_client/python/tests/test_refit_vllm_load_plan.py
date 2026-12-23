@@ -10,13 +10,14 @@ import pytest
 import torch
 
 from modelexpress_rl.inference.methods.load_time_tensor import (
-    LoadTimeTensorNixlUpdateMethod,
+    InstallTimeTensorNixlUpdateMethod,
 )
 from modelexpress_rl.inference.plan import (
     PreparedStreamingTensors,
     ResolvedTrainerSource,
     SourceReplayBatch,
     StreamingSettings,
+    WeightSource,
 )
 from modelexpress_rl.inference.trainer_plan import TrainerTransferPlan
 from modelexpress_rl.refit.reshard.slice_plan import Shard
@@ -43,7 +44,7 @@ def test_deferred_transfer_prepares_only_during_application(bounded):
         def iter_bounded(self, prepared, metrics):
             yield self.stage(prepared).tensors
 
-    method = LoadTimeTensorNixlUpdateMethod(transfer=Transfer(), defer_preparation=True)
+    method = InstallTimeTensorNixlUpdateMethod(transfer=Transfer())
     prepared = method.prepare(
         version=SimpleNamespace(version_id="v1"),
         source=ResolvedTrainerSource(SimpleNamespace()),
@@ -97,6 +98,8 @@ def planned_engine(monkeypatch):
         required = {"qkv", "router", "bias"}
         if hasattr(model, "scale"):
             required.add("scale")
+        if hasattr(model, "mirror"):
+            required.add("mirror.weight")
         if model.loaded != required:
             raise RuntimeError("incomplete update")
         events.append("finish")
@@ -112,7 +115,11 @@ def planned_engine(monkeypatch):
         def get_dest(self, name):
             if name in ("q", "k", "v"):
                 offset = {"q": 0, "k": 4, "v": 8}[name]
-                return [(self.get_boxes(name)[0], model.qkv[offset : offset + 4])]
+                box = self.get_boxes(name)[0]
+                destinations = [(box, model.qkv[offset : offset + 4])]
+                if name == "q" and hasattr(model, "mirror"):
+                    destinations.append((box, model.mirror.weight))
+                return destinations
             if name == "router":
                 return [(self.get_boxes(name)[0], model.router)]
             if name == "scale":
@@ -128,9 +135,24 @@ def planned_engine(monkeypatch):
         if hasattr(model, "scale"):
             expected.add("scale")
         assert {m.name for m in metadata} == expected
-        return Plan()
+        plan = Plan()
+        plan.entries = {}
+        for name in expected:
+            destinations = plan.get_dest(name)
+            writes = None
+            if destinations is not None:
+                writes = []
+                for _, tensor in destinations:
+                    if hasattr(model, "mirror") and tensor is model.mirror.weight:
+                        writes.append(SimpleNamespace(module="mirror", tensor="weight"))
+                    else:
+                        target = "qkv" if name in ("q", "k", "v") else name
+                        writes.append(SimpleNamespace(module="", tensor=target))
+            plan.entries[name] = SimpleNamespace(writes=writes)
+        return plan
 
     reload_module = ModuleType("vllm.model_executor.model_loader.reload")
+    reload_module.LoadPlan = Plan
     reload_module.check_plannable = check_plannable
     reload_module.start_reload = start_reload
     reload_module.finish_reload = finish_reload
@@ -153,9 +175,11 @@ def planned_engine(monkeypatch):
         weights.update({name: stack[i] for i, name in enumerate(("q", "k", "v"))})
         return weights
 
-    from modelexpress_rl.inference.engines.vllm.load_plan import _VllmLoadPlanInstaller
+    from modelexpress_rl.inference.engines.vllm.load_plan import (
+        _LoadPlanDirectInstaller,
+    )
 
-    installer = _VllmLoadPlanInstaller(
+    installer = _LoadPlanDirectInstaller(
         model=model,
         vllm_config=SimpleNamespace(),
         model_config=SimpleNamespace(enforce_eager=False),
@@ -163,6 +187,68 @@ def planned_engine(monkeypatch):
         convert_native_to_hf=convert,
     )
     return installer, model, events
+
+
+@pytest.mark.parametrize("enabled", [None, "1", "0"])
+@pytest.mark.parametrize(
+    "sources, support, expected",
+    [
+        ((WeightSource.TRAINER,), "supported", "direct"),
+        ((WeightSource.GENERATOR, WeightSource.TRAINER), "supported", "direct"),
+        ((WeightSource.TRAINER,), "missing", "layerwise"),
+        ((WeightSource.TRAINER,), "partial", "layerwise"),
+        ((WeightSource.TRAINER,), "unsupported", "layerwise"),
+        ((WeightSource.GENERATOR,), "supported", "layerwise"),
+        ((WeightSource.OBJECT_STORAGE,), "supported", "layerwise"),
+        (
+            (WeightSource.GENERATOR, WeightSource.OBJECT_STORAGE),
+            "supported",
+            "layerwise",
+        ),
+    ],
+)
+def test_installer_selection(
+    planned_engine, monkeypatch, enabled, sources, support, expected
+):
+    from modelexpress_rl.inference.engines.vllm import _create_installer
+    from modelexpress_rl.inference.engines.vllm.layerwise import (
+        _LazyWeightLayerwiseInstaller,
+    )
+    from modelexpress_rl.inference.engines.vllm.load_plan import (
+        _LoadPlanDirectInstaller,
+    )
+
+    _, model, events = planned_engine
+    key = "MX_REFIT_VLLM_ENABLE_LOAD_PLAN"
+    if enabled is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, enabled)
+    reload_api = sys.modules["vllm.model_executor.model_loader.reload"]
+    if support == "missing":
+        monkeypatch.delattr(reload_api, "start_reload")
+    elif support == "partial":
+        monkeypatch.delattr(reload_api.LoadPlan, "get_dest")
+    elif support == "unsupported":
+        model.plannable = False
+    if enabled == "0" or WeightSource.TRAINER not in sources:
+        monkeypatch.setattr(
+            reload_api, "check_plannable", lambda _: pytest.fail("unexpected probe")
+        )
+
+    installer = _create_installer(
+        source_order=sources,
+        model=model,
+        vllm_config=SimpleNamespace(),
+        model_config=SimpleNamespace(),
+        device=torch.device("cpu"),
+    )
+    assert type(installer) is (
+        _LoadPlanDirectInstaller
+        if expected == "direct" and enabled != "0"
+        else _LazyWeightLayerwiseInstaller
+    )
+    assert events == []
 
 
 def apply_values(installer, sources, *, fail=False, corrupt_replay=False, plans=None):
@@ -177,12 +263,12 @@ def apply_values(installer, sources, *, fail=False, corrupt_replay=False, plans=
             source_info, source_bytes = {}, {}
             for name, value in sources.items():
                 shards = []
-                midpoint = value.shape[0] // 2
-                for rank, (start, stop) in enumerate(
-                    ((0, midpoint), (midpoint, value.shape[0]))
-                ):
-                    part = value[start:stop].contiguous()
-                    origin = (start,) + (0,) * (value.ndim - 1)
+                axis = 1 if value.ndim == 2 else 0
+                for rank, part in enumerate(value.chunk(2, dim=axis)):
+                    part = part.contiguous()
+                    offset = [0] * value.ndim
+                    offset[axis] = rank * ((value.shape[axis] + 1) // 2)
+                    origin = tuple(offset)
                     session = f"rank{rank}"
                     shards.append(
                         Shard(
@@ -258,11 +344,11 @@ def test_load_plan_installs_native_shards_casts_and_loader_fallback(planned_engi
         assert model.derived == model.qkv.sum().item()
         assert [p.data_ptr() for p in model.parameters()] == addresses
     assert events.count("plan") == 1
-    assert events.count("finish") == 3
+    assert events.count("start") == events.count("finish") == 3
 
 
 def test_load_plan_rejects_capture_outside_reload(planned_engine):
-    installer, model, events = planned_engine
+    installer, _, events = planned_engine
     with pytest.raises(RuntimeError, match="reload"):
         installer.capture([])
     assert events == []
@@ -303,7 +389,7 @@ def test_load_plan_rejects_moved_destination_storage(planned_engine):
 
 
 def test_load_plan_reuses_bounded_trainer_shard_geometry(planned_engine):
-    installer, model, events = planned_engine
+    installer, model, _ = planned_engine
     # A noncontiguous live destination must retain its storage and strides.
     model.qkv.data = torch.zeros(4, 12).t()
     address = model.qkv.data_ptr()
@@ -316,17 +402,36 @@ def test_load_plan_reuses_bounded_trainer_shard_geometry(planned_engine):
     assert model.qkv.stride() == (1, 12)
     assert plans[0].transfer_plan.bytes_planned() == 224
     assert plans[0].arena_bytes <= 512
+    names = [s.checkpoint_name for s in installer._load_plan.slices]
+    assert names == ["bias", "k", "q", "router", "v"]
+
+
+def test_load_plan_coarsens_column_reads_within_each_packed_weight(
+    planned_engine, monkeypatch
+):
+    monkeypatch.setenv("MX_RESHARD_MAX_SEGMENTS_PER_COPY", "2")
+    installer, model, _ = planned_engine
+    sources = source_values()
+    # The entire stack fits in the arena, but only rows 4:8 of each weight
+    # should be fetched when the four column reads exceed the descriptor limit.
+    stack = sources["stack"] = torch.arange(120.0).reshape(3, 8, 5)
+    plans = []
+    apply_values(installer, sources, plans=plans)
+
+    torch.testing.assert_close(model.qkv, stack[:, 4:8, :4].reshape(12, 4))
+    expected = stack[:, 4:8].nbytes + sources["router"].nbytes + sources["bias"].nbytes
+    assert plans[0].transfer_plan.bytes_planned() == expected
 
 
 def test_load_plan_rejects_value_changing_trainer_conversion(planned_engine):
-    installer, model, events = planned_engine
+    installer, _, events = planned_engine
     original = installer._convert_native_to_hf
     installer._convert_native_to_hf = lambda values: {
         name: value + 1 for name, value in original(values).items()
     }
-    with pytest.raises(RuntimeError, match="preserve source storage"):
+    with pytest.raises(RuntimeError, match="unsupported|Unsupported"):
         apply_values(installer, source_values())
-    assert "finish" not in events
+    assert events == []
 
 
 def test_load_plan_install_does_not_record_autograd_operations(planned_engine):
@@ -337,24 +442,27 @@ def test_load_plan_install_does_not_record_autograd_operations(planned_engine):
     assert "finish" in events
 
 
-def test_load_plan_composes_transposed_native_views():
-    from modelexpress_rl.inference.engines.vllm.load_plan import (
-        _source_ops,
-        _source_views,
-    )
+def test_load_plan_replays_trainer_conversion_before_box_selection(planned_engine):
+    installer, model, events = planned_engine
+    original = installer._convert_native_to_hf
 
-    views = _source_views(
-        [("native", torch.float32, (3, 8, 4))],
-        lambda values: {"hf": values["native"][1].t()},
-    )
-    name, root, view = views["hf"]
-    operations = _source_ops(root, view[:2, 4:8])
-    actual = torch.arange(96.0).reshape(3, 8, 4)
-    expected = torch.tensor([[48.0, 52.0, 56.0, 60.0], [49.0, 53.0, 57.0, 61.0]])
-    for operation, args, kwargs in operations:
-        actual = getattr(actual, operation)(*args, **dict(kwargs))
-    assert name == "native"
-    torch.testing.assert_close(actual, expected)
+    def convert(values):
+        values["stack"] = values["stack"].transpose(1, 2).contiguous()
+        values["router"] = values["router"].half()
+        values["bias"].zero_()
+        return original(values)
+
+    installer._convert_native_to_hf = convert
+    sources = source_values()
+    sources["stack"] = torch.arange(96.0).reshape(3, 4, 8)
+    sources["router"][0] = 0.123456
+    apply_values(installer, sources, plans=[])
+    expected = sources["stack"].transpose(1, 2)[:, 4:8].reshape(12, 4)
+    torch.testing.assert_close(model.qkv, expected)
+    torch.testing.assert_close(model.router, sources["router"].half().double())
+    assert torch.count_nonzero(model.bias) == 0
+    assert torch.count_nonzero(sources["bias"]) == 4
+    assert events == ["start", "plan", "finish"]
 
 
 def test_load_plan_accounts_for_persistent_buffers(planned_engine):
@@ -367,3 +475,52 @@ def test_load_plan_accounts_for_persistent_buffers(planned_engine):
     with pytest.raises(RuntimeError, match="storage|layout"):
         apply_values(installer, sources)
     assert events.count("finish") == 1
+
+
+def test_load_plan_reads_shared_box_once_and_marks_only_planned_names(planned_engine):
+    installer, model, events = planned_engine
+    model.mirror = torch.nn.Linear(4, 4, bias=False, dtype=torch.float64)
+    model.register_buffer("alias", model.qkv.detach())
+    plans = []
+    for offset in (0, 100):
+        sources = source_values(offset)
+        apply_values(installer, sources, plans=plans)
+        expected = sources["stack"][0, 4:8]
+        torch.testing.assert_close(model.qkv[:4], expected)
+        torch.testing.assert_close(model.mirror.weight, expected.double())
+        assert plans[-1].transfer_plan.bytes_planned() == 224
+        assert "alias" not in model.loaded
+    assert events.count("plan") == 1
+
+
+def test_cached_transfer_starts_reload_without_recapture(planned_engine):
+    installer, model, events = planned_engine
+    apply_values(installer, source_values())
+    capture = installer._load_plan.capture
+    sources = source_values(100)
+    writes = tuple(
+        (i, copy, sources[copy.src_name]) for i, copy in enumerate(capture.copies)
+    )
+    batch = SourceReplayBatch(writes, capture.replay_id)
+    installer.install(PreparedStreamingTensors(lambda: iter([batch]), None, {}))
+    assert events == ["start", "plan", "finish", "start", "finish"]
+    torch.testing.assert_close(model.qkv, sources["stack"][:, 4:8].reshape(12, 4))
+
+
+@pytest.mark.parametrize("transposed", [False, True])
+def test_direct_replay_interleaves_packed_trainer_columns(
+    planned_engine, monkeypatch, transposed
+):
+    monkeypatch.setenv("MX_RESHARD_MAX_SEGMENTS_PER_COPY", "2")
+    installer, model, _ = planned_engine
+    installer._convert_native_to_hf = None
+    if transposed:
+        model.qkv.data = torch.zeros(4, 12).t()
+    sources = source_values()
+    stack = sources.pop("stack")
+    sources.update(zip(("q", "k", "v"), stack.unbind()))
+    plans = []
+    apply_values(installer, sources, plans=plans)
+    pulls = plans[0].transfer_plan.full_pulls
+    assert sum(pull.global_shape == (2, 4, 2) for pull in pulls) == 3
+    torch.testing.assert_close(model.qkv, stack[:, 4:8].reshape(12, 4))

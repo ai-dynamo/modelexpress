@@ -5,16 +5,40 @@
 
 from __future__ import annotations
 
+import logging
+
 from modelexpress import envs
 from modelexpress_rl import envs as rl_envs
 
 from ...adapter import GeneratorEngineContext
+from ...plan import WeightSource
 from ...runtime import EngineRuntime, FullTensorEngineCapability
 from .context import VllmGeneratorContext
+
+logger = logging.getLogger(__name__)
+
+
+def _create_installer(*, source_order: tuple[WeightSource, ...], **kwargs):
+    if WeightSource.TRAINER in source_order and rl_envs.MX_REFIT_VLLM_ENABLE_LOAD_PLAN:
+        from .load_plan import _LoadPlanDirectInstaller, _LoadPlanUnavailable
+
+        try:
+            installer = _LoadPlanDirectInstaller(**kwargs)
+        except _LoadPlanUnavailable as error:
+            logger.info("Using LazyWeight and layerwise reload: %s", error)
+        else:
+            logger.info("Using vLLM Load Plan and direct reload")
+            return installer
+
+    from .layerwise import _LazyWeightLayerwiseInstaller
+
+    return _LazyWeightLayerwiseInstaller(**kwargs)
 
 
 def _create_vllm_engine_runtime(
     engine_context: GeneratorEngineContext,
+    *,
+    source_order: tuple[WeightSource, ...],
 ) -> EngineRuntime:
     if not isinstance(engine_context, VllmGeneratorContext):
         raise TypeError("VLLM requires a VllmGeneratorContext")
@@ -24,8 +48,6 @@ def _create_vllm_engine_runtime(
 
     from modelexpress.engines.vllm.adapter import VllmAdapter
     from modelexpress.engines.vllm.loader import get_model_loader
-
-    from .installer import _VllmInstaller
 
     model = engine_context.model
     vllm_config = engine_context.vllm_config
@@ -40,19 +62,12 @@ def _create_vllm_engine_runtime(
     loader = get_model_loader(engine.get_device_id())
     runtime_tensors = (
         loader.tensors
-        if loader is not None
-        and loader.tensors
-        and loader.nixl_manager is not None
+        if loader is not None and loader.tensors and loader.nixl_manager is not None
         else None
     )
 
-    use_load_plan = rl_envs.MX_REFIT_VLLM_USE_LOAD_PLAN
-    installer_type = _VllmInstaller
-    if use_load_plan:
-        from .load_plan import _VllmLoadPlanInstaller
-
-        installer_type = _VllmLoadPlanInstaller
-    installer = installer_type(
+    installer = _create_installer(
+        source_order=source_order,
         model=model,
         vllm_config=vllm_config,
         model_config=model_config,
@@ -91,7 +106,7 @@ def _create_vllm_engine_runtime(
             build_identity=build_identity,
             nixl_manager=loader.nixl_manager if loader is not None else None,
             generator_fingerprint=lambda: installer.capture_generator_fingerprint(),
-            defer_preparation=use_load_plan,
+            trainer_update_method=installer.trainer_update_method,
         ),
     )
 

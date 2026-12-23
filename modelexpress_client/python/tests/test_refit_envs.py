@@ -28,7 +28,7 @@ def test_defaults_when_unset(monkeypatch):
     assert envs.MX_REDIS_URL == "redis://localhost:6379"
     assert envs.MX_GENERATOR_SOURCE_ORDER is None
     assert envs.MX_REFIT_STAGE_RECORD is True
-    assert envs.MX_REFIT_VLLM_USE_LOAD_PLAN is False
+    assert envs.MX_REFIT_VLLM_ENABLE_LOAD_PLAN is True
     assert envs.MX_REFIT_DEBUG_VALIDATE_PLAN is False
     assert envs.MX_REFIT_PACK_MODULES is True
     assert envs.MX_REFIT_PREFETCH_REPLICA_METADATA is False
@@ -290,7 +290,7 @@ def test_delta_surgical_parses_boolean(monkeypatch):
     [
         "MX_REFIT_DEBUG_VALIDATE_PLAN",
         "MX_REFIT_DEBUG_VALIDATE_GENERATOR_LAYOUT",
-        "MX_REFIT_VLLM_USE_LOAD_PLAN",
+        "MX_REFIT_VLLM_ENABLE_LOAD_PLAN",
     ],
 )
 def test_debug_flags_use_rl_boolean_parser(monkeypatch, name):
