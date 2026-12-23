@@ -25,8 +25,8 @@ flowchart LR
   images, and an `mx-s3-creds` Secret containing `AWS_ACCESS_KEY_ID` and
   `AWS_SECRET_ACCESS_KEY`.
 - A sibling `dynamo` worktree checked out at commit
-  `c3e05f0244ae6264d7953f68e2499c6dc2f54723`, matching the pinned Dynamo
-  nightly frontend. The trainer pins `nv-hwoo/vime`'s
+  `c3e05f0244ae6264d7953f68e2499c6dc2f54723`, for the vLLM sidecar. The
+  frontend uses the Dynamo 1.5.1 release. The trainer pins `nv-hwoo/vime`'s
   `hwoo/delta-recipe-vime` branch to the revision in the Dockerfile. Its base
   already contains Megatron-LM; the recipe does not install another copy.
 - `docker buildx` and `kubectl` on the client machine.
