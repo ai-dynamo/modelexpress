@@ -11,8 +11,9 @@ For RL generator checkpoint-cache capacity and
 `MX_REFIT_CHECKPOINT_MAX_SIZE_GB`, see the
 [RL checkpoint-cache configuration](rl/CONFIGURATION.md#generator-refit-checkpoint-cache).
 
-For opt-in vLLM load-plan trainer refits, set `MX_REFIT_VLLM_USE_LOAD_PLAN=1`
-and `VLLM_RELOAD_MODE=direct` before starting inference workers. See
+Inference workers automatically select vLLM Load Plan for eligible trainer
+refits by default. To disable it, set `MX_REFIT_VLLM_ENABLE_LOAD_PLAN=0`
+before starting the workers. See
 [load-plan installation](rl/ARCHITECTURE.md#vllm-load-plan-installation) for
 vLLM API requirements, supported sources, and staging-memory limits.
 

@@ -93,6 +93,25 @@ def test_source_replay_coarsens_excessive_descriptors(operation):
     assert torch.equal(_replay(plan, table)[0], expected)
 
 
+@pytest.mark.parametrize("axis", [0, 1, 2])
+@pytest.mark.parametrize("experts", [4, 16])
+def test_packed_slice_cost_depends_on_geometry_not_indexing(axis, experts):
+    shape = [128, 64]
+    shape.insert(axis, experts)
+    source = torch.arange(128 * 64 * experts, dtype=torch.float32).reshape(shape)
+    index = [slice(None), slice(16, 48)]
+    index.insert(axis, 3)
+    expected = source[tuple(index)]
+    for ops in (
+        (("__getitem__", (tuple(index),), ()),),
+        (("select", (axis, 3), ()), ("narrow", (1, 16, 32), ())),
+    ):
+        capture, table = _inputs(source, ops, expected)
+        plan = plan_transfer(capture, table)
+        assert plan.bytes_planned() == expected.nbytes * (2 if axis == 0 else 1)
+        assert torch.equal(_replay(plan, table)[0], expected)
+
+
 def test_coarsening_keeps_small_contiguous_prefix_and_cast_suffix(monkeypatch):
     monkeypatch.setenv("MX_RESHARD_MAX_SEGMENTS_PER_COPY", "8")
     source = torch.linspace(0.1, 2.0, 128 * 128).reshape(128, 128)
@@ -236,3 +255,20 @@ def test_bounded_coarsening_keeps_noncontiguous_prefix(limit):
     assert plan.bytes_planned() == 32768
     assert plan.extra_wire_bytes() == 0
     torch.testing.assert_close(_replay(plan, table)[0], expected)
+
+
+@pytest.mark.parametrize("tp", [4, 8])
+def test_column_shards_coarsen_without_losing_digest_support(tp):
+    source = torch.arange(2048 * 768, dtype=torch.float32).reshape(2048, 768)
+    width = 768 // tp
+    expected = source[:, width : 2 * width]
+    capture, table = _inputs(source, (("narrow", (1, width, width), ()),), expected)
+    for verify in (False, True):
+        plan = plan_transfer(capture, table, verify_full_sources=verify)
+        assert plan.descriptor_count() == 1
+        assert plan.bytes_planned() == source.nbytes
+        assert torch.equal(_replay(plan, table)[0], expected)
+
+    bounded = plan_transfer(capture, table, max_staging_bytes=expected.nbytes)
+    assert bounded.bytes_planned() == expected.nbytes
+    assert torch.equal(_replay(bounded, table)[0], expected)

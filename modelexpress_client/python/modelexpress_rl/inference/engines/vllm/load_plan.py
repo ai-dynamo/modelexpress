@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import logging
 import time
+from dataclasses import dataclass
+from functools import cache
 
 import torch
 
@@ -16,66 +18,18 @@ from modelexpress_rl.inference.plan import (
     PreparedStreamingTensors,
     SourceReplayBatch,
 )
-from modelexpress_rl.refit.reshard.slice_plan import (
-    _row_major_strides,
-    _view_to_box_perm,
-)
+from modelexpress_rl.refit.reshard.geometry import convert_source_weights
+from modelexpress_rl.refit.reshard.slice_plan import _row_major_strides
 from modelexpress_rl.refit.reshard.types import (
     CaptureResult,
     IncompleteRefit,
     RecordedCopy,
-    UnsupportedReshard,
 )
 
+from ...methods.load_time_tensor import InstallTimeTensorNixlUpdateMethod
 from .installer import _VllmInstaller
 
 logger = logging.getLogger(__name__)
-
-
-def _source_views(manifest, convert):
-    sources = {
-        name: torch.empty(shape, dtype=dtype, device="meta")
-        for name, dtype, shape in manifest
-    }
-    owners = {
-        value.untyped_storage()._cdata: (name, value) for name, value in sources.items()
-    }
-    converted = dict(sources) if convert is None else convert(dict(sources))
-    result = {}
-    for name, value in converted.items():
-        if not isinstance(value, torch.Tensor) or not value.is_meta:
-            raise UnsupportedReshard(
-                "load-plan source conversion must return meta views"
-            )
-        owner = owners.get(value.untyped_storage()._cdata)
-        if owner is None or value.dtype != owner[1].dtype:
-            raise UnsupportedReshard(
-                f"{name}: load-plan source conversion must preserve source storage and dtype"
-            )
-        result[name] = (owner[0], owner[1], value)
-    return result
-
-
-def _source_ops(source, part):
-    box, permutation = _view_to_box_perm(
-        part.storage_offset(), tuple(part.shape), tuple(part.stride()), source.shape
-    )
-    operations = [
-        ("__getitem__", (tuple(slice(start, stop) for start, stop in box),), ())
-    ]
-    axes = tuple(permutation) + tuple(
-        axis for axis in range(source.ndim) if axis not in permutation
-    )
-    if axes != tuple(range(source.ndim)):
-        operations.append(("permute", (axes,), ()))
-    operations.append(("reshape", (tuple(part.shape),), ()))
-    return tuple(operations)
-
-
-def _byte_bounds(value):
-    start = value.storage_offset() * value.element_size()
-    size = 1 + sum((n - 1) * stride for n, stride in zip(value.shape, value.stride()))
-    return start, start + size * value.element_size()
 
 
 def _model_targets(model):
@@ -86,26 +40,40 @@ def _model_targets(model):
                 yield f"{path}.{name}" if path else name, value
 
 
-def _target_names(owners, view):
-    first, last = _byte_bounds(view)
-    return tuple(
-        name
-        for name, start, end in owners.get(view.untyped_storage()._cdata, ())
-        if start <= first and last <= end
-    )
+@dataclass(frozen=True)
+class _SourceSlice:
+    checkpoint_name: str
+    destinations: tuple[torch.Tensor, ...] | None
 
 
-class _VllmLoadPlanInstaller(_VllmInstaller):
+@dataclass(frozen=True)
+class _LoadPlan:
+    schema: tuple[tuple[str, torch.dtype, tuple[int, ...]], ...]
+    capture: CaptureResult
+    input_layout: dict[str, tuple[tuple[int, ...], torch.dtype]]
+    slices: tuple[_SourceSlice, ...]
+    target_names: tuple[str, ...]
+
+
+class _LoadPlanUnavailable(RuntimeError):
+    """The installed vLLM or the live model cannot plan direct reloads."""
+
+
+class _LoadPlanDirectInstaller(_VllmInstaller):
     """Install trainer slices inside vLLM's direct reload lifecycle.
 
     CaptureResult is only a transport geometry format here. vLLM supplies all
-    loader geometry; no LazyWeight capture or MX layerwise replay is used.
+    loader geometry. Only the trainer conversion is recorded by MX.
     """
+
+    trainer_update_method = InstallTimeTensorNixlUpdateMethod
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         try:
+            from vllm.distributed.weight_transfer.base import ParamMeta
             from vllm.model_executor.model_loader.reload import (
+                LoadPlan,
                 check_plannable,
                 finish_reload,
                 plan_loads,
@@ -113,21 +81,26 @@ class _VllmLoadPlanInstaller(_VllmInstaller):
             )
             from vllm.model_executor.model_loader.reload.direct import mark_loaded
         except ImportError as error:
-            raise RuntimeError(
-                "MX_REFIT_VLLM_USE_LOAD_PLAN requires vLLM's load-plan APIs"
+            raise _LoadPlanUnavailable(
+                f"missing vLLM load-plan API: {error}"
             ) from error
+        if not all(
+            callable(getattr(LoadPlan, name, None))
+            for name in ("get_boxes", "get_dest")
+        ):
+            raise _LoadPlanUnavailable("vLLM LoadPlan lacks get_boxes or get_dest")
+        try:
+            check_plannable(self._model)
+        except RuntimeError as error:
+            raise _LoadPlanUnavailable(str(error)) from error
+        self._param_meta = ParamMeta
         self._check_plannable = check_plannable
         self._start_reload = start_reload
         self._finish_reload = finish_reload
         self._plan_loads = plan_loads
         self._mark_loaded = mark_loaded
-        self._check_plannable(self._model)
-        self._active_reload = False
-        self._plan = None
-        self._schema = None
-        self._capture = None
-        self._slots = {}
-        self._storage_fingerprint = None
+        self._ensure_reload = None
+        self._load_plan: _LoadPlan | None = None
 
     @property
     def capabilities(self):
@@ -147,69 +120,86 @@ class _VllmLoadPlanInstaller(_VllmInstaller):
         )
 
     def capture(self, manifest):
-        if not self._active_reload:
+        if self._ensure_reload is None:
             raise RuntimeError("load-plan geometry requires an active reload")
         schema = tuple(manifest)
-        if self._schema == schema:
-            return self._capture, self._input_layout
+        if self._load_plan is not None and self._load_plan.schema == schema:
+            return self._load_plan.capture, self._load_plan.input_layout
 
-        from vllm.distributed.weight_transfer.base import ParamMeta
-
-        views = _source_views(manifest, self._convert_native_to_hf)
+        # Record trainer operations before vLLM mutates the live model layout.
+        if self._convert_native_to_hf is None:
+            weights = [(name, name, dtype, shape, ()) for name, dtype, shape in schema]
+        else:
+            converted = convert_source_weights(self._convert_native_to_hf, schema)
+            weights = [
+                (name, value._name, value.dtype, tuple(value.shape), value._ops)
+                for name, value in converted.items()
+            ]
+        weights.sort(key=lambda item: item[0])
         metadata = [
-            ParamMeta(name=name, dtype=view.dtype, shape=tuple(view.shape))
-            for name, (_, _, view) in views.items()
+            self._param_meta(name=name, dtype=dtype, shape=shape)
+            for name, _, dtype, shape, _ in weights
         ]
+        self._ensure_reload()
         started = time.perf_counter()
         plan = self._plan_loads(self._model, metadata)
         capture = CaptureResult(source_replay=True)
-        slots, layout = {}, {}
-        owners_by_storage = {}
-        for name, parameter in _model_targets(self._model):
-            owners_by_storage.setdefault(parameter.untyped_storage()._cdata, []).append(
-                (name, *_byte_bounds(parameter))
-            )
-        for name, (source_name, source, view) in views.items():
+        slices, layout = [], {}
+        for name, source, dtype, full_shape, operations in weights:
             boxes = plan.get_boxes(name)
             if boxes is None:
                 continue
             destinations = plan.get_dest(name)
-            writes = (
-                [(tuple((0, size) for size in view.shape), None)]
-                if destinations is None
-                else destinations
-            )
-            for index, (box, destination) in enumerate(writes):
-                part = view[tuple(slice(start, stop) for start, stop in box)]
+            by_box = {box: [] for box in boxes}
+            full_box = tuple((0, size) for size in full_shape)
+            if destinations is None:
+                if boxes != (full_box,):
+                    raise IncompleteRefit(
+                        f"{name}: loader fallback needs a full tensor"
+                    )
+            else:
+                for box, target in destinations:
+                    if box not in by_box:
+                        raise IncompleteRefit(
+                            f"{name}: destination outside planned boxes"
+                        )
+                    by_box[box].append(target)
+            for index, (box, targets) in enumerate(by_box.items()):
+                if destinations is not None and not targets:
+                    raise IncompleteRefit(f"{name}: missing load-plan destination")
+                shape = tuple(stop - start for start, stop in box)
+                ops = operations
+                if box != full_box:
+                    selection = tuple(slice(start, stop) for start, stop in box)
+                    ops += (("__getitem__", (selection,), ()),)
                 slot = f"{name}.__mx_load_plan_{index}"
-                shape = tuple(part.shape)
                 capture.copies.append(
                     RecordedCopy(
-                        src_name=source_name,
-                        op_chain=_source_ops(source, part),
+                        src_name=source,
+                        op_chain=ops,
                         param_name=slot,
                         dest_offset=0,
                         dest_shape=shape,
                         dest_stride=tuple(_row_major_strides(shape)),
-                        dest_dtype=part.dtype,
+                        dest_dtype=dtype,
                     )
                 )
-                slots[slot] = (
-                    name,
-                    destination,
-                    ()
-                    if destination is None
-                    else _target_names(owners_by_storage, destination),
-                )
-                layout[slot] = (shape, part.dtype)
+                slices.append(_SourceSlice(name, tuple(targets) if targets else None))
+                layout[slot] = (shape, dtype)
+        # Match vLLM's completeness accounting even when parameters share storage.
+        target_names = {
+            f"{write.module}.{write.tensor}" if write.module else write.tensor
+            for entry in plan.entries.values()
+            for write in entry.writes or ()
+        }
         capture.generator_fingerprint = self.capture_generator_fingerprint()
-        self._storage_fingerprint = capture.generator_fingerprint
-        self._plan, self._schema = plan, schema
-        self._slots, self._input_layout, self._capture = slots, layout, capture
+        self._load_plan = _LoadPlan(
+            schema, capture, layout, tuple(slices), tuple(sorted(target_names))
+        )
         logger.info(
-            "ModelExpress vLLM load plan: %d writes, %d loader fallbacks, %.3fs",
-            len(slots),
-            sum(destination is None for _, destination, _ in slots.values()),
+            "ModelExpress vLLM load plan: %d slices, %d loader fallbacks, %.3fs",
+            len(slices),
+            sum(item.destinations is None for item in slices),
             time.perf_counter() - started,
         )
         return capture, layout
@@ -220,50 +210,75 @@ class _VllmLoadPlanInstaller(_VllmInstaller):
 
         self._check_plannable(self._model)
         if (
-            self._storage_fingerprint is not None
-            and self.capture_generator_fingerprint() != self._storage_fingerprint
+            self._load_plan is not None
+            and self.capture_generator_fingerprint()
+            != self._load_plan.capture.generator_fingerprint
         ):
             raise IncompleteRefit("vLLM load-plan storage changed; restart the engine")
         next_write = 0
         fallbacks = []
 
+        # A cached transfer skips capture and enters here at the first batch.
+        @cache
+        def ensure_reload():
+            self._start_reload(self._model)
+
         def install_batch(batch):
             nonlocal next_write
-            if not isinstance(batch, SourceReplayBatch) or self._capture is None:
+            plan = self._load_plan
+            if not isinstance(batch, SourceReplayBatch) or plan is None:
                 raise IncompleteRefit("load-plan installation requires source slices")
-            if batch.replay_id != self._capture.replay_id:
+            if batch.replay_id != plan.capture.replay_id:
                 raise IncompleteRefit("load-plan source geometry was invalidated")
+            ensure_reload()
             for index, recorded, value in batch.writes:
-                if index != next_write or index >= len(self._capture.copies):
+                if (
+                    index != next_write
+                    or index >= len(plan.slices)
+                    or recorded.param_name != plan.capture.copies[index].param_name
+                ):
                     raise IncompleteRefit(
                         "load-plan writes are incomplete or out of order"
                     )
-                name, destination, owners = self._slots[recorded.param_name]
+                item = plan.slices[index]
                 for operation, args, kwargs in recorded.op_chain:
                     value = getattr(value, operation)(*args, **dict(kwargs))
-                if destination is None:
+                shape = plan.capture.copies[index].dest_shape
+                destinations = item.destinations
+                if destinations is None:
                     # A native loader may retain its input after returning.
-                    fallbacks.append((name, value.clone()))
-                else:
-                    destination.copy_(value.reshape(destination.shape))
-                    for owner in owners:
-                        self._mark_loaded(self._model, owner)
+                    owned = value.new_empty(shape)
+                    fallbacks.append((item.checkpoint_name, owned))
+                    destinations = (owned,)
+                for destination in destinations:
+                    if recorded.dest_shape == shape:
+                        destination.copy_(value.reshape(destination.shape))
+                    elif destination.is_contiguous():
+                        # Packed column reads describe a strided write into the box.
+                        destination.as_strided(
+                            recorded.dest_shape, recorded.dest_stride
+                        ).copy_(value)
+                    else:
+                        # A vLLM view may already have its own physical strides.
+                        destination.copy_(value.transpose(0, 1).reshape(destination.shape))
                 next_write += 1
 
         with (
             set_current_vllm_config(self._vllm_config),
             prepared.consume(self._synchronize),
         ):
-            self._start_reload(self._model)
-            self._active_reload = True
+            self._ensure_reload = ensure_reload
             try:
                 prepared.apply(install_batch)
-                if self._capture is None or next_write != len(self._capture.copies):
+                if self._load_plan is None or next_write != len(self._load_plan.slices):
                     raise IncompleteRefit(
                         "load-plan update did not receive every slice"
                     )
+                ensure_reload()
                 if fallbacks:
                     self._model.load_weights(fallbacks)
+                for name in self._load_plan.target_names:
+                    self._mark_loaded(self._model, name)
                 self._finish_reload(self._model, self._model_config, self._device)
             finally:
-                self._active_reload = False
+                self._ensure_reload = None

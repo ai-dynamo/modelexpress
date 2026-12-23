@@ -59,11 +59,17 @@ def setup_method(monkeypatch, *, staging_device="cuda", staging_buffers=1) -> tu
 
     monkeypatch.setattr(runtime, "_NixlStagedTransfer", Transfer)
     method = runtime._create_load_time_tensor_method(
-        capability=SimpleNamespace(
+        capability=runtime.FullTensorEngineCapability(
             device_id=0,
             device="cpu",
+            worker_rank=0,
             capture_layout=lambda manifest: None,
-            generator_fingerprint=None,
+            generator_fingerprint=lambda: (),
+            runtime_tensors=None,
+            source_worker_id=None,
+            unpublish_runtime_tensors=lambda: None,
+            publish_runtime_tensors=lambda _: None,
+            build_identity=lambda _: pytest.fail("trainer reads do not need a peer identity"),
         ),
         worker_id="receiver",
         streaming=StreamingSettings(512, staging_device, staging_buffers),
