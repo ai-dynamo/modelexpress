@@ -69,3 +69,35 @@ def test_instrument_restores_expert_planner():
     with LoadingProfile().instrument():
         assert nvfp4_placement.plan_nvfp4_placement is not planner
     assert nvfp4_placement.plan_nvfp4_placement is planner
+
+
+def test_profile_preserves_rank_agreement_binding(monkeypatch):
+    from modelexpress.engines.sglang.adapter import SglangAdapter
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    adapter = object.__new__(SglangAdapter)
+    profile = LoadingProfile()
+    with profile.instrument():
+        assert SglangAdapter.all_gather_state(True) == (True,)
+        assert adapter.all_gather_state(False) == (False,)
+    assert adapter.all_gather_state(None) == (None,)
+    assert profile.stats[("setup", "group_agreement")][0] == 2
+
+
+def test_profile_restores_bucket_after_allocation_and_verification():
+    from modelexpress.cross_topology import transfer
+
+    profile = LoadingProfile()
+    profile.bucket = "stream"
+    with profile.instrument():
+        value = transfer._receive_buffer((16,), torch.uint8, "cpu")
+        assert profile.bucket == "stream"
+        stream = object.__new__(transfer.ReceivedWeights)
+        stream.verify_checksums = False
+        stream._verify("weight", value)
+        assert profile.bucket == "stream"
+        with pytest.raises(RuntimeError):
+            transfer._receive_buffer((-1,), torch.uint8, "cpu")
+        assert profile.bucket == "stream"
+    assert profile.stats[("<=4KiB", "allocate")][0] == 1
+    assert profile.inputs["<=4KiB"] == [1, 16]

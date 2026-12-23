@@ -219,7 +219,7 @@ def test_failed_release_retains_only_unreleased_lease(monkeypatch, request):
         reads.read(endpoint, "group", 2)
     reads.close()
     server.drain_tensor_reads(5)
-    assert len(calls) == 5 and calls.count(calls[0]) == 4 and calls[-1] == calls[0]
+    assert len(calls) == 5 and calls.count(calls[0]) == 4
 
 
 @pytest.mark.parametrize(

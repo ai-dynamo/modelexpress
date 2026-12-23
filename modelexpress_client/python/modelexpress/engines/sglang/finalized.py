@@ -2,21 +2,21 @@
 # SPDX-License-Identifier: Apache-2.0
 """Frozen expert registration and batched reads for two-way TP splits."""
 
-import base64
 import itertools
 import logging
 import time
-import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 
 import torch
 
 from modelexpress.cross_topology.gpu_reads import (
+    bind_gpu_peer,
+    overlap_manager,
     read_gpu_ranges,
+    register_gpu_source,
     registered_destinations,
 )
-from modelexpress.nixl_transfer import NixlTransferManager
 
 logger = logging.getLogger(__name__)
 
@@ -43,8 +43,6 @@ def publish(
             else:
                 raise ValueError("unsupported finalized expert backend")
             layout, params = capture(model, tp)
-            manager = NixlTransferManager(f"final-source-{uuid.uuid4().hex}", device)
-            cleanup.callback(manager.shutdown)
             registrations = params.copy()
             extras = {}
             if packed_down:
@@ -63,8 +61,7 @@ def publish(
 
                 arena, extras["dense"] = pack_source(model, tp)
                 registrations["mx_dense_snapshot"] = arena
-            manager.initialize()
-            metadata = manager.register_tensors(registrations, force_per_tensor=True)
+            manager, metadata = register_gpu_source(device, registrations, cleanup)
         agents = adapter.all_gather_state(manager.agent_name)
         with _rank_phase(adapter, "frozen donor metadata"):
             if (
@@ -81,7 +78,7 @@ def publish(
                 "regions": {
                     name: [p.data_ptr(), p.nbytes] for name, p in params.items()
                 },
-                "metadata": base64.b64encode(metadata).decode(),
+                "metadata": metadata,
             }
         yield publication
         sessions.append((manager, registrations))
@@ -206,25 +203,12 @@ class ExpertTransfer:
         with (
             torch.cuda.device(device),
             torch.cuda.stream(torch.cuda.Stream(device=device)),
+            overlap_manager(device, stream) as manager,
         ):
-            self.worker_manager = NixlTransferManager(
-                f"final-overlap-{uuid.uuid4().hex}", device
-            )
-            try:
-                self.worker_manager.initialize()
-                self.transfer(self.worker_manager, stream)
-            finally:
-                if not stream.gpu_read_in_flight:
-                    self.worker_manager.shutdown()
+            self.transfer(manager, stream)
 
     def bind_peer(self, manager):
-        peer = manager.add_remote_agent(
-            base64.b64decode(self.part["metadata"], validate=True)
-        )
-        expected = self.agents[self.device]
-        if peer not in (expected, expected.encode()):
-            raise ValueError("stale NIXL GPU registration")
-        return peer
+        return bind_gpu_peer(manager, self.part["metadata"], self.agents[self.device])
 
     def transfer(self, manager, stream, *, peer=None):
         start = time.perf_counter()

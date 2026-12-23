@@ -123,28 +123,32 @@ class LoadingProfile:
         original_hashlib = capture.hashlib
         profile = self
 
+        @contextmanager
+        def bucket(name):
+            previous = profile.bucket
+            profile.bucket = name
+            try:
+                yield
+            finally:
+                profile.bucket = previous
+
         def allocate(shape, dtype, device):
             nbytes = math.prod(shape) * dtype.itemsize
-            profile.bucket = size_bucket(nbytes)
-            profile.allocations[profile.bucket][0] += 1
-            profile.allocations[profile.bucket][1] += nbytes
-            with profile.span("allocate"):
+            with bucket(size_bucket(nbytes)), profile.span("allocate"):
+                profile.allocations[profile.bucket][0] += 1
+                profile.allocations[profile.bucket][1] += nbytes
                 return original_buffer(shape, dtype, device)
 
         def verify(stream, name, tensor):
             nbytes = tensor.numel() * tensor.element_size()
-            profile.bucket = size_bucket(nbytes)
-            profile.inputs[profile.bucket][0] += 1
-            profile.inputs[profile.bucket][1] += nbytes
-            return original_verify(stream, name, tensor)
+            with bucket(size_bucket(nbytes)):
+                profile.inputs[profile.bucket][0] += 1
+                profile.inputs[profile.bucket][1] += nbytes
+                return original_verify(stream, name, tensor)
 
         def reads(stream, items):
-            previous = profile.bucket
-            profile.bucket = "batch"
-            try:
+            with bucket("batch"):
                 return original_reads(stream, items)
-            finally:
-                profile.bucket = previous
 
         def synchronize(*args, **kwargs):
             parent = profile.stack[-1][3] if profile.stack else ""
@@ -194,12 +198,15 @@ class LoadingProfile:
             (manager, "shutdown", "shutdown"),
             (transport, "post_reads", "read_dispatch"),
             (SglangAdapter, "after_weight_iter_load", "postprocess"),
-            (SglangAdapter, "all_gather_state", "group_agreement"),
         ]
         with ExitStack() as patches:
             patches.enter_context(patch.object(torch.Tensor, "cpu", cpu))
             patches.enter_context(patch.object(capture, "hashlib", HashProxy()))
             patches.enter_context(patch.object(torch.cuda, "synchronize", synchronize))
+            gather = self.wrap("group_agreement", SglangAdapter.all_gather_state)
+            patches.enter_context(
+                patch.object(SglangAdapter, "all_gather_state", staticmethod(gather))
+            )
             for obj, attr, stage in hooks:
                 patches.enter_context(
                     patch.object(obj, attr, self.wrap(stage, getattr(obj, attr)))

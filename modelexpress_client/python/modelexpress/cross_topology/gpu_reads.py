@@ -2,9 +2,41 @@
 # SPDX-License-Identifier: Apache-2.0
 """Bounded, synchronous NIXL reads from a frozen GPU publication."""
 
+import base64
+import uuid
 from contextlib import contextmanager
 
-from modelexpress.nixl_transfer import ReadPreparationError
+from modelexpress.nixl_transfer import NixlTransferManager, ReadPreparationError
+
+
+def register_gpu_source(device, tensors, cleanup):
+    """Roll back the registration unless the caller commits the publication."""
+    manager = NixlTransferManager(f"final-source-{uuid.uuid4().hex}", device)
+    cleanup.callback(manager.shutdown)
+    manager.initialize()
+    metadata = manager.register_tensors(tensors, force_per_tensor=True)
+    return manager, base64.b64encode(metadata).decode()
+
+
+@contextmanager
+def overlap_manager(device, stream):
+    """Keep an independent reader alive if completion is still uncertain."""
+    manager = NixlTransferManager(f"final-overlap-{uuid.uuid4().hex}", device)
+    try:
+        manager.initialize()
+        yield manager
+    finally:
+        if stream.gpu_read_in_flight:
+            stream.worker_manager = manager
+        else:
+            manager.shutdown()
+
+
+def bind_gpu_peer(manager, metadata, expected):
+    peer = manager.add_remote_agent(base64.b64decode(metadata, validate=True))
+    if peer not in (expected, expected.encode()):
+        raise ValueError("stale NIXL GPU registration")
+    return peer
 
 
 @contextmanager

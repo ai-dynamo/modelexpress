@@ -313,7 +313,7 @@ def test_frozen_registration_lifetime(monkeypatch, failure):
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 4)
-    monkeypatch.setattr(finalized, "NixlTransferManager", lambda *_: manager)
+    monkeypatch.setattr(gpu_reads, "NixlTransferManager", lambda *_: manager)
     monkeypatch.setattr(gpu, "capture", lambda *args: (gpu._layout(4), {}))
     identity = {
         "checkpoint_revision": "arbitrary-revision",
@@ -324,6 +324,7 @@ def test_frozen_registration_lifetime(monkeypatch, failure):
     def publish():
         with finalized.publish(Mock(), adapter, identity, sessions) as part:
             assert part["device"] == 0
+            assert part["metadata"] == "bWV0YWRhdGE="
             assert not sessions
             if failure == "listener":
                 raise OSError("listener failed")
@@ -498,3 +499,22 @@ def test_full_inventory_voted_before_writes_and_retained_on_failure(
         )
         dense.install.assert_called_once_with(stream)
         assert stream.complete and not stream.gpu_read_in_flight
+
+
+@pytest.mark.parametrize("pending", [True, False])
+def test_overlap_manager_retains_only_unconfirmed_reads(monkeypatch, pending):
+    manager = Mock()
+    monkeypatch.setattr(gpu_reads, "NixlTransferManager", lambda *_: manager)
+    stream = SimpleNamespace(gpu_read_in_flight=False)
+    with (
+        pytest.raises(RuntimeError, match="read failed"),
+        gpu_reads.overlap_manager(0, stream) as reader,
+    ):
+        assert reader is manager
+        stream.gpu_read_in_flight = pending
+        raise RuntimeError("read failed")
+    if pending:
+        manager.shutdown.assert_not_called()
+        assert stream.worker_manager is manager
+    else:
+        manager.shutdown.assert_called_once()
