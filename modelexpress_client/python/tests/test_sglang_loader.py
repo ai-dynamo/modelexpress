@@ -906,8 +906,12 @@ def test_cross_topology_rejects_artifact_transfer_for_main_only(monkeypatch):
             )
 
 
-def test_cross_topology_only_handles_main_model(monkeypatch):
-    monkeypatch.setenv("MX_P2P_CROSS_TOPOLOGY", '{"role":"target"}')
+@pytest.mark.parametrize("auto", [True, False])
+def test_cross_topology_only_handles_main_model(monkeypatch, auto):
+    if auto:
+        monkeypatch.setenv("MX_CROSSTOP", "1")
+    else:
+        monkeypatch.setenv("MX_P2P_CROSS_TOPOLOGY", '{"role":"target"}')
     loader = MxModelLoader(_load_config(modelexpress_transport="nixl"))
     model = nn.Linear(2, 2)
     with (

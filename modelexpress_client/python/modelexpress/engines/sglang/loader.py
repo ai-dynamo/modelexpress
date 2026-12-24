@@ -174,13 +174,24 @@ class MxModelLoader:
         # on the same worker; label it separately so the target's load-time
         # percentiles stay meaningful.
         is_draft = is_sglang_draft_model(model_config)
-        # A missing flag must not let one main rank skip the configuration vote.
         cross_options = None if is_draft else envs.MX_P2P_CROSS_TOPOLOGY
+        cross_enabled = False
         if not is_draft:
-            enabled = SglangAdapter.all_gather_state(bool(cross_options))
-            if any(enabled) and not all(enabled):
-                raise ValueError("MX_P2P_CROSS_TOPOLOGY enablement differs across ranks")
-        if not cross_options:
+            # Every main rank must vote even if one worker has a malformed flag.
+            try:
+                auto = envs.MX_CROSSTOP
+            except ValueError:
+                auto = None
+            mode = (auto, bool(cross_options))
+            modes = SglangAdapter.all_gather_state(mode)
+            if any(flag is None for flag, _ in modes):
+                raise ValueError("MX_CROSSTOP must be 0 or 1 on all ranks")
+            if any(other != mode for other in modes):
+                raise ValueError(
+                    "MX_CROSSTOP or MX_P2P_CROSS_TOPOLOGY differs across ranks"
+                )
+            cross_enabled = auto or bool(cross_options)
+        if not cross_enabled:
             self._validate_load_policy(transport)
         if is_draft and envs.MX_LOAD_STRATEGY_CHAIN == "RL":
             raise ValueError(
@@ -193,7 +204,7 @@ class MxModelLoader:
         with selection_metrics.time_load("sglang", model_id, model_role):
             # A speculative draft shares the worker's environment, but has its
             # own weights, identity and loader. Never bind it to the main model.
-            if cross_options:
+            if cross_enabled:
                 from .cross_topology import load_cross_topology
 
                 return load_cross_topology(
