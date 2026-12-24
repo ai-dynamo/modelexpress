@@ -22,6 +22,12 @@ from modelexpress_rl.refit.reshard.transport import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _default_read_mode(monkeypatch):
+    # Serial cases explicitly opt in after the fixture has cleared the shell setting.
+    monkeypatch.delenv("MX_RESHARD_SERIAL_READS", raising=False)
+
+
 @dataclass
 class _StubPosted:
     remote_agent_name: str
@@ -273,3 +279,22 @@ def test_post_and_await_are_separable():
     assert transport.reads_issued == 3
     transport.await_reads([])
     assert mgr.events[-1] == ("await", 2)
+
+
+@pytest.mark.parametrize("now, remaining", [(12, 23), (36, 0)])
+def test_prefetch_timeout_counts_from_earliest_post(monkeypatch, now, remaining):
+    from unittest.mock import Mock
+
+    from modelexpress_rl.refit.reshard.transport import nixl
+
+    manager = _StubManager()
+    manager.await_read_batches = Mock(wraps=manager.await_read_batches)
+    transport = _transport(manager)
+    posted = transport.post_reads(_two_session_descriptors())
+    posted[0].posted_at, posted[1].posted_at = 6, 5
+    monkeypatch.setattr(nixl, "time", Mock(perf_counter=lambda: now))
+    transport.await_reads(posted, from_post=True)
+    manager.await_read_batches.assert_called_once_with(
+        posted, timeout_seconds=remaining
+    )
+    assert manager.released == 2

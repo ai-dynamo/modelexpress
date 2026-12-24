@@ -26,10 +26,15 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from collections import defaultdict
 from typing import Any
 
-from modelexpress.nixl_transfer import NIXL_DRAM_MEM_TYPE, NIXL_MEM_TYPES
+from modelexpress.nixl_transfer import (
+    NIXL_DRAM_MEM_TYPE,
+    NIXL_MEM_TYPES,
+    ReadPreparationError,
+)
 
 logger = logging.getLogger("modelexpress_rl.refit.reshard.transport.nixl")
 
@@ -136,7 +141,7 @@ class NixlReshardTransport:
                         local_mem_type=self._local_mem_type,
                     )
                 )
-        except Exception:
+        except Exception as post_error:
             # Batches posted before the failure are in flight and still own
             # handles. Drain them so nothing leaks, but never let that cleanup
             # replace the original error.
@@ -152,15 +157,27 @@ class NixlReshardTransport:
                         len(posted),
                         exc,
                     )
+                    if isinstance(post_error, ReadPreparationError):
+                        # Preparation failed for one peer, but earlier peers may
+                        # still be writing. Do not signal safe cleanup.
+                        message = f"{post_error} (earlier READ completion unknown)"
+                        raise RuntimeError(message) from post_error  # noqa: TRY004 - transport failure
             raise
         return posted
 
-    def await_reads(self, posted: list) -> None:
+    def await_reads(self, posted: list, *, from_post: bool = False) -> None:
         """Complete batches returned by :meth:`post_reads` and release them."""
         if not posted:
             return
+        timeout = self._timeout
+        if from_post and timeout is not None:
+            # A prefetched read can already have spent its entire budget
+            # while the previous batch was being installed.
+            now = time.perf_counter()
+            first = min((p.posted_at for p in posted if p is not None), default=now)
+            timeout = max(0.0, timeout - (now - first))
         total_bytes, num_reads, _duration = self._manager.await_read_batches(
-            posted, timeout_seconds=self._timeout
+            posted, timeout_seconds=timeout
         )
         self.bytes_moved += total_bytes
         self.reads_issued += num_reads

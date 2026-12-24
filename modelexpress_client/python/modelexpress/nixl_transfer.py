@@ -27,15 +27,13 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from . import envs
-from . import p2p_pb2
-from . import ucx_utils
-from .metrics import metrics as transfer_metrics
+from . import envs, p2p_pb2, ucx_utils
 from ._nixl import load_nixl_api
 from .accelerators import (
     AcceleratorBackend,
     CudaAcceleratorBackend,
 )
+from .metrics import metrics as transfer_metrics
 from .types import ManifestMismatchError, TensorDescriptor
 
 if TYPE_CHECKING:
@@ -131,6 +129,10 @@ def _pool_reg_enabled() -> bool:
     at call time so tests can toggle the env var without re-importing.
     """
     return envs.MX_POOL_REG
+
+
+class ReadPreparationError(RuntimeError):
+    """NIXL failed to prepare a READ before calling transfer()."""
 
 
 @dataclass
@@ -1051,6 +1053,8 @@ class NixlTransferManager:
         handles: list,
         timeout_seconds: float | None,
         label: str,
+        *,
+        poll_before_timeout: bool = False,
     ) -> None:
         """Poll several NIXL handles until all complete or one fails.
 
@@ -1069,7 +1073,8 @@ class NixlTransferManager:
         wait_start = time.perf_counter()
         while pending:
             if (
-                timeout_seconds is not None
+                not poll_before_timeout
+                and timeout_seconds is not None
                 and time.perf_counter() - wait_start >= timeout_seconds
             ):
                 self._data_plane_error = (
@@ -1081,6 +1086,7 @@ class NixlTransferManager:
                 raise TimeoutError(
                     f"{label} timed out with {len(pending)} transfer(s) outstanding"
                 )
+            poll_before_timeout = False
             still_pending = []
             for handle in pending:
                 status = self._agent.check_xfer_state(handle)
@@ -1223,7 +1229,7 @@ class NixlTransferManager:
             return False
         try:
             self._agent.remove_remote_agent(remote_agent_name)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - best-effort peer teardown
             # NOT_FOUND is expected if the peer was already invalidated, e.g. it
             # sent us NIXLCOMM:INVL on its way out.
             logger.warning(
@@ -1629,7 +1635,6 @@ class NixlTransferManager:
             )
 
         posted_at = time.perf_counter()
-        handle = None
         try:
             src_prepped = self._agent.prep_xfer_dlist(
                 agent_name=remote_agent_name,
@@ -1652,12 +1657,13 @@ class NixlTransferManager:
                 remote_indices=indices,
                 backends=self._backends,
             )
+        except Exception as exc:
+            raise ReadPreparationError(str(exc)) from exc
+        try:
             self._agent.transfer(handle)
         except Exception:
-            # Nothing is in flight for this batch, so drop its handle here rather
-            # than handing a dead batch to await_read_batches.
-            if handle is not None:
-                self._release_xfer_handle(handle)
+            # A submission error does not prove DMA stopped.
+            self._release_xfer_handle(handle)
             raise
 
         return PostedRead(
@@ -1704,6 +1710,8 @@ class NixlTransferManager:
                 [p.handle for p in batches],
                 timeout_seconds,
                 "NIXL reshard READ batch",
+                # Prefetched reads may have completed while the caller was busy.
+                poll_before_timeout=True,
             )
         finally:
             for batch in batches:

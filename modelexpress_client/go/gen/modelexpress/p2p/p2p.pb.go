@@ -1379,9 +1379,13 @@ type PrepareTensorReadRequest struct {
 	MxSourceId string `protobuf:"bytes,1,opt,name=mx_source_id,json=mxSourceId,proto3" json:"mx_source_id,omitempty"`
 	// Exact worker process selected through discovery. Unlike immutable artifact
 	// chunks, live tensor addresses become stale when the worker process changes.
-	WorkerId      *string `protobuf:"bytes,2,opt,name=worker_id,json=workerId,proto3,oneof" json:"worker_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	WorkerId *string `protobuf:"bytes,2,opt,name=worker_id,json=workerId,proto3,oneof" json:"worker_id,omitempty"`
+	// Cross-topology readers request a versioned checkpoint representation.
+	// Omit both fields for the normal rank-matched tensor descriptor path.
+	CheckpointFormat   string `protobuf:"bytes,3,opt,name=checkpoint_format,json=checkpointFormat,proto3" json:"checkpoint_format,omitempty"`
+	MaxCheckpointBytes uint64 `protobuf:"varint,4,opt,name=max_checkpoint_bytes,json=maxCheckpointBytes,proto3" json:"max_checkpoint_bytes,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *PrepareTensorReadRequest) Reset() {
@@ -1428,17 +1432,34 @@ func (x *PrepareTensorReadRequest) GetWorkerId() string {
 	return ""
 }
 
+func (x *PrepareTensorReadRequest) GetCheckpointFormat() string {
+	if x != nil {
+		return x.CheckpointFormat
+	}
+	return ""
+}
+
+func (x *PrepareTensorReadRequest) GetMaxCheckpointBytes() uint64 {
+	if x != nil {
+		return x.MaxCheckpointBytes
+	}
+	return 0
+}
+
 type PrepareTensorReadResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Lease protecting the returned tensor addresses from donor mutation. The
-	// target releases it after the read; if the target process exits first, the
-	// donor expires it after its bounded server-owned lifetime.
+	// target releases it after the read. Rank-matched leases have a bounded
+	// lifetime. Checkpoint leases expire only until activation.
 	LeaseId string `protobuf:"bytes,1,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
 	// Tensor addresses and NIXL endpoint captured under this lease. Artifact
 	// prepare returns the analogous single-chunk transfer descriptor instead.
-	Manifest      *GetTensorManifestResponse `protobuf:"bytes,2,opt,name=manifest,proto3" json:"manifest,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Manifest *GetTensorManifestResponse `protobuf:"bytes,2,opt,name=manifest,proto3" json:"manifest,omitempty"`
+	// Immutable shard catalog, domains and NIXL bindings in the requested format.
+	// ActivateTensorRead pins this lease until explicit release.
+	CheckpointManifest []byte `protobuf:"bytes,3,opt,name=checkpoint_manifest,json=checkpointManifest,proto3" json:"checkpoint_manifest,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *PrepareTensorReadResponse) Reset() {
@@ -1485,13 +1506,115 @@ func (x *PrepareTensorReadResponse) GetManifest() *GetTensorManifestResponse {
 	return nil
 }
 
+func (x *PrepareTensorReadResponse) GetCheckpointManifest() []byte {
+	if x != nil {
+		return x.CheckpointManifest
+	}
+	return nil
+}
+
+type ActivateTensorReadRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	MxSourceId    string                 `protobuf:"bytes,1,opt,name=mx_source_id,json=mxSourceId,proto3" json:"mx_source_id,omitempty"`
+	WorkerId      *string                `protobuf:"bytes,2,opt,name=worker_id,json=workerId,proto3,oneof" json:"worker_id,omitempty"`
+	LeaseId       string                 `protobuf:"bytes,3,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ActivateTensorReadRequest) Reset() {
+	*x = ActivateTensorReadRequest{}
+	mi := &file_p2p_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ActivateTensorReadRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ActivateTensorReadRequest) ProtoMessage() {}
+
+func (x *ActivateTensorReadRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_p2p_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ActivateTensorReadRequest.ProtoReflect.Descriptor instead.
+func (*ActivateTensorReadRequest) Descriptor() ([]byte, []int) {
+	return file_p2p_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *ActivateTensorReadRequest) GetMxSourceId() string {
+	if x != nil {
+		return x.MxSourceId
+	}
+	return ""
+}
+
+func (x *ActivateTensorReadRequest) GetWorkerId() string {
+	if x != nil && x.WorkerId != nil {
+		return *x.WorkerId
+	}
+	return ""
+}
+
+func (x *ActivateTensorReadRequest) GetLeaseId() string {
+	if x != nil {
+		return x.LeaseId
+	}
+	return ""
+}
+
+type ActivateTensorReadResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ActivateTensorReadResponse) Reset() {
+	*x = ActivateTensorReadResponse{}
+	mi := &file_p2p_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ActivateTensorReadResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ActivateTensorReadResponse) ProtoMessage() {}
+
+func (x *ActivateTensorReadResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_p2p_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ActivateTensorReadResponse.ProtoReflect.Descriptor instead.
+func (*ActivateTensorReadResponse) Descriptor() ([]byte, []int) {
+	return file_p2p_proto_rawDescGZIP(), []int{13}
+}
+
 type ReleaseTensorReadRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Revalidate that the lease belongs to this source version and worker.
 	MxSourceId string  `protobuf:"bytes,1,opt,name=mx_source_id,json=mxSourceId,proto3" json:"mx_source_id,omitempty"`
 	WorkerId   *string `protobuf:"bytes,2,opt,name=worker_id,json=workerId,proto3,oneof" json:"worker_id,omitempty"`
-	// Lease returned by PrepareTensorRead. Release is best-effort on target
-	// shutdown; donor-side expiry handles SIGKILL, OOM, and node loss.
+	// Lease returned by PrepareTensorRead. Activated checkpoint leases never expire.
 	LeaseId       string `protobuf:"bytes,3,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1499,7 +1622,7 @@ type ReleaseTensorReadRequest struct {
 
 func (x *ReleaseTensorReadRequest) Reset() {
 	*x = ReleaseTensorReadRequest{}
-	mi := &file_p2p_proto_msgTypes[12]
+	mi := &file_p2p_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1511,7 +1634,7 @@ func (x *ReleaseTensorReadRequest) String() string {
 func (*ReleaseTensorReadRequest) ProtoMessage() {}
 
 func (x *ReleaseTensorReadRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_p2p_proto_msgTypes[12]
+	mi := &file_p2p_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1524,7 +1647,7 @@ func (x *ReleaseTensorReadRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReleaseTensorReadRequest.ProtoReflect.Descriptor instead.
 func (*ReleaseTensorReadRequest) Descriptor() ([]byte, []int) {
-	return file_p2p_proto_rawDescGZIP(), []int{12}
+	return file_p2p_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *ReleaseTensorReadRequest) GetMxSourceId() string {
@@ -1556,7 +1679,7 @@ type ReleaseTensorReadResponse struct {
 
 func (x *ReleaseTensorReadResponse) Reset() {
 	*x = ReleaseTensorReadResponse{}
-	mi := &file_p2p_proto_msgTypes[13]
+	mi := &file_p2p_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1568,7 +1691,7 @@ func (x *ReleaseTensorReadResponse) String() string {
 func (*ReleaseTensorReadResponse) ProtoMessage() {}
 
 func (x *ReleaseTensorReadResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_p2p_proto_msgTypes[13]
+	mi := &file_p2p_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1581,7 +1704,7 @@ func (x *ReleaseTensorReadResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReleaseTensorReadResponse.ProtoReflect.Descriptor instead.
 func (*ReleaseTensorReadResponse) Descriptor() ([]byte, []int) {
-	return file_p2p_proto_rawDescGZIP(), []int{13}
+	return file_p2p_proto_rawDescGZIP(), []int{15}
 }
 
 type GetArtifactManifestHeaderRequest struct {
@@ -1596,7 +1719,7 @@ type GetArtifactManifestHeaderRequest struct {
 
 func (x *GetArtifactManifestHeaderRequest) Reset() {
 	*x = GetArtifactManifestHeaderRequest{}
-	mi := &file_p2p_proto_msgTypes[14]
+	mi := &file_p2p_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1608,7 +1731,7 @@ func (x *GetArtifactManifestHeaderRequest) String() string {
 func (*GetArtifactManifestHeaderRequest) ProtoMessage() {}
 
 func (x *GetArtifactManifestHeaderRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_p2p_proto_msgTypes[14]
+	mi := &file_p2p_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1621,7 +1744,7 @@ func (x *GetArtifactManifestHeaderRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetArtifactManifestHeaderRequest.ProtoReflect.Descriptor instead.
 func (*GetArtifactManifestHeaderRequest) Descriptor() ([]byte, []int) {
-	return file_p2p_proto_rawDescGZIP(), []int{14}
+	return file_p2p_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *GetArtifactManifestHeaderRequest) GetMxSourceId() string {
@@ -1667,7 +1790,7 @@ type GetArtifactManifestHeaderResponse struct {
 
 func (x *GetArtifactManifestHeaderResponse) Reset() {
 	*x = GetArtifactManifestHeaderResponse{}
-	mi := &file_p2p_proto_msgTypes[15]
+	mi := &file_p2p_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1679,7 +1802,7 @@ func (x *GetArtifactManifestHeaderResponse) String() string {
 func (*GetArtifactManifestHeaderResponse) ProtoMessage() {}
 
 func (x *GetArtifactManifestHeaderResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_p2p_proto_msgTypes[15]
+	mi := &file_p2p_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1692,7 +1815,7 @@ func (x *GetArtifactManifestHeaderResponse) ProtoReflect() protoreflect.Message 
 
 // Deprecated: Use GetArtifactManifestHeaderResponse.ProtoReflect.Descriptor instead.
 func (*GetArtifactManifestHeaderResponse) Descriptor() ([]byte, []int) {
-	return file_p2p_proto_rawDescGZIP(), []int{15}
+	return file_p2p_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *GetArtifactManifestHeaderResponse) GetMxSourceId() string {
@@ -1795,7 +1918,7 @@ type GetArtifactManifestChunksRequest struct {
 
 func (x *GetArtifactManifestChunksRequest) Reset() {
 	*x = GetArtifactManifestChunksRequest{}
-	mi := &file_p2p_proto_msgTypes[16]
+	mi := &file_p2p_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1807,7 +1930,7 @@ func (x *GetArtifactManifestChunksRequest) String() string {
 func (*GetArtifactManifestChunksRequest) ProtoMessage() {}
 
 func (x *GetArtifactManifestChunksRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_p2p_proto_msgTypes[16]
+	mi := &file_p2p_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1820,7 +1943,7 @@ func (x *GetArtifactManifestChunksRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetArtifactManifestChunksRequest.ProtoReflect.Descriptor instead.
 func (*GetArtifactManifestChunksRequest) Descriptor() ([]byte, []int) {
-	return file_p2p_proto_rawDescGZIP(), []int{16}
+	return file_p2p_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *GetArtifactManifestChunksRequest) GetMxSourceId() string {
@@ -1869,7 +1992,7 @@ type GetArtifactManifestChunksResponse struct {
 
 func (x *GetArtifactManifestChunksResponse) Reset() {
 	*x = GetArtifactManifestChunksResponse{}
-	mi := &file_p2p_proto_msgTypes[17]
+	mi := &file_p2p_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1881,7 +2004,7 @@ func (x *GetArtifactManifestChunksResponse) String() string {
 func (*GetArtifactManifestChunksResponse) ProtoMessage() {}
 
 func (x *GetArtifactManifestChunksResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_p2p_proto_msgTypes[17]
+	mi := &file_p2p_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1894,7 +2017,7 @@ func (x *GetArtifactManifestChunksResponse) ProtoReflect() protoreflect.Message 
 
 // Deprecated: Use GetArtifactManifestChunksResponse.ProtoReflect.Descriptor instead.
 func (*GetArtifactManifestChunksResponse) Descriptor() ([]byte, []int) {
-	return file_p2p_proto_rawDescGZIP(), []int{17}
+	return file_p2p_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *GetArtifactManifestChunksResponse) GetMxSourceId() string {
@@ -1946,7 +2069,7 @@ type ArtifactChunkTransferDescriptor struct {
 
 func (x *ArtifactChunkTransferDescriptor) Reset() {
 	*x = ArtifactChunkTransferDescriptor{}
-	mi := &file_p2p_proto_msgTypes[18]
+	mi := &file_p2p_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1958,7 +2081,7 @@ func (x *ArtifactChunkTransferDescriptor) String() string {
 func (*ArtifactChunkTransferDescriptor) ProtoMessage() {}
 
 func (x *ArtifactChunkTransferDescriptor) ProtoReflect() protoreflect.Message {
-	mi := &file_p2p_proto_msgTypes[18]
+	mi := &file_p2p_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1971,7 +2094,7 @@ func (x *ArtifactChunkTransferDescriptor) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ArtifactChunkTransferDescriptor.ProtoReflect.Descriptor instead.
 func (*ArtifactChunkTransferDescriptor) Descriptor() ([]byte, []int) {
-	return file_p2p_proto_rawDescGZIP(), []int{18}
+	return file_p2p_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *ArtifactChunkTransferDescriptor) GetAddr() uint64 {
@@ -2009,7 +2132,7 @@ type PrepareArtifactChunkRequest struct {
 
 func (x *PrepareArtifactChunkRequest) Reset() {
 	*x = PrepareArtifactChunkRequest{}
-	mi := &file_p2p_proto_msgTypes[19]
+	mi := &file_p2p_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2021,7 +2144,7 @@ func (x *PrepareArtifactChunkRequest) String() string {
 func (*PrepareArtifactChunkRequest) ProtoMessage() {}
 
 func (x *PrepareArtifactChunkRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_p2p_proto_msgTypes[19]
+	mi := &file_p2p_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2034,7 +2157,7 @@ func (x *PrepareArtifactChunkRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PrepareArtifactChunkRequest.ProtoReflect.Descriptor instead.
 func (*PrepareArtifactChunkRequest) Descriptor() ([]byte, []int) {
-	return file_p2p_proto_rawDescGZIP(), []int{19}
+	return file_p2p_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *PrepareArtifactChunkRequest) GetMxSourceId() string {
@@ -2079,7 +2202,7 @@ type PrepareArtifactChunkResponse struct {
 
 func (x *PrepareArtifactChunkResponse) Reset() {
 	*x = PrepareArtifactChunkResponse{}
-	mi := &file_p2p_proto_msgTypes[20]
+	mi := &file_p2p_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2091,7 +2214,7 @@ func (x *PrepareArtifactChunkResponse) String() string {
 func (*PrepareArtifactChunkResponse) ProtoMessage() {}
 
 func (x *PrepareArtifactChunkResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_p2p_proto_msgTypes[20]
+	mi := &file_p2p_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2104,7 +2227,7 @@ func (x *PrepareArtifactChunkResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PrepareArtifactChunkResponse.ProtoReflect.Descriptor instead.
 func (*PrepareArtifactChunkResponse) Descriptor() ([]byte, []int) {
-	return file_p2p_proto_rawDescGZIP(), []int{20}
+	return file_p2p_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *PrepareArtifactChunkResponse) GetMxSourceId() string {
@@ -2163,7 +2286,7 @@ type ReleaseArtifactChunkRequest struct {
 
 func (x *ReleaseArtifactChunkRequest) Reset() {
 	*x = ReleaseArtifactChunkRequest{}
-	mi := &file_p2p_proto_msgTypes[21]
+	mi := &file_p2p_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2175,7 +2298,7 @@ func (x *ReleaseArtifactChunkRequest) String() string {
 func (*ReleaseArtifactChunkRequest) ProtoMessage() {}
 
 func (x *ReleaseArtifactChunkRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_p2p_proto_msgTypes[21]
+	mi := &file_p2p_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2188,7 +2311,7 @@ func (x *ReleaseArtifactChunkRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReleaseArtifactChunkRequest.ProtoReflect.Descriptor instead.
 func (*ReleaseArtifactChunkRequest) Descriptor() ([]byte, []int) {
-	return file_p2p_proto_rawDescGZIP(), []int{21}
+	return file_p2p_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *ReleaseArtifactChunkRequest) GetMxSourceId() string {
@@ -2226,7 +2349,7 @@ type ReleaseArtifactChunkResponse struct {
 
 func (x *ReleaseArtifactChunkResponse) Reset() {
 	*x = ReleaseArtifactChunkResponse{}
-	mi := &file_p2p_proto_msgTypes[22]
+	mi := &file_p2p_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2238,7 +2361,7 @@ func (x *ReleaseArtifactChunkResponse) String() string {
 func (*ReleaseArtifactChunkResponse) ProtoMessage() {}
 
 func (x *ReleaseArtifactChunkResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_p2p_proto_msgTypes[22]
+	mi := &file_p2p_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2251,7 +2374,7 @@ func (x *ReleaseArtifactChunkResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReleaseArtifactChunkResponse.ProtoReflect.Descriptor instead.
 func (*ReleaseArtifactChunkResponse) Descriptor() ([]byte, []int) {
-	return file_p2p_proto_rawDescGZIP(), []int{22}
+	return file_p2p_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *ReleaseArtifactChunkResponse) GetMxSourceId() string {
@@ -2303,7 +2426,7 @@ type PublishMetadataRequest struct {
 
 func (x *PublishMetadataRequest) Reset() {
 	*x = PublishMetadataRequest{}
-	mi := &file_p2p_proto_msgTypes[23]
+	mi := &file_p2p_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2315,7 +2438,7 @@ func (x *PublishMetadataRequest) String() string {
 func (*PublishMetadataRequest) ProtoMessage() {}
 
 func (x *PublishMetadataRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_p2p_proto_msgTypes[23]
+	mi := &file_p2p_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2328,7 +2451,7 @@ func (x *PublishMetadataRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PublishMetadataRequest.ProtoReflect.Descriptor instead.
 func (*PublishMetadataRequest) Descriptor() ([]byte, []int) {
-	return file_p2p_proto_rawDescGZIP(), []int{23}
+	return file_p2p_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *PublishMetadataRequest) GetIdentity() *SourceIdentity {
@@ -2387,7 +2510,7 @@ type PublishMetadataResponse struct {
 
 func (x *PublishMetadataResponse) Reset() {
 	*x = PublishMetadataResponse{}
-	mi := &file_p2p_proto_msgTypes[24]
+	mi := &file_p2p_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2399,7 +2522,7 @@ func (x *PublishMetadataResponse) String() string {
 func (*PublishMetadataResponse) ProtoMessage() {}
 
 func (x *PublishMetadataResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_p2p_proto_msgTypes[24]
+	mi := &file_p2p_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2412,7 +2535,7 @@ func (x *PublishMetadataResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PublishMetadataResponse.ProtoReflect.Descriptor instead.
 func (*PublishMetadataResponse) Descriptor() ([]byte, []int) {
-	return file_p2p_proto_rawDescGZIP(), []int{24}
+	return file_p2p_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *PublishMetadataResponse) GetSuccess() bool {
@@ -2503,7 +2626,7 @@ type SourceInstanceRef struct {
 
 func (x *SourceInstanceRef) Reset() {
 	*x = SourceInstanceRef{}
-	mi := &file_p2p_proto_msgTypes[25]
+	mi := &file_p2p_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2515,7 +2638,7 @@ func (x *SourceInstanceRef) String() string {
 func (*SourceInstanceRef) ProtoMessage() {}
 
 func (x *SourceInstanceRef) ProtoReflect() protoreflect.Message {
-	mi := &file_p2p_proto_msgTypes[25]
+	mi := &file_p2p_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2528,7 +2651,7 @@ func (x *SourceInstanceRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SourceInstanceRef.ProtoReflect.Descriptor instead.
 func (*SourceInstanceRef) Descriptor() ([]byte, []int) {
-	return file_p2p_proto_rawDescGZIP(), []int{25}
+	return file_p2p_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *SourceInstanceRef) GetMxSourceId() string {
@@ -2632,7 +2755,7 @@ type ListSourcesRequest struct {
 
 func (x *ListSourcesRequest) Reset() {
 	*x = ListSourcesRequest{}
-	mi := &file_p2p_proto_msgTypes[26]
+	mi := &file_p2p_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2644,7 +2767,7 @@ func (x *ListSourcesRequest) String() string {
 func (*ListSourcesRequest) ProtoMessage() {}
 
 func (x *ListSourcesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_p2p_proto_msgTypes[26]
+	mi := &file_p2p_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2657,7 +2780,7 @@ func (x *ListSourcesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSourcesRequest.ProtoReflect.Descriptor instead.
 func (*ListSourcesRequest) Descriptor() ([]byte, []int) {
-	return file_p2p_proto_rawDescGZIP(), []int{26}
+	return file_p2p_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *ListSourcesRequest) GetIdentity() *SourceIdentity {
@@ -2725,7 +2848,7 @@ type ListSourcesResponse struct {
 
 func (x *ListSourcesResponse) Reset() {
 	*x = ListSourcesResponse{}
-	mi := &file_p2p_proto_msgTypes[27]
+	mi := &file_p2p_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2737,7 +2860,7 @@ func (x *ListSourcesResponse) String() string {
 func (*ListSourcesResponse) ProtoMessage() {}
 
 func (x *ListSourcesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_p2p_proto_msgTypes[27]
+	mi := &file_p2p_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2750,7 +2873,7 @@ func (x *ListSourcesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSourcesResponse.ProtoReflect.Descriptor instead.
 func (*ListSourcesResponse) Descriptor() ([]byte, []int) {
-	return file_p2p_proto_rawDescGZIP(), []int{27}
+	return file_p2p_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *ListSourcesResponse) GetInstances() []*SourceInstanceRef {
@@ -2772,7 +2895,7 @@ type GetMetadataRequest struct {
 
 func (x *GetMetadataRequest) Reset() {
 	*x = GetMetadataRequest{}
-	mi := &file_p2p_proto_msgTypes[28]
+	mi := &file_p2p_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2784,7 +2907,7 @@ func (x *GetMetadataRequest) String() string {
 func (*GetMetadataRequest) ProtoMessage() {}
 
 func (x *GetMetadataRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_p2p_proto_msgTypes[28]
+	mi := &file_p2p_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2797,7 +2920,7 @@ func (x *GetMetadataRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetMetadataRequest.ProtoReflect.Descriptor instead.
 func (*GetMetadataRequest) Descriptor() ([]byte, []int) {
-	return file_p2p_proto_rawDescGZIP(), []int{28}
+	return file_p2p_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *GetMetadataRequest) GetMxSourceId() string {
@@ -2836,7 +2959,7 @@ type GetMetadataResponse struct {
 
 func (x *GetMetadataResponse) Reset() {
 	*x = GetMetadataResponse{}
-	mi := &file_p2p_proto_msgTypes[29]
+	mi := &file_p2p_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2848,7 +2971,7 @@ func (x *GetMetadataResponse) String() string {
 func (*GetMetadataResponse) ProtoMessage() {}
 
 func (x *GetMetadataResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_p2p_proto_msgTypes[29]
+	mi := &file_p2p_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2861,7 +2984,7 @@ func (x *GetMetadataResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetMetadataResponse.ProtoReflect.Descriptor instead.
 func (*GetMetadataResponse) Descriptor() ([]byte, []int) {
-	return file_p2p_proto_rawDescGZIP(), []int{29}
+	return file_p2p_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *GetMetadataResponse) GetFound() bool {
@@ -2920,7 +3043,7 @@ type UpdateStatusRequest struct {
 
 func (x *UpdateStatusRequest) Reset() {
 	*x = UpdateStatusRequest{}
-	mi := &file_p2p_proto_msgTypes[30]
+	mi := &file_p2p_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2932,7 +3055,7 @@ func (x *UpdateStatusRequest) String() string {
 func (*UpdateStatusRequest) ProtoMessage() {}
 
 func (x *UpdateStatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_p2p_proto_msgTypes[30]
+	mi := &file_p2p_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2945,7 +3068,7 @@ func (x *UpdateStatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateStatusRequest.ProtoReflect.Descriptor instead.
 func (*UpdateStatusRequest) Descriptor() ([]byte, []int) {
-	return file_p2p_proto_rawDescGZIP(), []int{30}
+	return file_p2p_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *UpdateStatusRequest) GetMxSourceId() string {
@@ -2993,7 +3116,7 @@ type UpdateStatusResponse struct {
 
 func (x *UpdateStatusResponse) Reset() {
 	*x = UpdateStatusResponse{}
-	mi := &file_p2p_proto_msgTypes[31]
+	mi := &file_p2p_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3005,7 +3128,7 @@ func (x *UpdateStatusResponse) String() string {
 func (*UpdateStatusResponse) ProtoMessage() {}
 
 func (x *UpdateStatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_p2p_proto_msgTypes[31]
+	mi := &file_p2p_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3018,7 +3141,7 @@ func (x *UpdateStatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateStatusResponse.ProtoReflect.Descriptor instead.
 func (*UpdateStatusResponse) Descriptor() ([]byte, []int) {
-	return file_p2p_proto_rawDescGZIP(), []int{31}
+	return file_p2p_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *UpdateStatusResponse) GetSuccess() bool {
@@ -3047,7 +3170,7 @@ type DonorLeaseRequest struct {
 
 func (x *DonorLeaseRequest) Reset() {
 	*x = DonorLeaseRequest{}
-	mi := &file_p2p_proto_msgTypes[32]
+	mi := &file_p2p_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3059,7 +3182,7 @@ func (x *DonorLeaseRequest) String() string {
 func (*DonorLeaseRequest) ProtoMessage() {}
 
 func (x *DonorLeaseRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_p2p_proto_msgTypes[32]
+	mi := &file_p2p_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3072,7 +3195,7 @@ func (x *DonorLeaseRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DonorLeaseRequest.ProtoReflect.Descriptor instead.
 func (*DonorLeaseRequest) Descriptor() ([]byte, []int) {
-	return file_p2p_proto_rawDescGZIP(), []int{32}
+	return file_p2p_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *DonorLeaseRequest) GetIdentity() *SourceIdentity {
@@ -3116,7 +3239,7 @@ type DonorLeaseResponse struct {
 
 func (x *DonorLeaseResponse) Reset() {
 	*x = DonorLeaseResponse{}
-	mi := &file_p2p_proto_msgTypes[33]
+	mi := &file_p2p_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3128,7 +3251,7 @@ func (x *DonorLeaseResponse) String() string {
 func (*DonorLeaseResponse) ProtoMessage() {}
 
 func (x *DonorLeaseResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_p2p_proto_msgTypes[33]
+	mi := &file_p2p_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3141,7 +3264,7 @@ func (x *DonorLeaseResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DonorLeaseResponse.ProtoReflect.Descriptor instead.
 func (*DonorLeaseResponse) Descriptor() ([]byte, []int) {
-	return file_p2p_proto_rawDescGZIP(), []int{33}
+	return file_p2p_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *DonorLeaseResponse) GetSuccess() bool {
@@ -3264,16 +3387,27 @@ const file_p2p_proto_rawDesc = "" +
 	"\vaccelerator\x18\x06 \x01(\tR\vaccelerator\x12 \n" +
 	"\tworker_id\x18\a \x01(\tH\x00R\bworkerId\x88\x01\x01B\f\n" +
 	"\n" +
-	"_worker_id\"l\n" +
+	"_worker_id\"\xcb\x01\n" +
 	"\x18PrepareTensorReadRequest\x12 \n" +
 	"\fmx_source_id\x18\x01 \x01(\tR\n" +
 	"mxSourceId\x12 \n" +
-	"\tworker_id\x18\x02 \x01(\tH\x00R\bworkerId\x88\x01\x01B\f\n" +
+	"\tworker_id\x18\x02 \x01(\tH\x00R\bworkerId\x88\x01\x01\x12+\n" +
+	"\x11checkpoint_format\x18\x03 \x01(\tR\x10checkpointFormat\x120\n" +
+	"\x14max_checkpoint_bytes\x18\x04 \x01(\x04R\x12maxCheckpointBytesB\f\n" +
 	"\n" +
-	"_worker_id\"\x80\x01\n" +
+	"_worker_id\"\xb1\x01\n" +
 	"\x19PrepareTensorReadResponse\x12\x19\n" +
 	"\blease_id\x18\x01 \x01(\tR\aleaseId\x12H\n" +
-	"\bmanifest\x18\x02 \x01(\v2,.model_express.p2p.GetTensorManifestResponseR\bmanifest\"\x87\x01\n" +
+	"\bmanifest\x18\x02 \x01(\v2,.model_express.p2p.GetTensorManifestResponseR\bmanifest\x12/\n" +
+	"\x13checkpoint_manifest\x18\x03 \x01(\fR\x12checkpointManifest\"\x88\x01\n" +
+	"\x19ActivateTensorReadRequest\x12 \n" +
+	"\fmx_source_id\x18\x01 \x01(\tR\n" +
+	"mxSourceId\x12 \n" +
+	"\tworker_id\x18\x02 \x01(\tH\x00R\bworkerId\x88\x01\x01\x12\x19\n" +
+	"\blease_id\x18\x03 \x01(\tR\aleaseIdB\f\n" +
+	"\n" +
+	"_worker_id\"\x1c\n" +
+	"\x1aActivateTensorReadResponse\"\x87\x01\n" +
 	"\x18ReleaseTensorReadRequest\x12 \n" +
 	"\fmx_source_id\x18\x01 \x01(\tR\n" +
 	"mxSourceId\x12 \n" +
@@ -3481,10 +3615,11 @@ const file_p2p_proto_rawDesc = "" +
 	"\x0fPublishMetadata\x12).model_express.p2p.PublishMetadataRequest\x1a*.model_express.p2p.PublishMetadataResponse\x12\\\n" +
 	"\vListSources\x12%.model_express.p2p.ListSourcesRequest\x1a&.model_express.p2p.ListSourcesResponse\x12\\\n" +
 	"\vGetMetadata\x12%.model_express.p2p.GetMetadataRequest\x1a&.model_express.p2p.GetMetadataResponse\x12_\n" +
-	"\fUpdateStatus\x12&.model_express.p2p.UpdateStatusRequest\x1a'.model_express.p2p.UpdateStatusResponse2\xe3\x06\n" +
+	"\fUpdateStatus\x12&.model_express.p2p.UpdateStatusRequest\x1a'.model_express.p2p.UpdateStatusResponse2\xd6\a\n" +
 	"\rWorkerService\x12n\n" +
 	"\x11GetTensorManifest\x12+.model_express.p2p.GetTensorManifestRequest\x1a,.model_express.p2p.GetTensorManifestResponse\x12n\n" +
-	"\x11PrepareTensorRead\x12+.model_express.p2p.PrepareTensorReadRequest\x1a,.model_express.p2p.PrepareTensorReadResponse\x12n\n" +
+	"\x11PrepareTensorRead\x12+.model_express.p2p.PrepareTensorReadRequest\x1a,.model_express.p2p.PrepareTensorReadResponse\x12q\n" +
+	"\x12ActivateTensorRead\x12,.model_express.p2p.ActivateTensorReadRequest\x1a-.model_express.p2p.ActivateTensorReadResponse\x12n\n" +
 	"\x11ReleaseTensorRead\x12+.model_express.p2p.ReleaseTensorReadRequest\x1a,.model_express.p2p.ReleaseTensorReadResponse\x12\x86\x01\n" +
 	"\x19GetArtifactManifestHeader\x123.model_express.p2p.GetArtifactManifestHeaderRequest\x1a4.model_express.p2p.GetArtifactManifestHeaderResponse\x12\x86\x01\n" +
 	"\x19GetArtifactManifestChunks\x123.model_express.p2p.GetArtifactManifestChunksRequest\x1a4.model_express.p2p.GetArtifactManifestChunksResponse\x12w\n" +
@@ -3504,7 +3639,7 @@ func file_p2p_proto_rawDescGZIP() []byte {
 }
 
 var file_p2p_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
-var file_p2p_proto_msgTypes = make([]protoimpl.MessageInfo, 37)
+var file_p2p_proto_msgTypes = make([]protoimpl.MessageInfo, 39)
 var file_p2p_proto_goTypes = []any{
 	(BackendFramework)(0),                     // 0: model_express.p2p.BackendFramework
 	(MxSourceType)(0),                         // 1: model_express.p2p.MxSourceType
@@ -3523,36 +3658,38 @@ var file_p2p_proto_goTypes = []any{
 	(*GetTensorManifestResponse)(nil),         // 14: model_express.p2p.GetTensorManifestResponse
 	(*PrepareTensorReadRequest)(nil),          // 15: model_express.p2p.PrepareTensorReadRequest
 	(*PrepareTensorReadResponse)(nil),         // 16: model_express.p2p.PrepareTensorReadResponse
-	(*ReleaseTensorReadRequest)(nil),          // 17: model_express.p2p.ReleaseTensorReadRequest
-	(*ReleaseTensorReadResponse)(nil),         // 18: model_express.p2p.ReleaseTensorReadResponse
-	(*GetArtifactManifestHeaderRequest)(nil),  // 19: model_express.p2p.GetArtifactManifestHeaderRequest
-	(*GetArtifactManifestHeaderResponse)(nil), // 20: model_express.p2p.GetArtifactManifestHeaderResponse
-	(*GetArtifactManifestChunksRequest)(nil),  // 21: model_express.p2p.GetArtifactManifestChunksRequest
-	(*GetArtifactManifestChunksResponse)(nil), // 22: model_express.p2p.GetArtifactManifestChunksResponse
-	(*ArtifactChunkTransferDescriptor)(nil),   // 23: model_express.p2p.ArtifactChunkTransferDescriptor
-	(*PrepareArtifactChunkRequest)(nil),       // 24: model_express.p2p.PrepareArtifactChunkRequest
-	(*PrepareArtifactChunkResponse)(nil),      // 25: model_express.p2p.PrepareArtifactChunkResponse
-	(*ReleaseArtifactChunkRequest)(nil),       // 26: model_express.p2p.ReleaseArtifactChunkRequest
-	(*ReleaseArtifactChunkResponse)(nil),      // 27: model_express.p2p.ReleaseArtifactChunkResponse
-	(*PublishMetadataRequest)(nil),            // 28: model_express.p2p.PublishMetadataRequest
-	(*PublishMetadataResponse)(nil),           // 29: model_express.p2p.PublishMetadataResponse
-	(*SourceInstanceRef)(nil),                 // 30: model_express.p2p.SourceInstanceRef
-	(*ListSourcesRequest)(nil),                // 31: model_express.p2p.ListSourcesRequest
-	(*ListSourcesResponse)(nil),               // 32: model_express.p2p.ListSourcesResponse
-	(*GetMetadataRequest)(nil),                // 33: model_express.p2p.GetMetadataRequest
-	(*GetMetadataResponse)(nil),               // 34: model_express.p2p.GetMetadataResponse
-	(*UpdateStatusRequest)(nil),               // 35: model_express.p2p.UpdateStatusRequest
-	(*UpdateStatusResponse)(nil),              // 36: model_express.p2p.UpdateStatusResponse
-	(*DonorLeaseRequest)(nil),                 // 37: model_express.p2p.DonorLeaseRequest
-	(*DonorLeaseResponse)(nil),                // 38: model_express.p2p.DonorLeaseResponse
-	nil,                                       // 39: model_express.p2p.SourceIdentity.ExtraParametersEntry
-	nil,                                       // 40: model_express.p2p.WorkerMetadata.TopologyEntry
-	nil,                                       // 41: model_express.p2p.SourceInstanceRef.TopologyEntry
+	(*ActivateTensorReadRequest)(nil),         // 17: model_express.p2p.ActivateTensorReadRequest
+	(*ActivateTensorReadResponse)(nil),        // 18: model_express.p2p.ActivateTensorReadResponse
+	(*ReleaseTensorReadRequest)(nil),          // 19: model_express.p2p.ReleaseTensorReadRequest
+	(*ReleaseTensorReadResponse)(nil),         // 20: model_express.p2p.ReleaseTensorReadResponse
+	(*GetArtifactManifestHeaderRequest)(nil),  // 21: model_express.p2p.GetArtifactManifestHeaderRequest
+	(*GetArtifactManifestHeaderResponse)(nil), // 22: model_express.p2p.GetArtifactManifestHeaderResponse
+	(*GetArtifactManifestChunksRequest)(nil),  // 23: model_express.p2p.GetArtifactManifestChunksRequest
+	(*GetArtifactManifestChunksResponse)(nil), // 24: model_express.p2p.GetArtifactManifestChunksResponse
+	(*ArtifactChunkTransferDescriptor)(nil),   // 25: model_express.p2p.ArtifactChunkTransferDescriptor
+	(*PrepareArtifactChunkRequest)(nil),       // 26: model_express.p2p.PrepareArtifactChunkRequest
+	(*PrepareArtifactChunkResponse)(nil),      // 27: model_express.p2p.PrepareArtifactChunkResponse
+	(*ReleaseArtifactChunkRequest)(nil),       // 28: model_express.p2p.ReleaseArtifactChunkRequest
+	(*ReleaseArtifactChunkResponse)(nil),      // 29: model_express.p2p.ReleaseArtifactChunkResponse
+	(*PublishMetadataRequest)(nil),            // 30: model_express.p2p.PublishMetadataRequest
+	(*PublishMetadataResponse)(nil),           // 31: model_express.p2p.PublishMetadataResponse
+	(*SourceInstanceRef)(nil),                 // 32: model_express.p2p.SourceInstanceRef
+	(*ListSourcesRequest)(nil),                // 33: model_express.p2p.ListSourcesRequest
+	(*ListSourcesResponse)(nil),               // 34: model_express.p2p.ListSourcesResponse
+	(*GetMetadataRequest)(nil),                // 35: model_express.p2p.GetMetadataRequest
+	(*GetMetadataResponse)(nil),               // 36: model_express.p2p.GetMetadataResponse
+	(*UpdateStatusRequest)(nil),               // 37: model_express.p2p.UpdateStatusRequest
+	(*UpdateStatusResponse)(nil),              // 38: model_express.p2p.UpdateStatusResponse
+	(*DonorLeaseRequest)(nil),                 // 39: model_express.p2p.DonorLeaseRequest
+	(*DonorLeaseResponse)(nil),                // 40: model_express.p2p.DonorLeaseResponse
+	nil,                                       // 41: model_express.p2p.SourceIdentity.ExtraParametersEntry
+	nil,                                       // 42: model_express.p2p.WorkerMetadata.TopologyEntry
+	nil,                                       // 43: model_express.p2p.SourceInstanceRef.TopologyEntry
 }
 var file_p2p_proto_depIdxs = []int32{
 	1,  // 0: model_express.p2p.SourceIdentity.mx_source_type:type_name -> model_express.p2p.MxSourceType
 	0,  // 1: model_express.p2p.SourceIdentity.backend_framework:type_name -> model_express.p2p.BackendFramework
-	39, // 2: model_express.p2p.SourceIdentity.extra_parameters:type_name -> model_express.p2p.SourceIdentity.ExtraParametersEntry
+	41, // 2: model_express.p2p.SourceIdentity.extra_parameters:type_name -> model_express.p2p.SourceIdentity.ExtraParametersEntry
 	2,  // 3: model_express.p2p.TensorDescriptor.mem_type:type_name -> model_express.p2p.TensorMemoryType
 	6,  // 4: model_express.p2p.TensorSourceMetadata.tensors:type_name -> model_express.p2p.TensorDescriptor
 	1,  // 5: model_express.p2p.ArtifactManifest.mx_source_type:type_name -> model_express.p2p.MxSourceType
@@ -3560,7 +3697,7 @@ var file_p2p_proto_depIdxs = []int32{
 	11, // 7: model_express.p2p.ArtifactManifest.chunks:type_name -> model_express.p2p.ArtifactManifestChunk
 	6,  // 8: model_express.p2p.WorkerMetadata.tensors:type_name -> model_express.p2p.TensorDescriptor
 	3,  // 9: model_express.p2p.WorkerMetadata.status:type_name -> model_express.p2p.SourceStatus
-	40, // 10: model_express.p2p.WorkerMetadata.topology:type_name -> model_express.p2p.WorkerMetadata.TopologyEntry
+	42, // 10: model_express.p2p.WorkerMetadata.topology:type_name -> model_express.p2p.WorkerMetadata.TopologyEntry
 	8,  // 11: model_express.p2p.WorkerMetadata.tensor_source:type_name -> model_express.p2p.TensorSourceMetadata
 	7,  // 12: model_express.p2p.WorkerMetadata.artifact_source:type_name -> model_express.p2p.ArtifactSourceMetadata
 	6,  // 13: model_express.p2p.GetTensorManifestResponse.tensors:type_name -> model_express.p2p.TensorDescriptor
@@ -3569,45 +3706,47 @@ var file_p2p_proto_depIdxs = []int32{
 	10, // 16: model_express.p2p.GetArtifactManifestHeaderResponse.files:type_name -> model_express.p2p.ArtifactManifestFile
 	11, // 17: model_express.p2p.GetArtifactManifestChunksResponse.chunks:type_name -> model_express.p2p.ArtifactManifestChunk
 	11, // 18: model_express.p2p.PrepareArtifactChunkResponse.chunk:type_name -> model_express.p2p.ArtifactManifestChunk
-	23, // 19: model_express.p2p.PrepareArtifactChunkResponse.source:type_name -> model_express.p2p.ArtifactChunkTransferDescriptor
+	25, // 19: model_express.p2p.PrepareArtifactChunkResponse.source:type_name -> model_express.p2p.ArtifactChunkTransferDescriptor
 	11, // 20: model_express.p2p.ReleaseArtifactChunkResponse.chunk:type_name -> model_express.p2p.ArtifactManifestChunk
 	5,  // 21: model_express.p2p.PublishMetadataRequest.identity:type_name -> model_express.p2p.SourceIdentity
 	12, // 22: model_express.p2p.PublishMetadataRequest.worker:type_name -> model_express.p2p.WorkerMetadata
-	41, // 23: model_express.p2p.SourceInstanceRef.topology:type_name -> model_express.p2p.SourceInstanceRef.TopologyEntry
+	43, // 23: model_express.p2p.SourceInstanceRef.topology:type_name -> model_express.p2p.SourceInstanceRef.TopologyEntry
 	5,  // 24: model_express.p2p.ListSourcesRequest.identity:type_name -> model_express.p2p.SourceIdentity
 	3,  // 25: model_express.p2p.ListSourcesRequest.status_filter:type_name -> model_express.p2p.SourceStatus
-	30, // 26: model_express.p2p.ListSourcesResponse.instances:type_name -> model_express.p2p.SourceInstanceRef
+	32, // 26: model_express.p2p.ListSourcesResponse.instances:type_name -> model_express.p2p.SourceInstanceRef
 	12, // 27: model_express.p2p.GetMetadataResponse.worker:type_name -> model_express.p2p.WorkerMetadata
 	5,  // 28: model_express.p2p.GetMetadataResponse.identity:type_name -> model_express.p2p.SourceIdentity
 	3,  // 29: model_express.p2p.UpdateStatusRequest.status:type_name -> model_express.p2p.SourceStatus
 	5,  // 30: model_express.p2p.DonorLeaseRequest.identity:type_name -> model_express.p2p.SourceIdentity
 	4,  // 31: model_express.p2p.DonorLeaseRequest.action:type_name -> model_express.p2p.DonorLeaseAction
-	37, // 32: model_express.p2p.P2pService.DonorLease:input_type -> model_express.p2p.DonorLeaseRequest
-	28, // 33: model_express.p2p.P2pService.PublishMetadata:input_type -> model_express.p2p.PublishMetadataRequest
-	31, // 34: model_express.p2p.P2pService.ListSources:input_type -> model_express.p2p.ListSourcesRequest
-	33, // 35: model_express.p2p.P2pService.GetMetadata:input_type -> model_express.p2p.GetMetadataRequest
-	35, // 36: model_express.p2p.P2pService.UpdateStatus:input_type -> model_express.p2p.UpdateStatusRequest
+	39, // 32: model_express.p2p.P2pService.DonorLease:input_type -> model_express.p2p.DonorLeaseRequest
+	30, // 33: model_express.p2p.P2pService.PublishMetadata:input_type -> model_express.p2p.PublishMetadataRequest
+	33, // 34: model_express.p2p.P2pService.ListSources:input_type -> model_express.p2p.ListSourcesRequest
+	35, // 35: model_express.p2p.P2pService.GetMetadata:input_type -> model_express.p2p.GetMetadataRequest
+	37, // 36: model_express.p2p.P2pService.UpdateStatus:input_type -> model_express.p2p.UpdateStatusRequest
 	13, // 37: model_express.p2p.WorkerService.GetTensorManifest:input_type -> model_express.p2p.GetTensorManifestRequest
 	15, // 38: model_express.p2p.WorkerService.PrepareTensorRead:input_type -> model_express.p2p.PrepareTensorReadRequest
-	17, // 39: model_express.p2p.WorkerService.ReleaseTensorRead:input_type -> model_express.p2p.ReleaseTensorReadRequest
-	19, // 40: model_express.p2p.WorkerService.GetArtifactManifestHeader:input_type -> model_express.p2p.GetArtifactManifestHeaderRequest
-	21, // 41: model_express.p2p.WorkerService.GetArtifactManifestChunks:input_type -> model_express.p2p.GetArtifactManifestChunksRequest
-	24, // 42: model_express.p2p.WorkerService.PrepareArtifactChunk:input_type -> model_express.p2p.PrepareArtifactChunkRequest
-	26, // 43: model_express.p2p.WorkerService.ReleaseArtifactChunk:input_type -> model_express.p2p.ReleaseArtifactChunkRequest
-	38, // 44: model_express.p2p.P2pService.DonorLease:output_type -> model_express.p2p.DonorLeaseResponse
-	29, // 45: model_express.p2p.P2pService.PublishMetadata:output_type -> model_express.p2p.PublishMetadataResponse
-	32, // 46: model_express.p2p.P2pService.ListSources:output_type -> model_express.p2p.ListSourcesResponse
-	34, // 47: model_express.p2p.P2pService.GetMetadata:output_type -> model_express.p2p.GetMetadataResponse
-	36, // 48: model_express.p2p.P2pService.UpdateStatus:output_type -> model_express.p2p.UpdateStatusResponse
-	14, // 49: model_express.p2p.WorkerService.GetTensorManifest:output_type -> model_express.p2p.GetTensorManifestResponse
-	16, // 50: model_express.p2p.WorkerService.PrepareTensorRead:output_type -> model_express.p2p.PrepareTensorReadResponse
-	18, // 51: model_express.p2p.WorkerService.ReleaseTensorRead:output_type -> model_express.p2p.ReleaseTensorReadResponse
-	20, // 52: model_express.p2p.WorkerService.GetArtifactManifestHeader:output_type -> model_express.p2p.GetArtifactManifestHeaderResponse
-	22, // 53: model_express.p2p.WorkerService.GetArtifactManifestChunks:output_type -> model_express.p2p.GetArtifactManifestChunksResponse
-	25, // 54: model_express.p2p.WorkerService.PrepareArtifactChunk:output_type -> model_express.p2p.PrepareArtifactChunkResponse
-	27, // 55: model_express.p2p.WorkerService.ReleaseArtifactChunk:output_type -> model_express.p2p.ReleaseArtifactChunkResponse
-	44, // [44:56] is the sub-list for method output_type
-	32, // [32:44] is the sub-list for method input_type
+	17, // 39: model_express.p2p.WorkerService.ActivateTensorRead:input_type -> model_express.p2p.ActivateTensorReadRequest
+	19, // 40: model_express.p2p.WorkerService.ReleaseTensorRead:input_type -> model_express.p2p.ReleaseTensorReadRequest
+	21, // 41: model_express.p2p.WorkerService.GetArtifactManifestHeader:input_type -> model_express.p2p.GetArtifactManifestHeaderRequest
+	23, // 42: model_express.p2p.WorkerService.GetArtifactManifestChunks:input_type -> model_express.p2p.GetArtifactManifestChunksRequest
+	26, // 43: model_express.p2p.WorkerService.PrepareArtifactChunk:input_type -> model_express.p2p.PrepareArtifactChunkRequest
+	28, // 44: model_express.p2p.WorkerService.ReleaseArtifactChunk:input_type -> model_express.p2p.ReleaseArtifactChunkRequest
+	40, // 45: model_express.p2p.P2pService.DonorLease:output_type -> model_express.p2p.DonorLeaseResponse
+	31, // 46: model_express.p2p.P2pService.PublishMetadata:output_type -> model_express.p2p.PublishMetadataResponse
+	34, // 47: model_express.p2p.P2pService.ListSources:output_type -> model_express.p2p.ListSourcesResponse
+	36, // 48: model_express.p2p.P2pService.GetMetadata:output_type -> model_express.p2p.GetMetadataResponse
+	38, // 49: model_express.p2p.P2pService.UpdateStatus:output_type -> model_express.p2p.UpdateStatusResponse
+	14, // 50: model_express.p2p.WorkerService.GetTensorManifest:output_type -> model_express.p2p.GetTensorManifestResponse
+	16, // 51: model_express.p2p.WorkerService.PrepareTensorRead:output_type -> model_express.p2p.PrepareTensorReadResponse
+	18, // 52: model_express.p2p.WorkerService.ActivateTensorRead:output_type -> model_express.p2p.ActivateTensorReadResponse
+	20, // 53: model_express.p2p.WorkerService.ReleaseTensorRead:output_type -> model_express.p2p.ReleaseTensorReadResponse
+	22, // 54: model_express.p2p.WorkerService.GetArtifactManifestHeader:output_type -> model_express.p2p.GetArtifactManifestHeaderResponse
+	24, // 55: model_express.p2p.WorkerService.GetArtifactManifestChunks:output_type -> model_express.p2p.GetArtifactManifestChunksResponse
+	27, // 56: model_express.p2p.WorkerService.PrepareArtifactChunk:output_type -> model_express.p2p.PrepareArtifactChunkResponse
+	29, // 57: model_express.p2p.WorkerService.ReleaseArtifactChunk:output_type -> model_express.p2p.ReleaseArtifactChunkResponse
+	45, // [45:58] is the sub-list for method output_type
+	32, // [32:45] is the sub-list for method input_type
 	32, // [32:32] is the sub-list for extension type_name
 	32, // [32:32] is the sub-list for extension extendee
 	0,  // [0:32] is the sub-list for field type_name
@@ -3628,16 +3767,17 @@ func file_p2p_proto_init() {
 	file_p2p_proto_msgTypes[9].OneofWrappers = []any{}
 	file_p2p_proto_msgTypes[10].OneofWrappers = []any{}
 	file_p2p_proto_msgTypes[12].OneofWrappers = []any{}
-	file_p2p_proto_msgTypes[25].OneofWrappers = []any{}
-	file_p2p_proto_msgTypes[26].OneofWrappers = []any{}
-	file_p2p_proto_msgTypes[30].OneofWrappers = []any{}
+	file_p2p_proto_msgTypes[14].OneofWrappers = []any{}
+	file_p2p_proto_msgTypes[27].OneofWrappers = []any{}
+	file_p2p_proto_msgTypes[28].OneofWrappers = []any{}
+	file_p2p_proto_msgTypes[32].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_p2p_proto_rawDesc), len(file_p2p_proto_rawDesc)),
 			NumEnums:      5,
-			NumMessages:   37,
+			NumMessages:   39,
 			NumExtensions: 0,
 			NumServices:   2,
 		},
