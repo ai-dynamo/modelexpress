@@ -75,14 +75,17 @@ def test_nixl_transport_fetch_keeps_discovery_inside_adapter(monkeypatch):
     )
 
     discover = MagicMock(
-        return_value=SimpleNamespace(
-            worker_grpc_endpoint="worker:1234",
-            mx_source_id="source",
-            artifact_id="nixl-artifact",
-        )
+        return_value=[
+            SimpleNamespace(
+                worker_grpc_endpoint="worker:1234",
+                worker_id="worker-0",
+                mx_source_id="source",
+                artifact_id="nixl-artifact",
+            )
+        ]
     )
     transfer = MagicMock(return_value=artifact.discovery_header)
-    monkeypatch.setattr(module, "discover_artifact_source", discover)
+    monkeypatch.setattr(module, "discover_artifact_sources", discover)
     monkeypatch.setattr(module, "transfer_artifact_from_worker", transfer)
 
     result = NixlArtifactTransport(
@@ -93,7 +96,12 @@ def test_nixl_transport_fetch_keeps_discovery_inside_adapter(monkeypatch):
     assert result.transport == "nixl"
     assert result.header.artifact_id == "nixl-artifact"
     discover.assert_called_once_with(
-        mx_client, identity, worker_rank=None, node_rank=2, accelerator="cuda"
+        mx_client,
+        identity,
+        worker_rank=None,
+        node_rank=2,
+        accelerator="cuda",
+        shuffle=True,
     )
     transfer.assert_called_once_with(
         "worker:1234",
@@ -110,7 +118,7 @@ def test_nixl_transport_maps_discovery_miss(monkeypatch):
     artifact = _FakeArtifact()
     monkeypatch.setattr(
         module,
-        "discover_artifact_source",
+        "discover_artifact_sources",
         MagicMock(side_effect=LookupError("no source")),
     )
 
@@ -123,6 +131,97 @@ def test_nixl_transport_maps_discovery_miss(monkeypatch):
             p2p_pb2.SourceIdentity(),
             ArtifactTransportContext(),
         )
+
+
+def test_nixl_transport_fails_over_to_next_source_on_error(monkeypatch, caplog):
+    import grpc
+    import logging
+    import modelexpress.metadata.nixl_artifact_transport as module
+
+    class _ResourceExhaustedError(grpc.RpcError):
+        def code(self):
+            return grpc.StatusCode.RESOURCE_EXHAUSTED
+
+    artifact = _FakeArtifact()
+    header = p2p_pb2.GetArtifactManifestHeaderResponse(artifact_id="nixl-artifact")
+    source_1 = SimpleNamespace(
+        worker_grpc_endpoint="worker-1:1234",
+        worker_id="worker-1",
+        mx_source_id="source",
+        artifact_id="nixl-artifact",
+    )
+    source_2 = SimpleNamespace(
+        worker_grpc_endpoint="worker-2:1234",
+        worker_id="worker-2",
+        mx_source_id="source",
+        artifact_id="nixl-artifact",
+    )
+    monkeypatch.setattr(
+        module,
+        "discover_artifact_sources",
+        MagicMock(return_value=[source_1, source_2]),
+    )
+    transfer = MagicMock(side_effect=[_ResourceExhaustedError(), header])
+    monkeypatch.setattr(module, "transfer_artifact_from_worker", transfer)
+
+    with caplog.at_level(logging.WARNING, logger="modelexpress.metadata.nixl_artifact_transport"):
+        result = NixlArtifactTransport(
+            mx_client=object(),
+            nixl_manager=object(),
+        ).fetch(
+            artifact,
+            p2p_pb2.SourceIdentity(),
+            ArtifactTransportContext(),
+        )
+
+    assert result.header.artifact_id == "nixl-artifact"
+    assert transfer.call_count == 2
+    assert transfer.call_args_list[0].args[0] == "worker-1:1234"
+    assert transfer.call_args_list[1].args[0] == "worker-2:1234"
+    assert "failing over to next source" in caplog.text
+
+
+def test_nixl_transport_reports_resource_exhausted_when_all_sources_fail(monkeypatch):
+    import grpc
+    import modelexpress.metadata.nixl_artifact_transport as module
+
+    class _ResourceExhaustedError(grpc.RpcError):
+        def code(self):
+            return grpc.StatusCode.RESOURCE_EXHAUSTED
+
+    artifact = _FakeArtifact()
+    sources = [
+        SimpleNamespace(
+            worker_grpc_endpoint=f"worker-{i}:1234",
+            worker_id=f"worker-{i}",
+            mx_source_id="source",
+            artifact_id="nixl-artifact",
+        )
+        for i in range(2)
+    ]
+    monkeypatch.setattr(
+        module,
+        "discover_artifact_sources",
+        MagicMock(return_value=sources),
+    )
+    monkeypatch.setattr(
+        module,
+        "transfer_artifact_from_worker",
+        MagicMock(side_effect=_ResourceExhaustedError()),
+    )
+
+    with pytest.raises(ArtifactTransportUnavailable) as exc_info:
+        NixlArtifactTransport(
+            mx_client=object(),
+            nixl_manager=object(),
+        ).fetch(
+            artifact,
+            p2p_pb2.SourceIdentity(),
+            ArtifactTransportContext(),
+        )
+
+    assert exc_info.value.reason == "resource_exhausted"
+    assert "after trying 2 source(s)" in str(exc_info.value)
 
 
 def test_mooncake_transport_maps_cache_miss(monkeypatch):

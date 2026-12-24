@@ -44,6 +44,7 @@ from .artifact_transport import (
     ArtifactInstallStatus,
     ArtifactTransport,
     ArtifactTransportContext,
+    ArtifactTransportUnavailable,
     PublicationHandle,
 )
 from .mooncake_artifact_transport import MooncakeArtifactTransport
@@ -138,12 +139,29 @@ def install_artifacts(
                 compute_mx_source_id(identity),
                 identity.compile_config_digest,
             )
-        except Exception as exc:
+        except ArtifactTransportUnavailable as exc:
             log.warning(
-                "[Worker %s] Failed to install %s artifact %s: %s",
+                "[Worker %s] Failed to install %s artifact %s "
+                "(backend=%s reason=%s mx_source_id=%s): %s; "
+                "falling back to local compilation",
                 ctx.global_rank,
                 engine_label,
                 transfer.name,
+                backend,
+                exc.reason,
+                compute_mx_source_id(identity),
+                exc,
+            )
+        except Exception as exc:
+            log.warning(
+                "[Worker %s] Failed to install %s artifact %s "
+                "(backend=%s mx_source_id=%s): %s; "
+                "falling back to local compilation",
+                ctx.global_rank,
+                engine_label,
+                transfer.name,
+                backend,
+                compute_mx_source_id(identity),
                 exc,
             )
 
@@ -167,6 +185,16 @@ def _install_artifact_via_transports(
             state = _read_artifact_install_state(marker_path)
             disposition = transport.resolve_install_state(state)
             if disposition is ArtifactInstallDisposition.SKIP:
+                if state.status is ArtifactInstallStatus.FAILED:
+                    logger.warning(
+                        "[Worker %s] Skipping %s artifact %s because an earlier "
+                        "worker in this pod failed to install it (%s); "
+                        "falling back to local compilation",
+                        ctx.global_rank,
+                        state.transport or transport.name,
+                        transfer.name,
+                        state.error or "unknown error",
+                    )
                 return None, "marker"
             if disposition is ArtifactInstallDisposition.CACHED_MISS:
                 raise ArtifactCacheMiss(
@@ -195,6 +223,16 @@ def _install_artifact_via_transports(
         except ArtifactCacheMiss:
             _write_artifact_install_state(
                 marker_path, transport.state_after_cache_miss()
+            )
+            raise
+        except Exception as exc:
+            _write_artifact_install_state(
+                marker_path,
+                ArtifactInstallState(
+                    ArtifactInstallStatus.FAILED,
+                    transport=transport.name,
+                    error=str(exc),
+                ),
             )
             raise
 
@@ -650,6 +688,18 @@ def _read_artifact_install_state(marker_path: Path) -> ArtifactInstallState:
                 owner_starttime=starttime,
             )
 
+    if isinstance(value, dict) and value.get("status") == "failed":
+        transport = value.get("transport")
+        error = value.get("error")
+        if (transport is None or isinstance(transport, str)) and (
+            error is None or isinstance(error, str)
+        ):
+            return ArtifactInstallState(
+                ArtifactInstallStatus.FAILED,
+                transport=transport,
+                error=error,
+            )
+
     return ArtifactInstallState(ArtifactInstallStatus.ATTEMPTED)
 
 
@@ -664,6 +714,17 @@ def _write_artifact_install_state(
         if not state.artifact_id:
             raise ValueError("installed artifact state requires an artifact ID")
         _write_artifact_install_marker(marker_path, state.artifact_id)
+        return
+    if state.status is ArtifactInstallStatus.FAILED:
+        value = json.dumps(
+            {
+                "error": state.error or "",
+                "status": state.status.value,
+                "transport": state.transport or "",
+            },
+            sort_keys=True,
+        )
+        _write_marker_atomically(marker_path, value)
         return
     if (
         state.status is not ArtifactInstallStatus.MISS
