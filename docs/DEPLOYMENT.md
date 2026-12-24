@@ -1830,6 +1830,9 @@ required recovery after a failed live install.
 
 ### Automatic SGLang checkpoint fan-out (experimental)
 
+For Slurm launch commands, installation options and benchmark checks, see
+[Run SGLang benchmarks across TP sizes](guides/sglang-slurm/README.md).
+
 Enable `MX_CROSSTOP=1` on a dedicated Redis-backed MX server and on every
 SGLang main-model worker in a trusted campaign. The flag defaults to `0`.
 Use the MX loader with NIXL and the `INFERENCE` policy. Each replica needs
