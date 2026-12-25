@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import os
+import random
 import subprocess
 import tarfile
 import tempfile
@@ -51,13 +52,15 @@ from .worker_server import (
 
 logger = logging.getLogger("modelexpress.metadata.artifact_transfer")
 
+_DEFAULT_SOURCE_MAX_BUFFERS = 16
 _DEFAULT_MAX_INFLIGHT_CHUNKS = 4
 # Source-side leases are released and their buffers may be reused after this TTL.
 # Keep it longer than the target transfer timeout so normal transfers complete
 # and explicitly release leases before the source expires them.
 _DEFAULT_LEASE_TTL_SECONDS = 300.0
-_RESOURCE_EXHAUSTED_PREPARE_ATTEMPTS = 3
-_RESOURCE_EXHAUSTED_PREPARE_DELAY_SECONDS = 0.05
+_RESOURCE_EXHAUSTED_PREPARE_ATTEMPTS = 5
+_RESOURCE_EXHAUSTED_INITIAL_DELAY_SECONDS = 0.05
+_RESOURCE_EXHAUSTED_MAX_DELAY_SECONDS = 0.5
 _SKIPPED_ENTRY_PREVIEW = 5
 
 
@@ -480,7 +483,7 @@ def publish_artifact_source(
     worker_grpc_server: WorkerGrpcServer,
     worker_rank: int = 0,
     node_rank: int = 0,
-    max_inflight_chunks: int = _DEFAULT_MAX_INFLIGHT_CHUNKS,
+    max_inflight_chunks: int = _DEFAULT_SOURCE_MAX_BUFFERS,
     host: str | None = None,
     accelerator: str = "cuda",
 ) -> PublishedArtifactSource:
@@ -579,6 +582,114 @@ def publish_artifact_source(
     )
 
 
+def _iter_artifact_sources(
+    mx_client,
+    identity: p2p_pb2.SourceIdentity,
+    *,
+    worker_rank: int | None = None,
+    node_rank: int | None = None,
+    artifact_id: str = "",
+    accelerator: str = "",
+    shuffle: bool = False,
+):
+    policy = resolve_policy()
+    if blocks_selection(policy):
+        raise LookupError("required artifact source topology is unknown")
+    sources = mx_client.list_sources(
+        identity=identity,
+        status_filter=p2p_pb2.SOURCE_STATUS_READY,
+    )
+    candidates = [
+        source
+        for source in sources.instances
+        if (worker_rank is None or source.worker_rank == worker_rank)
+        and accelerators_compatible(
+            accelerator,
+            source.accelerator,
+            mx_source_type=identity.mx_source_type,
+        )
+    ]
+    warn_if_no_domain_match(candidates, policy, worker_rank)
+    if shuffle and len(candidates) > 1:
+        random.shuffle(candidates)
+    found_any = False
+    last_metadata_error: Exception | None = None
+    for source in apply_policy(candidates, policy):
+        try:
+            metadata = mx_client.get_metadata(source.mx_source_id, source.worker_id)
+        except Exception as exc:
+            last_metadata_error = exc
+            logger.warning(
+                "Failed to fetch artifact metadata for source worker %s: %s; "
+                "skipping candidate",
+                source.worker_id,
+                exc,
+            )
+            continue
+        if not metadata.found:
+            continue
+        worker = metadata.worker
+        if policy is not None and policy.required and not in_domain(worker, policy):
+            continue
+        if worker.WhichOneof("source_payload") != "artifact_source":
+            continue
+        if not accelerators_compatible(
+            accelerator,
+            worker.accelerator,
+            mx_source_type=identity.mx_source_type,
+        ):
+            continue
+        if node_rank is not None and worker.artifact_source.node_rank != node_rank:
+            continue
+        if not worker.worker_grpc_endpoint:
+            continue
+        published_artifact_id = worker.artifact_source.artifact_id
+        if artifact_id and published_artifact_id != artifact_id:
+            continue
+        found_any = True
+        yield ArtifactSourceEndpoint(
+            mx_source_id=metadata.mx_source_id,
+            worker_id=metadata.worker_id,
+            worker_rank=worker.worker_rank,
+            worker_grpc_endpoint=worker.worker_grpc_endpoint,
+            artifact_id=published_artifact_id,
+        )
+    if not found_any and last_metadata_error is not None:
+        raise last_metadata_error
+
+
+def discover_artifact_sources(
+    mx_client,
+    identity: p2p_pb2.SourceIdentity,
+    *,
+    worker_rank: int | None = None,
+    node_rank: int | None = None,
+    artifact_id: str = "",
+    accelerator: str = "",
+    shuffle: bool = True,
+) -> list[ArtifactSourceEndpoint]:
+    """Find all ready engine artifact sources ordered by topology policy.
+
+    When ``shuffle`` is enabled (the default), candidates are shuffled before
+    applying topology policy so same-domain sources stay ahead of cross-domain
+    sources while spreading concurrent targets evenly within each tier.
+    """
+    endpoints = list(
+        _iter_artifact_sources(
+            mx_client,
+            identity,
+            worker_rank=worker_rank,
+            node_rank=node_rank,
+            artifact_id=artifact_id,
+            accelerator=accelerator,
+            shuffle=shuffle,
+        )
+    )
+    if not endpoints:
+        raise LookupError("no ready artifact source found")
+    return endpoints
+
+
 def discover_artifact_source(
     mx_client,
     identity: p2p_pb2.SourceIdentity,
@@ -600,54 +711,21 @@ def discover_artifact_source(
     Transfer-domain policy filters source refs before fetching metadata and
     rechecks required domains on the fetched worker.
     """
-    policy = resolve_policy()
-    if blocks_selection(policy):
-        raise LookupError("required artifact source topology is unknown")
-    sources = mx_client.list_sources(
-        identity=identity,
-        status_filter=p2p_pb2.SOURCE_STATUS_READY,
+    endpoint = next(
+        _iter_artifact_sources(
+            mx_client,
+            identity,
+            worker_rank=worker_rank,
+            node_rank=node_rank,
+            artifact_id=artifact_id,
+            accelerator=accelerator,
+            shuffle=False,
+        ),
+        None,
     )
-    candidates = [
-        source
-        for source in sources.instances
-        if (worker_rank is None or source.worker_rank == worker_rank)
-        and accelerators_compatible(
-            accelerator,
-            source.accelerator,
-            mx_source_type=identity.mx_source_type,
-        )
-    ]
-    warn_if_no_domain_match(candidates, policy, worker_rank)
-    for source in apply_policy(candidates, policy):
-        metadata = mx_client.get_metadata(source.mx_source_id, source.worker_id)
-        if not metadata.found:
-            continue
-        worker = metadata.worker
-        if policy is not None and policy.required and not in_domain(worker, policy):
-            continue
-        if worker.WhichOneof("source_payload") != "artifact_source":
-            continue
-        if not accelerators_compatible(
-            accelerator,
-            worker.accelerator,
-            mx_source_type=identity.mx_source_type,
-        ):
-            continue
-        if node_rank is not None and worker.artifact_source.node_rank != node_rank:
-            continue
-        if not worker.worker_grpc_endpoint:
-            continue
-        published_artifact_id = worker.artifact_source.artifact_id
-        if artifact_id and published_artifact_id != artifact_id:
-            continue
-        return ArtifactSourceEndpoint(
-            mx_source_id=metadata.mx_source_id,
-            worker_id=metadata.worker_id,
-            worker_rank=worker.worker_rank,
-            worker_grpc_endpoint=worker.worker_grpc_endpoint,
-            artifact_id=published_artifact_id,
-        )
-    raise LookupError("no ready artifact source found")
+    if endpoint is None:
+        raise LookupError("no ready artifact source found")
+    return endpoint
 
 
 def _cache_artifact_transfer(
@@ -682,7 +760,7 @@ class NixlArtifactChunkManager:
     def __init__(
         self,
         nixl_manager: NixlTransferManager,
-        max_buffers: int = _DEFAULT_MAX_INFLIGHT_CHUNKS,
+        max_buffers: int = _DEFAULT_SOURCE_MAX_BUFFERS,
         lease_ttl_seconds: float = _DEFAULT_LEASE_TTL_SECONDS,
     ):
         if max_buffers <= 0:
@@ -876,6 +954,24 @@ def transfer_artifact_from_worker(
                     batch,
                     channel=channel,
                 )
+                released_leases: set[str] = set()
+                release_lock = threading.Lock()
+
+                def _release_once(
+                    response: p2p_pb2.PrepareArtifactChunkResponse,
+                ) -> None:
+                    with release_lock:
+                        if response.lease_id in released_leases:
+                            return
+                        released_leases.add(response.lease_id)
+                    _release_prepared_chunk(
+                        endpoint,
+                        mx_source_id,
+                        header.artifact_id,
+                        response,
+                        channel=channel,
+                    )
+
                 try:
                     if not remote_agent_name:
                         remote_agent_name = nixl_manager.add_remote_agent(
@@ -888,15 +984,11 @@ def transfer_artifact_from_worker(
                         prepared,
                         target_slots,
                         timeout,
+                        release_fn=_release_once,
                     )
                 finally:
-                    _release_prepared_chunks(
-                        endpoint,
-                        mx_source_id,
-                        header.artifact_id,
-                        prepared,
-                        channel=channel,
-                    )
+                    for response in prepared:
+                        _release_once(response)
                 next_chunk += len(prepared)
         except Exception:
             _cleanup_target_files(target_files)
@@ -926,6 +1018,7 @@ def _transfer_prepared_batch(
     prepared: list[p2p_pb2.PrepareArtifactChunkResponse],
     target_slots: list[_TargetBufferSlot],
     timeout: float,
+    release_fn=None,
 ) -> None:
     first_error: Exception | None = None
     with futures.ThreadPoolExecutor(max_workers=len(prepared)) as executor:
@@ -938,6 +1031,7 @@ def _transfer_prepared_batch(
                 response,
                 target_slots[index],
                 timeout,
+                release_fn,
             )
             for index, response in enumerate(prepared)
         ]
@@ -958,16 +1052,21 @@ def _transfer_prepared_chunk(
     response: p2p_pb2.PrepareArtifactChunkResponse,
     target_slot: _TargetBufferSlot,
     timeout: float,
+    release_fn=None,
 ) -> None:
-    nixl_manager.receive_dram_into_buffer(
-        remote_agent_name=remote_agent_name,
-        remote_addr=response.source.addr,
-        local_buffer=target_slot.buffer,
-        size=response.source.length,
-        remote_device_id=response.source.device_id,
-        remote_mem_type=NIXL_DRAM_MEM_TYPE,
-        timeout_seconds=timeout,
-    )
+    try:
+        nixl_manager.receive_dram_into_buffer(
+            remote_agent_name=remote_agent_name,
+            remote_addr=response.source.addr,
+            local_buffer=target_slot.buffer,
+            size=response.source.length,
+            remote_device_id=response.source.device_id,
+            remote_mem_type=NIXL_DRAM_MEM_TYPE,
+            timeout_seconds=timeout,
+        )
+    finally:
+        if release_fn is not None:
+            release_fn(response)
     tensor = target_slot.buffer.narrow(0, 0, int(response.source.length))
     _verify_and_write_chunk(files, response.chunk, tensor)
 
@@ -1199,6 +1298,7 @@ def _prepare_chunk_batch(
 ) -> list[p2p_pb2.PrepareArtifactChunkResponse]:
     prepared: list[p2p_pb2.PrepareArtifactChunkResponse] = []
     resource_exhausted_attempts = 0
+    delay = _RESOURCE_EXHAUSTED_INITIAL_DELAY_SECONDS
     while len(prepared) < len(chunks):
         chunk = chunks[len(prepared)]
         try:
@@ -1211,6 +1311,7 @@ def _prepare_chunk_batch(
             )
             prepared.append(response)
             resource_exhausted_attempts = 0
+            delay = _RESOURCE_EXHAUSTED_INITIAL_DELAY_SECONDS
         except Exception as exc:
             if _is_resource_exhausted(exc):
                 if prepared:
@@ -1218,7 +1319,8 @@ def _prepare_chunk_batch(
                 resource_exhausted_attempts += 1
                 if resource_exhausted_attempts >= _RESOURCE_EXHAUSTED_PREPARE_ATTEMPTS:
                     raise
-                time.sleep(_RESOURCE_EXHAUSTED_PREPARE_DELAY_SECONDS)
+                time.sleep(delay * random.uniform(0.5, 1.0))
+                delay = min(delay * 2.0, _RESOURCE_EXHAUSTED_MAX_DELAY_SECONDS)
                 continue
             _release_prepared_chunks(
                 endpoint, mx_source_id, artifact_id, prepared, channel=channel
@@ -1234,6 +1336,29 @@ def _is_resource_exhausted(exc: Exception) -> bool:
     )
 
 
+def _release_prepared_chunk(
+    endpoint: str,
+    mx_source_id: str,
+    artifact_id: str,
+    response: p2p_pb2.PrepareArtifactChunkResponse,
+    channel: grpc.Channel | None = None,
+) -> None:
+    try:
+        release_artifact_chunk(
+            endpoint,
+            mx_source_id=mx_source_id,
+            artifact_id=artifact_id,
+            lease_id=response.lease_id,
+            channel=channel,
+        )
+    except Exception:
+        logger.warning(
+            "Failed to release prepared artifact chunk lease %s",
+            response.lease_id,
+            exc_info=True,
+        )
+
+
 def _release_prepared_chunks(
     endpoint: str,
     mx_source_id: str,
@@ -1242,20 +1367,13 @@ def _release_prepared_chunks(
     channel: grpc.Channel | None = None,
 ) -> None:
     for response in prepared:
-        try:
-            release_artifact_chunk(
-                endpoint,
-                mx_source_id=mx_source_id,
-                artifact_id=artifact_id,
-                lease_id=response.lease_id,
-                channel=channel,
-            )
-        except Exception:
-            logger.warning(
-                "Failed to release prepared artifact chunk lease %s",
-                response.lease_id,
-                exc_info=True,
-            )
+        _release_prepared_chunk(
+            endpoint,
+            mx_source_id,
+            artifact_id,
+            response,
+            channel=channel,
+        )
 
 
 def _prepare_target_files(files) -> None:

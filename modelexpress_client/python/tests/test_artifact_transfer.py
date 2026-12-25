@@ -98,7 +98,7 @@ def test_transfer_artifact_from_worker_reconstructs_file_and_releases_leases(tmp
     assert target_nixl.registered_sizes == [5, 5, 5, 5]
     assert target_nixl.deregistered_count == 4
     assert not chunk_manager.leases
-    assert chunk_manager.released_chunks == [0, 1, 2, 3]
+    assert sorted(chunk_manager.released_chunks) == [0, 1, 2, 3]
 
 
 def test_transfer_artifact_from_worker_reuses_one_channel(tmp_path, monkeypatch):
@@ -592,7 +592,7 @@ def test_transfer_artifact_from_worker_retries_after_source_buffer_exhaustion(
     assert artifact_file.read_bytes() == b"0123456789abcdef"
     assert not chunk_manager.leases
     assert chunk_manager.max_observed_active == 2
-    assert chunk_manager.released_chunks == [0, 1, 2, 3]
+    assert sorted(chunk_manager.released_chunks) == [0, 1, 2, 3]
 
 
 def test_transfer_artifact_from_worker_cleans_partial_files_on_checksum_error(tmp_path):
@@ -1163,7 +1163,7 @@ def test_tarred_artifact_transfer_splits_transfer_and_install(tmp_path, caplog):
         tmp_path / "target-bundle" / "artifact.tar"
     ).resolve()
     assert not chunk_manager.leases
-    assert chunk_manager.released_chunks == [
+    assert sorted(chunk_manager.released_chunks) == [
         chunk.chunk_index for chunk in bundle.manifest.chunks
     ]
     assert "[TIMING] Artifact prepare complete: name=torch_compile_cache" in caplog.text
@@ -2115,3 +2115,182 @@ class _FakeWorkerGrpcServer:
     def stop(self, grace: float = 5.0):
         del grace
         self.stopped = True
+
+
+def test_source_chunk_manager_defaults_to_16_buffers():
+    manager = artifact_transfer_module.NixlArtifactChunkManager(MagicMock())
+    assert manager._max_buffers == 16
+    assert artifact_transfer_module._DEFAULT_MAX_INFLIGHT_CHUNKS == 4
+
+
+def test_transfer_releases_source_lease_before_verify_and_write(tmp_path, monkeypatch):
+    artifact_file = tmp_path / "cache.bin"
+    artifact_file.write_bytes(b"0123456789abcdef")
+    manifest = build_artifact_manifest(
+        tmp_path,
+        chunk_size=8,
+        mx_source_type=p2p_pb2.MX_SOURCE_TYPE_TORCH_COMPILE_CACHE,
+    )
+    artifact_id = artifact_manifest_id(manifest)
+    source_bytes_by_path = {
+        file.path: artifact_file.read_bytes()
+        for file in manifest.files
+    }
+    chunk_manager = _FakeArtifactChunkManager(source_bytes_by_path)
+    target_nixl = _FakeTargetNixlManager(chunk_manager)
+    servicer = WorkerServiceServicer(
+        tensor_protos=[],
+        mx_source_id="source-123",
+        artifact_manifests={artifact_id: manifest},
+        artifact_chunk_manager=chunk_manager,
+        metadata_endpoint="127.0.0.1:5555",
+        agent_name="source-agent",
+        worker_rank=0,
+    )
+    server, port = _start_server(servicer)
+
+    original_verify = artifact_transfer_module._verify_and_write_chunk
+    released_before_write: list[bool] = []
+
+    def spy_verify(files, chunk, tensor):
+        released_before_write.append(chunk.chunk_index in chunk_manager.released_chunks)
+        return original_verify(files, chunk, tensor)
+
+    monkeypatch.setattr(artifact_transfer_module, "_verify_and_write_chunk", spy_verify)
+
+    try:
+        transfer_artifact_from_worker(
+            f"127.0.0.1:{port}",
+            mx_source_id="source-123",
+            artifact_id=artifact_id,
+            nixl_manager=target_nixl,
+            timeout=1.0,
+            max_inflight_chunks=2,
+        )
+    finally:
+        server.stop(grace=None)
+
+    assert released_before_write == [True, True]
+    assert not chunk_manager.leases
+
+
+def test_prepare_chunk_batch_backs_off_exponentially(monkeypatch):
+    class _ResourceExhaustedError(grpc.RpcError):
+        def code(self):
+            return grpc.StatusCode.RESOURCE_EXHAUSTED
+
+    chunk = p2p_pb2.ArtifactManifestChunk(
+        chunk_index=0, file_index=0, file_offset=0, length=4, checksum="00000000"
+    )
+    ok_response = p2p_pb2.PrepareArtifactChunkResponse(
+        mx_source_id="src", artifact_id="art", lease_id="lease-0", chunk=chunk
+    )
+    attempts = 0
+
+    def fake_prepare(*args, **kwargs):
+        nonlocal attempts
+        del args, kwargs
+        attempts += 1
+        if attempts < 5:
+            raise _ResourceExhaustedError()
+        return ok_response, 0
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(artifact_transfer_module, "prepare_artifact_chunk", fake_prepare)
+    monkeypatch.setattr(artifact_transfer_module.time, "sleep", sleeps.append)
+    monkeypatch.setattr(artifact_transfer_module.random, "uniform", lambda _a, _b: 1.0)
+
+    prepared = artifact_transfer_module._prepare_chunk_batch(
+        "127.0.0.1:1234",
+        "src",
+        "art",
+        [chunk],
+    )
+
+    assert prepared == [ok_response]
+    assert attempts == 5
+    assert sleeps == [0.05, 0.1, 0.2, 0.4]
+
+
+def test_prepare_chunk_batch_raises_after_max_attempts(monkeypatch):
+    class _ResourceExhaustedError(grpc.RpcError):
+        def code(self):
+            return grpc.StatusCode.RESOURCE_EXHAUSTED
+
+    chunk = p2p_pb2.ArtifactManifestChunk(
+        chunk_index=0, file_index=0, file_offset=0, length=4, checksum="00000000"
+    )
+    sleeps: list[float] = []
+    prepare_mock = MagicMock(side_effect=_ResourceExhaustedError())
+
+    monkeypatch.setattr(artifact_transfer_module, "prepare_artifact_chunk", prepare_mock)
+    monkeypatch.setattr(artifact_transfer_module.time, "sleep", sleeps.append)
+    monkeypatch.setattr(artifact_transfer_module.random, "uniform", lambda _a, _b: 1.0)
+
+    with pytest.raises(_ResourceExhaustedError):
+        artifact_transfer_module._prepare_chunk_batch(
+            "127.0.0.1:1234",
+            "src",
+            "art",
+            [chunk],
+        )
+
+    assert prepare_mock.call_count == artifact_transfer_module._RESOURCE_EXHAUSTED_PREPARE_ATTEMPTS
+    assert sleeps == [0.05, 0.1, 0.2, 0.4]
+
+
+def test_discover_artifact_sources_shuffles_within_topology_tier(monkeypatch):
+    _artifact_topology_policy(monkeypatch, enforcement="preferred")
+    cross = _artifact_topology_source("cross", {"site": "site-b"})
+    same_a = _artifact_topology_source("same-a", {"site": "site-a"})
+    same_b = _artifact_topology_source("same-b", {"site": "site-a"})
+    client, identity = _artifact_discovery_client([cross, same_a, same_b])
+
+    monkeypatch.setattr(
+        artifact_transfer_module.random,
+        "shuffle",
+        lambda items: items.reverse(),
+    )
+
+    sources = artifact_transfer_module.discover_artifact_sources(
+        client, identity, shuffle=True
+    )
+
+    assert [source.worker_id for source in sources] == ["same-b", "same-a", "cross"]
+
+
+def test_discover_artifact_sources_preserves_usable_source_when_metadata_fails(
+    monkeypatch,
+):
+    monkeypatch.delenv("MX_P2P_TOPOLOGY_DOMAIN", raising=False)
+    good = _artifact_topology_source("good", {})
+    broken = _artifact_topology_source("broken", {})
+    client, identity = _artifact_discovery_client([good, broken])
+    original_get_metadata = client.get_metadata.side_effect
+
+    def get_metadata(mx_source_id, worker_id):
+        if worker_id == "broken":
+            raise RuntimeError("metadata rpc failed")
+        return original_get_metadata(mx_source_id, worker_id)
+
+    client.get_metadata.side_effect = get_metadata
+
+    sources = artifact_transfer_module.discover_artifact_sources(
+        client, identity, shuffle=False
+    )
+
+    assert [source.worker_id for source in sources] == ["good"]
+
+
+def test_discover_artifact_sources_raises_metadata_error_when_no_usable_source(
+    monkeypatch,
+):
+    monkeypatch.delenv("MX_P2P_TOPOLOGY_DOMAIN", raising=False)
+    broken = _artifact_topology_source("broken", {})
+    client, identity = _artifact_discovery_client([broken])
+    client.get_metadata.side_effect = RuntimeError("metadata rpc failed")
+
+    with pytest.raises(RuntimeError, match="metadata rpc failed"):
+        artifact_transfer_module.discover_artifact_sources(
+            client, identity, shuffle=False
+        )
