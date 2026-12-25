@@ -364,13 +364,27 @@ SGLANG_KERNEL_CACHE_SOURCE_TYPES = [
     p2p_pb2.MX_SOURCE_TYPE_CUTE_DSL_CACHE,
     p2p_pb2.MX_SOURCE_TYPE_FLASHINFER_CACHE,
 ]
+ALL_SGLANG_CACHE_SOURCE_TYPES = [
+    p2p_pb2.MX_SOURCE_TYPE_TORCH_COMPILE_CACHE,
+    p2p_pb2.MX_SOURCE_TYPE_TVM_FFI_CACHE,
+    *SGLANG_KERNEL_CACHE_SOURCE_TYPES,
+]
 
 
-def _sglang_kernel_cache_identity(monkeypatch, source_type, digest):
+def _sglang_kernel_cache_identity(
+    monkeypatch,
+    source_type,
+    digest,
+    *,
+    tensor_parallel_size=0,
+    pipeline_parallel_size=0,
+    expert_parallel_size=0,
+):
     monkeypatch.setattr(artifacts, "_sglang_version", lambda: "0.5.13")
     for name, value in (
         ("triton_version", "3.4.0"),
         ("triton_key", "triton-key"),
+        ("tvm_ffi_version", "0.1.6"),
         ("deep_gemm_jit_key", "deep-gemm-key"),
         ("tilelang_version", "0.1.6"),
         ("cutlass_dsl_version", "4.2.0"),
@@ -387,6 +401,9 @@ def _sglang_kernel_cache_identity(monkeypatch, source_type, digest):
         identity=p2p_pb2.SourceIdentity(
             model_name="test/model",
             backend_framework=p2p_pb2.BACKEND_FRAMEWORK_SGLANG,
+            tensor_parallel_size=tensor_parallel_size,
+            pipeline_parallel_size=pipeline_parallel_size,
+            expert_parallel_size=expert_parallel_size,
         ),
     )
     return artifacts._artifact_identity(ctx, source_type)
@@ -410,6 +427,39 @@ def test_sglang_kernel_cache_identity_without_digest_keeps_existing_source_id(mo
 
     assert identity.compile_config_digest == ""
     assert compute_mx_source_id(identity) == compute_mx_source_id(without_field)
+
+
+@pytest.mark.parametrize("source_type", ALL_SGLANG_CACHE_SOURCE_TYPES)
+@pytest.mark.parametrize(
+    ("field", "value_a", "value_b"),
+    [
+        ("tensor_parallel_size", 4, 8),
+        ("pipeline_parallel_size", 1, 2),
+        ("expert_parallel_size", 1, 4),
+    ],
+)
+def test_sglang_cache_identity_partitions_by_parallel_sizes(
+    monkeypatch, source_type, field, value_a, value_b
+):
+    base = {
+        "tensor_parallel_size": 4,
+        "pipeline_parallel_size": 1,
+        "expert_parallel_size": 1,
+    }
+    first = _sglang_kernel_cache_identity(
+        monkeypatch, source_type, None, **{**base, field: value_a}
+    )
+    second = _sglang_kernel_cache_identity(
+        monkeypatch, source_type, None, **{**base, field: value_b}
+    )
+    repeat = _sglang_kernel_cache_identity(
+        monkeypatch, source_type, None, **{**base, field: value_a}
+    )
+
+    assert getattr(first, field) == value_a
+    assert getattr(second, field) == value_b
+    assert compute_mx_source_id(first) != compute_mx_source_id(second)
+    assert compute_mx_source_id(first) == compute_mx_source_id(repeat)
 
 
 @pytest.mark.parametrize("configured", [None, "", " ", "http://custom/ready"])
