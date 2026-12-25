@@ -422,7 +422,7 @@ touched.
 | `mx_nixl_data_plane_errors_total` | Counter | `scheme`, `kind` |
 | `mx_nixl_receive_total` | Counter | `scheme`, `result` |
 | `mx_load_seconds` | Histogram | `engine`, `model`, `model_role`, `scheme`, `outcome` |
-| `mx_load_phase_seconds` | Histogram | `engine`, `model`, `phase`, `scheme` |
+| `mx_load_phase_seconds` | Histogram | `engine`, `model`, `model_role`, `phase`, `scheme` |
 | `mx_artifact_install_step_seconds` | Histogram | `artifact`, `archive`, `step`, `scheme` |
 | `mx_artifact_install_bytes_total` | Counter | `artifact`, `archive`, `scheme` |
 

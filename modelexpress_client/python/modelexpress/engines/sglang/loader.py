@@ -263,17 +263,18 @@ class MxModelLoader:
         return model.eval()
 
     def _run_nixl_load(self, model: nn.Module, ctx: LoadContext) -> nn.Module:
-        is_main = ctx.p2p_role == "main"
+        model_role = ctx.p2p_role
+        is_main = model_role == "main"
         # No model_init phase here, unlike vLLM: SGLang builds the module and
         # hands it in, so there is no initialization inside this window to time.
         # The phases still partition the load; this load simply has three.
         if is_main:
             with selection_metrics.time_load_phase(
-                "sglang", ctx.identity.model_name, "artifact_install"
+                "sglang", ctx.identity.model_name, model_role, "artifact_install"
             ):
                 install_sglang_cache_artifacts(ctx)
         with selection_metrics.time_load_phase(
-            "sglang", ctx.identity.model_name, "chain"
+            "sglang", ctx.identity.model_name, model_role, "chain"
         ):
             model = self._run_load_strategy_chain(model, ctx)
 
@@ -285,7 +286,7 @@ class MxModelLoader:
             _nixl_managers.pop(key, None)
         if is_main:
             with selection_metrics.time_load_phase(
-                "sglang", ctx.identity.model_name, "publish"
+                "sglang", ctx.identity.model_name, model_role, "publish"
             ):
                 schedule_sglang_cache_artifact_publish(ctx)
         return model

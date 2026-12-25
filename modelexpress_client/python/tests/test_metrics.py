@@ -67,7 +67,7 @@ _RECORDERS = [
     ("record_nixl_error", ("timeout",)),
     ("record_nixl_receive", ("complete",)),
     ("observe_load_seconds", ("vllm", "Qwen/Qwen3.5-0.8B", "main", "success", 12.0)),
-    ("observe_load_phase_seconds", ("vllm", "Qwen/Qwen3.5-0.8B", "chain", 4.0)),
+    ("observe_load_phase_seconds", ("vllm", "Qwen/Qwen3.5-0.8B", "main", "chain", 4.0)),
     (
         "observe_artifact_install_step_seconds",
         ("torch_compile_cache", "primary", "extract", 2.0),
@@ -1107,12 +1107,12 @@ def test_a_phase_that_raises_is_still_recorded(monkeypatch):
     """
     collector = _fresh_collector(monkeypatch)
     with pytest.raises(RuntimeError):
-        with collector.time_load_phase("vllm", "test-model", "model_init"):
+        with collector.time_load_phase("vllm", "test-model", "main", "model_init"):
             raise RuntimeError("boom")
 
     exposition = _exposition(collector)
     assert (
-        'mx_load_phase_seconds_count{engine="vllm",model="test-model",phase="model_init",scheme=""} 1.0'
+        'mx_load_phase_seconds_count{engine="vllm",model="test-model",model_role="main",phase="model_init",scheme=""} 1.0'
         in exposition
     ), exposition
 
@@ -1129,12 +1129,14 @@ def test_phases_partition_the_load(monkeypatch):
     collector = _fresh_collector(monkeypatch)
     with collector.time_load("vllm", "test-model", "main"):
         for phase in ("artifact_install", "model_init", "chain", "publish"):
-            with collector.time_load_phase("vllm", "test-model", phase):
+            with collector.time_load_phase("vllm", "test-model", "main", phase):
                 time.sleep(0.002)
 
     exposition = _exposition(collector)
-    total = _sum_for(exposition, "mx_load_seconds", engine="vllm")
-    phases = _sum_for(exposition, "mx_load_phase_seconds", engine="vllm")
+    total = _sum_for(exposition, "mx_load_seconds", engine="vllm", model_role="main")
+    phases = _sum_for(
+        exposition, "mx_load_phase_seconds", engine="vllm", model_role="main"
+    )
 
     assert phases > 0, exposition
     assert phases <= total, (
@@ -1155,6 +1157,87 @@ def test_load_labels_are_closed_enums(monkeypatch):
     assert "some-fork" not in exposition, exposition
 
 
+def test_load_phase_labels_are_closed_enums(monkeypatch):
+    """Unknown engine and model_role clamp to `other` on phase timings."""
+    collector = _fresh_collector(monkeypatch)
+    collector.observe_load_phase_seconds("some-fork", "m", "speculative", "chain", 2.0)
+
+    exposition = _exposition(collector)
+    assert (
+        'mx_load_phase_seconds_count{engine="other",model="m",model_role="other",phase="chain",scheme=""} 1.0'
+        in exposition
+    ), exposition
+    assert "some-fork" not in exposition, exposition
+    assert "speculative" not in exposition, exposition
+
+
+def test_load_phase_separates_main_and_draft_for_same_model(monkeypatch):
+    """Draft phases sharing a model name must not mix into main series."""
+    collector = _fresh_collector(monkeypatch)
+    collector.observe_load_phase_seconds("vllm", "org/shared", "main", "chain", 10.0)
+    collector.observe_load_phase_seconds("vllm", "org/shared", "draft", "chain", 1.5)
+    collector.observe_load_phase_seconds(
+        "vllm", "org/shared", "main", "model_init", 2.0
+    )
+    collector.observe_load_phase_seconds(
+        "vllm", "org/shared", "draft", "model_init", 0.25
+    )
+
+    exposition = _exposition(collector)
+    assert (
+        'mx_load_phase_seconds_count{engine="vllm",model="org/shared",model_role="main",phase="chain",scheme=""} 1.0'
+        in exposition
+    ), exposition
+    assert (
+        'mx_load_phase_seconds_count{engine="vllm",model="org/shared",model_role="draft",phase="chain",scheme=""} 1.0'
+        in exposition
+    ), exposition
+    assert (
+        _sum_for(
+            exposition,
+            "mx_load_phase_seconds",
+            engine="vllm",
+            model="org/shared",
+            model_role="main",
+            phase="chain",
+        )
+        == 10.0
+    )
+    assert (
+        _sum_for(
+            exposition,
+            "mx_load_phase_seconds",
+            engine="vllm",
+            model="org/shared",
+            model_role="draft",
+            phase="chain",
+        )
+        == 1.5
+    )
+    assert (
+        _sum_for(
+            exposition,
+            "mx_load_phase_seconds",
+            engine="vllm",
+            model="org/shared",
+            model_role="main",
+            phase="model_init",
+        )
+        == 2.0
+    )
+    assert (
+        _sum_for(
+            exposition,
+            "mx_load_phase_seconds",
+            engine="vllm",
+            model="org/shared",
+            model_role="draft",
+            phase="model_init",
+        )
+        == 0.25
+    )
+
+
 def test_an_unknown_phase_is_dropped_not_clamped(monkeypatch):
     """Folding a stray phase into a real one inflates that phase's total.
 
@@ -1162,7 +1245,7 @@ def test_an_unknown_phase_is_dropped_not_clamped(monkeypatch):
     missing: a wrong number that reads as a right one.
     """
     collector = _fresh_collector(monkeypatch)
-    collector.observe_load_phase_seconds("vllm", "m", "not_a_phase", 5.0)
+    collector.observe_load_phase_seconds("vllm", "m", "main", "not_a_phase", 5.0)
 
     exposition = _exposition(collector)
     assert "not_a_phase" not in exposition, exposition
@@ -1218,11 +1301,11 @@ def test_load_timers_never_raise_into_the_load_path(monkeypatch):
     collector.load_phase_seconds = None
 
     with collector.time_load("vllm", "test-model", "main"):
-        with collector.time_load_phase("vllm", "test-model", "chain"):
+        with collector.time_load_phase("vllm", "test-model", "main", "chain"):
             pass
 
     collector.observe_load_seconds("vllm", "m", "main", "success", 1.0)
-    collector.observe_load_phase_seconds("vllm", "m", "chain", 1.0)
+    collector.observe_load_phase_seconds("vllm", "m", "main", "chain", 1.0)
 
 
 # ---------------------------------------------------------------------------
