@@ -1298,6 +1298,45 @@ class TestMtpDrafterSecondLoad:
             loader_mod._nixl_managers.pop(0, None)
             loader_mod._loader_registry.pop(0, None)
 
+    def test_load_phase_metrics_carry_model_role_for_main_and_draft(self, monkeypatch):
+        from contextlib import nullcontext
+        from modelexpress.engines.vllm import loader as loader_mod
+
+        target = _make_load_context(device_id=0)
+        draft = _make_load_context(device_id=0)
+        target.identity.model_name = "org/shared-mtp"
+        draft.identity.model_name = "org/shared-mtp"
+        config = self._spec_vllm_config()
+        recorded_phases = []
+
+        class _MetricsSpy:
+            def time_load(self, *_args):
+                return nullcontext()
+
+            def time_load_phase(self, engine, model, model_role, phase):
+                recorded_phases.append((engine, model, model_role, phase))
+                return nullcontext()
+
+        monkeypatch.setattr(loader_mod, "metrics", _MetricsSpy())
+        try:
+            self._load(_make_loader(), config, _model_config(), target)
+            self._load(
+                _make_loader(), config, _model_config(runner_type="draft"), draft
+            )
+            assert recorded_phases == [
+                ("vllm", "org/shared-mtp", "main", "artifact_install"),
+                ("vllm", "org/shared-mtp", "main", "model_init"),
+                ("vllm", "org/shared-mtp", "main", "chain"),
+                ("vllm", "org/shared-mtp", "main", "publish"),
+                ("vllm", "org/shared-mtp", "draft", "model_init"),
+                ("vllm", "org/shared-mtp", "draft", "chain"),
+            ]
+        finally:
+            loader_mod._draft_publication_gates.pop(0, None)
+            loader_mod._tensor_registry.pop(0, None)
+            loader_mod._nixl_managers.pop(0, None)
+            loader_mod._loader_registry.pop(0, None)
+
     @pytest.mark.parametrize("disable_draft_p2p", [None, "0", "1"])
     def test_drafter_extends_target_without_clobbering(
         self, monkeypatch, disable_draft_p2p

@@ -2049,3 +2049,51 @@ def test_sglang_after_weight_iter_load_releases_cache_before_post_processing(mon
 
     assert adapter.after_weight_iter_load(result) is result
     assert calls_at_processing == [1]
+
+
+@pytest.mark.parametrize(
+    ("role", "expected_phases"),
+    [
+        ("main", ["artifact_install", "chain", "publish"]),
+        ("draft", ["chain"]),
+    ],
+)
+def test_mx_model_loader_nixl_path_records_phase_model_role(
+    monkeypatch, role, expected_phases
+):
+    from contextlib import nullcontext
+    from modelexpress.engines.sglang import loader as loader_mod
+
+    recorded = []
+
+    class _MetricsSpy:
+        def time_load_phase(self, engine, model, model_role, phase):
+            recorded.append((engine, model, model_role, phase))
+            return nullcontext()
+
+    model = nn.Linear(2, 2)
+    loader = MxModelLoader(_load_config(modelexpress_transport="nixl"))
+    ctx = SimpleNamespace(
+        p2p_role=role,
+        identity=SimpleNamespace(model_name="org/shared-mtp"),
+        device_id=0,
+        publication_namespace="" if role == "main" else "sglang-draft-0",
+        tensors={},
+        nixl_manager=None,
+    )
+    monkeypatch.setattr(loader_mod, "selection_metrics", _MetricsSpy())
+    monkeypatch.setattr(loader_mod, "install_sglang_cache_artifacts", lambda _ctx: None)
+    monkeypatch.setattr(
+        loader_mod, "schedule_sglang_cache_artifact_publish", lambda _ctx: None
+    )
+    monkeypatch.setattr(loader, "_run_load_strategy_chain", lambda m, _ctx: m)
+
+    key = loader_mod.publication_key(ctx.device_id, ctx.publication_namespace)
+    try:
+        assert loader._run_nixl_load(model, ctx) is model
+        assert recorded == [
+            ("sglang", "org/shared-mtp", role, phase) for phase in expected_phases
+        ]
+    finally:
+        loader_mod._tensor_registry.pop(key, None)
+        loader_mod._nixl_managers.pop(key, None)
