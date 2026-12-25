@@ -224,6 +224,47 @@ def test_nixl_transport_reports_resource_exhausted_when_all_sources_fail(monkeyp
     assert "after trying 2 source(s)" in str(exc_info.value)
 
 
+def test_nixl_transport_does_not_failover_after_timeout(monkeypatch, caplog):
+    import logging
+    import modelexpress.metadata.nixl_artifact_transport as module
+
+    artifact = _FakeArtifact()
+    sources = [
+        SimpleNamespace(
+            worker_grpc_endpoint=f"worker-{i}:1234",
+            worker_id=f"worker-{i}",
+            mx_source_id="source",
+            artifact_id="nixl-artifact",
+        )
+        for i in range(2)
+    ]
+    monkeypatch.setattr(
+        module,
+        "discover_artifact_sources",
+        MagicMock(return_value=sources),
+    )
+    transfer = MagicMock(side_effect=TimeoutError("RDMA read timed out"))
+    monkeypatch.setattr(module, "transfer_artifact_from_worker", transfer)
+
+    with caplog.at_level(
+        logging.WARNING, logger="modelexpress.metadata.nixl_artifact_transport"
+    ):
+        with pytest.raises(ArtifactTransportUnavailable) as exc_info:
+            NixlArtifactTransport(
+                mx_client=object(),
+                nixl_manager=object(),
+            ).fetch(
+                artifact,
+                p2p_pb2.SourceIdentity(),
+                ArtifactTransportContext(),
+            )
+
+    assert transfer.call_count == 1
+    assert exc_info.value.reason == "timeout"
+    assert "after trying 1 source(s)" in str(exc_info.value)
+    assert "aborting failover" in caplog.text
+
+
 def test_mooncake_transport_maps_cache_miss(monkeypatch):
     import modelexpress.metadata.mooncake_artifact_transport as module
 

@@ -138,8 +138,10 @@ class NixlArtifactTransport(ArtifactTransport):
 
         last_exc: Exception | None = None
         saw_resource_exhausted = False
+        attempted = 0
         total = len(sources)
         for index, source in enumerate(sources):
+            attempted = index + 1
             has_fallback = index + 1 < total
             try:
                 header = transfer_artifact_from_worker(
@@ -152,6 +154,20 @@ class NixlArtifactTransport(ArtifactTransport):
                 return StagedArtifact(header=header, transport=self.name)
             except Exception as exc:
                 last_exc = exc
+                if isinstance(exc, TimeoutError):
+                    if has_fallback:
+                        logger.warning(
+                            "NIXL artifact fetch timed out for %s from source %d/%d "
+                            "(endpoint=%s, worker_id=%s): %s; aborting failover to "
+                            "avoid overlapping an in-flight RDMA read",
+                            artifact.name,
+                            attempted,
+                            total,
+                            source.worker_grpc_endpoint,
+                            source.worker_id,
+                            exc,
+                        )
+                    break
                 if _is_resource_exhausted(exc):
                     saw_resource_exhausted = True
                 if has_fallback:
@@ -159,17 +175,22 @@ class NixlArtifactTransport(ArtifactTransport):
                         "NIXL artifact fetch failed for %s from source %d/%d "
                         "(endpoint=%s, worker_id=%s): %s; failing over to next source",
                         artifact.name,
-                        index + 1,
+                        attempted,
                         total,
                         source.worker_grpc_endpoint,
                         source.worker_id,
                         exc,
                     )
 
-        reason = "resource_exhausted" if saw_resource_exhausted else "transport_error"
+        if isinstance(last_exc, TimeoutError):
+            reason = "timeout"
+        elif saw_resource_exhausted:
+            reason = "resource_exhausted"
+        else:
+            reason = "transport_error"
         raise ArtifactTransportUnavailable(
             f"NIXL artifact fetch failed for {artifact.name} after trying "
-            f"{total} source(s) (reason={reason}): {last_exc}",
+            f"{attempted} source(s) (reason={reason}): {last_exc}",
             reason=reason,
         ) from last_exc
 

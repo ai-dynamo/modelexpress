@@ -2257,3 +2257,40 @@ def test_discover_artifact_sources_shuffles_within_topology_tier(monkeypatch):
     )
 
     assert [source.worker_id for source in sources] == ["same-b", "same-a", "cross"]
+
+
+def test_discover_artifact_sources_preserves_usable_source_when_metadata_fails(
+    monkeypatch,
+):
+    monkeypatch.delenv("MX_P2P_TOPOLOGY_DOMAIN", raising=False)
+    good = _artifact_topology_source("good", {})
+    broken = _artifact_topology_source("broken", {})
+    client, identity = _artifact_discovery_client([good, broken])
+    original_get_metadata = client.get_metadata.side_effect
+
+    def get_metadata(mx_source_id, worker_id):
+        if worker_id == "broken":
+            raise RuntimeError("metadata rpc failed")
+        return original_get_metadata(mx_source_id, worker_id)
+
+    client.get_metadata.side_effect = get_metadata
+
+    sources = artifact_transfer_module.discover_artifact_sources(
+        client, identity, shuffle=False
+    )
+
+    assert [source.worker_id for source in sources] == ["good"]
+
+
+def test_discover_artifact_sources_raises_metadata_error_when_no_usable_source(
+    monkeypatch,
+):
+    monkeypatch.delenv("MX_P2P_TOPOLOGY_DOMAIN", raising=False)
+    broken = _artifact_topology_source("broken", {})
+    client, identity = _artifact_discovery_client([broken])
+    client.get_metadata.side_effect = RuntimeError("metadata rpc failed")
+
+    with pytest.raises(RuntimeError, match="metadata rpc failed"):
+        artifact_transfer_module.discover_artifact_sources(
+            client, identity, shuffle=False
+        )

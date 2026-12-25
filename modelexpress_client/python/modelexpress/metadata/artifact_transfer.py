@@ -612,8 +612,20 @@ def _iter_artifact_sources(
     warn_if_no_domain_match(candidates, policy, worker_rank)
     if shuffle and len(candidates) > 1:
         random.shuffle(candidates)
+    found_any = False
+    last_metadata_error: Exception | None = None
     for source in apply_policy(candidates, policy):
-        metadata = mx_client.get_metadata(source.mx_source_id, source.worker_id)
+        try:
+            metadata = mx_client.get_metadata(source.mx_source_id, source.worker_id)
+        except Exception as exc:
+            last_metadata_error = exc
+            logger.warning(
+                "Failed to fetch artifact metadata for source worker %s: %s; "
+                "skipping candidate",
+                source.worker_id,
+                exc,
+            )
+            continue
         if not metadata.found:
             continue
         worker = metadata.worker
@@ -634,6 +646,7 @@ def _iter_artifact_sources(
         published_artifact_id = worker.artifact_source.artifact_id
         if artifact_id and published_artifact_id != artifact_id:
             continue
+        found_any = True
         yield ArtifactSourceEndpoint(
             mx_source_id=metadata.mx_source_id,
             worker_id=metadata.worker_id,
@@ -641,6 +654,8 @@ def _iter_artifact_sources(
             worker_grpc_endpoint=worker.worker_grpc_endpoint,
             artifact_id=published_artifact_id,
         )
+    if not found_any and last_metadata_error is not None:
+        raise last_metadata_error
 
 
 def discover_artifact_sources(
