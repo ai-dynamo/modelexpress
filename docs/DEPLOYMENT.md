@@ -932,7 +932,7 @@ Plugins execute inside the worker without sandboxing. Deploy trusted artifacts a
 | `MX_P2P_COLD_START_WAIT_TIMEOUT_SECS` | `600` | Maximum time in seconds for cold-start donor discovery and election before skipping RDMA and continuing with the remaining load strategies. Also caps total donor lease renewal time from acquisition. Must be positive and less than 1500 seconds; invalid values use the default. This leaves a margin below the default 1800-second Gloo timeout, but deployments with a shorter CPU process-group timeout must configure a shorter MX wait. |
 | `MX_ARTIFACT_READY_URL` | engine-specific | Explicit HTTP readiness override for weights and artifacts. When unset, empty, or whitespace-only, both engines derive their health URLs from resolved serving settings. |
 | `MX_ARTIFACT_READY_TIMEOUT_SECS` | `1800` | Maximum time to wait for readiness and successful artifact publication before giving up. |
-| `MX_ARTIFACT_COMPILE_CONFIG_DIGEST` | `""` (unset) | Adds compile configuration as a partitioning dimension for the torch compile and kernel JIT cache (Triton, DeepGEMM, TileLang, CuTe DSL, FlashInfer; SGLang also TVM-FFI) artifact source pools. Workers that share a value discover each other's caches; workers with different values do not. Unset removes **only this dimension** — the pool is still partitioned by every other `SourceIdentity` field (model, tensor/pipeline/expert parallel size, dtype, quantization, revision, vLLM/torch/CUDA/Triton versions, GPU arch), so workers matching on all of those share one pool even when their compile configurations differ. See [Pairing workers by compile configuration](#pairing-workers-by-compile-configuration). |
+| `MX_ARTIFACT_COMPILE_CONFIG_DIGEST` | `""` (unset) | Adds compile configuration as a partitioning dimension for the torch compile and kernel JIT cache (Triton, DeepGEMM, TileLang, CuTe DSL, FlashInfer; SGLang also TVM-FFI) artifact source pools. Workers that share a value discover each other's caches; workers with different values do not. Unset removes **only this dimension** — torch compile (and SGLang TVM-FFI) pools are still partitioned by model, backend framework, tensor/pipeline/expert parallel size, dtype, quantization, revision, framework/torch/CUDA versions (plus Triton version/key for torch compile, TVM-FFI version for TVM-FFI), and GPU arch; the other kernel JIT cache pools (Triton, DeepGEMM, TileLang, CuTe DSL, FlashInfer) are partitioned by model, backend framework, tensor/pipeline/expert parallel size, CUDA version, GPU arch, and each cache's runtime version or key (plus torch version for FlashInfer). Workers matching on those fields share one pool even when their compile configurations differ. See [Pairing workers by compile configuration](#pairing-workers-by-compile-configuration). |
 | `MX_MODEL_REVISION` | (from engine config) | Override for `SourceIdentity.revision`, used to distinguish checkpoint versions in the P2P source identity. Use the exact HF commit SHA or an immutable checkpoint version matching the weights actually loaded. This value only labels the identity: it does not pin downloads or verify weight contents. Pin the checkpoint through the engine's revision setting or an immutable storage location. Required for decentralized backends. |
 | `MX_DRAFT_MODEL_REVISION` | (conditional main override, then draft config) | SGLang draft identity revision override; does not pin weights. See [draft inheritance rules](#modelstreamer-object-storage--local-disk). |
 | `MX_COLD_START_FORMAT` | `auto` | Load format of the engine-native disk fallback, the last strategy in the load chain (and the vLLM loader's `download_model`/`load_weights`). `auto` keeps the engine's default, which for vLLM also accepts `.bin` and `.pt` checkpoints and loads them with `torch.load`. `safetensors` refuses those, so a checkpoint without safetensors fails with vLLM's `Cannot find any model weights` instead of being unpickled. Must be a vLLM `DefaultModelLoader` format (`auto`, `hf`, `safetensors`, `fastsafetensors`, `instanttensor`, `mistral`, `pt`, `npcache`); any other value fails at startup. vLLM only: the SGLang and TensorRT-LLM fallbacks ignore it. |
@@ -1312,10 +1312,11 @@ files traced by Dynamo, which are only known after compilation. Artifact
 discovery therefore keys on `MX_ARTIFACT_COMPILE_CONFIG_DIGEST`, and **that
 variable is unset by default**.
 
-The source pool is still partitioned by every other `SourceIdentity` field, so
-workers differing in model, parallelism sizes, dtype, quantization, revision,
-vLLM/torch/CUDA/Triton version, or GPU architecture never see each other's
-caches. What an unset digest removes is **only the compile-configuration
+For the torch compile cache (and SGLang's TVM-FFI cache, which omits Triton
+version/key and adds `tvm_ffi_version`), the source pool is still partitioned by
+model, backend framework, parallelism sizes, dtype, quantization, revision,
+framework/torch/CUDA versions (plus Triton version/key for torch compile), and
+GPU architecture. What an unset digest removes is **only the compile-configuration
 dimension**: workers matching on all of the above land in one pool even when
 their compile settings differ, so one can be handed a cache built under a
 different compile configuration. The bytes transfer and install successfully;
@@ -1352,6 +1353,17 @@ visibly `max_num_batched_tokens`, which bounds the GEMM shapes DeepGEMM warms up
 A prefill worker that installs a decode worker's DeepGEMM bundle reuses the
 smaller shape set and compiles the rest at startup. With the digest set per
 compile configuration, each worker installs only bundles produced under its own.
+
+The five kernel JIT caches (Triton, DeepGEMM, TileLang, CuTe DSL, and
+FlashInfer) do not include `dtype`, `quantization`, `revision`, or
+`backend_framework_version` in their `SourceIdentity`; they partition by model,
+backend framework, `tensor_parallel_size`, `pipeline_parallel_size`,
+`expert_parallel_size`, `cuda_version`, `gpu_arch`, each cache's runtime version
+or key (`triton_version`/`triton_key`, `deep_gemm_jit_key`, `tilelang_version`,
+`cutlass_dsl_version`, or `flashinfer_version`), and `torch_version` for
+FlashInfer. Because shard shapes follow parallelism sizes, these pools now match
+workers only when TP, PP, and EP sizes match. Existing kernel JIT cache pools
+refill once after upgrading from versions that left those fields at `0`.
 
 To check whether a transferred cache was actually used, look for the
 effectiveness line the vLLM loader emits once the engine is up:
