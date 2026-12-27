@@ -76,9 +76,10 @@ def test_profile_preserves_rank_agreement_binding(monkeypatch):
 
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
     adapter = object.__new__(SglangAdapter)
+    adapter.model_config = None
     profile = LoadingProfile()
     with profile.instrument():
-        assert SglangAdapter.all_gather_state(True) == (True,)
+        assert SglangAdapter.gather_load_state(True) == (True,)
         assert adapter.all_gather_state(False) == (False,)
     assert adapter.all_gather_state(None) == (None,)
     assert profile.stats[("setup", "group_agreement")][0] == 2

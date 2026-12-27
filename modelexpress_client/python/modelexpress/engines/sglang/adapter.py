@@ -86,19 +86,24 @@ class SglangAdapter(EngineAdapter):
 
         return int(parallel_state.get_world_group().local_rank)
 
+    def all_gather_state(self, state) -> tuple[object, ...]:
+        """Agree across the ranks participating in this model load."""
+        draft = is_sglang_draft_model(self.model_config)
+        return self.gather_load_state(
+            state, draft_load_config=self.load_config if draft else None
+        )
+
     @staticmethod
-    def all_gather_state(state) -> tuple[object, ...]:
-        """Gather rank-local state through SGLang's world CPU process group."""
+    def gather_load_state(
+        state, *, draft_load_config: LoadConfig | None = None
+    ) -> tuple[object, ...]:
+        """Also used for the main configuration vote before an adapter exists."""
         if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
             return (state,)
 
-        parallel = _get_sglang_parallel_context()
-        if parallel is not None:
-            group = parallel.world_group
-        else:
-            from sglang.srt.distributed import parallel_state
-
-            group = parallel_state.get_world_group()
+        group = _sglang_load_group(draft_load_config)
+        if group.world_size == 1:
+            return (state,)
         states = [None] * group.world_size
         torch.distributed.all_gather_object(states, state, group=group.cpu_group)
         return tuple(states)
@@ -236,7 +241,10 @@ class SglangAdapter(EngineAdapter):
         extra_config = dict(
             getattr(stream_config, "model_loader_extra_config", None) or {}
         )
-        if self._model_streamer_distributed_enabled():
+        if is_draft and _is_stage_local_draft(self.load_config):
+            # Run:ai's distributed reader discovers ranks across the whole world.
+            extra_config["distributed"] = False
+        elif self._model_streamer_distributed_enabled():
             extra_config["distributed"] = True
         _set_load_config_attr(stream_config, "model_loader_extra_config", extra_config)
 
@@ -624,6 +632,44 @@ def _get_sglang_parallel_context() -> ParallelContext | None:
     return get_parallel()
 
 
+def _sglang_load_group(draft_load_config: LoadConfig | None):
+    # EAGLE saves the last stage's TP group before draft_pp_context hides
+    # the pipeline and draft_tp_context can narrow TP. The default is an enum.
+    saved = getattr(draft_load_config, "load_group", None)
+    if hasattr(saved, "cpu_group"):
+        return saved
+
+    parallel = _get_sglang_parallel_context()
+    if parallel is not None:
+        if draft_load_config is None:
+            return parallel.world_group
+        pp_size = parallel.pp_size
+        if pp_size == 1 and not hasattr(draft_load_config, "load_group"):
+            # SGLang 0.5.21 masks PP too, but has no saved load group.
+            from sglang.srt.runtime_context import get_context
+
+            pp_size = get_context().config_bag("parallel").pp_size
+        return parallel.tp_group if pp_size > 1 else parallel.world_group
+
+    from sglang.srt.distributed import parallel_state
+
+    if (
+        draft_load_config is not None
+        and parallel_state.get_pipeline_model_parallel_world_size() > 1
+    ):
+        return parallel_state.get_tp_group()
+    return parallel_state.get_world_group()
+
+
+def _is_stage_local_draft(load_config: LoadConfig) -> bool:
+    """Check the participating group since draft_pp_context can hide PP."""
+    return (
+        torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+        and _sglang_load_group(load_config).world_size < torch.distributed.get_world_size()
+    )
+
+
 def _get_parallel_size(name: str) -> int:
     if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
         return 1
@@ -694,7 +740,12 @@ def build_sglang_load_context(
         mx_client=create_metadata_client(
             worker_rank=worker_rank,
             server_url=server_url,
-            **({"port_offset": port_offset} if port_offset else {}),
+            port_offset=port_offset,
+            # The last stage keeps its device placement when SGLang resets
+            # the draft's PP rank. Match the listener in metadata.publish.
+            listener_device_id=(
+                device_id if port_offset and _is_stage_local_draft(load_config) else None
+            ),
         ),
         worker_id=uuid.uuid4().hex[:8],
         adapter=adapter,

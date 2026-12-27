@@ -177,7 +177,7 @@ class MxModelLoader:
         # A missing flag must not let one main rank skip the configuration vote.
         cross_options = None if is_draft else envs.MX_P2P_CROSS_TOPOLOGY
         if not is_draft:
-            enabled = SglangAdapter.all_gather_state(bool(cross_options))
+            enabled = SglangAdapter.gather_load_state(bool(cross_options))
             if any(enabled) and not all(enabled):
                 raise ValueError("MX_P2P_CROSS_TOPOLOGY enablement differs across ranks")
         if not cross_options:

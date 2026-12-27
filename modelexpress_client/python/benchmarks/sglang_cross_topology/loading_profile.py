@@ -203,9 +203,9 @@ class LoadingProfile:
             patches.enter_context(patch.object(torch.Tensor, "cpu", cpu))
             patches.enter_context(patch.object(capture, "hashlib", HashProxy()))
             patches.enter_context(patch.object(torch.cuda, "synchronize", synchronize))
-            gather = self.wrap("group_agreement", SglangAdapter.all_gather_state)
+            gather = self.wrap("group_agreement", SglangAdapter.gather_load_state)
             patches.enter_context(
-                patch.object(SglangAdapter, "all_gather_state", staticmethod(gather))
+                patch.object(SglangAdapter, "gather_load_state", staticmethod(gather))
             )
             for obj, attr, stage in hooks:
                 patches.enter_context(

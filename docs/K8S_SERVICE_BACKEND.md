@@ -57,8 +57,10 @@ Every `GetTensorManifest` call passes an `mx_source_id`. If the client resolves 
 
 `MxK8sServiceClient` supports two deployment shapes via `MX_K8S_SERVICE_PATTERN`:
 
-- **Pattern with explicit `:port`** (e.g. `mx-sources-rank-{rank}:6555`) - used verbatim after `{rank}` substitution. Rank is encoded in the hostname; caller hits one Service per rank, each with a label selector scoped to pods holding that rank. Fits the 1-GPU-per-pod topology.
+- **Pattern with explicit `:port`** (e.g. `mx-sources-rank-{rank}:6555`) - uses that base port after `{rank}` substitution. Rank is encoded in the hostname; caller hits one Service per rank, each with a label selector scoped to pods holding that rank. Fits the 1-GPU-per-pod topology.
 - **Pattern without a port** (e.g. `mx-sources`, the default) - client auto-appends `:{MX_WORKER_GRPC_PORT + rank}`. Rank is encoded in the port; caller hits one Service with N named ports, each targeting the matching in-pod port. Fits the multi-GPU-per-pod topology where every pod has every rank.
+
+SGLang NIXL drafts add the session offset in both shapes. When only the last PP stage loads the draft, automatic ports use its local device ID in place of the logical rank. The peers must share the same device placement for automatic routing. See the [deployment example](DEPLOYMENT.md#k8s-service-routed-backend).
 
 The multi-GPU-per-pod shape is the one that works for heavy TP inference (NVLink is intra-node-only, so TP ranks have to share a pod). The 1-GPU-per-pod shape is useful for per-rank autoscaling or cross-pod setups where TP isn't involved.
 

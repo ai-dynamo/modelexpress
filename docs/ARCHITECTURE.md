@@ -524,8 +524,10 @@ The decentralized `k8s-service` backend lives in the Python client as `MxK8sServ
 
 **Pattern encoding:** `MX_K8S_SERVICE_PATTERN` supports two shapes:
 
-- Explicit `:port` in the pattern (e.g. `mx-sources-rank-{rank}:6555`) is used verbatim after `{rank}` substitution. Rank encoded in the hostname; one Service per rank with a rank-specific label selector.
+- An explicit `:port` in the pattern (e.g. `mx-sources-rank-{rank}:6555`) sets the base port. The hostname selects a Service for the logical worker rank.
 - No port in the pattern (e.g. `mx-sources`, the default) triggers auto-append of `:{MX_WORKER_GRPC_PORT + rank}`. Rank encoded in the port; one Service with N named ports, each targeting the matching in-pod `WorkerGrpcServer`.
+
+SGLang NIXL drafts add their session offset to either port. For drafts loaded only on the last pipeline stage, SGLang can reset the PP rank to zero. Automatic ports then use the local device ID in place of the rank to match the source listener. DNS substitution and manifest validation still use the logical worker rank.
 
 **Pool constraint:** every ready pod behind a given Service must serve the same `mx_source_id`. Transient revision skew during rolling updates is handled by client-side retry on `FAILED_PRECONDITION` over fresh gRPC channels, up to `MX_K8S_SOURCE_RETRIES`. Workloads that need per-worker addressability, including mixed-version fleets, must use the central-coordinator backends instead; the k8s-service backend's Service-routing model has no way to express "this specific worker."
 
@@ -878,6 +880,15 @@ NIXL sessions own an agent and metadata listener; TransferEngine sessions use
 the engine and session initialized by their SGLang ModelRunner. Main and draft
 can become READY independently, and draft retries or cleanup cannot unpublish
 the main. An explicitly configured health URL still gates publication.
+
+For pipeline-parallel speculative decoding, only the last stage loads the
+draft. Its strategy votes use the CPU group of the stage's TP ranks, so a
+failed transfer still makes those ranks fall back together. SGLang can save
+this group in `LoadConfig.load_group` before it masks the pipeline topology
+for the draft. When a draft loads on a subset of ranks, ModelStreamer reads
+the selected shards independently because its distributed reader discovers
+peers across the entire world. Main loads and non-pipelined drafts retain
+world-wide agreement.
 
 - Standalone, EAGLE/EAGLE3, MTP/NextN, and unrecognized model classes use the
   standard P2P lookup, receive, and storage fallback paths. Draft identities
@@ -1339,7 +1350,7 @@ See [`metadata.md`](metadata.md) for the full storage schema and debugging guide
 | `MX_MODEL_REVISION` | (from vLLM config) | Override for `SourceIdentity.revision`. Pin to the exact checkpoint identifier so `mx_source_id` is content-addressed |
 | `MX_DRAFT_MODEL_REVISION` | (conditional main override, then draft config) | Overrides the SGLang draft's `SourceIdentity.revision`; does not pin weights. See [revision inheritance](DEPLOYMENT.md#modelstreamer-object-storage--local-disk). |
 | `MX_COLD_START_FORMAT` | `auto` | vLLM only. Load format of the native disk fallback (`DefaultStrategy`, the server-cache path, and the vLLM loader's `download_model`/`load_weights`). `safetensors` refuses `.bin`/`.pt` checkpoints |
-| `MX_K8S_SERVICE_PATTERN` | `mx-sources` | DNS template for the `k8s-service` backend; `{rank}` is substituted with the worker's own rank. Client auto-appends `:{MX_WORKER_GRPC_PORT + rank}` if the resolved pattern has no explicit port |
+| `MX_K8S_SERVICE_PATTERN` | `mx-sources` | DNS template for the [k8s-service backend](#k8s-service-metadata-backend). `{rank}` selects the logical worker. Automatic ports use the device ID for stage-local SGLang NIXL drafts and the worker rank otherwise. |
 | `MX_K8S_SOURCE_RETRIES` | `5` | `k8s-service` max retries on `FAILED_PRECONDITION` (rolling-update transients). Fresh gRPC channel per attempt so kube-proxy re-picks a backend |
 | `MX_K8S_SOURCE_BACKOFF_SECONDS` | `0.5` | `k8s-service` sleep between retry attempts |
 | `MX_HEARTBEAT_INTERVAL_SECS` | `30` | Client heartbeat frequency |

@@ -118,6 +118,7 @@ def sglang_parallel(request, monkeypatch):
     parallel_state_mod.get_pipeline_model_parallel_world_size = lambda: parallel.pp_size
     parallel_state_mod.get_moe_expert_parallel_world_size = lambda: parallel.moe_ep_size
     parallel_state_mod.get_world_group = lambda: parallel.world_group
+    parallel_state_mod.get_tp_group = lambda: parallel.tp_group
     distributed_mod.parallel_state = parallel_state_mod
     srt_mod.distributed = distributed_mod
 
@@ -139,8 +140,12 @@ def sglang_parallel(request, monkeypatch):
             setattr(distributed_mod, name, getattr(parallel_state_mod, name))
         monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", None)
     else:
+        parallel.configured = SimpleNamespace(pp_size=parallel.pp_size)
         context_mod = ModuleType("sglang.srt.runtime_context")
         context_mod.get_parallel = lambda: parallel
+        context_mod.get_context = lambda: SimpleNamespace(
+            config_bag=lambda name: parallel.configured
+        )
         monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", context_mod)
     monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
@@ -165,10 +170,19 @@ def test_sglang_context_separates_worker_rank_from_global_rank(sglang_parallel):
     assert ctx.mx_client.server_url == "mx.example:9000"
 
 
-def test_sglang_all_gather_state_uses_the_world_cpu_group(sglang_parallel, monkeypatch):
-    """The chain's rank agreement must span every SGLang engine rank."""
+@pytest.mark.parametrize(
+    "is_draft,pp_size,has_load_group", [(False, 2, True), (True, 1, True), (True, 1, False)]
+)
+def test_sglang_all_gather_state_uses_the_world_cpu_group(
+    sglang_parallel, monkeypatch, is_draft, pp_size, has_load_group
+):
+    """Main loads and non-pipelined drafts still agree across the world."""
+    sglang_parallel.pp_size = pp_size
+    if hasattr(sglang_parallel, "configured"):
+        sglang_parallel.configured.pp_size = pp_size
     sglang_parallel.world_group.world_size = 2
     sglang_parallel.world_group.cpu_group = "world-cpu-group"
+    sglang_parallel.tp_group = SimpleNamespace(world_size=1, cpu_group="tp-cpu-group")
     calls = []
 
     def all_gather_object(output, state, group=None):
@@ -176,13 +190,94 @@ def test_sglang_all_gather_state_uses_the_world_cpu_group(sglang_parallel, monke
         output[:] = [state, ("rdma", "failed")]
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
-    adapter = SglangAdapter(_load_config(), _model_config(), _device_config())
+    config = _load_config()
+    if has_load_group:
+        config.load_group = object() if is_draft else sglang_parallel.tp_group
+    adapter = SglangAdapter(
+        config, _model_config(is_draft_model=is_draft), _device_config()
+    )
 
     assert adapter.all_gather_state(("rdma", "loaded")) == (
         ("rdma", "loaded"),
         ("rdma", "failed"),
     )
     assert calls == ["world-cpu-group"]
+
+
+@pytest.mark.parametrize("tp_size", [1, 2, 4])
+@pytest.mark.parametrize("saved_group", [True, False])
+def test_sglang_pp_draft_agrees_only_with_loading_ranks(
+    sglang_parallel, monkeypatch, tp_size, saved_group
+):
+    """PP8/TP1, PP4/TP2 and PP2/TP4 load the draft on just the last stage."""
+    stage = SimpleNamespace(world_size=tp_size, cpu_group="stage-cpu-group")
+    sglang_parallel.world_group = SimpleNamespace(world_size=8, cpu_group="world")
+    sglang_parallel.pp_size = 8 // tp_size
+    sglang_parallel.tp_group = stage
+    config = _load_config()
+    if hasattr(sglang_parallel, "configured"):
+        sglang_parallel.configured.pp_size = sglang_parallel.pp_size
+        sglang_parallel.pp_size = 1
+    if saved_group:
+        # EAGLE captures the stage group before draft_pp_context masks PP
+        # and draft_tp_context can further narrow the visible TP group.
+        config.load_group = stage
+        sglang_parallel.tp_group = SimpleNamespace(world_size=1, cpu_group="draft-tp")
+
+    def gather(output, state, group):
+        assert group == stage.cpu_group
+        assert len(output) == tp_size > 1
+        output[:] = [state] * (tp_size - 1) + [("load:rdma", "failed")]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    adapter = SglangAdapter(config, _model_config(is_draft_model=True), _device_config())
+    state = ("load:rdma", "succeeded")
+    if tp_size == 1:
+        assert adapter.all_gather_state(state) == (state,)
+    else:
+        assert adapter.all_gather_state(state) == (state,) * (tp_size - 1) + (
+            ("load:rdma", "failed"),
+        )
+
+
+@pytest.mark.parametrize(
+    "tp_size,tp_rank,device_id,is_draft,pattern,expected",
+    [
+        (1, 0, 7, True, "seed-{rank}", "seed-0:26562"),
+        (2, 0, 6, True, "seed-{rank}", "seed-0:26561"),
+        (2, 1, 7, True, "seed-{rank}", "seed-1:26562"),
+        (4, 2, 6, True, "seed-{rank}", "seed-2:26561"),
+        (4, 2, 0, True, "seed-{rank}", "seed-2:26555"),
+        (1, 0, 7, True, "seed-{rank}:16555", "seed-0:26555"),
+        (8, 3, 7, True, "seed-{rank}", "seed-3:26558"),
+        (2, 1, 7, False, "seed-{rank}", "seed-1:16556"),
+    ],
+)
+def test_sglang_k8s_service_port_keeps_logical_rank(
+    sglang_parallel, monkeypatch, tp_size, tp_rank, device_id, is_draft, pattern, expected
+):
+    """A PP draft sees PP rank zero while its listener stays on the last stage."""
+    monkeypatch.setenv("MX_METADATA_BACKEND", "k8s-service")
+    monkeypatch.setenv("MX_K8S_SERVICE_PATTERN", pattern)
+    monkeypatch.setenv("MX_WORKER_GRPC_PORT", "16555")
+    monkeypatch.setenv("MX_METADATA_PORT", "15555")
+    monkeypatch.delenv("MX_DRAFT_PORT_OFFSET", raising=False)
+    monkeypatch.delenv("MX_DISABLE_DRAFT_P2P", raising=False)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 8)
+    sglang_parallel.pp_size = 1 if is_draft else 8 // tp_size
+    sglang_parallel.pp_rank = 0
+    sglang_parallel.tp_size = tp_size
+    sglang_parallel.tp_rank = tp_rank
+    group = SimpleNamespace(world_size=tp_size, cpu_group="stage-cpu-group")
+    ctx = build_sglang_load_context(
+        _load_config(load_group=group),
+        _model_config(is_draft_model=is_draft),
+        _device_config(gpu_id=device_id),
+    )
+
+    assert ctx.worker_rank == tp_rank
+    assert ctx.mx_client.list_sources(ctx.identity).instances[0].worker_rank == tp_rank
+    assert ctx.mx_client._resolve_endpoint() == expected
 
 
 def test_sglang_all_gather_state_is_local_without_torch_distributed(monkeypatch):
@@ -707,6 +802,31 @@ def test_sglang_adapter_enables_distributed_model_streamer(monkeypatch):
         "concurrency": 4,
         "distributed": True,
     }
+
+
+@pytest.mark.parametrize("stage_size", [1, 2, 4, 8])
+def test_sglang_draft_streamer_avoids_world_discovery_for_stage_loads(
+    monkeypatch, stage_size
+):
+    loader_cls = MagicMock()
+    loader_cls.return_value._get_all_weights.return_value = iter([])
+    _install_sglang_runai_loader_modules(
+        monkeypatch, loader_cls, SimpleNamespace(RUNAI_STREAMER="runai_streamer")
+    )
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 8)
+    config = _load_config(
+        load_group=SimpleNamespace(world_size=stage_size, cpu_group=object()),
+        model_loader_extra_config={"concurrency": 4, "distributed": True},
+    )
+    adapter = SglangAdapter(config, _model_config(is_draft_model=True), _device_config())
+    monkeypatch.setattr(adapter, "_model_streamer_distributed_enabled", lambda: True)
+    list(adapter.build_model_streamer_weight_iter("/model", model=nn.Linear(2, 2)))
+    assert loader_cls.call_args.args[0].model_loader_extra_config == {
+        "concurrency": 4,
+        "distributed": stage_size == 8,
+    }
+    assert config.model_loader_extra_config["distributed"] is True
 
 
 def test_sglang_model_streamer_requires_initialized_model(monkeypatch):
