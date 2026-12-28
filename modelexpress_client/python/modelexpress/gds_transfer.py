@@ -15,6 +15,7 @@ Environment variables:
 
 from __future__ import annotations
 
+import glob
 import logging
 import time
 from typing import Any
@@ -43,21 +44,26 @@ def is_gds_available() -> bool:
 
     NIXL silently falls back to POSIX I/O when GDS is not available,
     so we cannot rely on agent creation to detect GDS support. Instead
-    we check for the nvidia_fs kernel module and libcufile shared library
-    which are the actual prerequisites for GDS transfers.
+    we check for the nvidia_fs kernel module, its device nodes and the
+    libcufile shared library, which are the actual prerequisites for GDS
+    transfers.
     """
     if not NIXL_AVAILABLE:
         return False
 
     if not _nvidia_fs_loaded():
-        logger.debug("GDS not available: nvidia_fs kernel module not loaded")
+        logger.info("GDS not available: nvidia_fs kernel module not loaded")
+        return False
+
+    if not _nvidia_fs_devices_present():
+        logger.info("GDS not available: no /dev/nvidia-fs* device nodes")
         return False
 
     if not _cufile_loadable():
-        logger.debug("GDS not available: libcufile.so not found")
+        logger.info("GDS not available: libcufile.so not found")
         return False
 
-    logger.debug("GDS available: nvidia_fs loaded and libcufile present")
+    logger.debug("GDS available: nvidia_fs loaded, its devices visible and libcufile present")
     return True
 
 
@@ -71,6 +77,16 @@ def _nvidia_fs_loaded() -> bool:
         return False
     except OSError:
         return False
+
+
+def _nvidia_fs_devices_present() -> bool:
+    """Check that the nvidia_fs device nodes are visible to this process.
+
+    /proc/modules lists the host's modules even inside a container that was
+    given no /dev/nvidia-fs* devices. cuFile then runs in compatibility mode,
+    and with libcufile 1.15 its driver open also closes fd 0 of the process.
+    """
+    return bool(glob.glob("/dev/nvidia-fs*"))
 
 
 def _cufile_loadable() -> bool:

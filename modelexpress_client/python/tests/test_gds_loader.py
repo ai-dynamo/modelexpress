@@ -38,15 +38,17 @@ class TestIsGdsAvailable:
 
     @patch("modelexpress.gds_transfer.NIXL_AVAILABLE", True)
     @patch("modelexpress.gds_transfer._nvidia_fs_loaded", return_value=True)
+    @patch("modelexpress.gds_transfer._nvidia_fs_devices_present", return_value=True)
     @patch("modelexpress.gds_transfer._cufile_loadable", return_value=False)
-    def test_no_libcufile(self, _mock_cufile, _mock_fs):
+    def test_no_libcufile(self, _mock_cufile, _mock_devices, _mock_fs):
         from modelexpress.gds_transfer import is_gds_available
         assert is_gds_available() is False
 
     @patch("modelexpress.gds_transfer.NIXL_AVAILABLE", True)
     @patch("modelexpress.gds_transfer._nvidia_fs_loaded", return_value=True)
+    @patch("modelexpress.gds_transfer._nvidia_fs_devices_present", return_value=True)
     @patch("modelexpress.gds_transfer._cufile_loadable", return_value=True)
-    def test_all_present(self, _mock_cufile, _mock_fs):
+    def test_all_present(self, _mock_cufile, _mock_devices, _mock_fs):
         from modelexpress.gds_transfer import is_gds_available
         assert is_gds_available() is True
 
