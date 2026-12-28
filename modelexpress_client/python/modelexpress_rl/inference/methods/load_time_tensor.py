@@ -8,6 +8,10 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 
+import grpc
+
+from modelexpress.adapter import StrategyRecoveryError
+from modelexpress.types import ManifestMismatchError
 from modelexpress_rl.refit.timing import (
     add_refit_bytes,
     add_refit_duration,
@@ -44,10 +48,12 @@ class LoadTimeTensorNixlUpdateMethod(UpdateMethod):
         self,
         *,
         transfer: _NixlStagedTransfer,
+        max_transfer_attempts: int = 1,
     ) -> None:
         if transfer is None:
             raise ValueError("transfer is required")
         self._transfer = transfer
+        self._max_transfer_attempts = max_transfer_attempts
         self._active: PreparedEngineTensors | PreparedStreamingTensors | None = None
 
     @property
@@ -142,10 +148,25 @@ class InstallTimeTensorNixlUpdateMethod(LoadTimeTensorNixlUpdateMethod):
 
     def _prepare_source(self, source: ResolvedTrainerSource) -> PreparedStreamingTensors:
         metrics = {}
+        prepared = None
+
+        def plan_batches():
+            nonlocal prepared
+            remaining = self._max_transfer_attempts
+            while True:
+                try:
+                    prepared = self._prepare_transfer(source)
+                    metrics.update(prepared.metrics)
+                    return
+                except StrategyRecoveryError:
+                    raise
+                except (grpc.RpcError, RuntimeError, ManifestMismatchError) as error:
+                    self.recover_preparation(error)
+                    remaining -= 1
+                    if remaining <= 0:
+                        raise
 
         def batches():
-            prepared = self._prepare_transfer(source)
-            metrics.update(prepared.metrics)
             if self._transfer.bounded_staging:
                 yield from self._transfer.iter_bounded(prepared, metrics)
             else:
@@ -154,6 +175,7 @@ class InstallTimeTensorNixlUpdateMethod(LoadTimeTensorNixlUpdateMethod):
                 yield staged.tensors
 
         return PreparedStreamingTensors(
+            _plan_before_reads=plan_batches,
             _batch_factory=batches,
             replay_id=None,
             transfer_metrics=metrics,

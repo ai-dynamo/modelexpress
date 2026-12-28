@@ -999,6 +999,18 @@ both trainer tensors directly into their respective output slices. vLLM owns loa
 geometry. MX does not run vLLM loaders on LazyWeight placeholders.
 Cached updates start direct reload before installing the first batch.
 
+MX retries transient planning failures up to `max_transfer_attempts` inside
+the same paused update, without reopening a direct reload. If planning fails
+before any read, the caller can release the staged handle after the final
+device drain. Once reads may be in flight, the normal streaming cleanup
+rules apply.
+
+If direct reload starts and the update fails, recreate the engine on all
+ranks before resuming generation. MX blocks further updates on the affected
+model and rejects both forward calls and logits computation, since CUDA graph
+replay can bypass the Python forward call. Releasing a handle does not restore
+the model. Keep all ranks paused until the entire update succeeds.
+
 The existing NIXL executor intersects the required regions with trainer shards,
 manages registered receive buffers, and supplies source batches.
 Bounded mode retains the configured arena budget, placement, and buffer count;

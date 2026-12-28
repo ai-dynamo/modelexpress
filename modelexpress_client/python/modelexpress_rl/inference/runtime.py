@@ -155,7 +155,10 @@ def _validate_source_order(
 
 
 def _trainer_method_factory(
-    engine: EngineRuntime, worker_id: str, streaming: StreamingSettings | None
+    engine: EngineRuntime,
+    worker_id: str,
+    streaming: StreamingSettings | None,
+    max_transfer_attempts: int,
 ) -> Callable[[], UpdateMethod]:
     """Validate installation before allocating resources in the P2P fallback scope."""
     supported = engine.installer.capabilities.artifact_types
@@ -182,6 +185,7 @@ def _trainer_method_factory(
         capability=engine.full_tensor,
         worker_id=worker_id,
         streaming=streaming,
+        max_transfer_attempts=max_transfer_attempts,
     )
 
 
@@ -190,6 +194,7 @@ def _create_load_time_tensor_method(
     capability: FullTensorEngineCapability,
     worker_id: str,
     streaming: StreamingSettings | None = None,
+    max_transfer_attempts: int = 1,
 ) -> LoadTimeTensorNixlUpdateMethod:
     transfer = _NixlStagedTransfer(
         agent_name=f"mx-refit-load-time-{worker_id}",
@@ -200,7 +205,9 @@ def _create_load_time_tensor_method(
         capture_layout=capability.capture_layout,
         generator_fingerprint=capability.generator_fingerprint,
     )
-    return capability.trainer_update_method(transfer=transfer)
+    return capability.trainer_update_method(
+        transfer=transfer, max_transfer_attempts=max_transfer_attempts
+    )
 
 
 def _create_runtime_tensor_method(
@@ -321,7 +328,9 @@ def initialize_generator_runtime(
     )
     trainer_factory = None
     if WeightSource.TRAINER in resolved_source_order:
-        trainer_factory = _trainer_method_factory(engine, worker_id, streaming)
+        trainer_factory = _trainer_method_factory(
+            engine, worker_id, streaming, max_transfer_attempts
+        )
     methods: list[UpdateMethod] = []
     p2p_client = None
     canonical_method = None

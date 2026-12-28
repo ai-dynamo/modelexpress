@@ -212,6 +212,7 @@ class PreparedStreamingTensors(PreparedArtifact):
     # Install-time planning only assigns a replay ID to the batches it produces.
     replay_id: UUID | None
     transfer_metrics: dict[str, float]
+    _plan_before_reads: Callable[[], None] | None = field(default=None, repr=False)
     _iterator: Iterator | None = field(default=None, init=False, repr=False)
     _batch: Any = field(default=None, init=False, repr=False)
     _uncertain: bool = field(default=False, init=False, repr=False)
@@ -237,6 +238,8 @@ class PreparedStreamingTensors(PreparedArtifact):
         if self._uncertain:
             raise IncompleteRefit("streaming cleanup is unproven; reset the process")
         if self._iterator is None:
+            if self._plan_before_reads is not None:
+                self._plan_before_reads()
             try:
                 self._iterator = iter(self._batch_factory())
             except BaseException:

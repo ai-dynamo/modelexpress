@@ -7,11 +7,12 @@ from __future__ import annotations
 
 import logging
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
-from functools import cache
 
 import torch
 
+from modelexpress.adapter import StrategyRecoveryError
 from modelexpress_rl.inference.plan import (
     EngineCapabilities,
     PreparedRuntimeTensors,
@@ -30,6 +31,10 @@ from ...methods.load_time_tensor import InstallTimeTensorNixlUpdateMethod
 from .installer import _VllmInstaller
 
 logger = logging.getLogger(__name__)
+
+
+def _reject_failed_reload(*args, **kwargs):
+    raise StrategyRecoveryError("direct reload failed; recreate the vLLM engine")
 
 
 def _model_targets(model):
@@ -122,8 +127,17 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
         self._ensure_reload = None
         self._load_plan: _LoadPlan | None = None
 
+    def _check_engine(self):
+        if self._model.forward is _reject_failed_reload:
+            _reject_failed_reload()
+
+    def install(self, prepared):
+        self._check_engine()
+        return super().install(prepared)
+
     @property
     def capabilities(self):
+        self._check_engine()
         return EngineCapabilities(
             artifact_types=frozenset({PreparedStreamingTensors, PreparedRuntimeTensors})
         )
@@ -222,6 +236,33 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
         )
         return capture, layout
 
+    @contextmanager
+    def _reload_window(self):
+        started = False
+
+        def ensure_reload():
+            nonlocal started
+            if not started:
+                started = True
+                try:
+                    self._start_reload(self._model)
+                except Exception as error:
+                    raise StrategyRecoveryError(
+                        "failed to start direct reload; recreate the vLLM engine"
+                    ) from error
+
+        self._ensure_reload = ensure_reload
+        try:
+            yield ensure_reload
+        except BaseException:
+            if started:
+                # Full CUDA graph replay bypasses forward. Block logits as well.
+                self._model.forward = _reject_failed_reload
+                self._model.compute_logits = _reject_failed_reload
+            raise
+        finally:
+            self._ensure_reload = None
+
     @torch.no_grad()
     def install_streaming(self, prepared):
         from vllm.config import set_current_vllm_config
@@ -235,11 +276,6 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
             raise IncompleteRefit("vLLM load-plan storage changed; restart the engine")
         next_write = 0
         fallbacks = {}
-
-        # A cached transfer skips capture and enters here at the first batch.
-        @cache
-        def ensure_reload():
-            self._start_reload(self._model)
 
         def install_batch(batch):
             nonlocal next_write
@@ -289,21 +325,16 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
                 next_write += 1
 
         with (
+            self._reload_window() as ensure_reload,
             set_current_vllm_config(self._vllm_config),
             prepared.consume(self._synchronize),
         ):
-            self._ensure_reload = ensure_reload
-            try:
-                prepared.apply(install_batch)
-                if self._load_plan is None or next_write != len(self._load_plan.slices):
-                    raise IncompleteRefit(
-                        "load-plan update did not receive every slice"
-                    )
-                ensure_reload()
-                if fallbacks:
-                    self._model.load_weights(fallbacks.items())
-                for name in self._load_plan.target_names:
-                    self._mark_loaded(self._model, name)
-                self._finish_reload(self._model, self._model_config, self._device)
-            finally:
-                self._ensure_reload = None
+            prepared.apply(install_batch)
+            if self._load_plan is None or next_write != len(self._load_plan.slices):
+                raise IncompleteRefit("load-plan update did not receive every slice")
+            ensure_reload()
+            if fallbacks:
+                self._model.load_weights(fallbacks.items())
+            for name in self._load_plan.target_names:
+                self._mark_loaded(self._model, name)
+            self._finish_reload(self._model, self._model_config, self._device)

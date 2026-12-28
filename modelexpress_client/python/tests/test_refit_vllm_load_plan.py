@@ -76,6 +76,12 @@ def planned_engine(monkeypatch):
             self.plannable = True
             self.derived = 0.0
 
+        def forward(self):
+            return self.qkv
+
+        def compute_logits(self, hidden):
+            return hidden
+
         def load_weights(self, weights):
             for name, value in weights:
                 if name != "bias":
@@ -377,6 +383,31 @@ def test_load_plan_failure_never_finalizes_partial_weights(
         )
     assert "finish" not in events
     assert model.derived == 0
+    with pytest.raises(RuntimeError, match="recreate"):
+        model()
+    with pytest.raises(RuntimeError, match="recreate"):
+        model.compute_logits(model.qkv)
+    with pytest.raises(RuntimeError, match="recreate"):
+        apply_values(installer, source_values())
+    assert events.count("start") == 1
+
+
+@pytest.mark.parametrize("phase", ["_start_reload", "_finish_reload", "_synchronize"])
+def test_failed_reload_lifecycle_fences_model(planned_engine, monkeypatch, phase):
+    installer, model, _ = planned_engine
+
+    def fail(*args):
+        raise RuntimeError("backend failed")
+
+    monkeypatch.setattr(installer, phase, fail)
+    with pytest.raises(RuntimeError, match="failed"):
+        apply_values(installer, source_values())
+    with pytest.raises(RuntimeError, match="recreate"):
+        model()
+    with pytest.raises(RuntimeError, match="recreate"):
+        model.compute_logits(model.qkv)
+    with pytest.raises(RuntimeError, match="recreate"):
+        _ = installer.capabilities
 
 
 def test_load_plan_rejects_moved_destination_storage(planned_engine):
@@ -551,3 +582,73 @@ def test_load_plan_resolves_concatenated_trainer_sources(planned_engine, axis, s
         torch.testing.assert_close(model.bias, bias * 2)
         assert plans[0].transfer_plan.bytes_planned() == 224
     assert events.count("plan") == 1
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+@pytest.mark.parametrize("failure", ["transient", "persistent", "connection", "read"])
+def test_install_time_retry_stops_before_first_read(planned_engine, bounded, failure):
+    installer, model, events = planned_engine
+    sources = source_values()
+
+    class Transfer:
+        bounded_staging = bounded
+
+        def prepare(self, **kwargs):
+            events.append("prepare")
+            if failure == "persistent":
+                raise RuntimeError("metadata failed")
+            capture, _ = installer.capture(
+                [
+                    (name, value.dtype, tuple(value.shape))
+                    for name, value in sources.items()
+                ]
+            )
+            if failure == "connection" or (
+                failure == "transient" and events.count("prepare") == 1
+            ):
+                raise RuntimeError("connection failed")
+            return SimpleNamespace(metrics={}, capture=capture)
+
+        def stage(self, prepared):
+            events.append("read")
+            if failure == "read":
+                raise RuntimeError("read failed")
+            capture = prepared.capture
+            writes = tuple(
+                (index, copy, sources[copy.src_name])
+                for index, copy in enumerate(capture.copies)
+            )
+            batch = SourceReplayBatch(writes, capture.replay_id)
+            return SimpleNamespace(tensors=batch, metrics={})
+
+        def iter_bounded(self, prepared, metrics):
+            yield self.stage(prepared).tensors
+
+    method = InstallTimeTensorNixlUpdateMethod(
+        transfer=Transfer(), max_transfer_attempts=2
+    )
+    source = ResolvedTrainerSource(SimpleNamespace())
+    prepared = method.prepare(version=None, source=source)
+    if failure == "read":
+        with pytest.raises(RuntimeError, match="read failed"):
+            installer.install(prepared)
+        assert events.count("prepare") == events.count("read") == 1
+        assert not method.can_release(prepared)
+        return
+    if failure == "persistent":
+        with pytest.raises(RuntimeError, match="metadata failed"):
+            installer.install(prepared)
+        assert events == ["prepare", "prepare"]
+        assert model() is model.qkv
+    elif failure == "connection":
+        with pytest.raises(RuntimeError, match="connection failed"):
+            installer.install(prepared)
+        assert events == ["prepare", "start", "plan", "prepare"]
+        with pytest.raises(RuntimeError, match="recreate"):
+            model()
+    else:
+        installer.install(prepared)
+        assert events == ["prepare", "start", "plan", "prepare", "read", "finish"]
+    assert events.count("prepare") == 2
+    method.release(prepared)
+    method.release(method.prepare(version=None, source=source))
