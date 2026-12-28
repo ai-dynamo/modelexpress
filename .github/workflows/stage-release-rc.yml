@@ -97,7 +97,7 @@ jobs:
           fi
 
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -210,7 +210,7 @@ jobs:
             platform: linux/arm64
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -307,14 +307,14 @@ jobs:
       staged_crates: ${{ steps.package.outputs.staged_crates }}
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Install build prerequisites
         run: |
           set -euo pipefail
-          sudo apt-get update && sudo apt-get install -y protobuf-compiler pkg-config libssl-dev build-essential
+          bash .github/scripts/apt-install.sh protobuf-compiler pkg-config libssl-dev build-essential
           if ! command -v cargo >/dev/null; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
           fi
@@ -337,7 +337,10 @@ jobs:
 
       - name: Set up JFrog CLI
         if: ${{ !cancelled() && steps.package.outputs.staged_crates != '' }}
-        uses: jfrog/setup-jfrog-cli@279b1f629f43dd5bc658d8361ac4802a7ef8d2d5 # v4.9.1
+        uses: jfrog/setup-jfrog-cli@6675b0cafba62cbd35fa7ea400b8add57b450719 # v5.3.7
+        with:
+          # v5 changes the default CLI to 2.137.0; keep the CLI that v4.9.1 installed.
+          version: "2.88.0"
         env:
           JF_URL: ${{ secrets.ARTIFACTORY_URL }}
           JF_ACCESS_TOKEN: ${{ secrets.ARTIFACTORY_TOKEN }}
@@ -368,7 +371,7 @@ jobs:
       staged_helm: ${{ steps.push.outputs.staged_helm }}
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 

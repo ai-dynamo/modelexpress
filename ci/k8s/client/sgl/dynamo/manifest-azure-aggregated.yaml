@@ -111,9 +111,21 @@ spec:
       extraPodSpec:
         imagePullSecrets:
         - name: worker-registry
-        nodeSelector:
-          agentpool: a100a
+        tolerations:
+          - key: nvidia.com/gpu
+            operator: Exists
+            effect: NoSchedule
+          - key: no-datadog
+            operator: Exists
+            effect: NoExecute
         affinity:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+                - matchExpressions:
+                    - key: agentpool
+                      operator: In
+                      values: ${MX_CI_ELIGIBLE_GPU_POOLS}
           podAntiAffinity:
             requiredDuringSchedulingIgnoredDuringExecution:
             - topologyKey: kubernetes.io/hostname

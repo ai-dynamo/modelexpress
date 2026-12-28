@@ -38,14 +38,20 @@ from typing import Callable, Iterable, Iterator, Sequence
 
 import torch
 
+from . import envs
+from .model_snapshot import is_snapshot_commit_directory
+
 logger = logging.getLogger("modelexpress.checkpoint_seed")
 
 MANIFEST_SCHEMA = "mx.checkpoint_seed.v1"
+# A seed serves every tensor of the checkpoint as file bytes; other producers may serve a subset.
+RAW_COMPLETE = "raw_complete"
 MANIFEST_PATH = "/manifest"
 # Manifests list every checkpoint tensor; MoE checkpoints have hundreds of thousands.
 MAX_MANIFEST_BYTES = 1 << 30
 READ_CHUNK_BYTES = 64 << 20
 DEFAULT_STAGING_BYTES = 4 << 30
+READ_TIMEOUT_SECONDS = 300.0
 STAGING_ALIGN = 256
 
 _SAFETENSORS_DTYPES: dict[str, torch.dtype] = {
@@ -145,9 +151,32 @@ def checkpoint_files(model_path: Path) -> list[Path]:
     return files
 
 
+def checkpoint_revision(model_path: Path | None, engine_revision: str | None = None) -> str | None:
+    """The checkpoint's immutable version: ``MX_MODEL_REVISION``, else the commit of a
+    Hugging Face snapshot directory, else ``engine_revision`` when it is a commit hash
+    (a branch or tag can move), else None."""
+    if envs.MX_MODEL_REVISION:
+        return envs.MX_MODEL_REVISION
+    if model_path is not None:
+        path = Path(model_path)
+        if path.parent.name == "snapshots" and is_snapshot_commit_directory(path.name):
+            return path.name
+    if engine_revision and is_snapshot_commit_directory(engine_revision):
+        return engine_revision
+    return None
+
+
+def check_revision(served: str | None, expected: str | None) -> None:
+    """Refuse a seed whose revision differs from the worker's, or that names none
+    when the worker knows its own. Headers alone cannot tell two fine-tunes apart."""
+    if expected is not None and served != expected:
+        raise ValueError(f"checkpoint seeds serve revision {served!r}, this worker loads {expected!r}")
+
+
 def checkpoint_fingerprint(paths: Iterable[Path]) -> str:
     """Digest of every file's name and header: tensor names, dtypes, shapes, offsets.
 
+    It proves the checkpoint's structure only; the revision identifies its contents.
     Hashes the raw header bytes: parsing a header with hundreds of thousands of
     tensors costs seconds per worker and the digest does not need it.
     """
@@ -222,11 +251,13 @@ class CheckpointSeed:
             if buffer.numel():
                 self._registrations.append(self.manager.register_dram_buffer(buffer))
 
-    def manifest(self, fingerprint: str, checkpoint_files: Sequence[str]) -> dict:
+    def manifest(self, fingerprint: str, checkpoint_files: Sequence[str], revision: str | None = None) -> dict:
         """``checkpoint_files`` names every file of the checkpoint, so a worker can tell when a seed is missing."""
         return {
             "schema": MANIFEST_SCHEMA,
+            "kind": RAW_COMPLETE,
             "fingerprint": fingerprint,
+            "revision": revision,
             "checkpoint_files": sorted(checkpoint_files),
             "agent": self.manager.agent_name,
             "metadata": base64.b64encode(self.manager.nixl_metadata).decode(),
@@ -271,10 +302,17 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--device-id", type=int, default=0, help="GPU whose NIC locality NIXL uses")
     parser.add_argument("--read-threads", type=int, default=16)
     parser.add_argument("--ready-file", type=Path, help="written with the manifest URL once serving")
+    parser.add_argument(
+        "--revision",
+        help="immutable checkpoint version served (default: MX_MODEL_REVISION, else the HF snapshot commit)",
+    )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
 
     all_files = checkpoint_files(args.model_path)
+    revision = args.revision or checkpoint_revision(args.model_path)
+    if revision is None:
+        logger.warning("No checkpoint revision: workers that know theirs will refuse this seed")
     fingerprint = checkpoint_fingerprint(all_files)
     index, count = (int(x) for x in args.shard.split("/"))
     seed = CheckpointSeed(args.model_path, shard_files(all_files, index, count), args.device_id, args.read_threads)
@@ -283,11 +321,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     logger.info("CHECKPOINT_SEED_LOADED files=%d bytes=%d seconds=%.1f GB/s=%.2f",
                 len(seed.entries), total, seconds, total / max(seconds, 1e-9) / 1e9)
     seed.register()
-    payload = json.dumps(seed.manifest(fingerprint, [p.name for p in all_files]), separators=(",", ":")).encode()
+    payload = json.dumps(seed.manifest(fingerprint, [p.name for p in all_files], revision), separators=(",", ":")).encode()
     serve_manifest(payload, args.port, args.host)
     url = f"http://{os.uname().nodename}:{args.port}"
-    logger.info("CHECKPOINT_SEED_READY url=%s fingerprint=%s shard=%s manifest_bytes=%d",
-                url, fingerprint, args.shard, len(payload))
+    logger.info("CHECKPOINT_SEED_READY url=%s fingerprint=%s revision=%s shard=%s manifest_bytes=%d",
+                url, fingerprint, revision, args.shard, len(payload))
     if args.ready_file:
         args.ready_file.write_text(url + "\n")
     threading.Event().wait()
@@ -322,22 +360,62 @@ def fetch_manifests(urls: Sequence[str], timeout: float = 60) -> list[dict]:
     return manifests
 
 
-def merge_manifests(manifests: Sequence[dict], expected_fingerprint: str | None = None) -> list[SeedFile]:
-    """Every file across the seeds, each served once, all from one checkpoint."""
+def _tensor_entry(file: str, data_bytes: int, raw: Sequence) -> TensorEntry:
+    name, dtype, shape, start, end = raw
+    t = TensorEntry(str(name), str(dtype), tuple(int(n) for n in shape), int(start), int(end))
+    itemsize = torch_dtype(t.dtype).itemsize
+    count = 1
+    for n in t.shape:
+        if n < 0:
+            raise ValueError(f"{file}: tensor {t.name} has a negative dimension")
+        count *= n
+    if not 0 <= t.start <= t.end <= data_bytes or t.end - t.start != count * itemsize:
+        raise ValueError(f"{file}: tensor {t.name} has an invalid byte range")
+    return t
+
+
+def merge_manifests(
+    manifests: Sequence[dict],
+    expected_fingerprint: str | None = None,
+    expected_revision: str | None = None,
+    *,
+    complete: bool = True,
+) -> list[SeedFile]:
+    """Every file across the seeds, each served once, all from one checkpoint revision.
+
+    With ``complete``, the seeds must also declare the whole checkpoint as raw bytes
+    and together serve every file of its inventory; a producer that serves a subset
+    of the tensors (for example only the non-expert ones) is refused.
+    """
+    if not manifests:
+        raise ValueError("no checkpoint seed manifests")
     fingerprints = {m["fingerprint"] for m in manifests}
     if len(fingerprints) != 1:
         raise ValueError("checkpoint seeds serve different checkpoints")
     if expected_fingerprint is not None and expected_fingerprint not in fingerprints:
         raise ValueError("checkpoint seed does not serve this model's checkpoint")
+    revisions = {m.get("revision") for m in manifests}
+    if len(revisions) != 1:
+        raise ValueError(f"checkpoint seeds serve different revisions: {sorted(map(str, revisions))}")
+    check_revision(next(iter(revisions)), expected_revision)
+    if complete:
+        if kinds := sorted({str(m.get("kind")) for m in manifests} - {RAW_COMPLETE}):
+            raise ValueError(f"not a complete raw checkpoint ({kinds[0]}): a seed must serve every tensor")
+        if any("checkpoint_files" not in m for m in manifests):
+            raise ValueError("a checkpoint seed does not list the checkpoint's files")
     files: dict[str, SeedFile] = {}
+    owner: dict[str, str] = {}
     for m in manifests:
         for f in m["files"]:
             if f["name"] in files:
                 raise ValueError(f"file {f['name']} is served by more than one seed")
-            tensors = tuple(TensorEntry(n, d, tuple(s), a, b) for n, d, s, a, b in f["tensors"])
+            data_bytes = int(f["data_bytes"])
+            tensors = tuple(_tensor_entry(f["name"], data_bytes, raw) for raw in f["tensors"])
             for t in tensors:
-                torch_dtype(t.dtype)
-            files[f["name"]] = SeedFile(m["agent"], int(f["addr"]), FileEntry(f["name"], 0, int(f["data_bytes"]), tensors))
+                if t.name in owner:
+                    raise ValueError(f"tensor {t.name} is in both {owner[t.name]} and {f['name']}")
+                owner[t.name] = f["name"]
+            files[f["name"]] = SeedFile(m["agent"], int(f["addr"]), FileEntry(f["name"], 0, data_bytes, tensors))
     listed = {tuple(m["checkpoint_files"]) for m in manifests if "checkpoint_files" in m}
     if len(listed) > 1:
         raise ValueError("checkpoint seeds list different checkpoint files")
@@ -423,8 +501,9 @@ def iterate_chunks(
     try:
         for k, chunk in enumerate(chunks):
             buffer = staging[k % len(staging)]
-            wait(pending)
-            pending = None
+            # The wait owns the handle from here and releases it even when it raises.
+            posted, pending = pending, None
+            wait(posted)
             if k + 1 < len(chunks):
                 before_reuse()
                 pending = post_read(chunks[k + 1], staging[(k + 1) % len(staging)])
@@ -441,6 +520,21 @@ def iterate_chunks(
                 logger.warning("checkpoint stream stopped with a read in flight that did not complete: %s", e)
 
 
+def read_timeout(posted_at: float, limit: float = READ_TIMEOUT_SECONDS) -> float:
+    """Seconds left of a read's deadline, counted from when it was posted, not from the wait."""
+    return max(limit - (time.perf_counter() - posted_at), 0.01)
+
+
+def staging_chunk_bytes(
+    files: Sequence[SeedFile], staging_bytes: int, selected: Callable[[str], bool] | None = None
+) -> int:
+    """Bytes per staging buffer: half of ``staging_bytes``, raised to hold the largest tensor this worker reads."""
+    largest = max(
+        (t.nbytes for f in files for t in f.entry.tensors if selected is None or selected(t.name)), default=0
+    )
+    return max(staging_bytes // 2, largest + STAGING_ALIGN)
+
+
 def stream_from_seeds(
     urls: Sequence[str],
     device: torch.device,
@@ -449,6 +543,7 @@ def stream_from_seeds(
     expected_fingerprint: str | None = None,
     stats: dict | None = None,
     select: Callable[[list[str]], set[str] | None] | None = None,
+    expected_revision: str | None = None,
 ) -> Iterator[tuple[str, torch.Tensor]]:
     """Stream checkpoint tensors from the seeds into GPU staging and yield
     independent GPU copies in checkpoint file order.
@@ -459,13 +554,12 @@ def stream_from_seeds(
     from .nixl_transfer import NIXL_DRAM_MEM_TYPE, NixlTransferManager
 
     manifests = fetch_manifests(urls)
-    files = merge_manifests(manifests, expected_fingerprint)
+    files = merge_manifests(manifests, expected_fingerprint, expected_revision)
     metadata = {m["agent"]: m["metadata"] for m in manifests}
     names = [t.name for f in files for t in f.entry.tensors]
     keep = select(names) if select is not None else None
     selected = None if keep is None else keep.__contains__
-    largest = max((t.nbytes for f in files for t in f.entry.tensors), default=0)
-    chunk_bytes = max(staging_bytes // 2, largest + STAGING_ALIGN)
+    chunk_bytes = staging_chunk_bytes(files, staging_bytes, selected)
     chunks = plan_chunks(files, chunk_bytes, selected)
     manager = NixlTransferManager(f"mx-seed-reader-{uuid.uuid4().hex[:8]}", device_id)
     manager.initialize()
@@ -495,7 +589,7 @@ def stream_from_seeds(
         def wait(posted):
             if posted is not None:
                 t = time.perf_counter()
-                manager.await_read_batches([posted], timeout_seconds=300)
+                manager.await_read_batches([posted], timeout_seconds=read_timeout(posted.posted_at))
                 spent["wait"] += time.perf_counter() - t
 
         def before_reuse():
@@ -515,6 +609,7 @@ def stream_from_seeds(
                 seconds=time.perf_counter() - start,
                 chunks=len(chunks),
                 files=len(files),
+                revision=manifests[0].get("revision"),
                 tensors=sent,
                 skipped=len(names) - sent,
                 **{f"{k}_seconds": v for k, v in spent.items()},

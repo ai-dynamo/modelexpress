@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # SGLang EAGLE speculative decoding using the Qwen3.5 MTP head.
-# Applied separately for mx-source and mx-target on different hosts in the a100a pool.
+# Applied separately for mx-source and mx-target on different hosts in the same IB domain.
 
 ---
 apiVersion: batch/v1
@@ -19,9 +19,14 @@ spec:
       restartPolicy: Never
       imagePullSecrets:
         - name: worker-registry
-      nodeSelector:
-        agentpool: a100a
       affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: agentpool
+                    operator: In
+                    values: ${MX_CI_ELIGIBLE_GPU_POOLS}
         # Source and target on different hosts so we exercise true cross-host
         # RDMA over IB, not intra-node loopback through the same NIC.
         podAntiAffinity:

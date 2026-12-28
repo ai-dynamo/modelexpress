@@ -51,9 +51,15 @@ spec:
       # check that TP ranks have similar GPU memory ("The memory capacity is
       # unbalanced").
       nodeSelector:
-        agentpool: a100a
         nvidia.com/mig.config: all-disabled
       affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: agentpool
+                    operator: In
+                    values: ${MX_CI_ELIGIBLE_GPU_POOLS}
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
             - labelSelector:

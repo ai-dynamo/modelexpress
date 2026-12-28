@@ -18,6 +18,7 @@ from modelexpress.accelerators import (
     CudaAcceleratorBackend,
     XpuAcceleratorBackend,
     accelerator_backend_for,
+    current_accelerator_backend,
 )
 from modelexpress.adapter import EngineAdapter
 from modelexpress.load_strategy.context import LoadResult
@@ -226,6 +227,41 @@ class TestXpuAcceleratorBackend:
 
         with pytest.raises(ValueError, match="torch.xpu is not available"):
             accelerator_backend_for(torch.device("xpu:0"))
+
+
+class TestCurrentAcceleratorBackend:
+    @pytest.mark.parametrize(
+        ("device_type", "backend_type"),
+        [("cuda", CudaAcceleratorBackend), ("xpu", XpuAcceleratorBackend)],
+    )
+    def test_resolves_the_active_accelerator(
+        self, monkeypatch, device_type, backend_type
+    ):
+        monkeypatch.setattr(torch.accelerator, "is_available", lambda: True)
+        monkeypatch.setattr(
+            torch.accelerator,
+            "current_accelerator",
+            lambda *args, **kwargs: torch.device(device_type),
+        )
+        monkeypatch.setattr(
+            torch, "xpu", SimpleNamespace(is_available=lambda: True), raising=False
+        )
+
+        assert isinstance(current_accelerator_backend(), backend_type)
+
+    def test_rejects_without_querying_when_no_accelerator_is_available(
+        self, monkeypatch
+    ):
+        def current_accelerator(*args, **kwargs):
+            raise AssertionError("current_accelerator must not be queried")
+
+        monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
+        monkeypatch.setattr(
+            torch.accelerator, "current_accelerator", current_accelerator
+        )
+
+        with pytest.raises(ValueError, match="No torch accelerator is available"):
+            current_accelerator_backend()
 
 
 class TestAcceleratorCapabilityGates:

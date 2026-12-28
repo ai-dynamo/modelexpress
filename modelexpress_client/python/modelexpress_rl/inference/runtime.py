@@ -10,22 +10,23 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from modelexpress import p2p_pb2
+from modelexpress import envs, p2p_pb2
 from modelexpress.accelerators import accelerator_backend_for
 from modelexpress.client import MxClient
 
 from .. import envs as rl_envs
 from ..control import WeightVersion
-
 from .adapter import GeneratorEngineContext
 from .methods import (
     CanonicalDeltaUpdateMethod,
     LoadTimeTensorNixlUpdateMethod,
     RuntimeTensorNixlUpdateMethod,
 )
+from .methods.buffered_trainer import BufferedTrainerNixlUpdateMethod
 from .nixl_staged_transfer import _NixlStagedTransfer
 from .plan import (
     EngineInstaller,
+    PreparedRuntimeTensors,
     SourceResolver,
     StreamingSettings,
     UpdateMethod,
@@ -64,12 +65,31 @@ class FullTensorEngineCapability:
 
 
 @dataclass(frozen=True)
+class BufferedTrainerCapability:
+    """Live parameters addressed by the trainer using the rollout rank."""
+
+    device_id: int
+    reader_id: str
+    parameters: Callable[[], dict[str, Any]]
+    is_optional: Callable[[str, Any], bool] | None = None
+
+
+@dataclass(frozen=True)
 class EngineRuntime:
     """Engine-specific installation and target geometry."""
 
     model_name: str
     installer: EngineInstaller
     full_tensor: FullTensorEngineCapability | None = None
+    buffered_trainer: BufferedTrainerCapability | None = None
+
+    @property
+    def supports_generator_p2p(self) -> bool:
+        return (
+            self.full_tensor is not None
+            and bool(self.full_tensor.runtime_tensors)
+            and self.full_tensor.nixl_manager is not None
+        )
 
 
 class GeneratorRuntime:
@@ -116,15 +136,10 @@ def _resolve_source_order(
     object_storage: ObjectStorageGeneratorConfig | None,
     source_order: tuple[WeightSource, ...] | None,
 ) -> tuple[WeightSource, ...]:
-    has_generator_p2p = (
-        engine.full_tensor is not None
-        and bool(engine.full_tensor.runtime_tensors)
-        and engine.full_tensor.nixl_manager is not None
-    )
     if source_order is not None:
         if (
             WeightSource.GENERATOR in source_order
-            and not has_generator_p2p
+            and not engine.supports_generator_p2p
             and WeightSource.OBJECT_STORAGE in source_order
         ):
             logger.warning(
@@ -137,11 +152,11 @@ def _resolve_source_order(
             )
         return source_order
     if object_storage is not None:
-        if has_generator_p2p:
+        if engine.supports_generator_p2p:
             return (WeightSource.GENERATOR, WeightSource.OBJECT_STORAGE)
         return (WeightSource.OBJECT_STORAGE,)
     defaults = []
-    if has_generator_p2p:
+    if engine.supports_generator_p2p:
         defaults.append(WeightSource.GENERATOR)
     defaults.append(WeightSource.TRAINER)
     return tuple(defaults)
@@ -157,18 +172,45 @@ def _validate_source_order(
     supported_sources = set()
     if object_storage is not None:
         supported_sources.add(WeightSource.OBJECT_STORAGE)
-    if engine.full_tensor is not None:
+    if engine.buffered_trainer is not None or engine.full_tensor is not None:
         supported_sources.add(WeightSource.TRAINER)
-        if (
-            engine.full_tensor.runtime_tensors
-            and engine.full_tensor.nixl_manager is not None
-        ):
-            supported_sources.add(WeightSource.GENERATOR)
+    if engine.supports_generator_p2p:
+        supported_sources.add(WeightSource.GENERATOR)
     for source in source_order:
         if source not in supported_sources:
             raise ValueError(
                 f"{type(engine_context).__name__} does not support {source.value} refit"
             )
+
+
+def _trainer_method_factory(
+    engine: EngineRuntime, worker_id: str, streaming: StreamingSettings | None
+) -> Callable[[], UpdateMethod]:
+    """Validate installation before allocating resources in the P2P fallback scope."""
+    supported = engine.installer.capabilities.artifact_types
+    buffered = engine.buffered_trainer
+    if buffered is not None:
+        if PreparedRuntimeTensors not in supported:
+            raise ValueError("engine does not support trainer-packed installation")
+        return lambda: BufferedTrainerNixlUpdateMethod(
+            reader_id=buffered.reader_id,
+            device_id=buffered.device_id,
+            worker_id=worker_id,
+            tensors=buffered.parameters,
+            is_optional=buffered.is_optional,
+            timeout=envs.MX_TRANSFER_TIMEOUT,
+        )
+
+    bounded = streaming is not None
+    artifact = LoadTimeTensorNixlUpdateMethod.capabilities_for(bounded).artifact_type
+    if artifact not in supported:
+        mode = "bounded streaming" if bounded else "full-copy"
+        raise ValueError(f"engine does not support {mode} installation")
+    return lambda: _create_load_time_tensor_method(
+        capability=engine.full_tensor,
+        worker_id=worker_id,
+        streaming=streaming,
+    )
 
 
 def _create_load_time_tensor_method(
@@ -298,15 +340,9 @@ def initialize_generator_runtime(
         object_storage=object_storage,
         source_order=resolved_source_order,
     )
-    if (
-        WeightSource.TRAINER in resolved_source_order
-        and LoadTimeTensorNixlUpdateMethod.capabilities_for(
-            streaming is not None
-        ).artifact_type
-        not in engine.installer.capabilities.artifact_types
-    ):
-        mode = "bounded streaming" if streaming is not None else "full-copy"
-        raise ValueError(f"engine does not support {mode} installation")
+    trainer_factory = None
+    if WeightSource.TRAINER in resolved_source_order:
+        trainer_factory = _trainer_method_factory(engine, worker_id, streaming)
     methods: list[UpdateMethod] = []
     p2p_client = None
     canonical_method = None
@@ -314,9 +350,14 @@ def initialize_generator_runtime(
         if WeightSource.OBJECT_STORAGE in resolved_source_order:
             if object_storage is None:
                 raise ValueError("object storage source requires configuration")
+            engine.installer.configure_checkpoint(object_storage.seed_checkpoint_path)
             canonical_method = CanonicalDeltaUpdateMethod(
                 model_name=engine.model_name,
                 config=object_storage,
+                stage_deltas=(
+                    rl_envs.MX_REFIT_INPLACE
+                    and engine.installer.capabilities.staged_checkpoints
+                ),
                 stream_full_checkpoints=(
                     rl_envs.MX_REFIT_FULL_STREAMING
                     and engine.installer.capabilities.streamed_checkpoints
@@ -328,22 +369,11 @@ def initialize_generator_runtime(
                 ),
             )
             methods.append(canonical_method)
-        if any(
-            source in {WeightSource.GENERATOR, WeightSource.TRAINER}
-            for source in resolved_source_order
-        ):
-            if engine.full_tensor is None:
-                raise ValueError("full-tensor source requires engine support")
+        if trainer_factory is not None or WeightSource.GENERATOR in resolved_source_order:
             p2p_method_start = len(methods)
             try:
-                if WeightSource.TRAINER in resolved_source_order:
-                    methods.append(
-                        _create_load_time_tensor_method(
-                            capability=engine.full_tensor,
-                            worker_id=worker_id,
-                            streaming=streaming,
-                        )
-                    )
+                if trainer_factory is not None:
+                    methods.append(trainer_factory())
                 if WeightSource.GENERATOR in resolved_source_order:
                     p2p_client = MxClient(server_url=server_url)
                     methods.append(
@@ -413,6 +443,7 @@ def initialize_generator_runtime(
 
 
 __all__ = [
+    "BufferedTrainerCapability",
     "EngineRuntime",
     "FullTensorEngineCapability",
     "GeneratorRuntime",

@@ -382,7 +382,7 @@ class TestStreamWeights:
 
 
 class TestVllmModelStreamerIterator:
-    def _make_adapter(self, *, tp_size: int = 8, extra_config=None):
+    def _make_adapter(self, *, tp_size: int = 8, pcp_size: int = 1, extra_config=None):
         from modelexpress.engines.vllm.adapter import VllmAdapter
 
         load_config = SimpleNamespace(
@@ -393,6 +393,7 @@ class TestVllmModelStreamerIterator:
         vllm_config.load_config = load_config
         vllm_config.device_config.device = "cuda"
         vllm_config.parallel_config.tensor_parallel_size = tp_size
+        vllm_config.parallel_config.prefill_context_parallel_size = pcp_size
         model_config = SimpleNamespace(model="test/model", revision="main")
         return VllmAdapter(vllm_config, model_config), load_config
 
@@ -438,6 +439,23 @@ class TestVllmModelStreamerIterator:
     def test_distributed_enabled_by_default_when_tp_gt_one(self):
         adapter, _load_config = self._make_adapter(
             tp_size=8,
+            extra_config={"concurrency": 4},
+        )
+        patcher, loader_cls, _loader_instance = self._patch_runai_loader([])
+
+        with patcher, patch.dict("os.environ", {}, clear=True):
+            list(adapter.build_model_streamer_weight_iter("az://models/model"))
+
+        native_load_config = loader_cls.call_args.args[0]
+        assert native_load_config.model_loader_extra_config == {
+            "concurrency": 4,
+            "distributed": True,
+        }
+
+    def test_distributed_enabled_for_prefill_context_parallel_at_tp_one(self):
+        adapter, _load_config = self._make_adapter(
+            tp_size=1,
+            pcp_size=8,
             extra_config={"concurrency": 4},
         )
         patcher, loader_cls, _loader_instance = self._patch_runai_loader([])

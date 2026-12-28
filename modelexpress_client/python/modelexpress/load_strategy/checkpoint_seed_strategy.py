@@ -24,19 +24,33 @@ from .context import LoadResult
 logger = logging.getLogger("modelexpress.strategy_checkpoint_seed")
 
 
+def _local_checkpoint(ctx: LoadContext) -> Path | None:
+    for attr in ("model_path", "model", "model_weights"):
+        value = getattr(ctx.model_config, attr, None)
+        if value and Path(str(value)).is_dir():
+            return Path(str(value))
+    return None
+
+
 def _local_fingerprint(ctx: LoadContext) -> str | None:
     """The checkpoint fingerprint of the model's local files, when they exist."""
     from ..checkpoint_seed import checkpoint_files, checkpoint_fingerprint
 
-    for attr in ("model_path", "model", "model_weights"):
-        value = getattr(ctx.model_config, attr, None)
-        if value and Path(str(value)).is_dir():
-            # Index without weight files (a snapshot that skipped weights): nothing local to compare.
-            try:
-                return checkpoint_fingerprint(checkpoint_files(Path(str(value))))
-            except FileNotFoundError:
-                return None
-    return None
+    path = _local_checkpoint(ctx)
+    if path is None:
+        return None
+    # Index without weight files (a snapshot that skipped weights): nothing local to compare.
+    try:
+        return checkpoint_fingerprint(checkpoint_files(path))
+    except FileNotFoundError:
+        return None
+
+
+def _local_revision(ctx: LoadContext) -> str | None:
+    """The revision this worker loads, or None when unknown."""
+    from ..checkpoint_seed import checkpoint_revision
+
+    return checkpoint_revision(_local_checkpoint(ctx), getattr(ctx.model_config, "revision", None))
 
 
 class CheckpointSeedStrategy(WeightsIteratorLoadStrategy):
@@ -68,6 +82,12 @@ class CheckpointSeedStrategy(WeightsIteratorLoadStrategy):
             raise StrategyFailed(f"cannot fingerprint the local checkpoint: {e}", mutated=False) from e
         if fingerprint is None:
             logger.info(f"[Worker {ctx.global_rank}] No local checkpoint headers; trusting the seed's checkpoint")
+        revision = _local_revision(ctx)
+        if revision is None:
+            logger.warning(
+                f"[Worker {ctx.global_rank}] Unknown checkpoint revision; trusting the seed's. "
+                "Set MX_MODEL_REVISION to refuse seeds of another revision"
+            )
         stats: dict = {}
         weights_iter = stream_from_seeds(
             urls,
@@ -77,6 +97,7 @@ class CheckpointSeedStrategy(WeightsIteratorLoadStrategy):
             expected_fingerprint=fingerprint,
             stats=stats,
             select=lambda names: ctx.adapter.select_checkpoint_tensors(result, names),
+            expected_revision=revision,
         )
         try:
             first = next(weights_iter)
@@ -100,6 +121,7 @@ class CheckpointSeedStrategy(WeightsIteratorLoadStrategy):
         logger.info(
             f"[Worker {ctx.global_rank}] CHECKPOINT_SEED_RECEIVED bytes={stats.get('bytes', 0)} "
             f"seconds={stats.get('seconds', 0.0):.2f} files={stats.get('files', 0)} chunks={stats.get('chunks', 0)} "
+            f"revision={stats.get('revision')} "
             f"tensors={stats.get('tensors', 0)} skipped={stats.get('skipped', 0)} "
             + " ".join(f"{k}={stats.get(f'{k}_seconds', 0.0):.2f}" for k in ("post", "wait", "sync", "consumer"))
         )

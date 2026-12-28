@@ -98,6 +98,8 @@ class ModelExpressTrainerConfig:
     process_group: Any | None = None
     object_storage: ObjectStorageConfig | None = None
     engine_context: TrainerEngineContext | None = None
+    buffered_slots: bool = False
+    """Bind reusable pinned CPU slots for trainer-packed pulls."""
 
     def __post_init__(self) -> None:
         if self.payload_format is WeightPayloadFormat.UNSPECIFIED:
@@ -140,6 +142,8 @@ class StagedWeightVersionShard:
 
 class ModelExpressTrainerClient:
     """Rank-local capture, staging, and publication client for trainer actors."""
+
+    Config = ModelExpressTrainerConfig
 
     def __init__(self) -> None:
         self._channel: grpc.Channel | None = None
@@ -196,6 +200,7 @@ class ModelExpressTrainerClient:
         try:
             client._runtime = TrainerRuntime.initialize(
                 engine_context=config.engine_context,
+                buffered_slots=config.buffered_slots,
                 device_id=config.device_id,
                 agent_name=config.agent_name,
                 model_name=model_name,
@@ -238,6 +243,7 @@ class ModelExpressTrainerClient:
         self._active_runtime().prepare_delta_base(tensor_iter=tensor_iter)
 
     def bind_tensors(self, tensors: Any) -> TrainerTensorsMetadata:
+        """Bind trainer tensors or a BufferedTensorSource for buffered pulls."""
         return self._active_runtime().bind_tensors(tensors)
 
     @property
@@ -318,6 +324,8 @@ class ModelExpressTrainerClient:
     def close(self) -> None:
         if self._closed:
             return
+        if self._runtime is not None:
+            self._runtime.validate_close()
         if self._registration_thread is not None:
             self._registration_stop.set()
             self._registration_thread.join()

@@ -693,7 +693,7 @@ def test_same_mesh_generation_keeps_stable_metadata_digest(
     case = lifecycle_trainer
     case.trainer.publish_version(version=WeightVersionRef("version-a"))
     case.adapter.metadata_revision = 1
-    with pytest.raises(AssertionError):
+    with pytest.raises(RuntimeError, match="new mesh or generation"):
         case.trainer.publish_version(version=WeightVersionRef("version-b"))
 
 

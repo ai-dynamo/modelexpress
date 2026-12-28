@@ -343,6 +343,7 @@ class WeightUpdateSession:
                 type(update.plan.method).__name__,
                 type(update.plan.installer).__name__,
             )
+            update.plan.installer.validate_installation(update.prepared)
             with update.plan.method.installation_context(update.prepared):
                 update.installation_started = True
                 update.apply_result = update.plan.installer.install(update.prepared)

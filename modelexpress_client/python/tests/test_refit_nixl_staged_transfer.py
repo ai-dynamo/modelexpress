@@ -34,9 +34,9 @@ from modelexpress_rl.refit.reshard.types import (
 from modelexpress_rl.refit.reshard.verify import tensor_digest
 from modelexpress_rl.inference.adapter import TrainerSourceShard
 from modelexpress_rl.inference.methods import LoadTimeTensorNixlUpdateMethod
+from modelexpress_rl.inference.nixl_peer import load_agent_metadata
 from modelexpress_rl.inference.nixl_staged_transfer import (
     _SourceBinding,
-    _load_agent_metadata,
     _NixlStagedTransfer,
     _PreparedBoundedTransfer,
     _PreparedNixlTransfer,
@@ -472,11 +472,11 @@ def test_load_agent_metadata_validates_embedded_agent_identity():
             calls.append(metadata)
             return b"agent-a"
 
-    _load_agent_metadata(_Manager(), {"agent-a": b"metadata"})
+    load_agent_metadata(_Manager(), {"agent-a": b"metadata"})
     assert calls == [b"metadata"]
 
     with pytest.raises(RuntimeError, match="does not match its manifest"):
-        _load_agent_metadata(_Manager(), {"agent-b": b"metadata"})
+        load_agent_metadata(_Manager(), {"agent-b": b"metadata"})
 
 
 def test_transformed_source_is_fully_reconstructed_for_verification(monkeypatch):
