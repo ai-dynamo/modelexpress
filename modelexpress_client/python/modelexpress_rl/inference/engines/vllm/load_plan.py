@@ -259,6 +259,8 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
                 # Full CUDA graph replay bypasses forward. Block logits as well.
                 self._model.forward = _reject_failed_reload
                 self._model.compute_logits = _reject_failed_reload
+                if hasattr(self._model, "compute_logits_local"):
+                    self._model.compute_logits_local = _reject_failed_reload
             raise
         finally:
             self._ensure_reload = None

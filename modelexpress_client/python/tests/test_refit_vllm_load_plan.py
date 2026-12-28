@@ -82,6 +82,9 @@ def planned_engine(monkeypatch):
         def compute_logits(self, hidden):
             return hidden
 
+        def compute_logits_local(self, hidden):
+            return hidden
+
         def load_weights(self, weights):
             for name, value in weights:
                 if name != "bias":
@@ -387,6 +390,8 @@ def test_load_plan_failure_never_finalizes_partial_weights(
         model()
     with pytest.raises(RuntimeError, match="recreate"):
         model.compute_logits(model.qkv)
+    with pytest.raises(RuntimeError, match="recreate"):
+        model.compute_logits_local(model.qkv)
     with pytest.raises(RuntimeError, match="recreate"):
         apply_values(installer, source_values())
     assert events.count("start") == 1

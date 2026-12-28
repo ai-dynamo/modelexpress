@@ -1007,9 +1007,10 @@ rules apply.
 
 If direct reload starts and the update fails, recreate the engine on all
 ranks before resuming generation. MX blocks further updates on the affected
-model and rejects both forward calls and logits computation, since CUDA graph
-replay can bypass the Python forward call. Releasing a handle does not restore
-the model. Keep all ranks paused until the entire update succeeds.
+model and rejects forward calls and both regular and batch-sharded logits
+computation, since CUDA graph replay can bypass the Python forward call.
+Releasing a handle does not restore the model. Keep all ranks paused until
+the entire update succeeds.
 
 The existing NIXL executor intersects the required regions with trainer shards,
 manages registered receive buffers, and supplies source batches.
