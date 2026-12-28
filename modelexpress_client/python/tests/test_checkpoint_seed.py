@@ -39,7 +39,10 @@ def _serve_in_memory(seed: cs.CheckpointSeed) -> list[cs.SeedFile]:
     """The files a seed holds, addressed by host-buffer pointers, as a manifest would."""
     manifest = {
         "schema": cs.MANIFEST_SCHEMA,
+        "kind": cs.RAW_COMPLETE,
         "fingerprint": "fp",
+        "revision": None,
+        "checkpoint_files": [e.name for e in seed.entries],
         "agent": "seed0",
         "metadata": "",
         "files": [
@@ -164,9 +167,94 @@ def test_shards_partition_files_and_fingerprint_is_stable(tmp_path):
         cs.shard_files(files, 2, 2)
 
 
+def _manifest(agent="s0", fingerprint="fp", revision=None, files=None, **extra):
+    files = files if files is not None else [{"name": "a.safetensors", "addr": 1, "data_bytes": 4, "tensors": [["x", "F32", [1], 0, 4]]}]
+    return {"schema": cs.MANIFEST_SCHEMA, "kind": cs.RAW_COMPLETE, "fingerprint": fingerprint, "revision": revision,
+            "checkpoint_files": [f["name"] for f in files], "agent": agent, "metadata": "", "files": files, **extra}
+
+
+def test_revision_tells_apart_checkpoints_with_identical_headers(tmp_path, monkeypatch):
+    monkeypatch.delenv("MX_MODEL_REVISION", raising=False)
+    snapshots = tmp_path / "models--org--model" / "snapshots"
+    paths = [snapshots / ("a" * 40), snapshots / ("b" * 40), tmp_path / "plain"]
+    for path in paths:
+        path.mkdir(parents=True)
+        _checkpoint(path)
+    assert [cs.checkpoint_revision(p) for p in paths] == ["a" * 40, "b" * 40, None]
+    assert len({cs.checkpoint_fingerprint(cs.checkpoint_files(p)) for p in paths}) == 1
+    with pytest.raises(ValueError, match="serve revision"):
+        cs.merge_manifests([_manifest(revision="a" * 40)], expected_revision="b" * 40)
+    monkeypatch.setenv("MX_MODEL_REVISION", "v2")
+    assert {cs.checkpoint_revision(p) for p in paths} == {"v2"}
+
+
+def test_merge_checks_the_revision_before_any_read():
+    assert cs.merge_manifests([_manifest(revision="v1")], expected_revision="v1")
+    # A worker that does not know its revision trusts the seed's; a seed without one only fits such a worker.
+    assert cs.merge_manifests([_manifest(revision="v1")])
+    assert cs.merge_manifests([_manifest()])
+    with pytest.raises(ValueError, match="serve revision None"):
+        cs.merge_manifests([_manifest()], expected_revision="v1")
+    b = {"name": "b.safetensors", "addr": 1, "data_bytes": 4, "tensors": [["y", "F32", [1], 0, 4]]}
+    with pytest.raises(ValueError, match="different revisions"):
+        cs.merge_manifests([_manifest(revision="v1"), _manifest("s1", revision="v2", files=[b])])
+
+
+def test_merge_accepts_only_a_complete_raw_checkpoint():
+    hybrid = dict(_manifest(), kind="hybrid")
+    with pytest.raises(ValueError, match="not a complete raw checkpoint"):
+        cs.merge_manifests([hybrid])
+    no_kind = _manifest()
+    del no_kind["kind"]
+    with pytest.raises(ValueError, match="not a complete raw checkpoint"):
+        cs.merge_manifests([no_kind])
+    unlisted = _manifest()
+    del unlisted["checkpoint_files"]
+    with pytest.raises(ValueError, match="does not list"):
+        cs.merge_manifests([unlisted])
+    del hybrid["checkpoint_files"]
+    assert cs.merge_manifests([hybrid], complete=False)
+
+
+@pytest.mark.parametrize(
+    "tensors, error",
+    [
+        ([["x", "F32", [1], 0, 4], ["x", "F32", [1], 0, 4]], "is in both"),
+        ([["x", "F32", [2], 0, 4]], "invalid byte range"),
+        ([["x", "F32", [1], 4, 8]], "invalid byte range"),
+        ([["x", "F32", [1], 3, 7]], "invalid byte range"),
+        ([["x", "F32", [-1], 0, 4]], "negative dimension"),
+    ],
+)
+def test_merge_rejects_invalid_tensor_entries(tensors, error):
+    with pytest.raises(ValueError, match=error):
+        cs.merge_manifests([_manifest(files=[{"name": "a.safetensors", "addr": 1, "data_bytes": 6, "tensors": tensors}])])
+
+
+def test_merge_rejects_a_tensor_served_in_two_files():
+    a = {"name": "a.safetensors", "addr": 1, "data_bytes": 4, "tensors": [["x", "F32", [1], 0, 4]]}
+    b = dict(a, name="b.safetensors")
+    with pytest.raises(ValueError, match="is in both"):
+        cs.merge_manifests([_manifest(files=[a, b])])
+
+
+def test_read_deadline_counts_from_posting(monkeypatch):
+    monkeypatch.setattr(cs.time, "perf_counter", lambda: 1000.0)
+    assert cs.read_timeout(posted_at=900.0) == pytest.approx(cs.READ_TIMEOUT_SECONDS - 100)
+    assert cs.read_timeout(posted_at=0.0) == pytest.approx(0.01)
+
+
+def test_staging_holds_the_largest_tensor_this_worker_reads():
+    big, small = cs.TensorEntry("big", "U8", (1000,), 0, 1000), cs.TensorEntry("small", "U8", (10,), 1000, 1010)
+    files = [cs.SeedFile("s0", 0, cs.FileEntry("a.safetensors", 0, 1010, (big, small)))]
+    assert cs.staging_chunk_bytes(files, 64) == 1000 + cs.STAGING_ALIGN
+    assert cs.staging_chunk_bytes(files, 64, {"small"}.__contains__) == 10 + cs.STAGING_ALIGN
+    assert cs.staging_chunk_bytes(files, 4096, {"small"}.__contains__) == 2048
+
+
 def test_merge_rejects_mixed_or_duplicate_seeds():
     file = {"name": "a.safetensors", "addr": 1, "data_bytes": 4, "tensors": [["x", "F32", [1], 0, 4]]}
-    base = {"schema": cs.MANIFEST_SCHEMA, "agent": "s0", "metadata": "", "files": [file]}
+    base = _manifest(files=[file])
     with pytest.raises(ValueError, match="different checkpoints"):
         cs.merge_manifests([dict(base, fingerprint="a"), dict(base, fingerprint="b", agent="s1")])
     with pytest.raises(ValueError, match="more than one seed"):
@@ -181,8 +269,7 @@ def test_merge_rejects_mixed_or_duplicate_seeds():
 def test_merge_rejects_an_incomplete_set_of_seeds():
     def seed(agent, names, listed=("a.safetensors", "b.safetensors")):
         files = [{"name": n, "addr": 1, "data_bytes": 4, "tensors": [[n + ".x", "F32", [1], 0, 4]]} for n in names]
-        return {"schema": cs.MANIFEST_SCHEMA, "fingerprint": "fp", "checkpoint_files": list(listed), "agent": agent,
-                "metadata": "", "files": files}
+        return dict(_manifest(agent, files=files), checkpoint_files=list(listed))
 
     both = cs.merge_manifests([seed("s0", ["a.safetensors"]), seed("s1", ["b.safetensors"])])
     assert [f.entry.name for f in both] == ["a.safetensors", "b.safetensors"]
@@ -215,6 +302,22 @@ def test_stream_waits_for_the_read_in_flight_when_stopped_early(stop):
     assert waited == [1, 2]
 
 
+def test_a_failed_wait_does_not_wait_again_on_its_handle():
+    entry = cs.FileEntry("a.safetensors", 0, 8, (cs.TensorEntry("x", "F32", (1,), 0, 4), cs.TensorEntry("y", "F32", (1,), 4, 8)))
+    chunks = cs.plan_chunks([cs.SeedFile("s0", 0, entry)], 4)
+    staging = [torch.zeros(4 + cs.STAGING_ALIGN, dtype=torch.uint8) for _ in range(2)]
+    waited = []
+
+    def wait(handle):
+        waited.append(handle)
+        raise RuntimeError("read failed")
+
+    stream = cs.iterate_chunks(chunks, staging, lambda chunk, buffer: chunks.index(chunk) + 1, wait, lambda v: v.clone())
+    with pytest.raises(RuntimeError, match="read failed"):
+        next(stream)
+    assert waited == [1]
+
+
 def test_local_fingerprint_is_none_without_local_weight_files(tmp_path):
     from types import SimpleNamespace
 
@@ -225,6 +328,26 @@ def test_local_fingerprint_is_none_without_local_weight_files(tmp_path):
     _checkpoint(tmp_path)
     expected = cs.checkpoint_fingerprint(cs.checkpoint_files(tmp_path))
     assert _local_fingerprint(SimpleNamespace(model_config=SimpleNamespace(model=str(tmp_path)))) == expected
+
+
+def test_local_revision(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from modelexpress.load_strategy.checkpoint_seed_strategy import _local_revision
+
+    monkeypatch.delenv("MX_MODEL_REVISION", raising=False)
+    snapshot = tmp_path / "snapshots" / ("c" * 40)
+    snapshot.mkdir(parents=True)
+
+    def ctx(**config):
+        return SimpleNamespace(model_config=SimpleNamespace(**config))
+
+    assert _local_revision(ctx(model=str(snapshot), revision="main")) == "c" * 40
+    assert _local_revision(ctx(model="org/model", revision="d" * 40)) == "d" * 40
+    assert _local_revision(ctx(model="org/model", revision="main")) is None
+    assert _local_revision(ctx(model="org/model")) is None
+    monkeypatch.setenv("MX_MODEL_REVISION", "v3")
+    assert _local_revision(ctx(model=str(snapshot))) == "v3"
 
 
 def test_strategy_is_off_without_seed_urls(monkeypatch):
@@ -264,7 +387,7 @@ def test_strategy_streams_only_the_adapter_selection(monkeypatch):
 
     checkpoint = {"dense.weight": torch.ones(2), "experts.0.w": torch.zeros(2), "experts.1.w": torch.zeros(2)}
 
-    def fake_stream(urls, device, device_id, staging_bytes, expected_fingerprint, stats, select):
+    def fake_stream(urls, device, device_id, staging_bytes, expected_fingerprint, stats, select, expected_revision):
         keep = select(list(checkpoint)) or set(checkpoint)
         yield from ((n, t) for n, t in checkpoint.items() if n in keep)
 
