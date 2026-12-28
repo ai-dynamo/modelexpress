@@ -367,7 +367,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "MX_CHECKPOINT_SEED_STAGING_BYTES", 4 << 30
     ),
     # ── Cross-topology loading ─────────────────────────────────────────────
-    # Cross-topology sources (modelexpress.cross_topology), one URL per expert
+    # Cross-topology sources (modelexpress.engines.vllm.cross_topology), one URL per expert
     # parallel rank of the source engine, comma-separated.
     "MX_CROSS_TOPOLOGY_URLS": lambda: [
         u.strip()

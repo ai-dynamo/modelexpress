@@ -23,7 +23,7 @@ import torch
 from .. import envs
 from ..adapter import StrategyFailed
 from .base import LoadContext, WeightsIteratorLoadStrategy, _as_load_result
-from .checkpoint_seed_strategy import _local_fingerprint
+from .checkpoint_seed_strategy import _local_fingerprint, _local_revision
 from .context import LoadResult
 
 logger = logging.getLogger("modelexpress.strategy_cross_topology")
@@ -83,26 +83,29 @@ class CrossTopologyStrategy(WeightsIteratorLoadStrategy):
 
     def load(self, result: LoadResult, ctx: LoadContext) -> LoadResult:
         from ..checkpoint_seed import fetch_manifests
-        from ..cross_topology import (
+        from ..engines.vllm.cross_topology import (
             DenseStream,
             announce_failure,
             check_expert_format,
             check_sources,
             expert_format,
-            expert_layers,
+            gpu_expert_layers,
             node_place,
             plan_expert_reads,
+            publication,
             warn_if_old_nixl,
         )
 
         warn_if_old_nixl()
         result = _as_load_result(result)
         t0 = time.perf_counter()
+        error, generations = None, None
         try:
             manifests = fetch_manifests(envs.MX_CROSS_TOPOLOGY_URLS)
             check_sources(manifests)
+            generations = publication(manifests)
             check_expert_format(manifests, expert_format())
-            layers = expert_layers(result.model)
+            layers = gpu_expert_layers(result.model, manifests)
             plan_expert_reads(layers, manifests)
             fingerprint = _local_fingerprint(ctx)
             t1 = time.perf_counter()
@@ -123,15 +126,26 @@ class CrossTopologyStrategy(WeightsIteratorLoadStrategy):
                 staging_bytes=envs.MX_CHECKPOINT_SEED_STAGING_BYTES,
                 expected_fingerprint=fingerprint,
                 select=lambda names: ctx.adapter.select_checkpoint_tensors(result, names),
+                expected_revision=_local_revision(ctx),
                 node=node,
                 peer_port=peer_port,
                 regions=regions,
             )
-        except Exception as e:
-            logger.warning(f"[Worker {ctx.global_rank}] Cross-topology sources unusable: {e}")
+        except Exception as e:  # noqa: BLE001 - every rank votes, even after a local failure
+            error = str(e) or type(e).__name__
+        # Ranks that saw different source publications, or any rank that cannot load, stop all of them
+        # before any weight is written.
+        states = ctx.adapter.all_gather_state((error, generations))
+        failures = [f"rank {i}: {e}" for i, (e, _) in enumerate(states) if e is not None]
+        if not failures and len({g for _, g in states}) != 1:
+            failures = ["target ranks saw different source publications"]
+        if failures:
+            reason = error or failures[0]
+            logger.warning(f"[Worker {ctx.global_rank}] Cross-topology sources unusable: {reason}")
+            self.rollback(ctx)
             if envs.MX_CROSS_TOPOLOGY_PEER_PORT:
                 self._announced = announce_failure(envs.MX_CROSS_TOPOLOGY_PEER_PORT)
-            raise StrategyFailed(str(e), mutated=False) from e
+            raise StrategyFailed(reason, mutated=False)
         logger.info(
             f"[Worker {ctx.global_rank}] Cross-topology node rank {node[0]} of {node[1]}, "
             f"{len(self._dense.plan.chunks)} dense chunks, "
@@ -151,7 +165,7 @@ class CrossTopologyStrategy(WeightsIteratorLoadStrategy):
         return result
 
     def post_process(self, result: LoadResult, ctx: LoadContext) -> None:
-        from ..cross_topology import pull_experts
+        from ..engines.vllm.cross_topology import pull_experts
 
         dense = self._dense
         try:
