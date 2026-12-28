@@ -26,6 +26,16 @@ if TYPE_CHECKING:
     from .installer import _ParameterAliases
 
 
+def _tensor_geometry(tensor):
+    return (
+        tuple(tensor.shape),
+        tuple(tensor.stride()),
+        tensor.dtype,
+        tensor.device,
+        tensor.data_ptr(),
+    )
+
+
 @dataclass(frozen=True, eq=False)
 class _EngineRuntimeBindings:
     modules: tuple

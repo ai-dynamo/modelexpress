@@ -317,6 +317,11 @@ class WorkerServiceStub(object):
                 request_serializer=p2p__pb2.PrepareTensorReadRequest.SerializeToString,
                 response_deserializer=p2p__pb2.PrepareTensorReadResponse.FromString,
                 _registered_method=True)
+        self.ActivateTensorRead = channel.unary_unary(
+                '/model_express.p2p.WorkerService/ActivateTensorRead',
+                request_serializer=p2p__pb2.ActivateTensorReadRequest.SerializeToString,
+                response_deserializer=p2p__pb2.ActivateTensorReadResponse.FromString,
+                _registered_method=True)
         self.ReleaseTensorRead = channel.unary_unary(
                 '/model_express.p2p.WorkerService/ReleaseTensorRead',
                 request_serializer=p2p__pb2.ReleaseTensorReadRequest.SerializeToString,
@@ -370,6 +375,13 @@ class WorkerServiceServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def ActivateTensorRead(self, request, context):
+        """Checkpoint readers must confirm receipt before submitting any NIXL reads.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def ReleaseTensorRead(self, request, context):
         """Missing associated documentation comment in .proto file."""
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
@@ -412,6 +424,11 @@ def add_WorkerServiceServicer_to_server(servicer, server):
                     servicer.PrepareTensorRead,
                     request_deserializer=p2p__pb2.PrepareTensorReadRequest.FromString,
                     response_serializer=p2p__pb2.PrepareTensorReadResponse.SerializeToString,
+            ),
+            'ActivateTensorRead': grpc.unary_unary_rpc_method_handler(
+                    servicer.ActivateTensorRead,
+                    request_deserializer=p2p__pb2.ActivateTensorReadRequest.FromString,
+                    response_serializer=p2p__pb2.ActivateTensorReadResponse.SerializeToString,
             ),
             'ReleaseTensorRead': grpc.unary_unary_rpc_method_handler(
                     servicer.ReleaseTensorRead,
@@ -502,6 +519,33 @@ class WorkerService(object):
             '/model_express.p2p.WorkerService/PrepareTensorRead',
             p2p__pb2.PrepareTensorReadRequest.SerializeToString,
             p2p__pb2.PrepareTensorReadResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ActivateTensorRead(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/model_express.p2p.WorkerService/ActivateTensorRead',
+            p2p__pb2.ActivateTensorReadRequest.SerializeToString,
+            p2p__pb2.ActivateTensorReadResponse.FromString,
             options,
             channel_credentials,
             insecure,

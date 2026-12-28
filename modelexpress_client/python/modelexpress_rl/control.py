@@ -253,6 +253,23 @@ class ModelExpressControlClient:
             timeout=self._rpc_timeout_seconds,
         )
 
+    def create_full_tensor_version(
+        self,
+        *,
+        model_name: str,
+        idempotency_key: str,
+        trainer_mesh_id: str,
+        version_number: int,
+    ) -> WeightVersion:
+        """Create a full-tensor publication for a registered trainer mesh."""
+        return self.create_weight_version(
+            model_name=model_name,
+            idempotency_key=idempotency_key,
+            payload_format=WeightPayloadFormat.FULL_TENSOR,
+            trainer_mesh_id=trainer_mesh_id,
+            version_number=version_number,
+        )
+
     def create_weight_version(
         self,
         *,

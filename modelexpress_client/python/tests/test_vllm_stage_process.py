@@ -291,3 +291,30 @@ def test_init_info_carries_the_stage_process_switch(monkeypatch, stage_process):
     engine.init_transfer_engine(engine.init_info_cls(**init_info))
 
     assert initialize.call_args.args[0].stage_process is stage_process
+
+
+def test_shared_stage_worker_produces_inplace_artifacts(vllm, monkeypatch):
+    from modelexpress_rl.version import WeightVersionRef
+    from modelexpress_rl.inference.staging import StagedDelta
+
+    monkeypatch.setenv("MX_REFIT_INPLACE", "true")
+    monkeypatch.setattr(
+        _Installer,
+        "capabilities",
+        property(
+            lambda self: EngineCapabilities(
+                artifact_types=frozenset({PreparedCheckpointArtifact}),
+                staged_checkpoints=True,
+            )
+        ),
+    )
+    rig = vllm(stage_process=True)
+    handle = rig.client.stage_weight(version=WeightVersionRef("v1"))
+    try:
+        checkpoint = handle._update.prepared.checkpoint
+        assert checkpoint.staging is not None
+        assert checkpoint.staging_base == "v0"
+        assert StagedDelta.base_of(checkpoint.staging) == "v0"
+        assert rig.parent_reads == []
+    finally:
+        handle.release()

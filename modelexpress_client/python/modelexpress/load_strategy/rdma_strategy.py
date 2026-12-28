@@ -926,6 +926,7 @@ class RdmaStrategy(LoadStrategy):
                             destination_tensors=(
                                 ctx.tensors if _is_shared_draft_pass(ctx) else None
                             ),
+                            release_source=tensor_read.close if tensor_read is not None else None,
                         )
                 except Exception as e:
                     raise SourceTransferError(f"RDMA receive failed: {e}") from e
@@ -948,7 +949,8 @@ class RdmaStrategy(LoadStrategy):
                 # process exit: the engine process is torn down without running atexit
                 # hooks, and in P2P only the reader holds a record of the peer to
                 # invalidate. None means acquisition failed with nothing to release.
-                if remote_agent_name is not None and ctx.nixl_manager is not None:
+                pending = getattr(ctx.nixl_manager, "receive_cleanup_pending", False) is True
+                if remote_agent_name is not None and ctx.nixl_manager is not None and not pending:
                     # Release is best-effort. Raising from a finally: replaces the
                     # exception that is unwinding through it, so a failure here
                     # would report itself as the reason the transfer failed and
@@ -966,7 +968,10 @@ class RdmaStrategy(LoadStrategy):
                             exc_info=True,
                         )
         finally:
-            if tensor_read is not None:
+            if tensor_read is not None and (
+                ctx.nixl_manager is None
+                or not ctx.nixl_manager.retains_source_read(tensor_read.close)
+            ):
                 tensor_read.close()
 
         total_time = time.perf_counter() - receive_start

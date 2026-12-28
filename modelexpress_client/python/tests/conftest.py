@@ -181,6 +181,7 @@ def _maybe_mock_vllm():
     vllm_mods["vllm.model_executor.model_loader.default_loader"].DefaultModelLoader = MagicMock()
     vllm_mods["vllm.model_executor.model_loader.utils"].initialize_model = MagicMock()
     vllm_mods["vllm.model_executor.model_loader"]._LOAD_FORMAT_TO_MODEL_LOADER = {}
+    vllm_mods["vllm.distributed"].get_world_group = MagicMock()
     vllm_mods["vllm"].model_executor = vllm_mods["vllm.model_executor"]
     vllm_mods["vllm.model_executor"].model_loader = vllm_mods["vllm.model_executor.model_loader"]
 

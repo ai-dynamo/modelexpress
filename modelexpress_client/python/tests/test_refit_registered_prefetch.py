@@ -225,10 +225,12 @@ def test_prefer_prepared_keeps_configured_order_for_other_updates(monkeypatch):
     assert session.source_order == (WeightSource.GENERATOR, WeightSource.OBJECT_STORAGE)
 
 
+@pytest.mark.parametrize("inplace", [False, True])
 @pytest.mark.parametrize("sibling_update", [False, True])
-def test_s3_watch_adopts_registered_source(scene, monkeypatch, sibling_update):
+def test_s3_watch_adopts_registered_source(scene, monkeypatch, sibling_update, inplace):
     """Adoption retains the serving base for a subsequent sibling request."""
     adapter, storage, worker = scene
+    adapter._checkpoint.stage_deltas = inplace
     worker._settings = dataclasses.replace(worker._settings, s3_watch=True)
     registry = worker._service
     first = registry.versions.pop("target-a")
@@ -261,6 +263,11 @@ def test_s3_watch_adopts_registered_source(scene, monkeypatch, sibling_update):
     assert worker.poll_once() == "target-a"
     assert adapter._checkpoint.store.speculation() is None
     assert adapter._checkpoint.store.state().version == "target-a"
+    staging, base = adapter._checkpoint._staged_from("target-a")
+    assert (staging is not None) is inplace
+    if inplace:
+        assert base == "base-a" and staging.is_dir()
+        assert not adapter._checkpoint.store.staging_path(speculative).exists()
     assert adapter._checkpoint.store.active_version() == "base-a"
     if not sibling_update:
         return

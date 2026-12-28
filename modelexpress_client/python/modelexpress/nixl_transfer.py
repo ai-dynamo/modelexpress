@@ -27,15 +27,13 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from . import envs
-from . import p2p_pb2
-from . import ucx_utils
-from .metrics import metrics as transfer_metrics
+from . import envs, p2p_pb2, ucx_utils
 from ._nixl import load_nixl_api
 from .accelerators import (
     AcceleratorBackend,
     CudaAcceleratorBackend,
 )
+from .metrics import metrics as transfer_metrics
 from .types import ManifestMismatchError, TensorDescriptor
 
 if TYPE_CHECKING:
@@ -46,10 +44,12 @@ logger = logging.getLogger("modelexpress.nixl_transfer")
 NIXL_AVAILABLE = False
 NixlAgent = None
 nixl_agent_config = None
+_NIXL_NOT_POSTED_ERRORS: tuple[type[Exception], ...] = ()
 _nixl_api = load_nixl_api()
 if _nixl_api is not None:
     NixlAgent = _nixl_api.nixl_agent
     nixl_agent_config = _nixl_api.nixl_agent_config
+    _NIXL_NOT_POSTED_ERRORS = (_nixl_api.nixlBind.nixlNotPostedError,)
     NIXL_AVAILABLE = True
 
 
@@ -131,6 +131,10 @@ def _pool_reg_enabled() -> bool:
     return envs.MX_POOL_REG
 
 
+class ReadPreparationError(RuntimeError):
+    """NIXL failed to prepare a READ before calling transfer()."""
+
+
 @dataclass
 class PostedRead:
     """A batched RDMA READ that has been posted but not yet waited on.
@@ -145,6 +149,16 @@ class PostedRead:
     total_bytes: int
     num_ranges: int
     posted_at: float = field(default_factory=time.perf_counter)
+
+
+@dataclass
+class _PendingWeightRead:
+    tensors: dict[str, torch.Tensor]
+    handles: list[Any] = field(default_factory=list)
+    descriptors: list[Any] = field(default_factory=list)
+    submitted: int = 0
+    completed: bool = False
+    release_source: Callable[[], None] | None = None
 
 
 def _has_memory_range(size: int, addr: int) -> bool:
@@ -251,6 +265,7 @@ class NixlTransferManager:
         # has been observed on a transfer this manager issued.
         self._data_plane_error: str | None = None
         self._atexit_registered = False
+        self._pending_weight_read: _PendingWeightRead | None = None
 
     @property
     def agent_name(self) -> str:
@@ -385,8 +400,17 @@ class NixlTransferManager:
         """Register manager-owned process teardown once."""
         if self._atexit_registered:
             return
-        atexit.register(self.shutdown)
+        atexit.register(self._shutdown_at_exit)
         self._atexit_registered = True
+
+    def _shutdown_at_exit(self) -> None:
+        self._atexit_registered = False
+        try:
+            self.shutdown()
+        except Exception as exc:
+            if not self.receive_cleanup_pending:
+                raise
+            logger.warning("Model READ cleanup incomplete at process exit: %s", exc)
 
     def _build_tensor_descriptors(
         self, tensors: dict[str, torch.Tensor]
@@ -783,6 +807,7 @@ class NixlTransferManager:
         """
         if self._agent is None:
             raise RuntimeError("NIXL agent not initialized")
+        self._cleanup_weight_read()
         removed = {name for name in names if name in self._appended_registrations}
         if not removed:
             return
@@ -1028,6 +1053,8 @@ class NixlTransferManager:
         handles: list,
         timeout_seconds: float | None,
         label: str,
+        *,
+        poll_before_timeout: bool = False,
     ) -> None:
         """Poll several NIXL handles until all complete or one fails.
 
@@ -1046,7 +1073,8 @@ class NixlTransferManager:
         wait_start = time.perf_counter()
         while pending:
             if (
-                timeout_seconds is not None
+                not poll_before_timeout
+                and timeout_seconds is not None
                 and time.perf_counter() - wait_start >= timeout_seconds
             ):
                 self._data_plane_error = (
@@ -1058,6 +1086,7 @@ class NixlTransferManager:
                 raise TimeoutError(
                     f"{label} timed out with {len(pending)} transfer(s) outstanding"
                 )
+            poll_before_timeout = False
             still_pending = []
             for handle in pending:
                 status = self._agent.check_xfer_state(handle)
@@ -1171,6 +1200,19 @@ class NixlTransferManager:
         self._remote_agents.setdefault(remote_agent_name, None)
         return remote_agent_name
 
+    def send_local_metadata(self, host: str, port: int) -> None:
+        """Advertise this agent to an existing NIXL metadata listener."""
+        self._agent.send_local_metadata(ip_addr=_resolve_metadata_host(host, port), port=port)
+
+    def has_remote_metadata(self, agent_name: str) -> bool:
+        return self._agent.check_remote_metadata(agent_name)
+
+    def send_notification(self, agent_name: str, message: bytes) -> None:
+        self._agent.send_notif(agent_name, message)
+
+    def receive_notifications(self) -> dict[str, list[bytes]]:
+        return self._agent.get_new_notifs(backends=self._backends)
+
     def remove_remote_agent(self, remote_agent_name: str) -> bool:
         """Disconnect from a remote agent and drop its cached metadata.
 
@@ -1187,7 +1229,7 @@ class NixlTransferManager:
             return False
         try:
             self._agent.remove_remote_agent(remote_agent_name)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - best-effort peer teardown
             # NOT_FOUND is expected if the peer was already invalidated, e.g. it
             # sent us NIXLCOMM:INVL on its way out.
             logger.warning(
@@ -1222,6 +1264,7 @@ class NixlTransferManager:
         require_exact_match: bool = False,
         destination_tensors: dict[str, torch.Tensor] | None = None,
         on_transfer_start: Callable[[], None] | None = None,
+        release_source: Callable[[], None] | None = None,
     ) -> tuple[int, int, float]:
         """
         Receive weights from a remote source via NIXL RDMA.
@@ -1251,6 +1294,8 @@ class NixlTransferManager:
                 name matching. Defaults to the most recently registered catalog.
             on_transfer_start: Optional callback invoked immediately before the
                 NIXL transfer is submitted.
+            release_source: Retain this source lease if READ cleanup is pending;
+                release it only after the outstanding requests can be freed.
 
         Returns:
             Tuple of (total_bytes, total_tensors, duration)
@@ -1266,6 +1311,9 @@ class NixlTransferManager:
         """
         if self._agent is None:
             raise RuntimeError("NIXL agent not initialized")
+
+        if self.receive_cleanup_pending:
+            raise RuntimeError("Previous model READ cleanup is still pending")
 
         start_time = time.perf_counter()
         self._accelerator_backend.set_device(self._device_id)
@@ -1423,7 +1471,10 @@ class NixlTransferManager:
         # Prepare every group before starting any transfer, so a preparation
         # failure leaves local memory untouched and on_transfer_start unfired.
         prep_start = time.perf_counter()
-        handles = []
+        pending = _PendingWeightRead(local_tensors)
+        self._pending_weight_read = pending
+        handles = pending.handles
+        transfer_failed = False
         try:
             for (remote_mem_type, local_mem_type), (
                 remote_descs,
@@ -1435,12 +1486,14 @@ class NixlTransferManager:
                     mem_type=self._nixl_mem_type_name(remote_mem_type),
                     backends=self._backends,
                 )
+                pending.descriptors.append(src_prepped)
                 dst_prepped = self._agent.prep_xfer_dlist(
                     agent_name="",
                     xfer_list=local_descs,
                     mem_type=self._nixl_mem_type_name(local_mem_type),
                     backends=self._backends,
                 )
+                pending.descriptors.append(dst_prepped)
                 indices = list(range(len(remote_descs)))
                 handles.append(
                     self._agent.make_prepped_xfer(
@@ -1460,11 +1513,24 @@ class NixlTransferManager:
             if on_transfer_start is not None:
                 on_transfer_start()
             for handle in handles:
+                # Submission can raise after posting only part of a request.
+                pending.submitted += 1
                 self._agent.transfer(handle)
             self._wait_for_xfers(handles, timeout_seconds, "Transfer")
+            pending.completed = True
+        except BaseException:
+            transfer_failed = True
+            raise
         finally:
-            for handle in handles:
-                self._release_xfer_handle(handle)
+            try:
+                self._cleanup_weight_read()
+            except Exception as error:
+                pending.release_source = release_source
+                self._register_atexit()
+                self._data_plane_error = f"Model READ cleanup failed: {error}"
+                if not transfer_failed:
+                    raise
+                logger.warning(self._data_plane_error)
 
         # CRITICAL: Synchronize the device to ensure RDMA writes are visible.
         # GPUDirect RDMA writes bypass torch streams, so we must sync.
@@ -1569,7 +1635,6 @@ class NixlTransferManager:
             )
 
         posted_at = time.perf_counter()
-        handle = None
         try:
             src_prepped = self._agent.prep_xfer_dlist(
                 agent_name=remote_agent_name,
@@ -1592,12 +1657,13 @@ class NixlTransferManager:
                 remote_indices=indices,
                 backends=self._backends,
             )
+        except Exception as exc:
+            raise ReadPreparationError(str(exc)) from exc
+        try:
             self._agent.transfer(handle)
         except Exception:
-            # Nothing is in flight for this batch, so drop its handle here rather
-            # than handing a dead batch to await_read_batches.
-            if handle is not None:
-                self._release_xfer_handle(handle)
+            # A submission error does not prove DMA stopped.
+            self._release_xfer_handle(handle)
             raise
 
         return PostedRead(
@@ -1644,6 +1710,8 @@ class NixlTransferManager:
                 [p.handle for p in batches],
                 timeout_seconds,
                 "NIXL reshard READ batch",
+                # Prefetched reads may have completed while the caller was busy.
+                poll_before_timeout=True,
             )
         finally:
             for batch in batches:
@@ -1767,10 +1835,51 @@ class NixlTransferManager:
         """Last data-plane failure observed on a transfer, or None."""
         return self._data_plane_error
 
+    @property
+    def receive_cleanup_pending(self) -> bool:
+        return self._pending_weight_read is not None
+
+    def retains_source_read(self, release_source: Callable[[], None]) -> bool:
+        pending = self._pending_weight_read
+        return pending is not None and pending.release_source == release_source
+
+    def _cleanup_weight_read(self) -> None:
+        pending = self._pending_weight_read
+        if pending is None:
+            return
+        while pending.handles:
+            handle = pending.handles[0]
+            if not pending.completed and pending.submitted:
+                try:
+                    state = self._agent.check_xfer_state(handle)
+                except _NIXL_NOT_POSTED_ERRORS:
+                    pass
+                else:
+                    # NIXL latches ERR; it does not prove all UCX writes stopped.
+                    if state in ("ERR", "ERROR", "FAIL"):
+                        raise RuntimeError(
+                            "Model READ cleanup cannot confirm completion after "
+                            f"{state}; resources retained until process exit"
+                        )
+                    if state not in ("DONE", "SUCCESS"):
+                        raise RuntimeError(f"Model READ cleanup is incomplete: {state}")
+            self._agent.release_xfer_handle(handle)
+            pending.handles.pop(0)
+            pending.submitted = max(0, pending.submitted - 1)
+        self._pending_weight_read = None
+        if pending.release_source is not None:
+            try:
+                pending.release_source()
+            except Exception:
+                logger.warning(
+                    "Failed to release completed model READ source lease", exc_info=True,
+                )
+
     def shutdown(self) -> None:
         """Disconnect remote agents before releasing local NIXL resources."""
+        self._cleanup_weight_read()
         if self._atexit_registered:
-            atexit.unregister(self.shutdown)
+            atexit.unregister(self._shutdown_at_exit)
             self._atexit_registered = False
         disconnected = self.disconnect_remote_agents()
         if self._agent is not None:

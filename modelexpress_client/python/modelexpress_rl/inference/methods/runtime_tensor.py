@@ -21,6 +21,7 @@ from modelexpress_rl.refit.reshard import throughput
 from modelexpress_rl.refit.timing import add_refit_bytes, add_refit_duration
 
 from ...train import WeightPayloadFormat
+from ..nixl_peer import peer_endpoint
 from ..plan import (
     GeneratorPeerUpdateSource,
     MethodCapabilities,
@@ -210,25 +211,6 @@ class RuntimeTensorNixlUpdateMethod(UpdateMethod):
                 )
         return source_tensors
 
-    @staticmethod
-    def _peer_endpoint(
-        manifest: p2p_pb2.GetTensorManifestResponse,
-    ) -> tuple[str, int, str]:
-        endpoint = manifest.metadata_endpoint
-        try:
-            host, port_text = endpoint.rsplit(":", 1)
-            port = int(port_text)
-        except ValueError as error:
-            raise RuntimeError(
-                f"P2P source published an unusable metadata endpoint: {endpoint!r}"
-            ) from error
-        if not host or not 1 <= port <= 65535 or not manifest.agent_name:
-            raise RuntimeError(
-                "P2P source published unusable NIXL connection metadata: "
-                f"endpoint={endpoint!r}, agent_name={manifest.agent_name!r}"
-            )
-        return host, port, manifest.agent_name
-
     def _prepare_peer_read(self, source: GeneratorPeerUpdateSource) -> TensorReadLease:
         """Validate and retain a donor lease until apply or release."""
         if not source.worker.worker_grpc_endpoint:
@@ -242,7 +224,7 @@ class RuntimeTensorNixlUpdateMethod(UpdateMethod):
         try:
             self._validate_peer_accelerator(lease.manifest, source.identity)
             self._validate_peer_manifest(lease.manifest, self._runtime_tensors)
-            self._peer_endpoint(lease.manifest)
+            peer_endpoint(lease.manifest.metadata_endpoint, lease.manifest.agent_name)
         except BaseException:
             lease.close()
             raise
@@ -256,7 +238,8 @@ class RuntimeTensorNixlUpdateMethod(UpdateMethod):
             manifest,
             read.tensors,
         )
-        host, port, remote_agent_name = self._peer_endpoint(manifest)
+        remote_agent_name = manifest.agent_name
+        host, port = peer_endpoint(manifest.metadata_endpoint, remote_agent_name)
         try:
             self._manager.fetch_remote_and_wait(
                 remote_agent_name=remote_agent_name,

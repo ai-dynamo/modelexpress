@@ -45,8 +45,10 @@ and, when a refit fails, name the failing layer and the exact recovery action.
   plugin loaded (automatic unless `VLLM_PLUGINS` filters it out).
 - S3 delta path only: an S3 or S3-compatible bucket (trainers write, generators
   read), the same safetensors seed checkpoint on every trainer and generator
-  host, and node-local disk for the generator checkpoint cache. SGLang needs a
-  build with `--modelexpress-config` and `/update_weights_from_modelexpress`;
+  host, and node-local disk for the generator checkpoint cache. SGLang needs
+  `--modelexpress-config`, `/update_weights_from_modelexpress`, and a weight
+  updater that reuses and closes the client. See the [minimum SGLang
+  revision](../../../docs/rl/S3_DELTA_WEIGHT_REFIT.md#sglang-backend).
   Miles needs its `modelexpress` transfer mode.
 
 ## Instructions
@@ -77,7 +79,7 @@ The three paths are siblings; none imports another.
 | Question | NCCL M2N collective (`modelexpress_rl.collective`) | NIXL reshard (`modelexpress_rl`, `modelexpress_rl.refit.reshard`) | S3 delta (`modelexpress_rl`, `WRITE_TO_STORAGE`) |
 |---|---|---|---|
 | Transfer model | Trainer and generator ranks enter one `nccl.m2n.reshard` collective per round; MX brokers rendezvous, admission, rank assignment, and the NCCL unique id | Trainer publishes an immutable `WeightVersion`; generators pull one-sided over NIXL when they choose | Trainer uploads XOR deltas (periodically a full HF checkpoint) to S3 as immutable versions; generators download, apply them to a local checkpoint cache, and reload |
-| Engine adapters | Integrator supplies `Publisher` and `Loader`. No Megatron `Publisher` exists; the vLLM `Loader` and FSDP2/DeepSpeed `Publisher`s are reference code under `examples/` | Shipped: `MegatronTrainerContext`, `FSDPTrainerContext`, and the vLLM plugin; generator contexts require `full_tensor` capability | Trainer: any framework that yields canonical HF tensor buckets; Miles' `modelexpress` mode. Generator: vLLM plugin, SGLang `--modelexpress-config` |
+| Engine adapters | Integrator supplies `Publisher` and `Loader`. No Megatron `Publisher` exists; the vLLM `Loader` and FSDP2/DeepSpeed `Publisher`s are reference code under `examples/` | Shipped: `MegatronTrainerContext`, `FSDPTrainerContext`, and the vLLM plugin. SGLang uses a separate buffered trainer pull with Miles | Trainer: any framework that yields canonical HF tensor buckets; Miles' `modelexpress` mode. Generator: vLLM plugin, SGLang `--modelexpress-config` |
 | Topology | Single node only; a cross-node reshard has failed inside NCCL's transport | No single-node restriction documented; Kubernetes and Dynamo examples | No network path between trainer and generator needed; both reach S3 and the MX server |
 | Extra features | Layer-group pipelining, plan-digest agreement | Exact-version cold start, generator-to-generator peer reads, version leases | Durable, replayable versions; multi-revision catch-up; vLLM peer fallback; full checkpoints reset the chain |
 
@@ -87,12 +89,12 @@ prepared checkpoint.
 
 Decide with these rules, in order:
 
-1. The generator uses the shipped SGLang refit adapter: use **S3 delta**;
-   this adapter has no `full_tensor` capability for NIXL trainer reads.
-2. Trainer and generators have no RDMA path between them (separate clusters,
-   clouds, or networks), each version must be durable in object storage, or
-   the trainer is Miles, whose only ModelExpress transfer mode
-   (`--update-weight-transfer-mode modelexpress`) is S3 delta: use **S3 delta**.
+1. Without a direct transfer path, or when every version must be durable
+   in object storage, use **S3 delta**.
+2. For CUDA SGLang with Miles or another trainer that packs rollout-layout
+   buffers, use **NIXL trainer pull**. See
+   [SGLang trainer refit](../../../docs/rl/CONFIGURATION.md#sglang-trainer-refit).
+   For SGLang with canonical HF checkpoint deltas, use **S3 delta**.
 3. Trainer is Megatron, deployment is multi-node, or generators must refit on
    their own schedule: use **NIXL**.
 4. Exact-version cold start or generator peer reads are needed: use **NIXL**.

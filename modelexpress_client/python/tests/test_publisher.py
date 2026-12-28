@@ -579,6 +579,29 @@ class TestPublishTimeout:
         assert publisher._stop_event.is_set()
         assert publish.call_count == 0
 
+    def test_failed_timeout_callback_still_stops_and_cleans_up(
+        self, mx_client, nixl_manager, caplog
+    ):
+        on_timeout = MagicMock(side_effect=RuntimeError("logging failed"))
+        cleanup = MagicMock()
+        publisher = self._overdue(
+            self._publisher(
+                mx_client,
+                nixl_manager,
+                MagicMock(),
+                on_publish_timeout=on_timeout,
+                cleanup_fn=cleanup,
+            )
+        )
+
+        publisher._tick()
+        publisher._tick()
+
+        assert publisher._stop_event.is_set()
+        on_timeout.assert_called_once()
+        cleanup.assert_called_once()
+        assert "Giving up on source publish" in caplog.text
+
 
 class TestHeartbeatDaemon:
     def test_thread_is_daemon(self, heartbeat):

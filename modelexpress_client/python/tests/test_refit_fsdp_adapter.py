@@ -16,11 +16,14 @@ from modelexpress_rl.train.engines.fsdp.adapter import FSDPTrainerAdapter
 from modelexpress_rl.train.manifest import bound_tensor_manifest
 
 ADAPTER = "modelexpress_rl.train.engines.fsdp.adapter"
+_HAS_CUDA_OR_XPU = torch.cuda.is_available() or (
+    hasattr(torch, "xpu") and torch.xpu.is_available()
+)
 
 
-def _mock_host_allocation_without_cuda(monkeypatch):
-    """Exercise snapshot logic on CPU; the CUDA test checks real pinned copies."""
-    if torch.cuda.is_available():
+def _mock_host_allocation_without_accelerator(monkeypatch):
+    """Exercise snapshot logic on CPU; the accelerator test checks real pinned copies."""
+    if _HAS_CUDA_OR_XPU:
         return
     empty = torch.empty
 
@@ -29,7 +32,7 @@ def _mock_host_allocation_without_cuda(monkeypatch):
         assert pin_memory is True
         return empty(size, dtype=dtype, device=device)
 
-    monkeypatch.setattr(f"{ADAPTER}.torch.cuda.is_available", lambda: True)
+    monkeypatch.setattr(f"{ADAPTER}.torch.accelerator.is_available", lambda: True)
     monkeypatch.setattr(f"{ADAPTER}.torch.empty", allocate)
 
 
@@ -40,7 +43,7 @@ def test_copy_preserves_per_tensor_dtype_and_warm_buffers(
     dist_ready, monkeypatch, mode
 ):
     if mode is TrainerStagingMode.COPY_TO_HOST:
-        _mock_host_allocation_without_cuda(monkeypatch)
+        _mock_host_allocation_without_accelerator(monkeypatch)
     manager = _Manager()
     overrides = {"bias": torch.float32}
     adapter = _create_trainer_adapter(
@@ -138,7 +141,7 @@ def test_copy_serves_integer_tensors_in_their_own_dtype(
     dist_ready, monkeypatch, mode, dtype, values, scalar
 ):
     if mode is TrainerStagingMode.COPY_TO_HOST:
-        _mock_host_allocation_without_cuda(monkeypatch)
+        _mock_host_allocation_without_accelerator(monkeypatch)
     manager = _Manager()
     adapter = _adapter(manager)
     table = torch.tensor(values[0] if scalar else values, dtype=dtype)
@@ -604,15 +607,19 @@ def test_cuda_arena_uses_classic_pool_when_another_device_is_current(dist_ready)
     assert pools == [tuple(cuda_pool._get_pool(0).id)] * 3
 
 
-def test_host_staging_without_cuda_rejects_before_allocation(dist_ready, monkeypatch):
+def test_host_staging_without_accelerator_rejects_before_allocation(
+    dist_ready, monkeypatch
+):
     manager = _Manager()
     adapter = _adapter(manager)
     source = torch.ones(2, dtype=torch.float32)
     allocate = Mock(side_effect=AssertionError("must reject before allocation"))
-    monkeypatch.setattr(f"{ADAPTER}.torch.cuda.is_available", lambda: False)
+    monkeypatch.setattr(f"{ADAPTER}.torch.accelerator.is_available", lambda: False)
     monkeypatch.setattr(f"{ADAPTER}.torch.empty", allocate)
 
-    with pytest.raises(RuntimeError, match="COPY_TO_HOST staging requires CUDA"):
+    with pytest.raises(
+        RuntimeError, match="COPY_TO_HOST staging requires an accelerator"
+    ):
         _stage(adapter, {"w": source}, TrainerStagingMode.COPY_TO_HOST)
 
     allocate.assert_not_called()
@@ -622,7 +629,7 @@ def test_host_staging_without_cuda_rejects_before_allocation(dist_ready, monkeyp
 def test_host_snapshot_survives_source_mutation_and_rematerialization(
     dist_ready, monkeypatch
 ):
-    _mock_host_allocation_without_cuda(monkeypatch)
+    _mock_host_allocation_without_accelerator(monkeypatch)
     manager = _Manager()
     adapter = _adapter(manager)
     source = torch.arange(12, dtype=torch.float32).reshape(3, 4).t()
@@ -651,24 +658,28 @@ def test_host_snapshot_survives_source_mutation_and_rematerialization(
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="requires CUDA pinned host copies"
+    not _HAS_CUDA_OR_XPU, reason="requires CUDA or XPU pinned host copies"
 )
-def test_cuda_host_snapshot_fences_nondefault_stream_and_preserves_fp32(dist_ready):
+def test_accelerator_host_snapshot_fences_nondefault_stream_and_preserves_fp32(
+    dist_ready,
+):
     manager = _Manager()
     adapter = FSDPTrainerAdapter(
         manager=manager,
         nixl_metadata_endpoint="host:1234",
         wire_dtype_overrides={"bias": torch.float32},
     )
-    stream = torch.cuda.Stream()
+    device = torch.accelerator.current_accelerator()
+    device_module = torch.get_device_module(device)
+    stream = device_module.Stream()
     addresses = None
     for value in (1.000123, 2.000321, 3.001234):
-        with torch.cuda.stream(stream):
+        with device_module.stream(stream):
             state = {
                 "w": torch.full(
-                    (128, 256), value, device="cuda", dtype=torch.float32
+                    (128, 256), value, device=device, dtype=torch.float32
                 ).t(),
-                "bias": torch.tensor([value], device="cuda", dtype=torch.float32),
+                "bias": torch.tensor([value], device=device, dtype=torch.float32),
             }
             staged = _stage(adapter, state, TrainerStagingMode.COPY_TO_HOST)
         staged.publish_ready.wait()
