@@ -184,3 +184,73 @@ def test_npu_validates_installed_plugin_without_nvidia_nic_probe(
     npu_manager.initialize()
     probe.assert_not_called()
     npu_manager.shutdown()
+
+
+def test_npu_plugin_validation_matches_mixed_case_plugin(npu_manager, monkeypatch):
+    agent = MagicMock()
+    monkeypatch.setattr(nixl_transfer, "NIXL_AVAILABLE", True)
+    monkeypatch.setattr(nixl_transfer, "NixlAgent", lambda *args: agent)
+    monkeypatch.setattr(nixl_transfer, "nixl_agent_config", MagicMock())
+    npu_manager._agent = None
+    agent.get_plugin_list.return_value = ["Ascend"]
+    agent.get_backend_mem_types.return_value = ["VRAM"]
+    npu_manager.initialize()
+    agent.get_backend_mem_types.assert_called_once_with("Ascend")
+    npu_manager.shutdown()
+
+
+def test_describe_npu_storage_handles_base_formats_singleton_strides_and_formatted_edges(
+    npu_manager, monkeypatch
+):
+    from modelexpress.accelerators.npu_storage import describe_npu_storage
+
+    # Base 4D NCHW format (0) should not require TorchAir introspection.
+    monkeypatch.setattr(sys.modules["torch_npu"], "get_npu_format", lambda t: 0)
+    monkeypatch.setitem(sys.modules, "torchair.core", None)
+    conv_weight = torch.ones(2, 3, 1, 1)
+    size, layout = describe_npu_storage(conv_weight)
+    assert size == conv_weight.numel() * conv_weight.element_size()
+    assert layout
+
+    # Singleton dimensions with differing strides share a normalized signature.
+    monkeypatch.setattr(sys.modules["torch_npu"], "get_npu_format", lambda t: 2)
+    base = torch.ones(1, 4)
+    same_data = base.as_strided((1, 4), (99, 1))
+    assert describe_npu_storage(base)[1] == describe_npu_storage(same_data)[1]
+
+    # Tensor-valued metadata entries must not raise ambiguous truth-value errors,
+    # and missing TorchAir should surface as ValueError.
+    monkeypatch.setattr(sys.modules["torch_npu"], "get_npu_format", lambda t: 29)
+    monkeypatch.setattr(
+        torch._C,
+        "_get_tensor_metadata",
+        lambda t: {
+            "base_sizes_/17/19/": torch.tensor([17, 19]),
+            "base_strides_/19/1/": torch.tensor([19, 1]),
+            "origin_format_/ND": True,
+        },
+    )
+    with pytest.raises(ValueError, match="TorchAir"):
+        describe_npu_storage(padded_tensor(4096))
+
+    # Empty physical_shape must be rejected even for 1-element tensors.
+    empty_exec = SimpleNamespace(GetNpuStorageSizes=lambda t: ())
+    monkeypatch.setitem(
+        sys.modules, "torchair.core", SimpleNamespace(_npu_graph_executor=empty_exec)
+    )
+    one_elem = padded_tensor(4096)
+    one_elem.shape = (1,)
+    one_elem.stride.return_value = (1,)
+    one_elem.numel.return_value = 1
+    one_elem.untyped_storage().nbytes.return_value = 2
+    monkeypatch.setattr(
+        torch._C,
+        "_get_tensor_metadata",
+        lambda t: {
+            "base_sizes_/1/": True,
+            "base_strides_/1/": True,
+            "origin_format_/ND": True,
+        },
+    )
+    with pytest.raises(ValueError, match="physical storage size"):
+        describe_npu_storage(one_elem)

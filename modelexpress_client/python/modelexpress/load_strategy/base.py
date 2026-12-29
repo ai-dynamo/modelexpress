@@ -360,7 +360,12 @@ def register_tensors(
                 # agent the main load already bound.
                 ctx.nixl_manager = ctx.shared_nixl_manager
             elif uses_hixl(ctx):
-                endpoint = f"{_get_worker_host()}:{envs.MX_METADATA_PORT + ctx.device_id}"
+                host = _get_worker_host()
+                formatted_host = (
+                    f"[{host}]" if ":" in host and not host.startswith("[") else host
+                )
+                port = envs.MX_METADATA_PORT + ctx.port_offset + ctx.device_id
+                endpoint = f"{formatted_host}:{port}"
                 ctx.nixl_manager = HixlTransferManager(
                     ctx.device_id, ctx.accelerator_backend, endpoint
                 )

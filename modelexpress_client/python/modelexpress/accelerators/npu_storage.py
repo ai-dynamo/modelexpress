@@ -8,6 +8,26 @@ import math
 
 import torch
 
+# Unpadded plain ACL formats whose elements occupy a dense logical byte range:
+# NCHW (0), NHWC (1), ND (2), NDHWC (27), NCDHW (30).
+_BASE_ND_FORMATS = frozenset({0, 1, 2, 27, 30})
+
+
+def _normalized_strides(
+    shape: tuple[int, ...], strides: tuple[int, ...]
+) -> tuple[int, ...]:
+    """Normalize arbitrary strides on size-1 dimensions for peer comparison."""
+    return tuple(0 if size == 1 else stride for size, stride in zip(shape, strides))
+
+
+def _has_metadata_key(metadata: object, key: str) -> bool:
+    if not isinstance(metadata, dict) or key not in metadata:
+        return False
+    value = metadata[key]
+    if isinstance(value, torch.Tensor):
+        return bool(value.numel() > 0)
+    return bool(value)
+
 
 def describe_npu_storage(tensor: torch.Tensor) -> tuple[int, str]:
     """Return the verified byte range and a signature to compare across peers."""
@@ -21,7 +41,7 @@ def describe_npu_storage(tensor: torch.Tensor) -> tuple[int, str]:
 
     fmt = torch_npu.get_npu_format(tensor)
     storage = tensor.untyped_storage()
-    if fmt == 2:  # ACL_FORMAT_ND
+    if fmt in _BASE_ND_FORMATS:
         offset = tensor.storage_offset() * tensor.element_size()
         # A transposed linear weight can still occupy one dense byte range.
         # The stride signature below keeps the source and target views identical.
@@ -44,7 +64,9 @@ def describe_npu_storage(tensor: torch.Tensor) -> tuple[int, str]:
                 f"NPU ND tensor exceeds its storage range: shape={shape}, "
                 f"offset={offset}, bytes={logical_bytes}, storage={storage.nbytes()}"
             )
-        return logical_bytes, json.dumps([fmt, shape, strides])
+        return logical_bytes, json.dumps(
+            [fmt, shape, _normalized_strides(shape, strides)]
+        )
 
     # A detached slice can have no _base and zero offset while covering only
     # part of a padded allocation. Compare to torch_npu's storage descriptor.
@@ -52,8 +74,8 @@ def describe_npu_storage(tensor: torch.Tensor) -> tuple[int, str]:
     base_shape = "base_sizes_/" + "".join(f"{n}/" for n in shape)
     base_stride = "base_strides_/" + "".join(f"{n}/" for n in strides)
     if (
-        not metadata.get(base_shape)
-        or not metadata.get(base_stride)
+        not _has_metadata_key(metadata, base_shape)
+        or not _has_metadata_key(metadata, base_stride)
         or tensor.storage_offset() != 0
         or tensor.data_ptr() != storage.data_ptr()
     ):
@@ -61,12 +83,18 @@ def describe_npu_storage(tensor: torch.Tensor) -> tuple[int, str]:
 
     # torch_npu serialization can report ND dimensions for storage_sizes_.
     # TorchAir reads the actual dimensions from the NPU storage descriptor.
-    from torchair.core import _npu_graph_executor
+    try:
+        from torchair.core import _npu_graph_executor
+    except (ImportError, OSError) as exc:
+        raise ValueError(
+            f"NPU formatted tensor (format={fmt}) requires TorchAir storage introspection"
+        ) from exc
 
     physical_shape = tuple(_npu_graph_executor.GetNpuStorageSizes(tensor))
     physical_bytes = math.prod(physical_shape) * tensor.element_size()
     if (
-        any(dim <= 0 for dim in physical_shape)
+        not physical_shape
+        or any(dim <= 0 for dim in physical_shape)
         or physical_bytes < logical_bytes
         or physical_bytes != storage.nbytes()
     ):

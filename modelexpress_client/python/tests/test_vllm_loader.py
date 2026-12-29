@@ -2104,6 +2104,26 @@ def test_hixl_registration_and_rdma_without_nixl(monkeypatch):
     manager.return_value.register_tensors.assert_called_once_with(ctx.tensors)
 
 
+def test_hixl_registration_honors_port_offset_and_ipv6_host(monkeypatch):
+    from modelexpress.load_strategy.base import register_tensors
+
+    monkeypatch.setenv("MX_METADATA_PORT", "6200")
+    monkeypatch.setenv("MX_WORKER_HOST", "::1")
+    backend = SimpleNamespace(name="npu", supports_rdma_p2p=lambda: True)
+    ctx = _make_load_context(
+        device_id=2,
+        port_offset=100,
+        accelerator_backend=backend,
+        mx_client=SimpleNamespace(REQUIRES_P2P_METADATA=True),
+    )
+    ctx.identity.extra_parameters["npu_transfer_backend"] = "hixl"
+    ctx.tensors = {"weight": torch.ones(1)}
+    with patch("modelexpress.load_strategy.base.HixlTransferManager") as manager:
+        manager.return_value.tensor_descriptors = []
+        register_tensors(MagicMock(), ctx, reuse_discovered=True)
+    manager.assert_called_once_with(2, backend, "[::1]:6302")
+
+
 class TestRegisterTensorsErrorHandling:
     """Verify register_tensors never raises — failures are logged as warnings."""
 

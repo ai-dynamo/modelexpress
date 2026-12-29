@@ -244,12 +244,18 @@ def test_batches_share_one_timeout_budget(worker, monkeypatch):
     monkeypatch.setattr(
         hixl_transfer, "time", SimpleNamespace(monotonic=lambda: next(clock))
     )
+    errors = []
+    monkeypatch.setattr(
+        hixl_transfer.transfer_metrics, "record_nixl_error", errors.append
+    )
     with pytest.raises(TimeoutError):
         manager.receive_from_peer(PEER, manager.tensor_descriptors, 1)
     engine.connect.assert_called_once_with(PEER, 1000)
     engine.transfer_sync.assert_called_once_with(PEER, "read", [(4096, 4096, 256)], 750)
     engine.disconnect.assert_called_once_with(PEER, 5000)
     assert not manager.is_healthy()
+    assert manager.data_plane_error == "HIXL transfer timed out"
+    assert errors == ["timeout"]
 
 
 def test_disconnect_uses_floor_timeout_after_slow_completed_read(worker, monkeypatch):
@@ -259,10 +265,16 @@ def test_disconnect_uses_floor_timeout_after_slow_completed_read(worker, monkeyp
     monkeypatch.setattr(
         hixl_transfer, "time", SimpleNamespace(monotonic=lambda: next(clock))
     )
+    receives = []
+    monkeypatch.setattr(
+        hixl_transfer.transfer_metrics, "record_nixl_receive", receives.append
+    )
     received, count, _ = manager.receive_from_peer(PEER, manager.tensor_descriptors, 1)
     assert (received, count) == (256, 1)
     engine.disconnect.assert_called_once_with(PEER, 5000)
     assert manager.is_healthy()
+    assert manager.data_plane_error is None
+    assert receives == ["complete"]
 
 
 def test_shutdown_selects_device_before_cleanup(worker):
@@ -298,14 +310,24 @@ def test_disconnect_error_does_not_mask_failed_read(worker):
     with pytest.raises(RuntimeError, match="READ.*11"):
         manager.receive_from_peer(PEER, manager.tensor_descriptors, 1)
     engine.disconnect.assert_called_once()
+    assert manager.data_plane_error == "HIXL READ failed with status 11"
 
 
 @pytest.mark.parametrize("failure", ["connect", "transfer_sync", "disconnect"])
-def test_failed_operation_marks_unhealthy_and_releases_connection(worker, failure):
+def test_failed_operation_marks_unhealthy_and_releases_connection(
+    worker, monkeypatch, failure
+):
     manager, engine = worker
     manager.register_tensors({"a": tensor(4096)})
     getattr(engine, failure).return_value = 4
+    errors = []
+    monkeypatch.setattr(
+        hixl_transfer.transfer_metrics, "record_nixl_error", errors.append
+    )
     with pytest.raises(RuntimeError, match="status 4"):
         manager.receive_from_peer(PEER, manager.tensor_descriptors, 1)
     assert engine.disconnect.call_count == int(failure != "connect")
     assert not manager.is_healthy()
+    assert manager.data_plane_error is not None
+    assert "status 4" in manager.data_plane_error
+    assert errors == ["status_error"]

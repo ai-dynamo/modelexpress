@@ -218,10 +218,17 @@ def test_npu_identity_scopes_ascend_runtime_and_soc(monkeypatch):
     assert first.extra_parameters["vllm_ascend_version"] == "0.28.0"
     assert first.extra_parameters["ascend_soc"] == names[2]
     assert first.extra_parameters["cann_version"] == "9.0"
+    assert first.extra_parameters["npu_nixl_backend"] == "UCX"
+    with monkeypatch.context() as env:
+        env.setenv("MX_NIXL_BACKEND", "ASCEND")
+        other_plugin = identity()
+        assert other_plugin.extra_parameters["npu_nixl_backend"] == "ASCEND"
+        assert compute_mx_source_id(other_plugin) != compute_mx_source_id(first)
     with monkeypatch.context() as env:
         env.setenv("MX_NPU_TRANSFER_BACKEND", " HIXL ")
         other = identity()
         assert other.extra_parameters["npu_transfer_backend"] == "hixl"
+        assert "npu_nixl_backend" not in other.extra_parameters
         assert compute_mx_source_id(other) != compute_mx_source_id(first)
         env.setenv("MX_NPU_TRANSFER_BACKEND", "unknown")
         with pytest.raises(ValueError, match="MX_NPU_TRANSFER_BACKEND"):
@@ -231,6 +238,26 @@ def test_npu_identity_scopes_ascend_runtime_and_soc(monkeypatch):
     versions["vllm-ascend"] = "0.28.0"
     names[2] = "Ascend910B3"
     assert compute_mx_source_id(identity()) != compute_mx_source_id(first)
+
+
+def test_npu_identity_falls_back_when_vllm_ascend_dist_metadata_missing(monkeypatch):
+    import sys
+    from importlib.metadata import PackageNotFoundError
+    from modelexpress.engines.vllm import source_identity
+
+    device = SimpleNamespace(type="npu", index=0)
+    runtime = SimpleNamespace(get_device_name=lambda _idx: "Ascend950DT", get_cann_version=lambda: "9.3")
+    monkeypatch.setattr(torch, "npu", runtime, raising=False)
+
+    def fake_pkg_version(name):
+        if name == "vllm-ascend":
+            raise PackageNotFoundError(name)
+        return "0.1"
+
+    monkeypatch.setattr(source_identity, "pkg_version", fake_pkg_version)
+    monkeypatch.setitem(sys.modules, "vllm_ascend", SimpleNamespace(__version__="0.30.0.dev"))
+    ident = build_source_identity(_vllm_config(_parallel_config()), _model_config(), target_device=device)
+    assert ident.extra_parameters["vllm_ascend_version"] == "0.30.0.dev"
 
 
 def test_identity_separates_vllm_versions(monkeypatch):

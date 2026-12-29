@@ -389,12 +389,26 @@ class NixlTransferManager:
             else:
                 config = None
             agent = NixlAgent(self._agent_name, config)
-            if self._accelerator_backend.name == "npu":
-                if self._backend not in agent.get_plugin_list():
-                    raise RuntimeError(f"NIXL plugin {self._backend!r} is not installed")
-                mem_type = self._accelerator_backend.nixl_mem_type
-                if mem_type not in agent.get_backend_mem_types(self._backend):
-                    raise RuntimeError(f"NIXL plugin {self._backend!r} lacks {mem_type} support")
+            try:
+                if self._accelerator_backend.name == "npu":
+                    plugins = list(agent.get_plugin_list())
+                    plugin = self._backend
+                    if plugin not in plugins:
+                        matches = [p for p in plugins if p.upper() == plugin.upper()]
+                        if len(matches) == 1:
+                            plugin = matches[0]
+                        else:
+                            raise RuntimeError(
+                                f"NIXL plugin {self._backend!r} is not installed"
+                            )
+                    mem_type = self._accelerator_backend.nixl_mem_type
+                    if mem_type not in agent.get_backend_mem_types(plugin):
+                        raise RuntimeError(
+                            f"NIXL plugin {plugin!r} lacks {mem_type} support"
+                        )
+            except BaseException:
+                del agent
+                raise
             self._agent = agent
             self._register_atexit()
             logger.info(

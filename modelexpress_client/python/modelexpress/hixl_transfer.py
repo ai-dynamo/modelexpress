@@ -16,6 +16,7 @@ import torch
 from . import p2p_pb2
 from .accelerators import AcceleratorBackend
 from .accelerators.npu import npu_runtime
+from .metrics import metrics as transfer_metrics
 from .tensor_descriptor import describe_tensor
 from .types import ManifestMismatchError, TensorDescriptor
 
@@ -101,10 +102,16 @@ class HixlTransferManager:
         self._tensors: dict[str, torch.Tensor] = {}
         self.tensor_descriptors: list[TensorDescriptor] = []
         self._failed = False
+        self._data_plane_error: str | None = None
 
     @property
     def agent_name(self) -> str:
         return self._agent_name
+
+    @property
+    def data_plane_error(self) -> str | None:
+        """Last data-plane failure observed on a transfer, or None."""
+        return self._data_plane_error
 
     def initialize(self) -> None:
         if self._engine is not None:
@@ -116,6 +123,7 @@ class HixlTransferManager:
         _check("initialize", engine.initialize(self.endpoint, {}))
         self._engine = engine
         self._failed = False
+        self._data_plane_error = None
         atexit.register(self.shutdown)
 
     def register_tensors(self, tensors: dict[str, torch.Tensor]) -> None:
@@ -194,10 +202,23 @@ class HixlTransferManager:
                 raise TimeoutError("HIXL transfer timed out")
             return math.ceil(1000 * remaining)
 
-        ranges = self._match(source_tensors)
+        try:
+            ranges = self._match(source_tensors)
+        except ManifestMismatchError:
+            transfer_metrics.record_nixl_receive("rejected")
+            raise
         self.accelerator_backend.set_device(self._device_id)
         self._failed = True
-        _check("connect", self._engine.connect(endpoint, remaining_ms()))
+        try:
+            _check("connect", self._engine.connect(endpoint, remaining_ms()))
+        except TimeoutError as exc:
+            self._data_plane_error = str(exc)
+            transfer_metrics.record_nixl_error("timeout")
+            raise
+        except Exception as exc:
+            self._data_plane_error = str(exc)
+            transfer_metrics.record_nixl_error("status_error")
+            raise
         read_complete = False
         try:
             for offset in range(0, len(ranges), _MAX_BATCH_OPS):
@@ -213,6 +234,14 @@ class HixlTransferManager:
                 )
             self.accelerator_backend.synchronize(self._device_id)
             read_complete = True
+        except TimeoutError as exc:
+            self._data_plane_error = str(exc)
+            transfer_metrics.record_nixl_error("timeout")
+            raise
+        except Exception as exc:
+            self._data_plane_error = str(exc)
+            transfer_metrics.record_nixl_error("status_error")
+            raise
         finally:
             # Always release the connection with a bounded cleanup floor, even
             # when the read used its full budget.
@@ -222,13 +251,17 @@ class HixlTransferManager:
             )
             try:
                 _check("disconnect", self._engine.disconnect(endpoint, cleanup_ms))
-            except Exception:
+            except Exception as exc:
                 if read_complete:
+                    self._data_plane_error = str(exc)
+                    transfer_metrics.record_nixl_error("status_error")
                     raise
                 logger.warning(
                     "HIXL disconnect after failed READ failed", exc_info=True
                 )
         self._failed = False
+        self._data_plane_error = None
+        transfer_metrics.record_nixl_receive("complete")
         return sum(size for _, _, size in ranges), len(ranges), time.monotonic() - start
 
     def retains_source_read(self, release_source: Callable[[], None]) -> bool:

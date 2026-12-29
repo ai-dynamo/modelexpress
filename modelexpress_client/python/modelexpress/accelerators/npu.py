@@ -29,9 +29,17 @@ def npu_runtime():
 class NpuAcceleratorBackend:
     """Ascend NPU with NIXL per-tensor registration."""
 
-    name = "npu"
-    torch_device_type = "npu"
-    nixl_mem_type = NIXL_ACCELERATOR_MEM_TYPE
+    @property
+    def name(self) -> str:
+        return "npu"
+
+    @property
+    def torch_device_type(self) -> str:
+        return "npu"
+
+    @property
+    def nixl_mem_type(self) -> str:
+        return NIXL_ACCELERATOR_MEM_TYPE
 
     def set_device(self, device_id: int) -> None:
         npu_runtime().set_device(device_id)
