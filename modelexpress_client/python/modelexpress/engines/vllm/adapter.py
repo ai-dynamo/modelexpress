@@ -816,8 +816,10 @@ class VllmAdapter(EngineAdapter):
             init = getattr(loader, "_init_ep_weight_filter", None)
             if not callable(init):
                 return None
+            # Older vLLM takes only the model config; newer also takes the model.
+            args = (model, self.model_config) if "model" in inspect.signature(init).parameters else (self.model_config,)
             with set_current_vllm_config(self.vllm_config):
-                init(model, self.model_config)
+                init(*args)
             return getattr(loader, "local_expert_ids", None)
         except Exception as e:
             logger.warning("EP weight filter unavailable, reading every expert: %s", e)

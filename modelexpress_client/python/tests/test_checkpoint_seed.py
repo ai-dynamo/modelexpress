@@ -411,3 +411,43 @@ def test_strategy_streams_only_the_adapter_selection(monkeypatch):
     )
     out = CheckpointSeedStrategy().load(result, ctx)
     assert out.loaded == ["dense.weight", "experts.0.w"]
+
+
+@pytest.mark.parametrize(
+    ("stream_fails", "apply_fails", "mutated"),
+    [("raise", False, False), ("empty", False, False), (None, True, True)],
+    ids=["stream-raises-first", "stream-empty", "apply-raises"],
+)
+def test_strategy_failure_reports_whether_the_model_was_touched(monkeypatch, stream_fails, apply_fails, mutated):
+    from types import SimpleNamespace
+
+    from modelexpress import checkpoint_seed
+    from modelexpress.adapter import EngineAdapter, StrategyFailed
+    from modelexpress.load_strategy.checkpoint_seed_strategy import CheckpointSeedStrategy
+    from modelexpress.load_strategy.context import LoadResult
+
+    def fake_stream(*args, **kwargs):
+        if stream_fails == "raise":
+            raise RuntimeError("seed unreachable")
+        if stream_fails != "empty":
+            yield "dense.weight", torch.ones(2)
+
+    class Adapter(EngineAdapter):
+        def apply_weight_iter(self, result, weights_iter):
+            list(weights_iter)
+            if apply_fails:
+                raise RuntimeError("loader failed")
+            return result
+
+    monkeypatch.setattr(checkpoint_seed, "stream_from_seeds", fake_stream)
+    monkeypatch.setenv("MX_CHECKPOINT_SEED_URLS", "http://seed:19500")
+    ctx = SimpleNamespace(
+        adapter=Adapter.__new__(Adapter),
+        global_rank=0,
+        model_config=SimpleNamespace(),
+        target_device=torch.device("cpu"),
+        device_id=0,
+    )
+    with pytest.raises(StrategyFailed) as exc:
+        CheckpointSeedStrategy().load(LoadResult(value=None, model=None), ctx)
+    assert exc.value.mutated is mutated

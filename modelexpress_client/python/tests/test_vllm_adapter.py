@@ -2734,13 +2734,18 @@ class TestSelectCheckpointTensors:
     ]
 
     @staticmethod
-    def _install(monkeypatch, local_expert_ids):
+    def _install(monkeypatch, local_expert_ids, takes_model=True):
         class Loader:
             def __init__(self, load_config):
                 self.local_expert_ids = None
 
-            def _init_ep_weight_filter(self, model, model_config):
-                self.local_expert_ids = local_expert_ids
+        def init_with_model(self, model, model_config):
+            self.local_expert_ids = local_expert_ids
+
+        def init_config_only(self, model_config):
+            self.local_expert_ids = local_expert_ids
+
+        Loader._init_ep_weight_filter = init_with_model if takes_model else init_config_only
 
         def should_skip_weight(name, ids):
             m = re.search(r"\.experts\.(\d+)\.", name)
@@ -2773,6 +2778,12 @@ class TestSelectCheckpointTensors:
             "lm.layers.0.experts.1.w1.weight_scale",
             "lm.layers.0.attn.weight",
         }
+
+    @pytest.mark.parametrize("takes_model", [True, False])
+    def test_ep_filter_follows_the_installed_vllm_signature(self, monkeypatch, takes_model):
+        self._install(monkeypatch, {1}, takes_model=takes_model)
+        model = SimpleNamespace()
+        assert self._adapter()._local_expert_ids(model) == {1}
 
     def test_an_empty_selection_loads_nothing(self, monkeypatch):
         self._install(monkeypatch, None)
