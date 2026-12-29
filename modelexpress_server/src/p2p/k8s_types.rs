@@ -328,6 +328,8 @@ pub struct TensorDescriptorJson {
     /// capped at 1 MiB, so VRAM-only manifests keep their previous size.
     #[serde(default, skip_serializing_if = "crate::p2p::backend::is_vram_mem_type")]
     pub mem_type: i32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub storage_layout: String,
 }
 
 /// Sanitize model name to be a valid Kubernetes resource name
@@ -479,6 +481,7 @@ mod tests {
             device_id: 0,
             dtype: "bfloat16".to_string(),
             mem_type: TensorMemoryType::Dram as i32,
+            storage_layout: "layout".to_string(),
         };
 
         let json = serde_json::to_string(&original).expect("serialize");
@@ -490,6 +493,7 @@ mod tests {
         assert_eq!(parsed.device_id, original.device_id);
         assert_eq!(parsed.dtype, original.dtype);
         assert_eq!(parsed.mem_type, original.mem_type);
+        assert_eq!(parsed.storage_layout, original.storage_layout);
 
         let addr: u64 = parsed.addr.parse().expect("addr should parse as u64");
         assert_eq!(addr, 139948187451390);
@@ -506,6 +510,7 @@ mod tests {
             device_id: 7,
             dtype: "float16".to_string(),
             mem_type: TensorMemoryType::Vram as i32,
+            storage_layout: String::new(),
         };
 
         let json = serde_json::to_string(&desc).expect("serialize");

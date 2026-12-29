@@ -134,7 +134,8 @@ MX_P2P_METADATA=0 only changes the central-coordinator metadata representation; 
 | MX_WORKER_GRPC_PORT | 6555 | Base worker gRPC port for tensor and artifact manifests; worker port is base plus device ID |
 | MX_WORKER_HOST | auto-detect | Advertised worker host override |
 | MX_MODEL_REVISION | unset | Source-identity revision label; pin an exact revision for decentralized source pools |
-| MX_NIXL_BACKEND | UCX | NIXL backend; LIBFABRIC is used for AWS EFA |
+| MX_NIXL_BACKEND | UCX | NIXL backend; LIBFABRIC is used for AWS EFA, and Ascend workers may select an installed NPU-capable plugin |
+| MX_NPU_TRANSFER_BACKEND | nixl | vLLM-Ascend weight transport; set to `hixl` on both peers for native HIXL |
 | MX_P2P_SOURCE_SELECTOR | random | Source ordering: random or rendezvous_hash; unknown values fall back to random |
 | MX_SOURCE_QUERY_TIMEOUT | 3600 seconds | TRT-LLM source query timeout |
 | MX_TRANSFER_TIMEOUT | 900 seconds for the general client; 300 seconds for RDMA when unset | Transfer timeout used by integrations; the RDMA receive path uses its 300-second fallback until this variable is explicitly set |

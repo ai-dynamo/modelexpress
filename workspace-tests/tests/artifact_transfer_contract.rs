@@ -78,6 +78,7 @@ fn artifact_payload_does_not_publish_weight_tensors() {
             device_id: 0,
             dtype: "bfloat16".to_string(),
             mem_type: TensorMemoryType::Vram as i32,
+            storage_layout: String::new(),
         }],
         source_payload: Some(SourcePayload::ArtifactSource(ArtifactSourceMetadata {
             artifact_id: "artifact-manifest".to_string(),
@@ -159,6 +160,7 @@ fn tensor_payload_also_populates_legacy_tensors_for_old_readers() {
                     device_id: 0,
                     dtype: "bfloat16".to_string(),
                     mem_type: TensorMemoryType::Vram as i32,
+                    storage_layout: String::new(),
                 }],
             },
         )),

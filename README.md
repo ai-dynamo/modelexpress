@@ -158,7 +158,7 @@ This Quick Start sets up the P2P path, which is what the benchmarks above measur
 ```bash
 git clone https://github.com/ai-dynamo/modelexpress.git
 cd modelexpress
-python -m pip install ./modelexpress_client/python
+python -m pip install "./modelexpress_client/python[cuda]"
 
 export MX_SERVER_ADDRESS=modelexpress-server:8001
 export MX_P2P_METADATA=1

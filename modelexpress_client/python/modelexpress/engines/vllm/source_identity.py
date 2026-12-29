@@ -14,8 +14,11 @@ from __future__ import annotations
 import re
 from importlib.metadata import version as pkg_version
 
+import torch
+
 from ... import envs
 from ... import p2p_pb2
+from ...accelerators.npu import npu_runtime
 
 _COMMIT_HASH = re.compile(r"[0-9a-f]{40}")
 
@@ -61,8 +64,24 @@ def _vllm_version() -> str:
         return ""
 
 
+def _vllm_ascend_version() -> str:
+    try:
+        return pkg_version("vllm-ascend")
+    except Exception:
+        pass
+    try:
+        import vllm_ascend
+
+        version = getattr(vllm_ascend, "__version__", "")
+        if isinstance(version, str) and version:
+            return version
+    except Exception:
+        pass
+    return ""
+
+
 def build_source_identity(
-    vllm_config, model_config,
+    vllm_config, model_config, *, target_device: torch.device | None = None,
 ) -> p2p_pb2.SourceIdentity:
     """Build a SourceIdentity from vLLM config objects."""
     try:
@@ -79,6 +98,37 @@ def build_source_identity(
     dtype = str(model_config.dtype).replace("torch.", "")
     quantization = model_config.quantization or ""
 
+    extra_parameters = {}
+    if envs.MX_P2P_COLD_START:
+        extra_parameters = {
+            f"vllm_{name}": str(getattr(parallel, name, 1) or 1)
+            for name in (
+                "data_parallel_size",
+                "prefill_context_parallel_size",
+                "decode_context_parallel_size",
+            )
+        }
+    if target_device is not None and target_device.type == "npu":
+        transport = envs.MX_NPU_TRANSFER_BACKEND
+        if transport not in ("nixl", "hixl"):
+            raise ValueError("MX_NPU_TRANSFER_BACKEND must be nixl or hixl")
+        if transport == "hixl":
+            extra_parameters["npu_transfer_backend"] = transport
+        else:
+            extra_parameters["npu_nixl_backend"] = envs.MX_NIXL_BACKEND
+        # Ascend's load-time weight packing depends on the plugin and SoC.
+        vllm_ascend_version = _vllm_ascend_version()
+        if vllm_ascend_version:
+            extra_parameters["vllm_ascend_version"] = vllm_ascend_version
+        runtime = npu_runtime()
+        extra_parameters["ascend_soc"] = runtime.get_device_name(target_device.index)
+        get_cann_version = getattr(runtime, "get_cann_version", None)
+        cann_version = (
+            get_cann_version() if get_cann_version else getattr(torch.version, "cann", None)
+        )
+        if cann_version:
+            extra_parameters["cann_version"] = str(cann_version)
+
     return p2p_pb2.SourceIdentity(
         mx_version=mx_version,
         mx_source_type=p2p_pb2.MX_SOURCE_TYPE_WEIGHTS,
@@ -93,18 +143,7 @@ def build_source_identity(
         # Parameter names and post-processed layouts can change between vLLM
         # releases, so workers on different versions must not share a source.
         backend_framework_version=_vllm_version(),
-        extra_parameters=(
-            {
-                f"vllm_{name}": str(getattr(parallel, name, 1) or 1)
-                for name in (
-                    "data_parallel_size",
-                    "prefill_context_parallel_size",
-                    "decode_context_parallel_size",
-                )
-            }
-            if envs.MX_P2P_COLD_START
-            else {}
-        ),
+        extra_parameters=extra_parameters,
     )
 
 

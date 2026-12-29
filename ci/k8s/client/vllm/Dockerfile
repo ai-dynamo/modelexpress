@@ -12,7 +12,7 @@ WORKDIR /opt/modelexpress/client
 # TP manifest starts Ray without a token. Keep Ray at 2.60.1.
 RUN pip uninstall -y modelexpress 2>/dev/null || true && \
     rm -rf "$(python3 -c 'import site; print(site.getsitepackages()[0])')"/modelexpress* && \
-    pip install . transformers==5.5.1 "ray[default]==2.60.1"
+    pip install ".[cuda]" transformers==5.5.1 "ray[default]==2.60.1"
 
 RUN ray --version
 

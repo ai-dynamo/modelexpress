@@ -266,6 +266,7 @@ pub struct TensorRecord {
     pub dtype: String,
     /// Memory type of addr (maps to `TensorMemoryType` proto enum)
     pub mem_type: i32,
+    pub storage_layout: String,
 }
 
 /// Bounded artifact discovery summary stored with worker metadata.
@@ -327,6 +328,7 @@ impl From<modelexpress_common::grpc::p2p::TensorDescriptor> for TensorRecord {
             device_id: desc.device_id,
             dtype: desc.dtype,
             mem_type: desc.mem_type,
+            storage_layout: desc.storage_layout,
         }
     }
 }
@@ -387,6 +389,7 @@ impl From<TensorRecord> for modelexpress_common::grpc::p2p::TensorDescriptor {
             device_id: record.device_id,
             dtype: record.dtype,
             mem_type: record.mem_type,
+            storage_layout: record.storage_layout,
         }
     }
 }

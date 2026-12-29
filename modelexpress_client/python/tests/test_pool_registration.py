@@ -250,6 +250,25 @@ class TestRawDescriptorMemType:
             backends=["UCX"],
         )
 
+    def test_pool_registration_falls_back_when_cuda_python_is_missing(
+        self, monkeypatch, caplog
+    ):
+        monkeypatch.setenv("MX_POOL_REG", "1")
+        tensor = MagicMock(wraps=torch.zeros(4, dtype=torch.float32))
+        tensor.is_cuda = True
+
+        mgr = self._make_manager()
+        mgr._find_cuda_allocations = MagicMock(
+            side_effect=ModuleNotFoundError("No module named 'cuda'", name="cuda")
+        )
+        with caplog.at_level("WARNING", logger="modelexpress.nixl_transfer"):
+            assert mgr.register_tensors({"w": tensor}) == b"metadata"
+
+        mgr._agent.register_memory.assert_called_once_with(
+            [tensor], backends=["UCX"]
+        )
+        assert "modelexpress[cuda]" in caplog.text
+
     def test_pool_registration_keeps_allocations_when_tensors_fit(self, monkeypatch):
         monkeypatch.setenv("MX_POOL_REG", "1")
         backing = torch.zeros(8, dtype=torch.float32)

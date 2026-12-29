@@ -60,6 +60,14 @@ def test_same_accelerator_lora_is_compatible():
     assert accelerators_compatible("cuda", "cuda", mx_source_type=LORA)
 
 
+@pytest.mark.parametrize("source", ["cuda", "xpu", ""])
+def test_npu_requires_a_known_npu_weight_source(source):
+    options = dict(mx_source_type=WEIGHTS, quantization="", dtype="bfloat16")
+    assert not accelerators_compatible("npu", source, defer_unknown=False, **options)
+    assert accelerators_compatible("npu", "npu", defer_unknown=False, **options)
+    assert accelerators_compatible("npu", "", defer_unknown=True, **options)
+
+
 # ---------------------------------------------------------------------------
 # Heterogeneous weights: cuda <-> xpu both directions, unquantized only
 # ---------------------------------------------------------------------------

@@ -11,6 +11,7 @@ from modelexpress import envs
 def test_defaults_when_unset(monkeypatch):
     for name in (
         "MX_NIXL_BACKEND",
+        "MX_NPU_TRANSFER_BACKEND",
         "MX_ARTIFACT_BACKEND",
         "MX_METADATA_PORT",
         "MX_WORKER_GRPC_PORT",
@@ -41,6 +42,7 @@ def test_defaults_when_unset(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
     assert envs.MX_NIXL_BACKEND == "UCX"
+    assert envs.MX_NPU_TRANSFER_BACKEND == "nixl"
     assert envs.MX_ARTIFACT_BACKEND == "nixl"
     assert envs.MX_METADATA_PORT == 5555
     assert envs.MX_WORKER_GRPC_PORT == 6555
