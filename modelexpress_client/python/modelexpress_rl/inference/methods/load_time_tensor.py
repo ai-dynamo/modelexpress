@@ -152,6 +152,7 @@ class InstallTimeTensorNixlUpdateMethod(LoadTimeTensorNixlUpdateMethod):
             nonlocal prepared
             candidate = source
             while True:
+                self._transfer.reserve_staging()
                 try:
                     prepared = self._prepare_transfer(candidate)
                     metrics.update(prepared.metrics)

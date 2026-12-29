@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
@@ -20,6 +21,7 @@ from modelexpress_rl.inference.plan import (
     PreparedStreamingTensors,
     SourceReplayBatch,
 )
+from modelexpress_rl.inference.replay import ReplayChunk, ReplayCursor, copy_chunk
 from modelexpress_rl.refit.reshard.geometry import convert_source_weights
 from modelexpress_rl.refit.reshard.slice_plan import _row_major_strides
 from modelexpress_rl.refit.reshard.types import (
@@ -29,6 +31,7 @@ from modelexpress_rl.refit.reshard.types import (
 )
 
 from ...methods.load_time_tensor import InstallTimeTensorNixlUpdateMethod
+from .install_plan import _tensor_geometry
 from .installer import _VllmInstaller
 
 logger = logging.getLogger(__name__)
@@ -89,6 +92,41 @@ def _source_slices(name, part, targets):
             pieces[0][0],
             _SourceSlice(name, tuple(target for _, target in pieces), scratch_shape),
         )
+
+
+def _copy_destination(destination, shape, recorded, value, position):
+    if recorded.dest_shape == shape:
+        if isinstance(position, ReplayChunk):
+            copy_chunk(destination, position.offset, value)
+        else:
+            destination.copy_(value.reshape(destination.shape))
+        return
+
+    # Packed columns arrive in [shard, row, column] order.
+    shards, rows, width = recorded.dest_shape
+    if not isinstance(position, ReplayChunk):
+        if destination.is_contiguous():
+            destination.as_strided(recorded.dest_shape, recorded.dest_stride).copy_(
+                value
+            )
+        else:
+            destination.copy_(value.transpose(0, 1).reshape(destination.shape))
+        return
+    try:
+        packed = destination.view(rows, shards, width).transpose(0, 1)
+    except RuntimeError:
+        # A split, strided target may not expose the logical matrix as a view.
+        offset = position.offset
+        while value.numel():
+            block, column = divmod(offset, width)
+            shard, row = divmod(block, rows)
+            count = min(width - column, value.numel())
+            start = (row * shards + shard) * width + column
+            copy_chunk(destination, start, value[:count])
+            offset += count
+            value = value[count:]
+    else:
+        copy_chunk(packed, position.offset, value)
 
 
 @dataclass(frozen=True)
@@ -197,6 +235,7 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
             (
                 name,
                 id(value),
+                _tensor_geometry(value),
                 value.untyped_storage().data_ptr(),
                 value.untyped_storage().nbytes(),
             )
@@ -223,6 +262,7 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
         plan = self._plan_loads(self._model, metadata)
         capture = CaptureResult(source_replay=True)
         slices, layout = [], {}
+        target_bytes: Counter[str] = Counter()
         fallback_count = 0
         for name, weight in sorted(weights.items()):
             boxes = plan.get_boxes(name)
@@ -238,7 +278,17 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
                         f"{name}: loader fallback needs a full tensor"
                     )
             else:
-                for box, target in destinations:
+                # vLLM emits destinations in write order and routes overlapping
+                # writes through the native loader. Count each direct region once.
+                for write, (box, target) in zip(
+                    plan.entries[name].writes, destinations, strict=True
+                ):
+                    key = (
+                        f"{write.module}.{write.tensor}"
+                        if write.module
+                        else write.tensor
+                    )
+                    target_bytes[key] += target.nbytes
                     if box not in by_box:
                         raise IncompleteRefit(
                             f"{name}: destination outside planned boxes"
@@ -266,15 +316,19 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
                     )
                     slices.append(item)
                     layout[slot] = (shape, source.dtype)
-        # Match vLLM's completeness accounting even when parameters share storage.
-        target_names = {
-            f"{write.module}.{write.tensor}" if write.module else write.tensor
-            for entry in plan.entries.values()
-            for write in entry.writes or ()
-        }
+        # A subset of a fused parameter can still have the right target name.
+        targets = dict(_model_targets(self._model))
+        for name, written in target_bytes.items():
+            if name not in targets:
+                raise IncompleteRefit(f"unknown direct load target: {name}")
+            expected = targets[name].nbytes
+            if written != expected:
+                raise IncompleteRefit(
+                    f"incomplete direct load for {name}: planned {written} of {expected} bytes"
+                )
         capture.generator_fingerprint = fingerprint
         self._load_plan = _LoadPlan(
-            schema, capture, layout, tuple(slices), tuple(sorted(target_names))
+            schema, capture, layout, tuple(slices), tuple(sorted(target_bytes))
         )
         logger.info(
             "ModelExpress vLLM load plan: %d slices, %d loader fallbacks, %.3fs",
@@ -285,7 +339,7 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
         return capture, layout
 
     @contextmanager
-    def _reload_window(self, fingerprint):
+    def _reload_window(self, fingerprint, prepared):
         started = False
 
         def ensure_reload():
@@ -303,8 +357,20 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
         self._ensure_reload = ensure_reload
         try:
             yield ensure_reload
-        except BaseException:
-            if started:
+        except BaseException as error:
+            # Rank-local source selection can bypass this installer on peers.
+            # Only a single-rank engine can prove local rejection is unanimous.
+            parallel = getattr(self._vllm_config, "parallel_config", None)
+            if (
+                not started
+                and isinstance(error, Exception)
+                and not prepared.release_blocked
+                and not isinstance(error, StrategyRecoveryError)
+                and getattr(parallel, "world_size", None) == 1
+                and getattr(parallel, "data_parallel_size", None) == 1
+            ):
+                prepared._preflight_rejected = True
+            else:
                 # Full CUDA graph replay bypasses forward. Block logits as well.
                 self._model.forward = _reject_failed_reload
                 self._model.compute_logits = _reject_failed_reload
@@ -318,7 +384,6 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
     def install_streaming(self, prepared):
         from vllm.config import set_current_vllm_config
 
-        self._check_plannable(self._model)
         # vLLM temporarily unwraps LoRA modules inside the reload window.
         fingerprint = self.capture_generator_fingerprint()
         if (
@@ -326,23 +391,20 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
             and fingerprint != self._load_plan.capture.generator_fingerprint
         ):
             raise IncompleteRefit("vLLM load-plan storage changed; restart the engine")
-        next_write = 0
+        cursor = ReplayCursor()
         scratch = {}
 
         def install_batch(batch):
-            nonlocal next_write
             plan = self._load_plan
             if not isinstance(batch, SourceReplayBatch) or plan is None:
                 raise IncompleteRefit("load-plan installation requires source slices")
             if batch.replay_id != plan.capture.replay_id:
                 raise IncompleteRefit("load-plan source geometry was invalidated")
             ensure_reload()
-            for index, recorded, value in batch.writes:
-                if (
-                    index != next_write
-                    or index >= len(plan.slices)
-                    or recorded.param_name != plan.capture.copies[index].param_name
-                ):
+            for position, recorded, value in batch.writes:
+                index = cursor.index
+                complete = cursor.advance(position, recorded, value, len(plan.slices))
+                if recorded.param_name != plan.capture.copies[index].param_name:
                     raise IncompleteRefit(
                         "load-plan writes are incomplete or out of order"
                     )
@@ -362,31 +424,20 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
                         ),
                     )
                 for destination in destinations:
-                    if recorded.dest_shape == shape:
-                        destination.copy_(value.reshape(destination.shape))
-                    elif destination.is_contiguous():
-                        # Packed column reads describe a strided write into the box.
-                        destination.as_strided(
-                            recorded.dest_shape, recorded.dest_stride
-                        ).copy_(value)
-                    else:
-                        # A vLLM view may already have its own physical strides.
-                        destination.copy_(
-                            value.transpose(0, 1).reshape(destination.shape)
-                        )
-                if item.flush_to:
+                    _copy_destination(destination, shape, recorded, value, position)
+                if complete and item.flush_to:
                     box = scratch.pop(item.checkpoint_name)
                     for target in item.flush_to:
                         target.copy_(box.view(target.shape))
-                next_write += 1
 
         with (
-            self._reload_window(fingerprint) as ensure_reload,
+            self._reload_window(fingerprint, prepared) as ensure_reload,
             set_current_vllm_config(self._vllm_config),
             prepared.consume(self._synchronize),
         ):
+            self._check_plannable(self._model)
             prepared.apply(install_batch)
-            if self._load_plan is None or next_write != len(self._load_plan.slices):
+            if self._load_plan is None or cursor.index != len(self._load_plan.slices):
                 raise IncompleteRefit("load-plan update did not receive every slice")
             ensure_reload()
             loaded = set(self._load_plan.target_names)

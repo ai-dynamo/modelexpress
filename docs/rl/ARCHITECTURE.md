@@ -971,7 +971,14 @@ a weight source. With `MX_REFIT_VLLM_ENABLE_LOAD_PLAN=1` (the default), MX
 checks the APIs and calls `check_plannable(model)` once during initialization.
 MX saves the required parameter names from the initial model load. After a
 dummy start it uses vLLM's checkpoint parameter inventory instead, so the first
-update cannot define its own coverage. Missing APIs, an unavailable inventory
+update cannot define its own coverage. Before reading trainer data, MX checks
+that vLLM's disjoint direct writes cover each planned checkpoint target in
+full. For example, a QKV plan missing K fails even if Q and V both name the
+same fused parameter. This check also rejects partial writes that leave
+padding uncovered. Before reusing a plan, MX checks each serving tensor's
+address, shape, strides, dtype and device as well as its backing allocation.
+
+Missing APIs, an unavailable inventory
 or an ineligible model select LazyWeight and layerwise reload for trainer updates.
 
 A generator peer can be the preferred source in front of either trainer NIXL
@@ -991,11 +998,10 @@ The adapter selects install-time NIXL preparation with the load-plan installer.
 `stage_weight()` selects the source and holds its version leases. Inside the
 caller's paused `apply_weight()` safe point, MX records any trainer-to-HF
 conversion on LazyWeight placeholders that report the generator device before
-starting direct reload. This
-preserves operations such as casts, contiguous copies and zeroing. Unsupported
-conversions fail before vLLM changes the live layout. HF-native sources skip
-this step. MX sorts checkpoint names, asks vLLM for its rank-local load plan,
-and maps each requested box back to the published tensors. When a conversion
+starting direct reload. This preserves casts, contiguous copies and zeroing.
+Unsupported conversions fail before vLLM changes the live layout. HF-native
+sources skip this step. MX sorts checkpoint names, asks vLLM for its rank-local
+load plan, and maps each requested box back to the published tensors. When a conversion
 concatenates weights, MX splits a box crossing a source boundary into matching
 source and destination views. For example, a fused gate/up projection can read
 both trainer tensors directly into their respective output slices. If the
@@ -1003,7 +1009,15 @@ destination strides prevent splitting it into views, MX assembles the requested
 box in temporary device memory outside the receive arena budget and copies it
 into the original destinations when the last piece arrives. vLLM owns loader
 geometry. MX does not run vLLM loaders on LazyWeight placeholders.
-Cached updates start direct reload before installing the first batch.
+
+For bounded direct reload, MX checks that each buffer can hold at least one
+256-byte aligned block and reserves and registers the full aligned buffer
+budget before capture. This can reserve more memory than the largest batch.
+LazyWeight continues to size its buffers from the compiled batches. On a cold
+load, vLLM requires an active reload to discover the local slices. Checks that
+depend on those slices, including whether a whole-input operation fits, can
+still fail after reload starts. Cached updates plan and bind the reads before
+starting direct reload at the first installation batch.
 
 Staging and install-time planning share one `max_transfer_attempts` budget.
 Before reads start, a transient planning failure advances to the next trainer
@@ -1012,6 +1026,14 @@ reload open and never switches replicas after reads start. If planning fails
 before any read, the caller can release the staged handle after the final
 device drain. Once reads may be in flight, the normal streaming cleanup
 rules apply.
+
+A clean preflight rejection on a single-rank engine leaves the previous serving
+version intact. MX attempts to republish it to peers. Release the rejected
+handle and stage a fresh update. Unproven cleanup or a failed drain fences
+the engine. A rank-local installer cannot establish agreement across workers
+that may select different sources. For multi-rank or unknown topologies,
+MX fences the failing worker even on preflight failure. Keep the replica
+paused and recreate it before serving.
 
 If direct reload starts and the update fails, recreate the engine on all
 ranks before resuming generation. MX blocks further updates on the affected
@@ -1194,8 +1216,16 @@ validation details are described in this architecture section and the
 ### Bounded vLLM streaming installation
 
 The generator streams captured source writes through reusable receive arenas in
-loader order, including writes that revisit an earlier owner. Each source write
-must fit one arena; preparation rejects oversized writes before connecting sources.
+loader order, including writes that revisit an earlier owner. When a planned pull
+exceeds one arena, MX splits its reads at 256-byte-aligned arena boundaries.
+Each chunk retains the original write index and its logical element offset.
+Both installers write the pieces into destination views in order. Layerwise
+post-processing and direct fused-box completion wait for the last piece.
+Casts and zeroing run per chunk. MX still needs one arena large enough for
+the entire pull when whole-shard digest verification is enabled or when a
+remaining transform cannot run independently on each chunk.
+Planning rejects these oversized pulls before NIXL reads. Direct reload may
+already have started at that point, so its restart rule still applies.
 One installer uses vLLM's reload lifecycle for supported unquantized and quantized
 models.
 Quantized MoE graphs captured between refits can retain stale scale references;
@@ -1653,11 +1683,11 @@ finally:
 
 This API interleaves NIXL reads and per-module installation. It supports mixed
 floating-point wire/engine dtypes through the existing conversion planner. The
-per-buffer limit covers receive, conversion, full-pull scratch, and alignment.
-Total arena capacity is `staging_buffer_bytes * staging_buffers_count` per
-generator worker. A module larger than one buffer fails during preparation. Engine
-post-load workspaces and live weights require additional headroom; the limit is
-not a total process-memory cap.
+per-buffer limit covers received bytes and alignment. Total arena capacity is
+`staging_buffer_bytes * staging_buffers_count` per generator worker. For example,
+a 2.5 GiB contiguous pull with a 1 GiB buffer uses two 1 GiB chunks and one
+512 MiB chunk. Conversion scratch, native loader inputs, engine post-load
+workspaces and live weights require additional headroom.
 
 `staging_device` selects where the arenas live. `None` (default) lands RDMA in
 the engine's device memory and commits with a device copy; `"cuda"` or `"xpu"`

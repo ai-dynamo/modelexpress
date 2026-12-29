@@ -200,6 +200,10 @@ class PreparedEngineTensors(PreparedArtifact):
         return dict(getattr(self.staged, "metrics", {}))
 
 
+class _PreparationCleanupError(ValueError):
+    """Native resources may still be live after failed transfer preparation."""
+
+
 @dataclass
 class PreparedStreamingTensors(PreparedArtifact):
     """Own deferred batch consumption, synchronization, and cleanup.
@@ -215,6 +219,7 @@ class PreparedStreamingTensors(PreparedArtifact):
     # Install-time planning only assigns a replay ID to the batches it produces.
     replay_id: UUID | None
     transfer_metrics: dict[str, float]
+    _preflight_rejected: bool = field(default=False, init=False, repr=False)
     _plan_before_reads: Callable[[], None] | None = field(default=None, repr=False)
     _iterator: Iterator | None = field(default=None, init=False, repr=False)
     _batch: Any = field(default=None, init=False, repr=False)
@@ -242,7 +247,11 @@ class PreparedStreamingTensors(PreparedArtifact):
             raise IncompleteRefit("streaming cleanup is unproven; reset the process")
         if self._iterator is None:
             if self._plan_before_reads is not None:
-                self._plan_before_reads()
+                try:
+                    self._plan_before_reads()
+                except _PreparationCleanupError:
+                    self._uncertain = True
+                    raise
             try:
                 self._iterator = iter(self._batch_factory())
             except BaseException:

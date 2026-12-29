@@ -166,14 +166,14 @@ def harness(monkeypatch, request) -> Iterator[SimpleNamespace]:
                         name=f"native.{name}" if conversion else name,
                         dtype="torch.float32",
                         elsize=4,
-                        full_shape=(4, 4),
+                        full_shape=tuple(tensor.shape),
                         shards=[
                             PublishedShard(
                                 agent_name="source",
                                 device_id=0,
                                 addr=tensor.data_ptr(),
                                 shard_offset=(0, 0),
-                                shape=(4, 4),
+                                shape=tuple(tensor.shape),
                             )
                         ],
                     )
@@ -737,3 +737,121 @@ def test_replica_switch_reuses_matching_group_descriptors(harness, monkeypatch):
     else:
         _, installed = harness.collect(rebuilt)
     _check_values(harness, installed, check_padding=harness.streaming is not None)
+
+
+@pytest.mark.parametrize("buffers", [1, 2])
+def test_chunked_replay_reuses_arenas_and_descriptors(harness, buffers):
+    from modelexpress_rl.inference.replay import ReplayChunk
+    from tests.helpers.refit_replay import replay_ops
+
+    h = harness
+    h.transfer._streaming = StreamingSettings(300 * buffers, "cpu", buffers)
+    source = torch.arange(153.0).reshape(9, 17)
+    h.sources["exact"] = source
+    h.capture.copies[:] = [
+        replace(
+            h.capture.copies[0],
+            dest_offset=0,
+            dest_shape=tuple(source.shape),
+            dest_stride=source.stride(),
+            op_chain=(("half", (), ()), ("view", ((9, 17),), ())),
+        )
+    ]
+    h.layout.clear()
+    h.layout["a.weight"] = (tuple(source.shape), source.dtype)
+    for version in range(2):
+        source.add_(1)
+        prepared = h.prepare()
+        metrics = {}
+        pieces = []
+        for batch in h.transfer.iter_bounded(prepared, metrics):
+            ((position, copy, value),) = batch.writes
+            assert position == ReplayChunk(0, sum(x.numel() for x in pieces))
+            pieces.append(replay_ops(value, copy.op_chain).clone())
+        assert [p.numel() for p in pieces] == [64, 64, 25]
+        assert torch.equal(torch.cat(pieces), source.half().flatten())
+        assert metrics["bytes_received"] == source.nbytes
+        assert metrics["staging_peak_bytes"] == buffers * 256
+        assert prepared.metrics["planned_descriptors"] == 3
+        assert prepared.metrics["plan_cache_hits"] == version
+        assert metrics["descriptor_cache_hits"] == 3 * version
+
+
+@pytest.mark.parametrize("verify", [False, True])
+def test_oversized_whole_input_rejected_before_native_setup(
+    harness, monkeypatch, verify
+):
+    h = harness
+    h.transfer._streaming = StreamingSettings(256, "cpu")
+    h.sources["exact"] = torch.arange(128.0).reshape(8, 16)
+    monkeypatch.setenv("MX_RESHARD_PUBLISH_DIGEST", str(int(verify)))
+    if not verify:
+        h.capture.copies[0] = replace(
+            h.capture.copies[0],
+            op_chain=(
+                ("half", (), ()),
+                ("narrow", (0, 0, 1), ()),
+                ("reshape", ((4, 4),), ()),
+            ),
+        )
+    before = list(h.events)
+    with pytest.raises(
+        IncompleteRefit, match="whole-shard digest|whole-input transform"
+    ):
+        h.prepare()
+    assert h.events == before
+
+
+def test_qwen3_embedding_splits_at_256_mib_without_reordering(monkeypatch):
+    from modelexpress_rl.refit.reshard.slice_plan import Shard
+    from modelexpress_rl.refit.reshard.transfer_plan import SourceInfo
+    from tests.helpers.refit_replay import compile_batches
+
+    monkeypatch.setenv("MX_RESHARD_PUBLISH_DIGEST", "0")
+    shape = (151936, 1024)
+    dtype = torch.bfloat16
+    shard = Shard((0, 0), shape, "trainer", 0, dtype.itemsize)
+    copy = RecordedCopy("embed", (), "weight", 0, shape, (1024, 1), dtype)
+    capacity = 256 * 1024**2
+    batches = compile_batches(
+        CaptureResult(copies=[copy], source_replay=True),
+        {"weight": (shape, dtype)},
+        {"embed": SourceInfo(shape, dtype, dtype.itemsize, [shard])},
+        capacity,
+    )
+    reads = [b.transfer_plan.full_pulls[0].segments[0] for b in batches]
+    assert [(r.src_byte, r.dst_byte, r.nbytes) for r in reads] == [
+        (0, 0, capacity),
+        (capacity, 0, 311_164_928 - capacity),
+    ]
+
+
+@pytest.mark.parametrize("harness", [StreamingSettings(511, "cpu", 2)], indirect=True)
+def test_direct_capacity_rejected_before_capture(harness):
+    with pytest.raises(RuntimeError, match="256"):
+        harness.transfer.reserve_staging()
+    assert not harness.captures
+    assert "register" not in harness.events
+
+
+@pytest.mark.parametrize("harness", [StreamingSettings(4096, "cpu", 2)], indirect=True)
+def test_direct_reservation_reused_before_capture(harness, monkeypatch):
+    transfer = harness.transfer
+    register = transfer._manager.register_dram_buffer
+
+    def fail_registration(arena):
+        raise RuntimeError("registration failed")
+
+    monkeypatch.setattr(transfer._manager, "register_dram_buffer", fail_registration)
+    with pytest.raises(RuntimeError, match="registration failed"):
+        transfer.reserve_staging()
+    assert not harness.captures
+    assert not transfer._staging_arenas
+    monkeypatch.setattr(transfer._manager, "register_dram_buffer", register)
+    transfer.reserve_staging()
+    assert not harness.captures
+    assert [arena.numel() for arena in transfer._staging_arenas] == [2048, 2048]
+    for _ in range(2):
+        transfer.reserve_staging()
+        harness.collect(harness.prepare())
+    assert harness.events.count("register") == 2

@@ -20,6 +20,7 @@ from ..control import WeightVersion
 from ..train import WeightPayloadFormat
 from .plan import (
     EngineInstaller,
+    PreparedStreamingTensors,
     ResolvedSource,
     ResolvedTrainerSource,
     SourceResolver,
@@ -43,6 +44,13 @@ class SessionUpdate:
     apply_result: Any = None
     released: bool = False
     installation_started: bool = False
+
+    @property
+    def preflight_rejected(self) -> bool:
+        return (
+            isinstance(self.prepared, PreparedStreamingTensors)
+            and self.prepared._preflight_rejected
+        )
 
     @property
     def metrics(self) -> dict[str, float]:
@@ -339,6 +347,8 @@ class WeightUpdateSession:
     def apply(self, update: SessionUpdate) -> Any:
         if update.released:
             raise RuntimeError("staged weight has already been released")
+        if update.preflight_rejected:
+            raise RuntimeError("preflight failed; stage a fresh transaction")
         primary_error: BaseException | None = None
         try:
             if update.applied:
@@ -367,6 +377,8 @@ class WeightUpdateSession:
             return update.apply_result
         except BaseException as error:
             primary_error = error
+            if update.preflight_rejected:
+                update.installation_started = False
             if not update.installation_started:
                 update.installation_started = (
                     update.plan.method.mutated_during_installation_context(

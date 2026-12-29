@@ -3415,7 +3415,7 @@ def test_runtime_only_alias_slot_is_written_through_its_reloaded_slot(
         torch.testing.assert_close(live_weight, sources["mlp.experts.weight"])
 
 
-@pytest.mark.parametrize("bounded", [False, True])
+@pytest.mark.parametrize("mode", ["full", "bounded", "chunked"])
 @pytest.mark.parametrize(
     "transform",
     [
@@ -3427,7 +3427,7 @@ def test_runtime_only_alias_slot_is_written_through_its_reloaded_slot(
     ids=["neg_exp", "broadcast_sum"],
 )
 def test_source_replay_applies_a_loader_post_copy_transform(
-    monkeypatch, bounded, transform
+    monkeypatch, mode, transform
 ):
     """Replay rewrites the destination after the copy exactly as the loader did."""
     from tests.test_refit_ordered_installer import _transfer_and_install
@@ -3488,7 +3488,22 @@ def test_source_replay_applies_a_loader_post_copy_transform(
     assert copy.epilogue
     for scale in (1.0, 2.0):
         a_log = torch.arange(4.0) * scale
-        _transfer_and_install(installer, {"mixer.A": a_log}, captured, layout, bounded)
+        if mode == "chunked":
+            from modelexpress_rl.inference.plan import SourceReplayBatch
+            from modelexpress_rl.inference.replay import ReplayChunk
+
+            def batches(source=a_log):
+                for offset in (0, 2):
+                    write = (ReplayChunk(0, offset), copy, source[offset : offset + 2])
+                    yield SourceReplayBatch((write,), captured.replay_id)
+
+            installer.install_streaming(
+                PreparedStreamingTensors(batches, captured.replay_id, {})
+            )
+        else:
+            _transfer_and_install(
+                installer, {"mixer.A": a_log}, captured, layout, mode == "bounded"
+            )
         assert model.mixer.A is live
         expected = torch.zeros(4)
         composed(expected, a_log)

@@ -35,6 +35,9 @@ def test_deferred_transfer_prepares_only_during_application(bounded):
     class Transfer:
         bounded_staging = bounded
 
+        def reserve_staging(self):
+            events.append("reserve")
+
         def prepare(self, **kwargs):
             events.append("prepare")
             return SimpleNamespace(metrics={"plan_cache_hits": 0}, replay_id=uuid4())
@@ -56,7 +59,7 @@ def test_deferred_transfer_prepares_only_during_application(bounded):
     installed = []
     with prepared.consume(lambda: None):
         prepared.apply(lambda batch: installed.append(batch["weight"].clone()))
-    assert events == ["prepare", "read"]
+    assert events == ["reserve", "prepare", "read"]
     torch.testing.assert_close(installed[0], torch.tensor([0.0, 1.0, 2.0, 3.0]))
     method.release(prepared)
 
@@ -148,10 +151,11 @@ def planned_engine(monkeypatch):
         expected = {"q", "k", "v", "router", "bias", "unused"}
         if hasattr(model, "scale"):
             expected.add("scale")
-        assert {m.name for m in metadata} == expected
+        declared = {m.name for m in metadata}
+        assert declared <= expected
         plan = Plan()
         plan.entries = {}
-        for name in expected:
+        for name in declared:
             destinations = plan.get_dest(name)
             writes = None
             if destinations is not None:
@@ -199,7 +203,9 @@ def _test_installer(model, convert):
 
     return _LoadPlanDirectInstaller(
         model=model,
-        vllm_config=SimpleNamespace(),
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(world_size=1, data_parallel_size=1)
+        ),
         model_config=SimpleNamespace(enforce_eager=False),
         device=torch.device("cpu"),
         convert_native_to_hf=convert,
@@ -271,7 +277,9 @@ def test_installer_selection(
     assert events == []
 
 
-def apply_values(installer, sources, *, fail=False, corrupt_replay=False, plans=None):
+def apply_values(
+    installer, sources, *, fail=False, corrupt_replay=False, plans=None, arena=512
+):
     def batches():
         capture, layout = installer.capture(
             [
@@ -308,7 +316,7 @@ def apply_values(installer, sources, *, fail=False, corrupt_replay=False, plans=
                 capture=capture,
                 parameter_layout=layout,
                 sources=source_info,
-                streaming=StreamingSettings(1024, staging_buffers=2),
+                streaming=StreamingSettings(2 * arena, staging_buffers=2),
             )
             plans.append(compiled)
             for batch in compiled.batches:
@@ -424,6 +432,37 @@ def test_failed_reload_lifecycle_fences_model(planned_engine, monkeypatch, phase
         model.compute_logits(model.qkv)
     with pytest.raises(RuntimeError, match="recreate"):
         _ = installer.capabilities
+
+
+@pytest.mark.parametrize("missing", ["q", "k", "v"])
+def test_direct_plan_rejects_incomplete_fused_target(planned_engine, missing):
+    installer, model, events = planned_engine
+    installer._convert_native_to_hf = None
+    sources = source_values()
+    sources.update(zip(("q", "k", "v"), sources.pop("stack").unbind()))
+    del sources[missing]
+
+    with pytest.raises(RuntimeError, match="incomplete.*qkv"):
+        apply_values(installer, sources)
+    assert events == ["start", "plan"]
+    assert not model.loaded
+    assert not model.qkv.count_nonzero()
+
+
+@pytest.mark.parametrize("change", ["offset", "stride"])
+def test_direct_plan_rejects_rebound_view(planned_engine, change):
+    installer, model, events = planned_engine
+    storage = torch.zeros(96)
+    model.qkv.data = storage[:48].view(12, 4)
+    apply_values(installer, source_values())
+    old = storage.clone()
+    model.qkv.data = (
+        storage[48:].view(12, 4) if change == "offset" else storage[:48].view(4, 12).t()
+    )
+    with pytest.raises(RuntimeError, match="storage|layout"):
+        apply_values(installer, source_values(100))
+    assert events.count("start") == 1
+    torch.testing.assert_close(storage, old)
 
 
 def test_load_plan_rejects_moved_destination_storage(planned_engine):
@@ -631,6 +670,9 @@ def test_install_time_retry_stops_before_first_read(
     class Transfer:
         bounded_staging = bounded
 
+        def reserve_staging(self):
+            assert "read" not in events
+
         def prepare(self, trainer_snapshot, checksums):
             assert checksums["key"] == trainer_snapshot
             attempted.append(trainer_snapshot)
@@ -694,11 +736,15 @@ def test_install_time_retry_stops_before_first_read(
     if failure == "persistent":
         with pytest.raises(RuntimeError, match="metadata failed"):
             session.apply(update)
+        assert not update.installation_started
+        with pytest.raises(RuntimeError, match="fresh transaction"):
+            session.apply(update)
         assert events == ["prepare", "prepare"]
         assert model() is model.qkv
     elif failure == "connection":
         with pytest.raises(RuntimeError, match="connection failed"):
             session.apply(update)
+        assert update.installation_started
         assert events == ["prepare", "start", "plan", "prepare"]
         with pytest.raises(RuntimeError, match="recreate"):
             model()
@@ -711,6 +757,90 @@ def test_install_time_retry_stops_before_first_read(
     assert attempted == (["A", "A"] if replicas == "A" else ["A", "B"])
     session.release(update)
     method.release(method.prepare(version=None, source=ResolvedTrainerSource("A")))
+
+
+@pytest.mark.parametrize(
+    "failure", ["capacity", "distributed", "unknown", "drain", "cleanup"]
+)
+def test_direct_preflight_preserves_only_proven_serving_version(
+    planned_engine, failure
+):
+    from modelexpress_rl.inference.client import (
+        ModelExpressGeneratorClient,
+        StagedWeightHandle,
+    )
+    from modelexpress_rl.inference.plan import _PreparationCleanupError
+
+    installer, model, events = planned_engine
+    apply_values(installer, source_values())
+    old = model.qkv.clone()
+    events.clear()
+    if failure == "distributed":
+        installer._vllm_config.parallel_config.world_size = 2
+    if failure == "unknown":
+        installer._vllm_config.parallel_config = None
+    if failure == "drain":
+
+        def fail_drain():
+            raise RuntimeError("drain failed")
+
+        installer._synchronize = fail_drain
+
+    def reject():
+        if failure == "cleanup":
+            raise _PreparationCleanupError("reset failed")
+        raise RuntimeError("capacity exceeded")
+
+    method = InstallTimeTensorNixlUpdateMethod(
+        transfer=SimpleNamespace(bounded_staging=True, reserve_staging=reject)
+    )
+    session = WeightUpdateSession(
+        resolvers=(
+            SimpleNamespace(
+                kind=WeightSource.TRAINER,
+                supports=lambda version: True,
+                candidates=lambda version: iter([ResolvedTrainerSource("source")]),
+            ),
+        ),
+        methods=(method,),
+        installer=installer,
+        max_transfer_attempts=1,
+        start_lease=lambda version_id: SimpleNamespace(close=lambda: None),
+    )
+    client = ModelExpressGeneratorClient()
+    client._runtime = SimpleNamespace(
+        session=session,
+        unpublish_runtime_tensors=lambda: events.append("unpublish"),
+        publish_runtime_tensors=events.append,
+    )
+    client._serving_version_id = "old"
+    update = session.stage(
+        SimpleNamespace(
+            version_id="new", payload_format=WeightPayloadFormat.FULL_TENSOR
+        )
+    )
+    handle = client._active_handle = StagedWeightHandle(
+        client=client, version_id="new", update=update
+    )
+    with pytest.raises(
+        (RuntimeError, _PreparationCleanupError), match="capacity exceeded|reset failed"
+    ):
+        client.apply_weight(handle)
+    with pytest.raises(RuntimeError, match="fresh transaction"):
+        client.apply_weight(handle)
+    assert client._serving_version_id == "old"
+    assert update.prepared.release_blocked == (failure in {"drain", "cleanup"})
+    if failure == "capacity":
+        assert events == ["unpublish", "old"]
+        assert client._engine_state.value == "READY"
+        torch.testing.assert_close(model(), old)
+        handle.release()
+        apply_values(installer, source_values(100))
+    else:
+        assert events == ["unpublish"]
+        assert client._engine_state.value == "UNCERTAIN"
+        with pytest.raises(RuntimeError, match="recreate"):
+            model()
 
 
 def test_dummy_reload_rejects_missing_parameter(planned_engine):
@@ -807,3 +937,60 @@ def test_fused_source_writes_split_strided_destination(planned_engine, monkeypat
     torch.testing.assert_close(
         model.qkv[:4].view(2, 2, 4), q[4:].view(2, 2, 4).transpose(0, 1)
     )
+
+
+@pytest.mark.parametrize("packed", [True, False])
+@pytest.mark.parametrize("split", [True, False])
+def test_oversized_sharded_write_spans_batches(
+    planned_engine, monkeypatch, packed, split
+):
+    installer, model, _ = planned_engine
+    monkeypatch.setenv("MX_RESHARD_MAX_SEGMENTS_PER_COPY", "2" if packed else "1024")
+    plan = sys.modules["vllm.model_executor.model_loader.reload"].LoadPlan
+    model.router.data = torch.zeros(117, 2).t() if split else torch.zeros(18, 13).t()
+    boxes = plan.get_boxes
+    monkeypatch.setattr(
+        plan,
+        "get_boxes",
+        lambda self, name: (
+            (((0, 13), (0, 18)),) if name == "router" else boxes(self, name)
+        ),
+    )
+    sources = dict(source_values(), router=torch.arange(234.0).reshape(13, 18))
+    plans = []
+    apply_values(installer, sources, plans=plans, arena=256)
+    torch.testing.assert_close(
+        model.router, sources["router"].reshape(model.router.shape)
+    )
+    assert plans[0].arena_bytes == 256
+    pulls = [
+        pull
+        for pull in plans[0].transfer_plan.full_pulls
+        if pull.copies[0].src_name == "router"
+    ]
+    assert len(pulls) == 4
+    assert sum(len(pull.segments) for pull in pulls) == (5 if packed else 29)
+    assert (
+        sum(read.nbytes for pull in pulls for read in pull.segments)
+        == sources["router"].nbytes
+    )
+
+
+def test_oversized_loader_fallback_assembles_one_owned_input(
+    planned_engine, monkeypatch
+):
+    installer, model, events = planned_engine
+    plan = sys.modules["vllm.model_executor.model_loader.reload"].LoadPlan
+    boxes = plan.get_boxes
+
+    def get_boxes(self, name):
+        if name == "bias":
+            return (((0, 131),),)
+        return boxes(self, name)
+
+    monkeypatch.setattr(plan, "get_boxes", get_boxes)
+    model.bias.data = torch.zeros(131)
+    sources = dict(source_values(), bias=torch.arange(131.0))
+    apply_values(installer, sources, plans=[], arena=256)
+    assert events.count("finish") == 1
+    torch.testing.assert_close(model.bias, sources["bias"] * 2)

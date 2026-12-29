@@ -15,6 +15,7 @@ from weakref import ref
 import torch
 
 from modelexpress_rl.inference.plan import SourceReplayBatch
+from modelexpress_rl.inference.replay import ReplayChunk, ReplayCursor, copy_chunk
 from modelexpress_rl.refit.reshard.types import (
     CaptureResult,
     IncompleteRefit,
@@ -216,7 +217,7 @@ class _InstallExecution:
     _bounded: bool = False
     _pending: dict = field(default_factory=dict, init=False)
     _replay_started: dict = field(default_factory=dict, init=False)
-    _replay_next: int = field(default=0, init=False)
+    _cursor: ReplayCursor = field(default_factory=ReplayCursor, init=False)
     tied_input_peak_bytes: int = field(default=0, init=False)
 
     def __post_init__(self):
@@ -264,19 +265,20 @@ class _InstallExecution:
             )
         if not batch.writes:
             raise IncompleteRefit("empty source replay batch")
-        for index, recorded, source in batch.writes:
-            if (
-                index != self._replay_next
-                or index >= self._captured.schedule.total_copies
-            ):
-                raise IncompleteRefit("source replay is not in recorded order")
+        for position, recorded, source in batch.writes:
+            index = self._cursor.index
+            complete = self._cursor.advance(
+                position, recorded, source, self._captured.schedule.total_copies
+            )
             owner = self._captured.targets.by_name[recorded.param_name]
             if owner not in self._replay_started:
                 for pending_owner in self._captured.schedule.groups[owner]:
                     if pending_owner not in self._replay_started:
                         self._begin_source_owner(pending_owner)
-            self._copy_source_write(owner, recorded, source)
-            self._replay_next += 1
+            offset = position.offset if isinstance(position, ReplayChunk) else None
+            self._copy_source_write(owner, recorded, source, offset, complete)
+            if not complete:
+                continue
             for ready in self._captured.schedule.ready.get(index, ()):
                 self._finish_source_group(ready)
 
@@ -334,7 +336,7 @@ class _InstallExecution:
                 self._restore_parameter_aliases(aliases)
             self._replay_started.pop(owner)
 
-    def _copy_source_write(self, owner, recorded, source):
+    def _copy_source_write(self, owner, recorded, source, offset=None, complete=True):
         if self._model.get_submodule(owner.path) is not owner.layer:
             raise IncompleteRefit(f"replay owner {owner.path!r} was replaced")
         leaf = recorded.param_name.rpartition(".")[2]
@@ -354,14 +356,17 @@ class _InstallExecution:
         value = source
         for op_name, args, frozen_kwargs in recorded.op_chain:
             value = getattr(value, op_name)(*args, **dict(frozen_kwargs))
-        if tuple(value.shape) != tuple(recorded.dest_shape):
+        if offset is None and tuple(value.shape) != tuple(recorded.dest_shape):
             raise IncompleteRefit("recorded source shape differs from its destination")
         if type(value) is not torch.Tensor:
             raise IncompleteRefit(
                 "weight installation requires an ordinary source tensor"
             )
-        torch.Tensor.copy_(destination, value)
-        if recorded.epilogue:
+        if offset is None:
+            torch.Tensor.copy_(destination, value)
+        else:
+            copy_chunk(destination, offset, value)
+        if complete and recorded.epilogue:
             # Capture admits only an epilogue whose value ``copy_`` broadcasts
             # to the destination, as the loader's own ``copy_`` did.
             value = run_epilogue(whole, recorded.epilogue)
@@ -461,12 +466,12 @@ class _InstallExecution:
             info.reset()
 
     def finish(self):
-        if self._bounded and self._replay_next == 0:
+        if self._bounded and self._cursor.index == 0:
             raise IncompleteRefit(
                 "streaming transfer ended before every parameter was installed"
             )
         if (
-            self._replay_next != self._captured.schedule.total_copies
+            self._cursor.index != self._captured.schedule.total_copies
             or self._replay_started
         ):
             raise IncompleteRefit(
