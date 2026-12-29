@@ -137,7 +137,7 @@ class NixlArtifactTransport(ArtifactTransport):
             ) from exc
 
         last_exc: Exception | None = None
-        saw_resource_exhausted = False
+        all_resource_exhausted = True
         attempted = 0
         total = len(sources)
         for index, source in enumerate(sources):
@@ -155,6 +155,7 @@ class NixlArtifactTransport(ArtifactTransport):
             except Exception as exc:
                 last_exc = exc
                 if isinstance(exc, TimeoutError):
+                    all_resource_exhausted = False
                     if has_fallback:
                         logger.warning(
                             "NIXL artifact fetch timed out for %s from source %d/%d "
@@ -168,8 +169,8 @@ class NixlArtifactTransport(ArtifactTransport):
                             exc,
                         )
                     break
-                if _is_resource_exhausted(exc):
-                    saw_resource_exhausted = True
+                if not _is_resource_exhausted(exc):
+                    all_resource_exhausted = False
                 if has_fallback:
                     logger.warning(
                         "NIXL artifact fetch failed for %s from source %d/%d "
@@ -184,7 +185,7 @@ class NixlArtifactTransport(ArtifactTransport):
 
         if isinstance(last_exc, TimeoutError):
             reason = "timeout"
-        elif saw_resource_exhausted:
+        elif all_resource_exhausted:
             reason = "resource_exhausted"
         else:
             reason = "transport_error"

@@ -1499,3 +1499,54 @@ def test_resource_exhausted_failure_warns_and_marks_failed_for_sibling_workers(
     assert "falling back to local compilation" in caplog.text
     assert "[Worker 1] Skipping nixl artifact torch_compile_cache because an earlier worker" in caplog.text
     transport.fetch.assert_called_once()
+
+
+def test_on_install_completed_error_preserves_installed_marker(
+    artifact_transfer_enabled, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("MX_ARTIFACT_BACKEND", "nixl")
+    monkeypatch.setattr(
+        artifact_lifecycle.tempfile, "gettempdir", lambda: str(tmp_path)
+    )
+    cache = tmp_path / "cache"
+    transfer = SimpleNamespace(
+        name="torch_compile_cache",
+        mx_source_type=p2p_pb2.MX_SOURCE_TYPE_TORCH_COMPILE_CACHE,
+        roots=(ArtifactCacheRoot("primary", cache, cache),),
+        install=MagicMock(),
+    )
+    identity = _identity()
+    header = p2p_pb2.GetArtifactManifestHeaderResponse(
+        artifact_id="installed-artifact",
+        total_size=1024,
+    )
+    from modelexpress.metadata.artifact_transport import StagedArtifact
+
+    transport = artifact_lifecycle.NixlArtifactTransport(
+        mx_client=object(), nixl_manager=object()
+    )
+    transport.fetch = MagicMock(
+        return_value=StagedArtifact(header=header, transport="nixl")
+    )
+    monkeypatch.setattr(
+        artifact_lifecycle, "_create_artifact_transport", lambda *a, **k: transport
+    )
+    ctx = SimpleNamespace(
+        global_rank=0,
+        node_rank=0,
+        accelerator_backend=SimpleNamespace(name="cuda"),
+    )
+
+    artifact_lifecycle.install_artifacts(
+        ctx,
+        lambda: [(transfer, identity)],
+        engine_label="vLLM",
+        on_install_completed=MagicMock(side_effect=OSError("receipt disk full")),
+    )
+
+    marker_path = artifact_lifecycle.artifact_marker_path(
+        transfer, identity, "install-attempted"
+    )
+    state = artifact_lifecycle._read_artifact_install_state(marker_path)
+    assert state.status is artifact_lifecycle.ArtifactInstallStatus.INSTALLED
+    assert state.artifact_id == "installed-artifact"

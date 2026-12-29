@@ -217,9 +217,6 @@ def _install_artifact_via_transports(
                     artifact_id=staged.header.artifact_id,
                 ),
             )
-            if on_install_completed is not None:
-                on_install_completed(transfer, identity)
-            return staged.header, staged.transport
         except ArtifactCacheMiss:
             _write_artifact_install_state(
                 marker_path, transport.state_after_cache_miss()
@@ -235,6 +232,9 @@ def _install_artifact_via_transports(
                 ),
             )
             raise
+        if on_install_completed is not None:
+            on_install_completed(transfer, identity)
+        return staged.header, staged.transport
 
 
 def schedule_artifact_publish(

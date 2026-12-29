@@ -2294,3 +2294,62 @@ def test_discover_artifact_sources_raises_metadata_error_when_no_usable_source(
         artifact_transfer_module.discover_artifact_sources(
             client, identity, shuffle=False
         )
+
+
+def test_transfer_retries_release_in_finally_when_early_release_fails(
+    tmp_path, monkeypatch
+):
+    artifact_file = tmp_path / "cache.bin"
+    artifact_file.write_bytes(b"01234567")
+    manifest = build_artifact_manifest(
+        tmp_path,
+        chunk_size=8,
+        mx_source_type=p2p_pb2.MX_SOURCE_TYPE_TORCH_COMPILE_CACHE,
+    )
+    artifact_id = artifact_manifest_id(manifest)
+    source_bytes_by_path = {
+        file.path: artifact_file.read_bytes()
+        for file in manifest.files
+    }
+    chunk_manager = _FakeArtifactChunkManager(source_bytes_by_path)
+    target_nixl = _FakeTargetNixlManager(chunk_manager)
+    servicer = WorkerServiceServicer(
+        tensor_protos=[],
+        mx_source_id="source-123",
+        artifact_manifests={artifact_id: manifest},
+        artifact_chunk_manager=chunk_manager,
+        metadata_endpoint="127.0.0.1:5555",
+        agent_name="source-agent",
+        worker_rank=0,
+    )
+    server, port = _start_server(servicer)
+
+    original_release = artifact_transfer_module.release_artifact_chunk
+    release_calls = 0
+
+    def flaky_release(*args, **kwargs):
+        nonlocal release_calls
+        release_calls += 1
+        if release_calls == 1:
+            raise RuntimeError("transient release RPC failure")
+        return original_release(*args, **kwargs)
+
+    monkeypatch.setattr(
+        artifact_transfer_module, "release_artifact_chunk", flaky_release
+    )
+
+    try:
+        transfer_artifact_from_worker(
+            f"127.0.0.1:{port}",
+            mx_source_id="source-123",
+            artifact_id=artifact_id,
+            nixl_manager=target_nixl,
+            timeout=1.0,
+            max_inflight_chunks=1,
+        )
+    finally:
+        server.stop(grace=None)
+
+    assert release_calls == 2
+    assert chunk_manager.released_chunks == [0]
+    assert not chunk_manager.leases

@@ -964,13 +964,15 @@ def transfer_artifact_from_worker(
                         if response.lease_id in released_leases:
                             return
                         released_leases.add(response.lease_id)
-                    _release_prepared_chunk(
+                    if not _release_prepared_chunk(
                         endpoint,
                         mx_source_id,
                         header.artifact_id,
                         response,
                         channel=channel,
-                    )
+                    ):
+                        with release_lock:
+                            released_leases.discard(response.lease_id)
 
                 try:
                     if not remote_agent_name:
@@ -1342,7 +1344,7 @@ def _release_prepared_chunk(
     artifact_id: str,
     response: p2p_pb2.PrepareArtifactChunkResponse,
     channel: grpc.Channel | None = None,
-) -> None:
+) -> bool:
     try:
         release_artifact_chunk(
             endpoint,
@@ -1351,12 +1353,14 @@ def _release_prepared_chunk(
             lease_id=response.lease_id,
             channel=channel,
         )
+        return True
     except Exception:
         logger.warning(
             "Failed to release prepared artifact chunk lease %s",
             response.lease_id,
             exc_info=True,
         )
+        return False
 
 
 def _release_prepared_chunks(

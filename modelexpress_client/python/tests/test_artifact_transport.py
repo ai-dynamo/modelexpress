@@ -265,6 +265,83 @@ def test_nixl_transport_does_not_failover_after_timeout(monkeypatch, caplog):
     assert "aborting failover" in caplog.text
 
 
+def test_nixl_transport_fails_over_on_generic_transport_error(monkeypatch):
+    import modelexpress.metadata.nixl_artifact_transport as module
+
+    artifact = _FakeArtifact()
+    header = p2p_pb2.GetArtifactManifestHeaderResponse(artifact_id="nixl-artifact")
+    sources = [
+        SimpleNamespace(
+            worker_grpc_endpoint=f"worker-{i}:1234",
+            worker_id=f"worker-{i}",
+            mx_source_id="source",
+            artifact_id="nixl-artifact",
+        )
+        for i in range(2)
+    ]
+    monkeypatch.setattr(
+        module,
+        "discover_artifact_sources",
+        MagicMock(return_value=sources),
+    )
+    transfer = MagicMock(side_effect=[RuntimeError("connection reset"), header])
+    monkeypatch.setattr(module, "transfer_artifact_from_worker", transfer)
+
+    result = NixlArtifactTransport(
+        mx_client=object(),
+        nixl_manager=object(),
+    ).fetch(
+        artifact,
+        p2p_pb2.SourceIdentity(),
+        ArtifactTransportContext(),
+    )
+
+    assert result.header.artifact_id == "nixl-artifact"
+    assert transfer.call_count == 2
+
+
+def test_nixl_transport_mixed_failures_report_transport_error(monkeypatch):
+    import grpc
+    import modelexpress.metadata.nixl_artifact_transport as module
+
+    class _ResourceExhaustedError(grpc.RpcError):
+        def code(self):
+            return grpc.StatusCode.RESOURCE_EXHAUSTED
+
+    artifact = _FakeArtifact()
+    sources = [
+        SimpleNamespace(
+            worker_grpc_endpoint=f"worker-{i}:1234",
+            worker_id=f"worker-{i}",
+            mx_source_id="source",
+            artifact_id="nixl-artifact",
+        )
+        for i in range(2)
+    ]
+    monkeypatch.setattr(
+        module,
+        "discover_artifact_sources",
+        MagicMock(return_value=sources),
+    )
+    monkeypatch.setattr(
+        module,
+        "transfer_artifact_from_worker",
+        MagicMock(side_effect=[_ResourceExhaustedError(), RuntimeError("crc32c mismatch")]),
+    )
+
+    with pytest.raises(ArtifactTransportUnavailable) as exc_info:
+        NixlArtifactTransport(
+            mx_client=object(),
+            nixl_manager=object(),
+        ).fetch(
+            artifact,
+            p2p_pb2.SourceIdentity(),
+            ArtifactTransportContext(),
+        )
+
+    assert exc_info.value.reason == "transport_error"
+
+
 def test_mooncake_transport_maps_cache_miss(monkeypatch):
     import modelexpress.metadata.mooncake_artifact_transport as module
 
