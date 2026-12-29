@@ -130,7 +130,7 @@ def test_incomplete_model_read_blocks_fallback_until_safe(
         patch.object(rdma, "is_available", return_value=True),
         patch.object(rdma, "prepare"),
         patch.object(rdma, "load", side_effect=StrategyFailed("READ failed", mutated=True)),
-        pytest.raises(StrategyRecoveryError, match="could not recover"),
+        pytest.raises(StrategyRecoveryError, match=cleanup_message),
     ):
         execute_load_strategies(torch.nn.Linear(1, 1), ctx, [rdma, fallback])
     fallback.prepare.assert_not_called()
@@ -317,7 +317,10 @@ class TestDisconnect:
         assert seen["agent_alive"] is True
         assert mgr._agent is None
 
-    def test_registered_memory_is_released_before_agent_is_dropped(self):
+    @pytest.mark.parametrize("fail_deregister", [False, True])
+    def test_registered_memory_is_released_before_agent_is_dropped(
+        self, fail_deregister, caplog
+    ):
         agent = FakeAgent()
         mgr = _manager(agent=agent)
         first, second = object(), object()
@@ -328,10 +331,15 @@ class TestDisconnect:
         def spy(registered):
             seen.append((registered, mgr._agent is agent))
             real_deregister(registered)
+            if fail_deregister and registered is second:
+                raise RuntimeError("deregistration failed")
 
         agent.deregister_memory = spy
         mgr.shutdown()
 
+        assert (
+            "Failed to deregister NIXL memory during shutdown" in caplog.text
+        ) is fail_deregister
         assert seen == [(second, True), (first, True)]
         assert agent.deregistered == [second, first]
         assert mgr._registered_memory == []

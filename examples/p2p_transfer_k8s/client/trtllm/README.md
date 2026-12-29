@@ -70,12 +70,12 @@ ready.
 | Loader entry | `TRT-LLM MxModelLoader starting` |
 | Strategy selection | `Eligible loaders` and `Trying strategy` |
 | Source cold load | `Loading weights from disk` |
-| Target transfer | `RDMA transfer complete` |
+| Target transfer | `P2P transfer complete` |
 | Loader exit | `TRT-LLM MxModelLoader.load_model() COMPLETE` |
 
 ```bash
 kubectl logs -l app=mx-trtllm -c trtllm --prefix |
-  grep "RDMA transfer complete"
+  grep "P2P transfer complete"
 
 kubectl port-forward service/mx-trtllm 8000:8000
 curl http://127.0.0.1:8000/v1/completions \
