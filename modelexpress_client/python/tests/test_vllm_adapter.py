@@ -2783,3 +2783,53 @@ class TestSelectCheckpointTensors:
         self._install(monkeypatch, None)
         model = SimpleNamespace()
         assert self._adapter().select_checkpoint_tensors(LoadResult(value=model, model=model), self.NAMES) is None
+
+
+class TestDraftCheckpointSeedSelection:
+    """What a speculative draft takes from checkpoint seeds of the main checkpoint."""
+
+    def _adapter(self, draft_path="/ckpt", draft_revision="r1", target_path="/ckpt", expert_ids=None, target_weights=""):
+        adapter = VllmAdapter.__new__(VllmAdapter)
+        target = SimpleNamespace(model=target_path, model_weights=target_weights, revision="r1", runner_type="generate")
+        adapter.model_config = SimpleNamespace(
+            model=draft_path, model_weights="", revision=draft_revision, runner_type="draft"
+        )
+        adapter.vllm_config = SimpleNamespace(speculative_config=SimpleNamespace(target_model_config=target))
+        adapter._local_expert_ids = lambda model: expert_ids
+        return adapter
+
+    def _legacy_mtp(self, monkeypatch):
+        module = ModuleType("vllm.model_executor.models.deepseek_mtp")
+        module.get_spec_layer_idx_from_weight_name = (
+            lambda config, name: 61 if name.startswith("model.layers.61.") else None
+        )
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+        model = type("DeepSeekMTP", (), {"__module__": module.__name__})()
+        model.config = SimpleNamespace(num_hidden_layers=61, num_nextn_predict_layers=1)
+        return model
+
+    def test_a_legacy_mtp_draft_takes_only_its_layers(self, monkeypatch):
+        names = ["model.layers.0.self_attn.w", "model.layers.61.eh_proj.weight", "model.embed_tokens.weight"]
+        chosen = self._adapter().select_checkpoint_tensors(LoadResult(value=None, model=self._legacy_mtp(monkeypatch)), names)
+        assert chosen == {"model.layers.61.eh_proj.weight"}
+
+    def test_the_model_hook_wins_over_the_legacy_rule(self, monkeypatch):
+        model = self._legacy_mtp(monkeypatch)
+        model.is_unused_checkpoint_weight = lambda name: name != "model.embed_tokens.weight"
+        chosen = self._adapter().select_checkpoint_tensors(
+            LoadResult(value=None, model=model), ["model.layers.61.eh_proj.weight", "model.embed_tokens.weight"]
+        )
+        assert chosen == {"model.embed_tokens.weight"}
+
+    def test_a_draft_without_a_rule_selects_nothing_even_with_the_ep_filter(self):
+        adapter = self._adapter(expert_ids={0})
+        assert adapter.select_checkpoint_tensors(LoadResult(value=None, model=object()), ["a", "b"]) is None
+
+    @pytest.mark.parametrize("kw, shared", [
+        ({}, True),
+        ({"draft_path": "/draft"}, False),
+        ({"draft_revision": "r2"}, False),
+        ({"target_weights": "/finetune"}, False),  # the target loads other weights than its model path
+    ])
+    def test_a_draft_shares_the_main_checkpoint_only_at_its_path_and_revision(self, kw, shared):
+        assert self._adapter(**kw).uses_main_checkpoint() is shared

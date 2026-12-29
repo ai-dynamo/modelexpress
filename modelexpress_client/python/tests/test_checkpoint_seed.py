@@ -374,7 +374,8 @@ def test_strategy_is_off_without_seed_urls(monkeypatch):
 
     assert envs.MX_CHECKPOINT_SEED_URLS == ["http://seed:19500", "http://seed2:19500"]
     assert strategy.is_available(ctx)
-    assert not strategy.is_available(SimpleNamespace(adapter=adapter, global_rank=0, p2p_role="draft"))
+    # Drafts are eligible; load() decides whether the seeds serve their checkpoint.
+    assert strategy.is_available(SimpleNamespace(adapter=adapter, global_rank=0, p2p_role="draft"))
 
 
 def test_strategy_streams_only_the_adapter_selection(monkeypatch):
@@ -411,3 +412,71 @@ def test_strategy_streams_only_the_adapter_selection(monkeypatch):
     )
     out = CheckpointSeedStrategy().load(result, ctx)
     assert out.loaded == ["dense.weight", "experts.0.w"]
+
+
+@pytest.mark.parametrize("fingerprint, shared, selection, loaded", [
+    (None, True, {"mtp.0.w"}, None),  # a draft without local headers may hold another checkpoint
+    ("fp", False, {"mtp.0.w"}, None),  # matching headers, but the engine says the draft has its own checkpoint
+    ("fp", True, None, None),  # no selection: the draft would stream the whole checkpoint
+    ("fp", True, set(), None),  # an empty selection would leave the draft unloaded
+    ("fp", True, {"mtp.0.w"}, ["mtp.0.w"]),
+])
+def test_a_draft_loads_from_seeds_only_its_own_tensors_of_the_main_checkpoint(
+    monkeypatch, fingerprint, shared, selection, loaded
+):
+    from types import SimpleNamespace
+
+    from modelexpress import checkpoint_seed
+    from modelexpress.adapter import EngineAdapter, StrategyFailed
+    from modelexpress.load_strategy import checkpoint_seed_strategy as strategy_module
+    from modelexpress.load_strategy.context import LoadResult
+
+    checkpoint = {"dense.weight": torch.ones(2), "mtp.0.w": torch.zeros(2)}
+    seen = {}
+
+    def fake_stream(urls, device, device_id, staging_bytes, expected_fingerprint, stats, select, expected_revision):
+        seen["fingerprint"] = expected_fingerprint
+        keep = select(list(checkpoint))
+        keep = set(checkpoint) if keep is None else keep
+        yield from ((n, t) for n, t in checkpoint.items() if n in keep)
+
+    class Adapter(EngineAdapter):
+        def select_checkpoint_tensors(self, result, names):
+            return selection
+
+        def uses_main_checkpoint(self):
+            return shared
+
+        def apply_weight_iter(self, result, weights_iter):
+            result.loaded = [n for n, _ in weights_iter]
+            return result
+
+    monkeypatch.setattr(checkpoint_seed, "stream_from_seeds", fake_stream)
+    monkeypatch.setattr(strategy_module, "_local_fingerprint", lambda ctx: fingerprint)
+    monkeypatch.setattr(strategy_module, "_local_revision", lambda ctx: None)
+    monkeypatch.setenv("MX_CHECKPOINT_SEED_URLS", "http://seed:19500")
+    ctx = SimpleNamespace(adapter=Adapter.__new__(Adapter), global_rank=0, p2p_role="draft",
+                          model_config=SimpleNamespace(), target_device=torch.device("cpu"), device_id=0)
+    if loaded is None:
+        with pytest.raises(StrategyFailed) as failed:
+            strategy_module.CheckpointSeedStrategy().load(LoadResult(value=None, model=None), ctx)
+        assert not failed.value.mutated
+    else:
+        out = strategy_module.CheckpointSeedStrategy().load(LoadResult(value=None, model=None), ctx)
+        assert out.loaded == loaded and seen["fingerprint"] == "fp"
+
+
+def test_the_local_checkpoint_is_the_weights_directory_when_the_engine_names_one(tmp_path):
+    from types import SimpleNamespace
+
+    from modelexpress.load_strategy.checkpoint_seed_strategy import _local_checkpoint
+
+    model, weights = tmp_path / "model", tmp_path / "weights"
+    model.mkdir()
+    weights.mkdir()
+    ctx = SimpleNamespace(model_config=SimpleNamespace(model=str(model), model_weights=str(weights)))
+    assert _local_checkpoint(ctx) == weights
+    ctx.model_config.model_weights = "org/finetune"  # remote weights: the local model directory is not them
+    assert _local_checkpoint(ctx) is None
+    ctx.model_config.model_weights = ""
+    assert _local_checkpoint(ctx) == model

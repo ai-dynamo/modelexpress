@@ -782,11 +782,35 @@ class VllmAdapter(EngineAdapter):
         _rewrite_indexer_wk_pairs(result.model, recorded)
         return result
 
+    def uses_main_checkpoint(self) -> bool:
+        """Whether this draft reads the target's checkpoint at the same revision, as an MTP draft does."""
+        if not _is_speculative_draft(self.vllm_config, self.model_config):
+            return False
+        target = getattr(self.vllm_config.speculative_config, "target_model_config", None)
+        if target is None:
+            return False
+
+        def weights(config):  # the directory the weights load from, as vLLM resolves it
+            return getattr(config, "model_weights", None) or getattr(config, "model", None)
+
+        draft = weights(self.model_config)
+        return (
+            isinstance(draft, str) and bool(draft) and draft == weights(target)
+            and getattr(self.model_config, "revision", None) == getattr(target, "revision", None)
+        )
+
     def select_checkpoint_tensors(self, result: LoadResult, names: Sequence[str]) -> set[str] | None:
-        """Drop tensors the model marks unused and, with vLLM's EP weight filter
-        on, the experts this rank does not own."""
+        """Drop tensors the model marks unused (an MTP draft keeps its own layers)
+        and, with vLLM's EP weight filter on, the experts this rank does not own.
+
+        None for a draft without such a rule: its share of the checkpoint is unknown."""
         is_unused = getattr(result.model, "is_unused_checkpoint_weight", None)
+        draft = _is_speculative_draft(self.vllm_config, self.model_config)
+        if not callable(is_unused) and draft:
+            is_unused = _legacy_draft_weight_rule(result.model)
         if not callable(is_unused):
+            if draft:
+                return None
             is_unused = None
         local_expert_ids = self._local_expert_ids(result.model)
         if is_unused is None and local_expert_ids is None:

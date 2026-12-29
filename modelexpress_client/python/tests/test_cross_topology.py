@@ -482,6 +482,39 @@ def test_a_failed_post_waits_for_the_batches_already_in_flight():
     assert manager.waited == [["a", "b"]]
 
 
+@pytest.mark.parametrize(
+    "split",
+    [
+        lambda e, n: setattr(e, "moe_config", SimpleNamespace(moe_parallel_config=SimpleNamespace(tp_size=n))),
+        lambda e, n: setattr(e, "moe_parallel_config", SimpleNamespace(tp_size=n)),
+        lambda e, n: setattr(e, "tp_size", n),
+    ],
+)
+def test_experts_split_across_tensor_parallel_ranks_go_as_checkpoint_bytes(tmp_path, monkeypatch, split):
+    model = _model(2, 0, 1)
+    split(model["layers"][1].experts, 4)
+    assert xt.expert_layers(model) == []
+    tensors = _checkpoint(tmp_path)
+    manifest = _start_source(model, tmp_path, monkeypatch)
+    assert manifest["cross_topology"]["experts"] == []
+    assert {t[0] for t in manifest["files"][0]["tensors"]} == set(tensors)
+    # A tensor-parallel target loads every expert as bytes from such a source, and cannot take GPU rows.
+    assert xt.pull_experts(model, [manifest], manager=None, agents={}) == {"layers": 0}
+    sources = [_manifest(_model(4, r, 2), r, 2) for r in range(2)]
+    with pytest.raises(ValueError, match="no expert-parallel layer"):
+        xt.pull_experts(model, sources, manager=None, agents={})
+    split(model["layers"][1].experts, 1)
+    assert len(xt.expert_layers(model)) == 2
+
+
+def test_the_moe_parallel_tp_size_wins_over_the_layer_tp_size():
+    model = _model(2, 0, 1)
+    experts = model["layers"][1].experts
+    experts.tp_size = 4
+    experts.moe_parallel_config = SimpleNamespace(tp_size=1)
+    assert len(xt.expert_layers(model)) == 2
+
+
 def test_expert_layers_refuse_a_layer_under_eplb():
     model = _model(8, 0, 2)
     assert len(xt.expert_layers(model)) == 2
@@ -872,6 +905,9 @@ def test_strategy_shares_one_agent_and_pulls_experts_after_post_processing(monke
     monkeypatch.setenv("MX_CROSS_TOPOLOGY_URLS", "http://a:20000, http://b:20001")
     assert strategy.is_available(ctx)
     assert not strategy.is_available(SimpleNamespace(**{**vars(ctx), "p2p_role": "draft"}))
+    shared = Adapter.__new__(Adapter)
+    shared.uses_main_checkpoint = lambda: True
+    assert strategy.is_available(SimpleNamespace(**{**vars(ctx), "p2p_role": "draft", "adapter": shared}))
 
     sources = [_model(8, r, 2) for r in range(2)]
     manifests = [_manifest(s, r, 2) for r, s in enumerate(sources)]
@@ -1047,3 +1083,79 @@ def test_all_ranks_refuse_sources_together_before_any_write(monkeypatch, others,
         module.CrossTopologyStrategy().load(LoadResult(value=target, model=target), ctx)
     assert not failed.value.mutated
     assert managers and all(m.closed for m in managers)
+
+
+@pytest.mark.parametrize(
+    "gpu_experts, fingerprint, selection, loaded",
+    [
+        (True, "fp", {"mtp.w"}, None),  # GPU expert rows do not include the draft's experts
+        (False, None, {"mtp.w"}, None),  # no local headers to tie the draft to the sources' checkpoint
+        (False, "fp", None, None),  # no draft selection: it would stream the whole checkpoint
+        (False, "fp", set(), None),  # an empty selection would leave the draft unloaded
+        (False, "fp", {"mtp.w"}, ["mtp.w"]),
+    ],
+)
+def test_a_draft_sharing_the_checkpoint_takes_only_its_tensors_as_bytes(
+    monkeypatch, gpu_experts, fingerprint, selection, loaded
+):
+    from modelexpress import checkpoint_seed
+    from modelexpress.engines.vllm import cross_topology
+    from modelexpress.adapter import EngineAdapter, StrategyFailed
+    from modelexpress.load_strategy import cross_topology_strategy as module
+    from modelexpress.load_strategy.context import LoadResult
+
+    class Adapter(EngineAdapter):
+        def is_cuda_alike(self):
+            return True
+
+        def uses_main_checkpoint(self):
+            return True
+
+        def select_checkpoint_tensors(self, result, names):
+            return selection
+
+        def apply_weight_iter(self, result, weights_iter):
+            result.loaded = [n for n, _ in weights_iter]
+            return result
+
+    seen = {}
+
+    class Dense:
+        def __init__(self, manifests, manager, agents, device, device_id, **kw):
+            seen["peer_port"] = kw["peer_port"]
+            keep = kw["select"](["model.norm.weight", "mtp.w"])
+            self.names = [n for n in ("model.norm.weight", "mtp.w") if keep is None or n in keep]
+            self.plan = SimpleNamespace(chunks=(), owners=())
+
+        def __iter__(self):
+            yield from ((n, torch.ones(2)) for n in self.names)
+
+        def abort(self):
+            pass
+
+    sources = [_model(8, r, 2) for r in range(2)]
+    manifests = [_manifest(s, r, 2) for r, s in enumerate(sources)]
+    for m in manifests:
+        m["metadata"] = base64.b64encode(m["agent"].encode()).decode()
+        if not gpu_experts:
+            m["cross_topology"]["experts"] = []
+    managers = []
+    monkeypatch.setenv("MX_CROSS_TOPOLOGY_URLS", "http://a:20000,http://b:20001")
+    monkeypatch.setenv("MX_CROSS_TOPOLOGY_PEER_PORT", "21000")
+    monkeypatch.setattr(checkpoint_seed, "fetch_manifests", lambda urls: manifests)
+    monkeypatch.setattr(module, "_new_manager", lambda device_id: managers.append(FakeManager()) or managers[-1])
+    monkeypatch.setattr(module, "_local_fingerprint", lambda ctx: fingerprint)
+    monkeypatch.setattr(module, "_local_revision", lambda ctx: None)
+    monkeypatch.setattr(cross_topology, "DenseStream", Dense)
+    ctx = SimpleNamespace(
+        adapter=Adapter.__new__(Adapter), global_rank=0, p2p_role="draft", model_config=SimpleNamespace(),
+        target_device=torch.device("cpu"), device_id=0,
+    )
+    draft = torch.nn.Linear(2, 2)
+    if loaded is None:
+        with pytest.raises(StrategyFailed) as failed:
+            module.CrossTopologyStrategy().load(LoadResult(value=draft, model=draft), ctx)
+        assert not failed.value.mutated
+    else:
+        result = module.CrossTopologyStrategy().load(LoadResult(value=draft, model=draft), ctx)
+        assert result.loaded == loaded and seen["peer_port"] == 0

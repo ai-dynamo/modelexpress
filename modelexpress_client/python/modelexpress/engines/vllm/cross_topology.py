@@ -202,8 +202,23 @@ def expert_kernel(module: torch.nn.Module) -> dict:
     return kernel
 
 
+def _moe_tp_size(module: torch.nn.Module) -> int:
+    """How many tensor-parallel ranks split each expert of ``module``; 1 under expert parallelism."""
+    for config in (getattr(getattr(module, "moe_config", None), "moe_parallel_config", None),
+                   getattr(module, "moe_parallel_config", None)):
+        if isinstance(size := getattr(config, "tp_size", None), int):
+            return size
+    size = getattr(module, "tp_size", 1)
+    return size if isinstance(size, int) else 1
+
+
 def expert_layers(model: torch.nn.Module) -> list[ExpertLayer]:
-    """Every expert-parallel layer whose routed parameters hold one row per local expert."""
+    """Every expert-parallel layer whose routed parameters hold one row per local expert.
+
+    None when a layer splits each expert across tensor-parallel ranks: such a row is one
+    rank's slice, which a target of another layout cannot use, so every expert goes as
+    checkpoint bytes.
+    """
     layers = []
     for prefix, module in model.named_modules():
         get = getattr(module, "get_expert_weights", None)
@@ -211,6 +226,13 @@ def expert_layers(model: torch.nn.Module) -> list[ExpertLayer]:
             hasattr(module, a) for a in ("experts_start_idx", "num_local_experts", "num_experts")
         ):
             continue
+        if (tp := _moe_tp_size(module)) > 1:
+            logger.warning(
+                "%s splits each expert across %d tensor-parallel ranks; serving every expert as checkpoint bytes",
+                prefix,
+                tp,
+            )
+            return []
         params = [(n, p) for n, p in module.named_parameters(recurse=False) if not n.startswith("shared_")]
         views = list(get())
         if len(views) != len(params):
@@ -407,9 +429,9 @@ def pull_experts(
     ``agents`` maps each source manifest's agent to the name ``manager`` added it under.
     """
     layers = gpu_expert_layers(model, manifests)
+    reads = plan_expert_reads(layers, manifests)
     if not layers:
         return {"layers": 0}
-    reads = plan_expert_reads(layers, manifests)
     t0 = time.perf_counter()
     manager.register_additional_tensors(
         {f"xtopo.experts.{layer.prefix}.{p.name}": p.view for layer in layers for p in layer.params}
