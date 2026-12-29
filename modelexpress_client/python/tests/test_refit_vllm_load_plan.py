@@ -19,9 +19,11 @@ from modelexpress_rl.inference.plan import (
     StreamingSettings,
     WeightSource,
 )
+from modelexpress_rl.inference.session import WeightUpdateSession
 from modelexpress_rl.inference.trainer_plan import TrainerTransferPlan
 from modelexpress_rl.refit.reshard.slice_plan import Shard
 from modelexpress_rl.refit.reshard.transfer_plan import SourceInfo
+from modelexpress_rl.train import WeightPayloadFormat
 from modelexpress_rl.version import MeshIdentity
 
 
@@ -71,6 +73,8 @@ def planned_engine(monkeypatch):
                 torch.zeros(4, dtype=torch.float64), requires_grad=False
             )
             self.bias = torch.nn.Parameter(torch.zeros(4), requires_grad=False)
+            self._ckpt_param_names = frozenset(dict(self.named_parameters()))
+            self._required_params = set()
             self.loaded = set()
             self.active = False
             self.plannable = True
@@ -91,6 +95,7 @@ def planned_engine(monkeypatch):
                     raise AssertionError(f"unexpected loader fallback {name}")
                 self.bias.copy_(value * 2)
                 self.loaded.add("bias")
+            return {"bias"}
 
     model = Model()
 
@@ -184,18 +189,21 @@ def planned_engine(monkeypatch):
         weights.update({name: stack[i] for i, name in enumerate(("q", "k", "v"))})
         return weights
 
+    return _test_installer(model, convert), model, events
+
+
+def _test_installer(model, convert):
     from modelexpress_rl.inference.engines.vllm.load_plan import (
         _LoadPlanDirectInstaller,
     )
 
-    installer = _LoadPlanDirectInstaller(
+    return _LoadPlanDirectInstaller(
         model=model,
         vllm_config=SimpleNamespace(),
         model_config=SimpleNamespace(enforce_eager=False),
         device=torch.device("cpu"),
         convert_native_to_hf=convert,
     )
-    return installer, model, events
 
 
 @pytest.mark.parametrize("enabled", [None, "1", "0"])
@@ -205,6 +213,7 @@ def planned_engine(monkeypatch):
         ((WeightSource.TRAINER,), "supported", "direct"),
         ((WeightSource.GENERATOR, WeightSource.TRAINER), "supported", "direct"),
         ((WeightSource.TRAINER,), "missing", "layerwise"),
+        ((WeightSource.TRAINER,), "unknown", "layerwise"),
         ((WeightSource.TRAINER,), "partial", "layerwise"),
         ((WeightSource.TRAINER,), "unsupported", "layerwise"),
         ((WeightSource.GENERATOR,), "supported", "layerwise"),
@@ -236,6 +245,8 @@ def test_installer_selection(
     reload_api = sys.modules["vllm.model_executor.model_loader.reload"]
     if support == "missing":
         monkeypatch.delattr(reload_api, "start_reload")
+    elif support == "unknown":
+        del model._ckpt_param_names
     elif support == "partial":
         monkeypatch.delattr(reload_api.LoadPlan, "get_dest")
     elif support == "unsupported":
@@ -478,19 +489,27 @@ def test_load_plan_install_does_not_record_autograd_operations(planned_engine):
     assert "finish" in events
 
 
-def test_load_plan_replays_trainer_conversion_before_box_selection(planned_engine):
+@pytest.mark.parametrize("use_reference", [False, True])
+def test_load_plan_replays_trainer_conversion_before_box_selection(
+    planned_engine, use_reference
+):
     installer, model, events = planned_engine
     original = installer._convert_native_to_hf
 
     def convert(values):
         values["stack"] = values["stack"].transpose(1, 2).contiguous()
-        values["router"] = values["router"].half()
+        values["router"] = (
+            values["router"].to(values["bias"])
+            if use_reference
+            else values["router"].half()
+        )
         values["bias"].zero_()
         return original(values)
 
     installer._convert_native_to_hf = convert
     sources = source_values()
     sources["stack"] = torch.arange(96.0).reshape(3, 4, 8)
+    sources["bias"] = sources["bias"].half()
     sources["router"][0] = 0.123456
     apply_values(installer, sources, plans=[])
     expected = sources["stack"].transpose(1, 2)[:, 4:8].reshape(12, 4)
@@ -590,15 +609,31 @@ def test_load_plan_resolves_concatenated_trainer_sources(planned_engine, axis, s
 
 
 @pytest.mark.parametrize("bounded", [False, True])
+@pytest.mark.parametrize("replicas", ["A", "ABC"])
 @pytest.mark.parametrize("failure", ["transient", "persistent", "connection", "read"])
-def test_install_time_retry_stops_before_first_read(planned_engine, bounded, failure):
+def test_install_time_retry_stops_before_first_read(
+    planned_engine, bounded, replicas, failure
+):
     installer, model, events = planned_engine
     sources = source_values()
+
+    resolved, attempted, leases = [], [], []
+
+    def candidates(version):
+        for replica in replicas:
+            resolved.append(replica)
+            yield ResolvedTrainerSource(replica, checksums={"key": replica})
+
+    def lease(version_id):
+        leases.append(version_id)
+        return SimpleNamespace(close=lambda: leases.append("closed"))
 
     class Transfer:
         bounded_staging = bounded
 
-        def prepare(self, **kwargs):
+        def prepare(self, trainer_snapshot, checksums):
+            assert checksums["key"] == trainer_snapshot
+            attempted.append(trainer_snapshot)
             events.append("prepare")
             if failure == "persistent":
                 raise RuntimeError("metadata failed")
@@ -629,31 +664,146 @@ def test_install_time_retry_stops_before_first_read(planned_engine, bounded, fai
         def iter_bounded(self, prepared, metrics):
             yield self.stage(prepared).tensors
 
-    method = InstallTimeTensorNixlUpdateMethod(
-        transfer=Transfer(), max_transfer_attempts=2
+    method = InstallTimeTensorNixlUpdateMethod(transfer=Transfer())
+    session = WeightUpdateSession(
+        resolvers=(
+            SimpleNamespace(
+                kind=WeightSource.TRAINER,
+                supports=lambda version: True,
+                candidates=candidates,
+            ),
+        ),
+        methods=(method,),
+        installer=installer,
+        max_transfer_attempts=2,
+        start_lease=lease,
     )
-    source = ResolvedTrainerSource(SimpleNamespace())
-    prepared = method.prepare(version=None, source=source)
+    version = SimpleNamespace(
+        version_id="v1", payload_format=WeightPayloadFormat.FULL_TENSOR
+    )
+    update = session.stage(version)
+    assert resolved == ["A"]
     if failure == "read":
         with pytest.raises(RuntimeError, match="read failed"):
-            installer.install(prepared)
+            session.apply(update)
         assert events.count("prepare") == events.count("read") == 1
-        assert not method.can_release(prepared)
+        assert not method.can_release(update.prepared)
+        assert leases == ["v1"]
+        assert resolved == attempted == ["A"]
         return
     if failure == "persistent":
         with pytest.raises(RuntimeError, match="metadata failed"):
-            installer.install(prepared)
+            session.apply(update)
         assert events == ["prepare", "prepare"]
         assert model() is model.qkv
     elif failure == "connection":
         with pytest.raises(RuntimeError, match="connection failed"):
-            installer.install(prepared)
+            session.apply(update)
         assert events == ["prepare", "start", "plan", "prepare"]
         with pytest.raises(RuntimeError, match="recreate"):
             model()
     else:
-        installer.install(prepared)
+        session.apply(update)
         assert events == ["prepare", "start", "plan", "prepare", "read", "finish"]
     assert events.count("prepare") == 2
-    method.release(prepared)
-    method.release(method.prepare(version=None, source=source))
+    assert leases == ["v1", "closed"]
+    assert resolved == list(replicas[:2])
+    assert attempted == (["A", "A"] if replicas == "A" else ["A", "B"])
+    session.release(update)
+    method.release(method.prepare(version=None, source=ResolvedTrainerSource("A")))
+
+
+def test_dummy_reload_rejects_missing_parameter(planned_engine):
+    installer, model, events = planned_engine
+    model.stale = torch.nn.Parameter(torch.ones(1))
+    model._ckpt_param_names |= {"stale"}
+    installer = _test_installer(model, installer._convert_native_to_hf)
+    with pytest.raises(RuntimeError, match="stale"):
+        apply_values(installer, source_values())
+    assert "finish" not in events
+
+
+def test_reload_uses_required_names_from_real_cold_start(planned_engine):
+    installer, model, events = planned_engine
+    model._required_params = set(model._ckpt_param_names)
+    model._ckpt_param_names |= {"unused"}
+    installer = _test_installer(model, installer._convert_native_to_hf)
+    apply_values(installer, source_values())
+    assert "finish" in events
+
+
+def test_dummy_reload_accounts_for_aliases_and_exclusions(planned_engine):
+    installer, model, _ = planned_engine
+    model.tied = model.qkv
+    model.preserved = torch.nn.Parameter(torch.ones(1))
+    model.foreign = torch.nn.Parameter(torch.ones(1))
+    model._ckpt_owner = object()
+    model.foreign._ckpt = (object(),)
+    model._ckpt_param_names |= {"tied", "preserved", "foreign"}
+    installer = _test_installer(model, installer._convert_native_to_hf)
+    installer._model_config.sleep_preserve_parameter_names = ("preserv*",)
+    apply_values(installer, source_values())
+
+
+def test_reload_checks_reported_fallback_names(planned_engine):
+    installer, model, events = planned_engine
+    model.load_weights = lambda weights: set()
+    with pytest.raises(RuntimeError, match="bias"):
+        apply_values(installer, source_values())
+    assert "finish" not in events
+
+
+def test_reload_fingerprint_uses_serving_layout(planned_engine):
+    installer, model, events = planned_engine
+    start, finish = installer._start_reload, installer._finish_reload
+    wrapper = torch.nn.Module()
+    wrapper.register_parameter("weight", model.router)
+    del model.router
+    model.wrapper = wrapper
+
+    def unwrap(model):
+        del model.wrapper
+        model.router = wrapper.weight
+        start(model)
+
+    def rewrap(model, config, device):
+        finish(model, config, device)
+        del model.router
+        model.wrapper = wrapper
+
+    installer._start_reload = unwrap
+    installer._finish_reload = rewrap
+    for offset in (0, 100):
+        apply_values(installer, source_values(offset))
+    assert events.count("plan") == 1
+    assert events.count("finish") == 2
+    torch.testing.assert_close(wrapper.weight, source_values(100)["router"].double())
+
+
+def test_fused_source_writes_split_strided_destination(planned_engine, monkeypatch):
+    installer, model, _ = planned_engine
+    plan = sys.modules["vllm.model_executor.model_loader.reload"].LoadPlan
+    original_dest = plan.get_dest
+    original_convert = installer._convert_native_to_hf
+
+    def get_dest(self, name):
+        if name == "q":
+            return [
+                (self.get_boxes(name)[0], model.qkv[:4].view(2, 2, 4).transpose(0, 1))
+            ]
+        return original_dest(self, name)
+
+    def convert(values):
+        values = original_convert(values)
+        values["q"] = torch.cat([values.pop("left"), values.pop("right")])
+        return values
+
+    monkeypatch.setattr(plan, "get_dest", get_dest)
+    installer._convert_native_to_hf = convert
+    sources = source_values()
+    q = torch.arange(32.0).reshape(8, 4)
+    sources["left"], sources["right"] = q.split([6, 2])
+    apply_values(installer, sources, plans=[])
+    torch.testing.assert_close(
+        model.qkv[:4].view(2, 2, 4), q[4:].view(2, 2, 4).transpose(0, 1)
+    )

@@ -969,8 +969,10 @@ The RL-specific `MX_REFIT_*` and `MX_RESHARD_*` settings are registered in
 MX probes the trainer Load Plan APIs when the generator uses trainer NIXL as
 a weight source. With `MX_REFIT_VLLM_ENABLE_LOAD_PLAN=1` (the default), MX
 checks the APIs and calls `check_plannable(model)` once during initialization.
-The model needs direct-reload metadata from cold start. Missing APIs or an
-ineligible model select LazyWeight and layerwise reload for trainer updates.
+MX saves the required parameter names from the initial model load. After a
+dummy start it uses vLLM's checkpoint parameter inventory instead, so the first
+update cannot define its own coverage. Missing APIs, an unavailable inventory
+or an ineligible model select LazyWeight and layerwise reload for trainer updates.
 
 A generator peer can be the preferred source in front of either trainer NIXL
 or object storage. Peer updates always install runtime tensors directly.
@@ -988,19 +990,25 @@ transfer failures during an update never trigger a switch of installers.
 The adapter selects install-time NIXL preparation with the load-plan installer.
 `stage_weight()` selects the source and holds its version leases. Inside the
 caller's paused `apply_weight()` safe point, MX records any trainer-to-HF
-conversion on LazyWeight placeholders before starting direct reload. This
+conversion on LazyWeight placeholders that report the generator device before
+starting direct reload. This
 preserves operations such as casts, contiguous copies and zeroing. Unsupported
 conversions fail before vLLM changes the live layout. HF-native sources skip
 this step. MX sorts checkpoint names, asks vLLM for its rank-local load plan,
 and maps each requested box back to the published tensors. When a conversion
 concatenates weights, MX splits a box crossing a source boundary into matching
 source and destination views. For example, a fused gate/up projection can read
-both trainer tensors directly into their respective output slices. vLLM owns loader
+both trainer tensors directly into their respective output slices. If the
+destination strides prevent splitting it into views, MX assembles the requested
+box in temporary device memory outside the receive arena budget and copies it
+into the original destinations when the last piece arrives. vLLM owns loader
 geometry. MX does not run vLLM loaders on LazyWeight placeholders.
 Cached updates start direct reload before installing the first batch.
 
-MX retries transient planning failures up to `max_transfer_attempts` inside
-the same paused update, without reopening a direct reload. If planning fails
+Staging and install-time planning share one `max_transfer_attempts` budget.
+Before reads start, a transient planning failure advances to the next trainer
+replica under the same lease, or retries the sole source. MX keeps any active
+reload open and never switches replicas after reads start. If planning fails
 before any read, the caller can release the staged handle after the final
 device drain. Once reads may be in flight, the normal streaming cleanup
 rules apply.
@@ -1025,11 +1033,15 @@ fallbacks are received in full and passed through native `model.load_weights`.
 Their independent input copies remain alive through finalization and consume
 memory in addition to the receive arena budget.
 
-`finish_reload()` owns coverage checks and post-load processing. An incomplete
-transfer never runs finish or commits the serving version. All source writes
-must be quiescent before retry or cleanup; uncertain stream cleanup retains the
-existing resources and leases. Plans are reused while the source schema and
-model storage remain compatible. Moved model parameter storage requires an
+Before `finish_reload()`, MX checks the plan's written parameter names and
+the names reported by native loaders against the startup inventory. Tied
+parameters count once. Preserved parameters and those owned by another model
+are exempt. Incomplete updates skip finalization and version commit. vLLM
+performs its own checks and post-load processing in `finish_reload()`.
+All source writes must be quiescent before retry or cleanup. Uncertain stream
+cleanup retains the existing resources and leases. MX checks storage in the
+serving layout before vLLM temporarily unwraps LoRA modules, so rewrapping
+alone does not invalidate a cached plan. Moved model parameter storage requires an
 engine restart. Compatible inference-peer runtime-tensor copies retain their
 separate installation path; object-storage checkpoint installation is not
 supported by the direct installer.
@@ -1041,12 +1053,14 @@ sequenceDiagram
     participant V as vLLM reload API
     participant T as Trainer shards
     C->>M: apply_weight(staged)
+    M->>M: Check storage in serving layout
     M->>V: start_reload(model)
     M->>V: plan_loads(metadata), first compatible update
     V-->>M: checkpoint boxes and destination views
     M->>T: NIXL reads into receive arenas
     T-->>M: required source slices
     M->>V: copy destination views, load native fallbacks
+    M->>M: Verify coverage against startup inventory
     M->>V: mark_loaded, finish_reload
     V-->>C: successful installation
 ```

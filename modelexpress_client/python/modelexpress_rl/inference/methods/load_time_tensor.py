@@ -48,12 +48,10 @@ class LoadTimeTensorNixlUpdateMethod(UpdateMethod):
         self,
         *,
         transfer: _NixlStagedTransfer,
-        max_transfer_attempts: int = 1,
     ) -> None:
         if transfer is None:
             raise ValueError("transfer is required")
         self._transfer = transfer
-        self._max_transfer_attempts = max_transfer_attempts
         self._active: PreparedEngineTensors | PreparedStreamingTensors | None = None
 
     @property
@@ -152,18 +150,20 @@ class InstallTimeTensorNixlUpdateMethod(LoadTimeTensorNixlUpdateMethod):
 
         def plan_batches():
             nonlocal prepared
-            remaining = self._max_transfer_attempts
+            candidate = source
             while True:
                 try:
-                    prepared = self._prepare_transfer(source)
+                    prepared = self._prepare_transfer(candidate)
                     metrics.update(prepared.metrics)
                     return
                 except StrategyRecoveryError:
                     raise
                 except (grpc.RpcError, RuntimeError, ManifestMismatchError) as error:
                     self.recover_preparation(error)
-                    remaining -= 1
-                    if remaining <= 0:
+                    if source._alternates is None:
+                        raise
+                    candidate = next(source._alternates, None)
+                    if candidate is None:
                         raise
 
         def batches():

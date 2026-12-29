@@ -9,6 +9,7 @@ import logging
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 
 import torch
 
@@ -49,25 +50,44 @@ def _model_targets(model):
 class _SourceSlice:
     checkpoint_name: str
     destinations: tuple[torch.Tensor, ...]
-    loader_shape: tuple[int, ...] | None = None
+    scratch_shape: tuple[int, ...] | None = None
+    flush_to: tuple[torch.Tensor, ...] = ()
 
 
 def _source_slices(name, part, targets):
     # A loader fallback needs one owned tensor, even across multiple batches.
-    loader_shape = None
+    scratch_shape = None
     if not targets:
-        loader_shape = tuple(part.shape)
-        targets = [torch.empty(loader_shape, device="meta", dtype=part.dtype)]
+        scratch_shape = tuple(part.shape)
+        targets = [torch.empty(scratch_shape, device="meta", dtype=part.dtype)]
     if part._concat is None:
-        yield part, _SourceSlice(name, tuple(targets), loader_shape)
+        yield part, _SourceSlice(name, tuple(targets), scratch_shape)
         return
 
     # Split the requested box, preserving each destination's physical strides.
-    groups = [part._copy_pieces(target.view(part.shape)) for target in targets]
+    try:
+        views = [target.view(part.shape) for target in targets]
+    except RuntimeError:
+        # Split dimensions with independent strides cannot be flattened as a view.
+        # Assemble just this box, then copy into the original views on its last piece.
+        scratch = torch.empty(part.shape, device="meta", dtype=part.dtype)
+        pieces = part._copy_pieces(scratch)
+        for index, (source, view) in enumerate(pieces):
+            yield (
+                source,
+                _SourceSlice(
+                    name,
+                    (view,),
+                    tuple(part.shape),
+                    tuple(targets) if index == len(pieces) - 1 else (),
+                ),
+            )
+        return
+    groups = [part._copy_pieces(view) for view in views]
     for pieces in zip(*groups, strict=True):
         yield (
             pieces[0][0],
-            _SourceSlice(name, tuple(target for _, target in pieces), loader_shape),
+            _SourceSlice(name, tuple(target for _, target in pieces), scratch_shape),
         )
 
 
@@ -118,6 +138,14 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
             check_plannable(self._model)
         except RuntimeError as error:
             raise _LoadPlanUnavailable(str(error)) from error
+        # A dummy start leaves vLLM's required set empty until the first update.
+        # Never let that update define its own completeness contract.
+        required = getattr(self._model, "_required_params", None) or getattr(
+            self._model, "_ckpt_param_names", None
+        )
+        if not required:
+            raise _LoadPlanUnavailable("no independent checkpoint parameter inventory")
+        self._required = frozenset(required)
         self._param_meta = ParamMeta
         self._check_plannable = check_plannable
         self._start_reload = start_reload
@@ -126,6 +154,28 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
         self._mark_loaded = mark_loaded
         self._ensure_reload = None
         self._load_plan: _LoadPlan | None = None
+
+    def _validate_coverage(self, loaded):
+        # Names here are in the unwrapped checkpoint layout. Ties count once.
+        if self._required <= loaded:
+            return
+        params = dict(self._model.named_parameters(remove_duplicate=False))
+        covered = {params.get(name, name) for name in loaded}
+        preserved = getattr(self._model_config, "sleep_preserve_parameter_names", ())
+        missing = []
+        for name in self._required:
+            param = params.get(name, name)
+            if param in covered or any(fnmatchcase(name, p) for p in preserved):
+                continue
+            checkpoint = getattr(param, "_ckpt", None)
+            if checkpoint is not None and checkpoint[0] is not self._model._ckpt_owner:
+                continue
+            missing.append(name)
+        if missing:
+            raise IncompleteRefit(
+                f"direct reload missing {len(missing)} checkpoint parameters: "
+                f"{sorted(missing)[:10]}"
+            )
 
     def _check_engine(self):
         if self._model.forward is _reject_failed_reload:
@@ -161,16 +211,19 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
             return self._load_plan.capture, self._load_plan.input_layout
 
         # Record trainer operations before vLLM mutates the live model layout.
-        weights = convert_source_weights(self._convert_native_to_hf, schema)
+        weights = convert_source_weights(
+            self._convert_native_to_hf, schema, device=self._device
+        )
         metadata = [
             self._param_meta(name=name, dtype=value.dtype, shape=tuple(value.shape))
             for name, value in sorted(weights.items())
         ]
-        self._ensure_reload()
+        fingerprint = self._ensure_reload()
         started = time.perf_counter()
         plan = self._plan_loads(self._model, metadata)
         capture = CaptureResult(source_replay=True)
         slices, layout = [], {}
+        fallback_count = 0
         for name, weight in sorted(weights.items()):
             boxes = plan.get_boxes(name)
             if boxes is None:
@@ -179,6 +232,7 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
             by_box = {box: [] for box in boxes}
             full_box = tuple((0, size) for size in weight.shape)
             if destinations is None:
+                fallback_count += 1
                 if boxes != (full_box,):
                     raise IncompleteRefit(
                         f"{name}: loader fallback needs a full tensor"
@@ -218,26 +272,20 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
             for entry in plan.entries.values()
             for write in entry.writes or ()
         }
-        capture.generator_fingerprint = self.capture_generator_fingerprint()
+        capture.generator_fingerprint = fingerprint
         self._load_plan = _LoadPlan(
             schema, capture, layout, tuple(slices), tuple(sorted(target_names))
         )
         logger.info(
             "ModelExpress vLLM load plan: %d slices, %d loader fallbacks, %.3fs",
             len(slices),
-            len(
-                {
-                    item.checkpoint_name
-                    for item in slices
-                    if item.loader_shape is not None
-                }
-            ),
+            fallback_count,
             time.perf_counter() - started,
         )
         return capture, layout
 
     @contextmanager
-    def _reload_window(self):
+    def _reload_window(self, fingerprint):
         started = False
 
         def ensure_reload():
@@ -250,6 +298,7 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
                     raise StrategyRecoveryError(
                         "failed to start direct reload; recreate the vLLM engine"
                     ) from error
+            return fingerprint
 
         self._ensure_reload = ensure_reload
         try:
@@ -270,14 +319,15 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
         from vllm.config import set_current_vllm_config
 
         self._check_plannable(self._model)
+        # vLLM temporarily unwraps LoRA modules inside the reload window.
+        fingerprint = self.capture_generator_fingerprint()
         if (
             self._load_plan is not None
-            and self.capture_generator_fingerprint()
-            != self._load_plan.capture.generator_fingerprint
+            and fingerprint != self._load_plan.capture.generator_fingerprint
         ):
             raise IncompleteRefit("vLLM load-plan storage changed; restart the engine")
         next_write = 0
-        fallbacks = {}
+        scratch = {}
 
         def install_batch(batch):
             nonlocal next_write
@@ -301,13 +351,13 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
                     value = getattr(value, operation)(*args, **dict(kwargs))
                 shape = plan.capture.copies[index].dest_shape
                 destinations = item.destinations
-                if item.loader_shape is not None:
+                if item.scratch_shape is not None:
                     name = item.checkpoint_name
-                    if name not in fallbacks:
-                        fallbacks[name] = value.new_empty(item.loader_shape)
+                    if name not in scratch:
+                        scratch[name] = value.new_empty(item.scratch_shape)
                     (view,) = destinations
                     destinations = (
-                        fallbacks[name].as_strided(
+                        scratch[name].as_strided(
                             view.shape, view.stride(), view.storage_offset()
                         ),
                     )
@@ -324,10 +374,14 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
                         destination.copy_(
                             value.transpose(0, 1).reshape(destination.shape)
                         )
+                if item.flush_to:
+                    box = scratch.pop(item.checkpoint_name)
+                    for target in item.flush_to:
+                        target.copy_(box.view(target.shape))
                 next_write += 1
 
         with (
-            self._reload_window() as ensure_reload,
+            self._reload_window(fingerprint) as ensure_reload,
             set_current_vllm_config(self._vllm_config),
             prepared.consume(self._synchronize),
         ):
@@ -335,8 +389,11 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
             if self._load_plan is None or next_write != len(self._load_plan.slices):
                 raise IncompleteRefit("load-plan update did not receive every slice")
             ensure_reload()
-            if fallbacks:
-                self._model.load_weights(fallbacks.items())
+            loaded = set(self._load_plan.target_names)
+            if scratch:
+                # Only native loader fallbacks retain their inputs until finish.
+                loaded.update(self._model.load_weights(scratch.items()) or ())
+            self._validate_coverage(loaded)
             for name in self._load_plan.target_names:
                 self._mark_loaded(self._model, name)
             self._finish_reload(self._model, self._model_config, self._device)

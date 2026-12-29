@@ -137,6 +137,9 @@ class ResolvedTrainerSource:
 
     snapshot: TrainerSourceSnapshot
     checksums: Mapping[ShardChecksumKey, str] = field(default_factory=dict)
+    _alternates: Iterator[ResolvedTrainerSource] | None = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
     kind = WeightSource.TRAINER
     payload_format = WeightPayloadFormat.FULL_TENSOR
 
