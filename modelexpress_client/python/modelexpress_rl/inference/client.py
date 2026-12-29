@@ -595,6 +595,11 @@ class ModelExpressGeneratorClient:
         self.close()
 
     @property
+    def source_order(self) -> tuple[WeightSource, ...]:
+        """Sources available after runtime initialization and P2P fallback."""
+        return self._require_runtime().session.source_order
+
+    @property
     def _service(self) -> refit_pb2_grpc.RefitServiceStub:
         if self._channel is None:
             self._channel = auth.with_auth(grpc.insecure_channel(self.server_url))

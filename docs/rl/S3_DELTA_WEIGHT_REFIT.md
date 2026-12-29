@@ -286,9 +286,17 @@ Explicit external seed paths remain the source of their non-weight files.
 
 ### Apply a published version
 
-After [publishing `v1`](#publish-v1) and marking it READY, run the update while
-generation is paused. `mode=abort` clears active requests and vLLM caches before
-the weight update.
+After [publishing `v1`](#publish-v1) and marking it READY, you can prepare it
+while generation continues on vLLM builds with the
+[staging API](https://github.com/vllm-project/vllm/pull/69034). Wait for
+`/stage_weights` to finish on all ranks before pausing. Use the same payload
+for staging and installation. `mode=abort` clears active requests and vLLM
+caches before the weight update.
+
+Generator P2P and object storage support staging in either fallback order.
+Apply a staged peer update promptly because the donor holds a time-limited
+read lease. On older vLLM builds or if the source order includes `TRAINER`,
+omit `/stage_weights` to prepare weights during the pause.
 
 ```python
 import requests
@@ -307,15 +315,25 @@ def post(path, *, body=None, params=None):
     return response.json()
 
 
+payload = {"update_info": {"version_id": "v1"}}
+post("stage_weights", body=payload)  # Optional, while serving.
 post("pause", body={}, params={"mode": "abort"})
 post("start_weight_update", body={})
-post("update_weights", body={"update_info": {"version_id": "v1"}})
+post("update_weights", body=payload)
 post("finish_weight_update", body={"weight_version": "v1"})
 post("resume", body={})
 ```
 
-If an update request fails, keep generation paused while recovering the engine.
-The sequence resumes generation only after the update succeeds.
+vLLM keeps serving after a staging error and blocks `/start_weight_update`
+until the failed stage is cleared. Retry `/stage_weights` for the same version
+after a transient failure. A successful retry clears the error. If `TRAINER`
+caused the rejection, skipping the next staging call cannot clear the failure.
+The MX adapter cannot be reinitialized after shutdown, so recovery can require
+restarting the engine.
+
+If an update fails after the pause, keep generation paused while recovering
+the engine. After a staged update, check each rank for
+`perf/mx_receive_prestaged=1` to verify that it used the prepared version.
 
 ### Source selection and peer fallback
 
