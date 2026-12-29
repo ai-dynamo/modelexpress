@@ -25,7 +25,12 @@ logger = logging.getLogger("modelexpress.strategy_checkpoint_seed")
 
 
 def _local_checkpoint(ctx: LoadContext) -> Path | None:
-    for attr in ("model_path", "model", "model_weights"):
+    # An engine that loads its weights from elsewhere than its model path names them here; when that is
+    # not a local directory (a Hub ID, an object store), there are no local files to compare.
+    weights = getattr(ctx.model_config, "model_weights", None)
+    if weights:
+        return Path(str(weights)) if Path(str(weights)).is_dir() else None
+    for attr in ("model_path", "model"):
         value = getattr(ctx.model_config, attr, None)
         if value and Path(str(value)).is_dir():
             return Path(str(value))
@@ -53,6 +58,15 @@ def _local_revision(ctx: LoadContext) -> str | None:
     return checkpoint_revision(_local_checkpoint(ctx), getattr(ctx.model_config, "revision", None))
 
 
+def _select(ctx: LoadContext, result: LoadResult, names, draft: bool) -> set[str] | None:
+    chosen = ctx.adapter.select_checkpoint_tensors(result, names)
+    if draft and chosen is None:
+        raise ValueError("the engine selects no tensors for this draft, which would stream the whole checkpoint")
+    if draft and not chosen:
+        raise ValueError("the engine selects none of the checkpoint's tensors for this draft")
+    return chosen
+
+
 class CheckpointSeedStrategy(WeightsIteratorLoadStrategy):
     """Load the main model by streaming the checkpoint from MX_CHECKPOINT_SEED_URLS."""
 
@@ -62,9 +76,6 @@ class CheckpointSeedStrategy(WeightsIteratorLoadStrategy):
         if not super().is_available(ctx):
             return False
         if not envs.MX_CHECKPOINT_SEED_URLS:
-            return False
-        if ctx.p2p_role == "draft":
-            logger.info(f"[Worker {ctx.global_rank}] Checkpoint seeds serve the main model only, skipping")
             return False
         if ctx.adapter is None or not ctx.adapter.is_cuda_alike():
             logger.info(f"[Worker {ctx.global_rank}] Checkpoint seed loading requires a CUDA device, skipping")
@@ -80,6 +91,11 @@ class CheckpointSeedStrategy(WeightsIteratorLoadStrategy):
             fingerprint = _local_fingerprint(ctx)
         except Exception as e:
             raise StrategyFailed(f"cannot fingerprint the local checkpoint: {e}", mutated=False) from e
+        draft = getattr(ctx, "p2p_role", "main") == "draft"
+        # A draft of its own checkpoint must not take the main model's tensors from the seeds: headers and
+        # MX_MODEL_REVISION cannot tell two fine-tunes apart, so the engine must confirm the shared checkpoint.
+        if draft and (fingerprint is None or not ctx.adapter.uses_main_checkpoint()):
+            raise StrategyFailed("a draft loads from seeds only when it shares the main model's checkpoint", mutated=False)
         if fingerprint is None:
             logger.info(f"[Worker {ctx.global_rank}] No local checkpoint headers; trusting the seed's checkpoint")
         revision = _local_revision(ctx)
@@ -96,7 +112,7 @@ class CheckpointSeedStrategy(WeightsIteratorLoadStrategy):
             staging_bytes=envs.MX_CHECKPOINT_SEED_STAGING_BYTES,
             expected_fingerprint=fingerprint,
             stats=stats,
-            select=lambda names: ctx.adapter.select_checkpoint_tensors(result, names),
+            select=lambda names: _select(ctx, result, names, draft),
             expected_revision=revision,
         )
         try:

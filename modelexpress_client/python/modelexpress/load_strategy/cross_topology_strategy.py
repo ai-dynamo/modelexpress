@@ -23,7 +23,7 @@ import torch
 from .. import envs
 from ..adapter import StrategyFailed
 from .base import LoadContext, WeightsIteratorLoadStrategy, _as_load_result
-from .checkpoint_seed_strategy import _local_fingerprint, _local_revision
+from .checkpoint_seed_strategy import _local_fingerprint, _local_revision, _select
 from .context import LoadResult
 
 logger = logging.getLogger("modelexpress.strategy_cross_topology")
@@ -38,7 +38,10 @@ def _new_manager(device_id: int):
 
 
 class CrossTopologyStrategy(WeightsIteratorLoadStrategy):
-    """Load the main model from the engine ranks listed in MX_CROSS_TOPOLOGY_URLS."""
+    """Load the main model, or a draft sharing its checkpoint, from the engine ranks in MX_CROSS_TOPOLOGY_URLS.
+
+    A draft takes its own tensors from the sources' checkpoint bytes; sources that serve routed
+    experts GPU to GPU do not serve the draft's, so the draft refuses them."""
 
     name = "cross_topology"
 
@@ -53,10 +56,13 @@ class CrossTopologyStrategy(WeightsIteratorLoadStrategy):
     def is_available(self, ctx: LoadContext) -> bool:
         if not super().is_available(ctx) or not envs.MX_CROSS_TOPOLOGY_URLS:
             return False
-        if ctx.p2p_role == "draft" or getattr(ctx, "is_reload", False):
-            logger.info(f"[Worker {ctx.global_rank}] Cross-topology loading serves cold main-model loads only")
+        if getattr(ctx, "is_reload", False):
+            logger.info(f"[Worker {ctx.global_rank}] Cross-topology loading serves cold loads only")
             return False
         if ctx.adapter is None or not ctx.adapter.is_cuda_alike():
+            return False
+        if ctx.p2p_role == "draft" and not ctx.adapter.uses_main_checkpoint():
+            logger.info(f"[Worker {ctx.global_rank}] Cross-topology sources serve no draft of its own checkpoint")
             return False
         return True
 
@@ -100,21 +106,27 @@ class CrossTopologyStrategy(WeightsIteratorLoadStrategy):
         result = _as_load_result(result)
         t0 = time.perf_counter()
         error, generations = None, None
+        draft = getattr(ctx, "p2p_role", "main") == "draft"
         try:
             manifests = fetch_manifests(envs.MX_CROSS_TOPOLOGY_URLS)
             check_sources(manifests)
             generations = publication(manifests)
             check_expert_format(manifests, expert_format())
+            if draft and any(m["cross_topology"]["experts"] for m in manifests):
+                raise ValueError("the sources serve routed experts GPU to GPU, which do not include the draft's")
             layers = gpu_expert_layers(result.model, manifests)
             plan_expert_reads(layers, manifests)
             fingerprint = _local_fingerprint(ctx)
+            if draft and fingerprint is None:
+                raise ValueError("a draft loads from the sources only when its local checkpoint matches theirs")
             t1 = time.perf_counter()
             self._manager = _new_manager(ctx.device_id)
             self._agents = {
                 m["agent"]: self._manager.add_remote_agent(base64.b64decode(m["metadata"])) for m in manifests
             }
             t2 = time.perf_counter()
-            peer_port = envs.MX_CROSS_TOPOLOGY_PEER_PORT
+            # A draft's few layers are not worth node sharing, and the main load's peers used the port.
+            peer_port = 0 if draft else envs.MX_CROSS_TOPOLOGY_PEER_PORT
             node = node_place() if peer_port else (0, 1)
             regions = [p.view.view(torch.uint8).reshape(-1) for layer in layers for p in layer.params] if peer_port else []
             self._dense = DenseStream(
@@ -125,7 +137,7 @@ class CrossTopologyStrategy(WeightsIteratorLoadStrategy):
                 ctx.device_id,
                 staging_bytes=envs.MX_CHECKPOINT_SEED_STAGING_BYTES,
                 expected_fingerprint=fingerprint,
-                select=lambda names: ctx.adapter.select_checkpoint_tensors(result, names),
+                select=lambda names: _select(ctx, result, names, draft),
                 expected_revision=_local_revision(ctx),
                 node=node,
                 peer_port=peer_port,
@@ -143,7 +155,7 @@ class CrossTopologyStrategy(WeightsIteratorLoadStrategy):
             reason = error or failures[0]
             logger.warning(f"[Worker {ctx.global_rank}] Cross-topology sources unusable: {reason}")
             self.rollback(ctx)
-            if envs.MX_CROSS_TOPOLOGY_PEER_PORT:
+            if envs.MX_CROSS_TOPOLOGY_PEER_PORT and not draft:
                 self._announced = announce_failure(envs.MX_CROSS_TOPOLOGY_PEER_PORT)
             raise StrategyFailed(reason, mutated=False)
         logger.info(
