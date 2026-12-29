@@ -75,6 +75,7 @@ class LoadStrategyChain:
         Raises RuntimeError if no strategy succeeds.
         """
         from .rdma_strategy import RdmaStrategy
+        from .tcp_strategy import TcpStrategy
         from .server_cache_strategy import ServerCacheStrategy
         from .instant_tensor_strategy import InstantTensorStrategy
         from .checkpoint_seed_strategy import CheckpointSeedStrategy
@@ -91,6 +92,7 @@ class LoadStrategyChain:
 
         all_strategies: list[LoadStrategy] = [
             RdmaStrategy(),
+            TcpStrategy(),
             ServerCacheStrategy(),
             CheckpointSeedStrategy(),
             InstantTensorStrategy(),
@@ -401,6 +403,7 @@ def execute_load_strategies(
     strategies: list[LoadStrategy],
 ) -> nn.Module:
     """Execute an ordered policy using the common fallback lifecycle."""
+    ctx.p2p_state = None
     eligible = _eligible_on_every_rank(strategies, ctx)
     logger.info(f"Eligible loaders: {[strategy.name for strategy in eligible]}")
 
