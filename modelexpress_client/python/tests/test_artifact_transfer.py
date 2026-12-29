@@ -2363,3 +2363,117 @@ def test_transfer_retries_release_in_finally_when_early_release_fails(
     assert release_calls == 2
     assert chunk_manager.released_chunks == [0]
     assert not chunk_manager.leases
+
+
+def test_transfer_refreshes_remote_metadata_when_source_grows_new_slot(tmp_path):
+    source_file = tmp_path / "source.bin"
+    payload = b"aaaabbbbccccddddeeee"
+    source_file.write_bytes(payload)
+    target_file = tmp_path / "target.bin"
+    manifest = build_artifact_manifest(
+        tmp_path,
+        chunk_size=4,
+        mx_source_type=p2p_pb2.MX_SOURCE_TYPE_TORCH_COMPILE_CACHE,
+    )
+    artifact_id = artifact_manifest_id(manifest)
+
+    class _GrowingSourceNixl:
+        def __init__(self):
+            self._buffers: dict[int, torch.Tensor] = {}
+            self.nixl_metadata = b"[]"
+
+        def register_dram_buffer(self, buffer: torch.Tensor):
+            addr = buffer.data_ptr()
+            self._buffers[addr] = buffer
+            self.nixl_metadata = json.dumps(sorted(self._buffers)).encode()
+            return addr
+
+        def deregister_memory(self, registered):
+            self._buffers.pop(registered, None)
+            self.nixl_metadata = json.dumps(sorted(self._buffers)).encode()
+
+    source_nixl = _GrowingSourceNixl()
+    chunk_manager = artifact_transfer_module.NixlArtifactChunkManager(
+        source_nixl, max_buffers=8
+    )
+    held_leases: list[str] = []
+    batch_releases = 0
+    original_release = chunk_manager.release
+
+    def release_then_saturate(lease_id: str):
+        nonlocal batch_releases
+        result = original_release(lease_id)
+        batch_releases += 1
+        if batch_releases == 4:
+            for index in range(4):
+                extra_lease, _, _ = chunk_manager.prepare(
+                    manifest, artifact_id, manifest.chunks[index]
+                )
+                held_leases.append(extra_lease)
+        return result
+
+    chunk_manager.release = release_then_saturate
+
+    class _MetadataCheckingTargetNixl:
+        def __init__(self):
+            self.loaded_metadata: list[bytes] = []
+            self.known_addrs: set[int] = set()
+
+        def register_dram_buffer(self, buffer: torch.Tensor):
+            return buffer.data_ptr()
+
+        def deregister_memory(self, registered):
+            del registered
+
+        def add_remote_agent(self, metadata: bytes) -> str:
+            self.loaded_metadata.append(metadata)
+            self.known_addrs = set(json.loads(metadata.decode()))
+            return "source-agent"
+
+        def receive_dram_into_buffer(
+            self,
+            *,
+            remote_agent_name: str,
+            remote_addr: int,
+            local_buffer: torch.Tensor,
+            size: int,
+            remote_device_id: int = 0,
+            remote_mem_type: str = "DRAM",
+            timeout_seconds: float | None = None,
+        ) -> float:
+            del remote_agent_name, remote_device_id, remote_mem_type, timeout_seconds
+            if remote_addr not in self.known_addrs:
+                raise RuntimeError(f"NIXL_ERR_NOT_FOUND: unknown addr {remote_addr}")
+            local_buffer[:size].copy_(source_nixl._buffers[remote_addr][:size])
+            return 0.0
+
+    target_nixl = _MetadataCheckingTargetNixl()
+    servicer = WorkerServiceServicer(
+        tensor_protos=[],
+        mx_source_id="source-123",
+        artifact_manifests={artifact_id: manifest},
+        artifact_chunk_manager=chunk_manager,
+        metadata_endpoint="127.0.0.1:5555",
+        agent_name="source-agent",
+        worker_rank=0,
+    )
+    server, port = _start_server(servicer)
+
+    try:
+        transfer_artifact_from_worker(
+            f"127.0.0.1:{port}",
+            mx_source_id="source-123",
+            artifact_id=artifact_id,
+            nixl_manager=target_nixl,
+            timeout=1.0,
+            max_inflight_chunks=4,
+            target_file_paths=[target_file],
+        )
+    finally:
+        for lease_id in held_leases:
+            original_release(lease_id)
+        chunk_manager.close()
+        server.stop(grace=None)
+
+    assert target_file.read_bytes() == payload
+    assert len(target_nixl.loaded_metadata) == 2

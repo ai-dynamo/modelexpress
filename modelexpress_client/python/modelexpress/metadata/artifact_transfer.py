@@ -912,6 +912,7 @@ def transfer_artifact_from_worker(
             buffer_count=min(max_inflight_chunks, len(chunks)),
         )
         remote_agent_name = ""
+        loaded_source_metadata: bytes | None = None
         try:
             next_chunk = 0
             while next_chunk < len(chunks):
@@ -944,10 +945,12 @@ def transfer_artifact_from_worker(
                             released_leases.discard(response.lease_id)
 
                 try:
-                    if not remote_agent_name:
+                    latest_metadata = prepared[-1].source_metadata
+                    if latest_metadata != loaded_source_metadata:
                         remote_agent_name = nixl_manager.add_remote_agent(
-                            prepared[-1].source_metadata
+                            latest_metadata
                         )
+                        loaded_source_metadata = latest_metadata
                     _transfer_prepared_batch(
                         nixl_manager,
                         remote_agent_name,
