@@ -53,6 +53,9 @@ READ_CHUNK_BYTES = 64 << 20
 DEFAULT_STAGING_BYTES = 4 << 30
 READ_TIMEOUT_SECONDS = 300.0
 STAGING_ALIGN = 256
+# A tensor above this size reads into its own host buffer instead of GPU staging, as a disk loader hands it over:
+# two staging buffers of such a size (DeepSeek-V4's engram tables are about 91 GiB) would not fit beside the model.
+HOST_TENSOR_BYTES = 16 << 30
 
 _SAFETENSORS_DTYPES: dict[str, torch.dtype] = {
     "BOOL": torch.bool,
@@ -438,6 +441,7 @@ class Chunk:
     file: SeedFile
     runs: tuple[tuple[int, int, int], ...]
     tensors: tuple[tuple[TensorEntry, int], ...]
+    host: bool = False  # one tensor above HOST_TENSOR_BYTES, read into host memory
 
     @property
     def nbytes(self) -> int:
@@ -448,9 +452,12 @@ def plan_chunks(
     files: Sequence[SeedFile],
     chunk_bytes: int,
     selected: Callable[[str], bool] | None = None,
+    host_bytes: int | None = None,
 ) -> list[Chunk]:
     """Group the selected tensors of each file into chunks that fit ``chunk_bytes``
-    of staging, merging tensors adjacent in the file into one read."""
+    of staging, merging tensors adjacent in the file into one read. A tensor above
+    ``host_bytes`` (default HOST_TENSOR_BYTES) is a host chunk of its own."""
+    host_bytes = HOST_TENSOR_BYTES if host_bytes is None else host_bytes
     chunks = []
     for f in files:
         runs: list[list[int]] = []
@@ -458,6 +465,12 @@ def plan_chunks(
         used = 0
         for t in f.entry.tensors:
             if selected is not None and not selected(t.name):
+                continue
+            if t.nbytes > host_bytes:
+                if placed:
+                    chunks.append(_chunk(f, runs, placed))
+                    runs, placed, used = [], [], 0
+                chunks.append(Chunk(f, ((t.start, t.end, 0),), ((t, 0),), host=True))
                 continue
             extend = bool(runs) and runs[-1][1] == t.start
             offset = used if extend else used + (t.start - used) % STAGING_ALIGN
@@ -484,6 +497,10 @@ ReadFn = Callable[[Chunk, torch.Tensor], object]
 WaitFn = Callable[[object], None]
 
 
+def host_chunk_buffer(chunk: Chunk) -> torch.Tensor:
+    return torch.empty(max(off + t.nbytes for t, off in chunk.tensors), dtype=torch.uint8, device="cpu")
+
+
 def iterate_chunks(
     chunks: Sequence[Chunk],
     staging: Sequence[torch.Tensor],
@@ -491,26 +508,46 @@ def iterate_chunks(
     wait: WaitFn,
     copy_out: Callable[[torch.Tensor], torch.Tensor],
     before_reuse: Callable[[], None] = lambda: None,
+    release: Callable[[Chunk, torch.Tensor], None] = lambda chunk, buffer: None,
 ) -> Iterator[tuple[str, torch.Tensor]]:
     """Double-buffered stream of ``(name, tensor)``: read chunk k+1 while the
     caller consumes chunk k. Every yielded tensor is a copy, so a loader that
-    keeps a reference never sees a staging buffer being overwritten."""
+    keeps a reference never sees a staging buffer being overwritten.
+
+    A host chunk reads into a host buffer of its own, yielded without a copy and
+    handed to ``release`` once consumed. It is read only after the chunk before it
+    is consumed, so a worker holds one such buffer, or two when the engine still
+    holds the previous host tensor while it asks for the next."""
     if not chunks:
         return
-    pending = post_read(chunks[0], staging[0])
+    buffers: dict[int, torch.Tensor] = {}
+
+    def post(k: int):
+        buffers[k] = host_chunk_buffer(chunks[k]) if chunks[k].host else staging[k % len(staging)]
+        return post_read(chunks[k], buffers[k])
+
+    pending = None
     try:
+        pending = post(0)
         for k, chunk in enumerate(chunks):
-            buffer = staging[k % len(staging)]
             # The wait owns the handle from here and releases it even when it raises.
             posted, pending = pending, None
             wait(posted)
-            if k + 1 < len(chunks):
+            buffer = buffers[k]
+            ahead = k + 1 < len(chunks) and not chunks[k + 1].host
+            if ahead:
                 before_reuse()
-                pending = post_read(chunks[k + 1], staging[(k + 1) % len(staging)])
+                pending = post(k + 1)
             for t, offset in chunk.tensors:
                 raw = buffer[offset : offset + t.nbytes]
                 view = raw.view(torch_dtype(t.dtype)).reshape(t.shape)
-                yield t.name, copy_out(view)
+                yield t.name, view if chunk.host else copy_out(view)
+            del buffers[k]
+            if chunk.host:
+                release(chunk, buffer)
+            del buffer, raw, view
+            if k + 1 < len(chunks) and not ahead:
+                pending = post(k + 1)
     finally:
         # A read still in flight would write into staging after the caller frees it.
         if pending is not None:
@@ -518,6 +555,9 @@ def iterate_chunks(
                 wait(pending)
             except Exception as e:
                 logger.warning("checkpoint stream stopped with a read in flight that did not complete: %s", e)
+        for k, buffer in buffers.items():
+            if chunks[k].host:
+                release(chunks[k], buffer)
 
 
 def read_timeout(posted_at: float, limit: float = READ_TIMEOUT_SECONDS) -> float:
@@ -526,11 +566,22 @@ def read_timeout(posted_at: float, limit: float = READ_TIMEOUT_SECONDS) -> float
 
 
 def staging_chunk_bytes(
-    files: Sequence[SeedFile], staging_bytes: int, selected: Callable[[str], bool] | None = None
+    files: Sequence[SeedFile],
+    staging_bytes: int,
+    selected: Callable[[str], bool] | None = None,
+    host_bytes: int | None = None,
 ) -> int:
-    """Bytes per staging buffer: half of ``staging_bytes``, raised to hold the largest tensor this worker reads."""
+    """Bytes per staging buffer: half of ``staging_bytes``, raised to hold the largest tensor this worker
+    reads through staging (tensors above ``host_bytes``, default HOST_TENSOR_BYTES, read into host memory)."""
+    host_bytes = HOST_TENSOR_BYTES if host_bytes is None else host_bytes
     largest = max(
-        (t.nbytes for f in files for t in f.entry.tensors if selected is None or selected(t.name)), default=0
+        (
+            t.nbytes
+            for f in files
+            for t in f.entry.tensors
+            if (selected is None or selected(t.name)) and t.nbytes <= host_bytes
+        ),
+        default=0,
     )
     return max(staging_bytes // 2, largest + STAGING_ALIGN)
 
@@ -569,22 +620,30 @@ def stream_from_seeds(
         agents = {name: manager.add_remote_agent(base64.b64decode(md)) for name, md in metadata.items()}
         local_mem = manager.accelerator_backend.nixl_mem_type
         moved = 0
+        host_moved = 0
         spent = {"post": 0.0, "wait": 0.0, "sync": 0.0, "consumer": 0.0}
         start = time.perf_counter()
+        host_registered: dict[int, object] = {}
 
         def post_read(chunk: Chunk, buffer: torch.Tensor):
-            nonlocal moved
+            nonlocal moved, host_moved
             t = time.perf_counter()
             moved += chunk.nbytes
+            if chunk.host:
+                host_moved += chunk.nbytes
+                host_registered[id(chunk)] = manager.register_dram_buffer(buffer)
             base = buffer.data_ptr()
             handle = manager.post_read_batch(
                 agents[chunk.file.agent],
                 [(chunk.file.addr + lo, base + off, hi - lo, 0) for lo, hi, off in chunk.runs],
                 mem_type=NIXL_DRAM_MEM_TYPE,
-                local_mem_type=local_mem,
+                local_mem_type=NIXL_DRAM_MEM_TYPE if chunk.host else local_mem,
             )
             spent["post"] += time.perf_counter() - t
             return handle
+
+        def release(chunk: Chunk, buffer: torch.Tensor) -> None:
+            manager.deregister_memory(host_registered.pop(id(chunk), None))
 
         def wait(posted):
             if posted is not None:
@@ -597,15 +656,18 @@ def stream_from_seeds(
             torch.cuda.synchronize(device)
             spent["sync"] += time.perf_counter() - t
 
-        for item in iterate_chunks(chunks, staging, post_read, wait, lambda view: view.clone(), before_reuse):
+        for item in iterate_chunks(chunks, staging, post_read, wait, lambda view: view.clone(), before_reuse, release):
             t = time.perf_counter()
             yield item
+            # A host tensor is freed as soon as the engine drops it, before the next one is read.
+            del item
             spent["consumer"] += time.perf_counter() - t
         torch.cuda.synchronize(device)
         if stats is not None:
             sent = sum(len(c.tensors) for c in chunks)
             stats.update(
                 bytes=moved,
+                host_bytes=host_moved,
                 seconds=time.perf_counter() - start,
                 chunks=len(chunks),
                 files=len(files),

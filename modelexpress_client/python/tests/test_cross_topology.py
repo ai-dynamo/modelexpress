@@ -102,6 +102,9 @@ class FakeManager:
         self.agent_name = name
         self.registered: dict[str, torch.Tensor] = {}
         self.reads: list[tuple[str, str | None, int]] = []
+        self.local_mem_types: list[str | None] = []
+        self.dram: list[int] = []
+        self.deregistered: list[object] = []
         self.closed = False
 
     def register_tensors(self, tensors, force_per_tensor=False):
@@ -119,6 +122,15 @@ class FakeManager:
     def refresh_agent_metadata(self):
         return self.agent_name.encode()
 
+    def register_dram_buffer(self, buffer):
+        assert buffer.device.type == "cpu" and buffer.dtype == torch.uint8
+        self.dram.append(buffer.numel())
+        return ("dram", len(self.dram))
+
+    def deregister_memory(self, registered):
+        if registered is not None:
+            self.deregistered.append(registered)
+
     def add_remote_agent(self, metadata):
         return metadata.decode()
 
@@ -126,6 +138,7 @@ class FakeManager:
         for remote, local, n, _ in ranges:
             ctypes.memmove(local, remote, n)
         self.reads.append((agent, mem_type, len(ranges)))
+        self.local_mem_types.append(local_mem_type)
         return sum(r[2] for r in ranges), len(ranges)
 
     def await_read_batches(self, posted, timeout_seconds=None):
@@ -641,6 +654,24 @@ def test_node_ranks_with_different_selections_share_one_plan(tmp_path):
     assert len({s.plan.digest for s in streams}) == 1
 
 
+def test_node_ranks_of_one_shared_plan_read_only_the_host_tensors_they_load(tmp_path, monkeypatch):
+    manifests, _buffers, want = _dense_sources(tmp_path, 3)
+    size = {n: t.numel() * t.element_size() for n, t in want.items()}
+    monkeypatch.setattr(cs, "HOST_TENSOR_BYTES", max(size.values()) - 1)
+    large = {n for n, b in size.items() if b == max(size.values())}
+    picks = [set(want), set(want) - large]
+    out, streams, errors = _run_node(manifests, 2, _free_ports(2), select=lambda i: (lambda _: picks[i]))
+    assert errors == [None] * 2 and len({s.plan.digest for s in streams}) == 1
+    assert {t.name for c in streams[0].plan.chunks if c.host for t, _ in c.tensors} == large
+    for got, pick, stream in zip(out, picks, streams):
+        _assert_same(got, {n: want[n] for n in pick})
+        host = sorted(size[n] for n in pick & large)
+        assert sorted(stream.manager.dram) == host and stream.stats["host_bytes"] == sum(host)
+        assert len(stream.manager.deregistered) == len(host)
+        assert stream.manager.local_mem_types.count(xt.DRAM) == len(host)
+    assert streams[0].stats["source_bytes"] - streams[1].stats["source_bytes"] == sum(size[n] for n in large)
+
+
 def test_node_ranks_reject_peers_with_another_plan(tmp_path):
     manifests, _buffers, _ = _dense_sources(tmp_path, 3)
     _, _, errors = _run_node(manifests, 2, _free_ports(2), regions=lambda i: (4096, 4096 + 256 * i))
@@ -719,6 +750,27 @@ def test_without_peers_every_chunk_comes_from_the_sources(tmp_path):
     selected = sum(want[n].numel() * want[n].element_size() for n in names[:3])
     assert stream.stats["source_bytes"] == stream.stats["bytes"] >= selected
     assert stream.stats["peer_bytes"] == stream.stats["local_bytes"] == 0 and stream.server is None
+
+
+def test_a_dense_rank_reads_large_tensors_into_host_memory_and_skips_those_it_does_not_load(tmp_path, monkeypatch):
+    manifests, _buffers, want = _dense_sources(tmp_path, 3)
+    size = {n: t.numel() * t.element_size() for n, t in want.items()}
+    monkeypatch.setattr(cs, "HOST_TENSOR_BYTES", max(size.values()) - 1)
+    large = {n for n, b in size.items() if b == max(size.values())}
+    assert large and large != set(want)
+    for loaded in (set(want), set(want) - large):
+        manager = FakeManager()
+        stream = xt.DenseStream(
+            manifests, manager, {f"src{r}": f"src{r}" for r in range(3)}, torch.device("cpu"), 0, 0,
+            select=lambda _, loaded=loaded: loaded,
+        )
+        got = dict(stream)
+        stream.release()
+        _assert_same(got, {n: want[n] for n in loaded})
+        host = sorted(size[n] for n in loaded & large)
+        assert sorted(manager.dram) == host and stream.stats["host_bytes"] == sum(host)
+        assert sorted(manager.deregistered) == [("dram", i + 1) for i in range(len(host))]
+        assert manager.local_mem_types.count(xt.DRAM) == len(host)
 
 
 def test_plan_dense_places_chunks_in_aligned_disjoint_region_spans(tmp_path):

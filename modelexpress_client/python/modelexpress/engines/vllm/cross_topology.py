@@ -541,8 +541,8 @@ def plan_dense(
     """Split the chunks across ``node_size`` ranks whose regions have ``region_sizes``.
 
     Node ranks may select different tensors, so a shared plan covers all of them, in
-    chunks no larger than the largest region or GPU_READ_LIMIT. A larger chunk, or one
-    that fits no region of its owner, stays with the sources.
+    chunks no larger than the largest region or GPU_READ_LIMIT. A larger chunk, a host
+    chunk, or one that fits no region of its owner, stays with the sources.
     """
     shared = node_size > 1 and bool(region_sizes)
     # Peers read shared chunks GPU to GPU, one operation each.
@@ -553,7 +553,8 @@ def plan_dense(
     used = [[0] * len(region_sizes) for _ in range(node_size if shared else 0)]
     if shared:
         sizes = [chunk_extent(c) for c in chunks]
-        fits = [n <= cap for n in sizes]
+        # A host chunk is read into host memory, which no peer region serves.
+        fits = [n <= cap and not c.host for n, c in zip(sizes, chunks)]
         total = sum(n for n, ok in zip(sizes, fits) if ok) or 1
         done = 0
         for i, (n, ok) in enumerate(zip(sizes, fits)):
@@ -757,17 +758,24 @@ class DenseStream:
             self._pull_share()
         where = {id(c): (o, p) for c, o, p in zip(self.plan.chunks, self.plan.owners, self.plan.places)}
         spent = {"wait": 0.0, "consumer": 0.0}
-        moved = {"source": 0, "peer": 0, "local": 0}
+        moved = {"source": 0, "peer": 0, "local": 0, "host": 0}
+        host_registered: dict[int, object] = {}
         t0 = time.perf_counter()
+        # Host chunks always come from the sources (no peer region holds one), so a rank skips those it does not load.
+        chunks = [c for c in self.plan.chunks if not c.host or any(self.wanted(t.name) for t, _ in c.tensors)]
+        host_names = {t.name for c in chunks if c.host for t, _ in c.tensors}
 
         def post_read(chunk: Chunk, buffer: torch.Tensor):
             owner, place = where[id(chunk)]
             start = time.perf_counter()
             if owner is None:
                 moved["source"] += chunk.nbytes
+                if chunk.host:
+                    moved["host"] += chunk.nbytes
+                    host_registered[id(chunk)] = self.manager.register_dram_buffer(buffer)
                 ranges = [(chunk.file.addr + lo, buffer.data_ptr() + off, hi - lo, 0) for lo, hi, off in chunk.runs]
                 return start, self.manager.post_read_batch(
-                    self.agents[chunk.file.agent], ranges, mem_type=DRAM, local_mem_type=VRAM
+                    self.agents[chunk.file.agent], ranges, mem_type=DRAM, local_mem_type=DRAM if chunk.host else VRAM
                 )
             n = chunk_extent(chunk)
             region, off = place
@@ -788,23 +796,30 @@ class DenseStream:
                 self.manager.await_read_batches([handle], timeout_seconds=read_timeout(start, self.timeout))
                 spent["wait"] += time.perf_counter() - t
 
+        def release(chunk: Chunk, buffer: torch.Tensor) -> None:
+            self.manager.deregister_memory(host_registered.pop(id(chunk), None))
+
         sent = 0
-        for name, view in iterate_chunks(self.plan.chunks, staging, post_read, wait, lambda v: v, self._sync):
+        for name, view in iterate_chunks(chunks, staging, post_read, wait, lambda v: v, self._sync, release):
             if not self.wanted(name):
                 continue
-            tensor = view.clone()
+            # A host chunk's buffer is its own and never reused; staging is.
+            tensor = view if name in host_names else view.clone()
+            del view
             t = time.perf_counter()
             yield name, tensor
+            del tensor
             spent["consumer"] += time.perf_counter() - t
             sent += 1
         self._sync()
         self.stats.update(
-            bytes=sum(moved.values()),
+            bytes=moved["source"] + moved["peer"] + moved["local"],
             source_bytes=moved["source"],
+            host_bytes=moved["host"],
             peer_bytes=moved["peer"],
             local_bytes=moved["local"],
             tensors=sent,
-            chunks=len(self.plan.chunks),
+            chunks=len(chunks),
             seconds=time.perf_counter() - t0,
             wait_seconds=spent["wait"],
             consumer_seconds=spent["consumer"],
