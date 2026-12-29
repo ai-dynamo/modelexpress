@@ -16,7 +16,7 @@ from .artifact_transfer import (
     ArtifactBundle,
     ArtifactTransfer,
     PublishedArtifactSource,
-    discover_artifact_sources,
+    iter_artifact_sources,
     publish_artifact_source,
     transfer_artifact_from_worker,
 )
@@ -114,7 +114,7 @@ class NixlArtifactTransport(ArtifactTransport):
                 "NIXL artifact fetch requires ModelExpress client and NIXL manager"
             )
         try:
-            sources = discover_artifact_sources(
+            sources = iter_artifact_sources(
                 self._mx_client,
                 identity,
                 worker_rank=None,
@@ -129,60 +129,68 @@ class NixlArtifactTransport(ArtifactTransport):
                 f"NIXL artifact discovery failed for {artifact.name}: {exc}"
             ) from exc
 
-        try:
-            target_file_paths = artifact.target_file_paths()
-        except Exception as exc:
-            raise ArtifactTransportUnavailable(
-                f"NIXL artifact staging preparation failed for {artifact.name}: {exc}"
-            ) from exc
-
+        target_file_paths = None
         last_exc: Exception | None = None
         all_resource_exhausted = True
         attempted = 0
-        total = len(sources)
-        for index, source in enumerate(sources):
-            attempted = index + 1
-            has_fallback = index + 1 < total
-            try:
-                header = transfer_artifact_from_worker(
-                    source.worker_grpc_endpoint,
-                    source.mx_source_id,
-                    source.artifact_id,
-                    self._nixl_manager,
-                    target_file_paths=target_file_paths,
-                )
-                return StagedArtifact(header=header, transport=self.name)
-            except Exception as exc:
-                last_exc = exc
-                if isinstance(exc, TimeoutError):
-                    all_resource_exhausted = False
-                    if has_fallback:
+        try:
+            for source in sources:
+                if target_file_paths is None:
+                    try:
+                        target_file_paths = artifact.target_file_paths()
+                    except Exception as exc:
+                        raise ArtifactTransportUnavailable(
+                            "NIXL artifact staging preparation failed for "
+                            f"{artifact.name}: {exc}"
+                        ) from exc
+                attempted += 1
+                try:
+                    header = transfer_artifact_from_worker(
+                        source.worker_grpc_endpoint,
+                        source.mx_source_id,
+                        source.artifact_id,
+                        self._nixl_manager,
+                        target_file_paths=target_file_paths,
+                    )
+                    return StagedArtifact(header=header, transport=self.name)
+                except Exception as exc:
+                    last_exc = exc
+                    if isinstance(exc, TimeoutError):
+                        all_resource_exhausted = False
                         logger.warning(
-                            "NIXL artifact fetch timed out for %s from source %d/%d "
+                            "NIXL artifact fetch timed out for %s from source %d "
                             "(endpoint=%s, worker_id=%s): %s; aborting failover to "
                             "avoid overlapping an in-flight RDMA read",
                             artifact.name,
                             attempted,
-                            total,
                             source.worker_grpc_endpoint,
                             source.worker_id,
                             exc,
                         )
-                    break
-                if not _is_resource_exhausted(exc):
-                    all_resource_exhausted = False
-                if has_fallback:
+                        break
+                    if not _is_resource_exhausted(exc):
+                        all_resource_exhausted = False
                     logger.warning(
-                        "NIXL artifact fetch failed for %s from source %d/%d "
-                        "(endpoint=%s, worker_id=%s): %s; failing over to next source",
+                        "NIXL artifact fetch failed for %s from source %d "
+                        "(endpoint=%s, worker_id=%s): %s; failing over to next "
+                        "source when available",
                         artifact.name,
                         attempted,
-                        total,
                         source.worker_grpc_endpoint,
                         source.worker_id,
                         exc,
                     )
+        except ArtifactTransportUnavailable:
+            raise
+        except LookupError as exc:
+            raise ArtifactCacheMiss(str(exc)) from exc
+        except Exception as exc:
+            raise ArtifactTransportUnavailable(
+                f"NIXL artifact discovery failed for {artifact.name}: {exc}"
+            ) from exc
 
+        if last_exc is None:
+            raise ArtifactCacheMiss("no ready artifact source found")
         if isinstance(last_exc, TimeoutError):
             reason = "timeout"
         elif all_resource_exhausted:

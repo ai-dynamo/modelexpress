@@ -582,7 +582,7 @@ def publish_artifact_source(
     )
 
 
-def _iter_artifact_sources(
+def iter_artifact_sources(
     mx_client,
     identity: p2p_pb2.SourceIdentity,
     *,
@@ -611,7 +611,7 @@ def _iter_artifact_sources(
     ]
     warn_if_no_domain_match(candidates, policy, worker_rank)
     if shuffle and len(candidates) > 1:
-        random.shuffle(candidates)
+        random.Random().shuffle(candidates)
     found_any = False
     last_metadata_error: Exception | None = None
     for source in apply_policy(candidates, policy):
@@ -658,38 +658,6 @@ def _iter_artifact_sources(
         raise last_metadata_error
 
 
-def discover_artifact_sources(
-    mx_client,
-    identity: p2p_pb2.SourceIdentity,
-    *,
-    worker_rank: int | None = None,
-    node_rank: int | None = None,
-    artifact_id: str = "",
-    accelerator: str = "",
-    shuffle: bool = True,
-) -> list[ArtifactSourceEndpoint]:
-    """Find all ready engine artifact sources ordered by topology policy.
-
-    When ``shuffle`` is enabled (the default), candidates are shuffled before
-    applying topology policy so same-domain sources stay ahead of cross-domain
-    sources while spreading concurrent targets evenly within each tier.
-    """
-    endpoints = list(
-        _iter_artifact_sources(
-            mx_client,
-            identity,
-            worker_rank=worker_rank,
-            node_rank=node_rank,
-            artifact_id=artifact_id,
-            accelerator=accelerator,
-            shuffle=shuffle,
-        )
-    )
-    if not endpoints:
-        raise LookupError("no ready artifact source found")
-    return endpoints
-
-
 def discover_artifact_source(
     mx_client,
     identity: p2p_pb2.SourceIdentity,
@@ -712,7 +680,7 @@ def discover_artifact_source(
     rechecks required domains on the fetched worker.
     """
     endpoint = next(
-        _iter_artifact_sources(
+        iter_artifact_sources(
             mx_client,
             identity,
             worker_rank=worker_rank,
@@ -856,14 +824,15 @@ class NixlArtifactChunkManager:
                     f"artifact chunk size {buffer_size} exceeds registered buffer "
                     f"size {self._slots[0].buffer.numel()}"
                 )
-            if not self._slots:
-                for slot_index in range(self._max_buffers):
-                    buffer = torch.empty(buffer_size, dtype=torch.uint8, device="cpu")
-                    registered = self._nixl_manager.register_dram_buffer(buffer)
-                    self._slots.append(
-                        _ArtifactBufferSlot(buffer=buffer, registered=registered)
-                    )
-                    self._free_slots.append(slot_index)
+            if not self._free_slots and len(self._slots) < self._max_buffers:
+                # Grow on demand so the buffer cap is not an upfront reservation.
+                slot_index = len(self._slots)
+                buffer = torch.empty(buffer_size, dtype=torch.uint8, device="cpu")
+                registered = self._nixl_manager.register_dram_buffer(buffer)
+                self._slots.append(
+                    _ArtifactBufferSlot(buffer=buffer, registered=registered)
+                )
+                self._free_slots.append(slot_index)
             if not self._free_slots:
                 raise RuntimeError("all artifact transfer buffers are currently leased")
             return self._free_slots.pop()
@@ -1041,7 +1010,10 @@ def _transfer_prepared_batch(
             try:
                 future.result()
             except Exception as exc:
-                if first_error is None:
+                if first_error is None or (
+                    isinstance(exc, TimeoutError)
+                    and not isinstance(first_error, TimeoutError)
+                ):
                     first_error = exc
     if first_error is not None:
         raise first_error
@@ -1301,6 +1273,7 @@ def _prepare_chunk_batch(
     prepared: list[p2p_pb2.PrepareArtifactChunkResponse] = []
     resource_exhausted_attempts = 0
     delay = _RESOURCE_EXHAUSTED_INITIAL_DELAY_SECONDS
+    rng = random.Random()
     while len(prepared) < len(chunks):
         chunk = chunks[len(prepared)]
         try:
@@ -1321,7 +1294,7 @@ def _prepare_chunk_batch(
                 resource_exhausted_attempts += 1
                 if resource_exhausted_attempts >= _RESOURCE_EXHAUSTED_PREPARE_ATTEMPTS:
                     raise
-                time.sleep(delay * random.uniform(0.5, 1.0))
+                time.sleep(delay * rng.uniform(0.5, 1.0))
                 delay = min(delay * 2.0, _RESOURCE_EXHAUSTED_MAX_DELAY_SECONDS)
                 continue
             _release_prepared_chunks(

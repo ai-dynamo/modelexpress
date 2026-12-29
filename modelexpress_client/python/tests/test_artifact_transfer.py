@@ -2198,7 +2198,11 @@ def test_prepare_chunk_batch_backs_off_exponentially(monkeypatch):
     sleeps: list[float] = []
     monkeypatch.setattr(artifact_transfer_module, "prepare_artifact_chunk", fake_prepare)
     monkeypatch.setattr(artifact_transfer_module.time, "sleep", sleeps.append)
-    monkeypatch.setattr(artifact_transfer_module.random, "uniform", lambda _a, _b: 1.0)
+    rng = MagicMock()
+    rng.uniform.return_value = 1.0
+    monkeypatch.setattr(
+        artifact_transfer_module.random, "Random", MagicMock(return_value=rng)
+    )
 
     prepared = artifact_transfer_module._prepare_chunk_batch(
         "127.0.0.1:1234",
@@ -2225,7 +2229,11 @@ def test_prepare_chunk_batch_raises_after_max_attempts(monkeypatch):
 
     monkeypatch.setattr(artifact_transfer_module, "prepare_artifact_chunk", prepare_mock)
     monkeypatch.setattr(artifact_transfer_module.time, "sleep", sleeps.append)
-    monkeypatch.setattr(artifact_transfer_module.random, "uniform", lambda _a, _b: 1.0)
+    rng = MagicMock()
+    rng.uniform.return_value = 1.0
+    monkeypatch.setattr(
+        artifact_transfer_module.random, "Random", MagicMock(return_value=rng)
+    )
 
     with pytest.raises(_ResourceExhaustedError):
         artifact_transfer_module._prepare_chunk_batch(
@@ -2239,27 +2247,27 @@ def test_prepare_chunk_batch_raises_after_max_attempts(monkeypatch):
     assert sleeps == [0.05, 0.1, 0.2, 0.4]
 
 
-def test_discover_artifact_sources_shuffles_within_topology_tier(monkeypatch):
+def test_iter_artifact_sources_shuffles_within_topology_tier(monkeypatch):
     _artifact_topology_policy(monkeypatch, enforcement="preferred")
     cross = _artifact_topology_source("cross", {"site": "site-b"})
     same_a = _artifact_topology_source("same-a", {"site": "site-a"})
     same_b = _artifact_topology_source("same-b", {"site": "site-a"})
     client, identity = _artifact_discovery_client([cross, same_a, same_b])
 
+    rng = MagicMock()
+    rng.shuffle.side_effect = lambda items: items.reverse()
     monkeypatch.setattr(
-        artifact_transfer_module.random,
-        "shuffle",
-        lambda items: items.reverse(),
+        artifact_transfer_module.random, "Random", MagicMock(return_value=rng)
     )
 
-    sources = artifact_transfer_module.discover_artifact_sources(
-        client, identity, shuffle=True
+    sources = list(
+        artifact_transfer_module.iter_artifact_sources(client, identity, shuffle=True)
     )
 
     assert [source.worker_id for source in sources] == ["same-b", "same-a", "cross"]
 
 
-def test_discover_artifact_sources_preserves_usable_source_when_metadata_fails(
+def test_iter_artifact_sources_preserves_usable_source_when_metadata_fails(
     monkeypatch,
 ):
     monkeypatch.delenv("MX_P2P_TOPOLOGY_DOMAIN", raising=False)
@@ -2275,14 +2283,14 @@ def test_discover_artifact_sources_preserves_usable_source_when_metadata_fails(
 
     client.get_metadata.side_effect = get_metadata
 
-    sources = artifact_transfer_module.discover_artifact_sources(
-        client, identity, shuffle=False
+    sources = list(
+        artifact_transfer_module.iter_artifact_sources(client, identity, shuffle=False)
     )
 
     assert [source.worker_id for source in sources] == ["good"]
 
 
-def test_discover_artifact_sources_raises_metadata_error_when_no_usable_source(
+def test_iter_artifact_sources_raises_metadata_error_when_no_usable_source(
     monkeypatch,
 ):
     monkeypatch.delenv("MX_P2P_TOPOLOGY_DOMAIN", raising=False)
@@ -2291,8 +2299,10 @@ def test_discover_artifact_sources_raises_metadata_error_when_no_usable_source(
     client.get_metadata.side_effect = RuntimeError("metadata rpc failed")
 
     with pytest.raises(RuntimeError, match="metadata rpc failed"):
-        artifact_transfer_module.discover_artifact_sources(
-            client, identity, shuffle=False
+        list(
+            artifact_transfer_module.iter_artifact_sources(
+                client, identity, shuffle=False
+            )
         )
 
 
