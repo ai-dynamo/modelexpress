@@ -128,6 +128,41 @@ Set `MX_TRANSFER_TIMEOUT` (default 900 seconds) on trainer and rollout workers
 to bound each wait for a bucket, including the first pack, and for reader
 acknowledgements. `rpc_timeout_seconds` applies to control-plane calls.
 
+#### Optional SGLang peer pulls
+
+Keep `weight_source=TRAINER` in the SGLang config. Without an explicit
+`MX_GENERATOR_SOURCE_ORDER`, only the trainer supplies weights. To use peers,
+set the existing environment variable per engine before startup.
+
+| Engine | `MX_GENERATOR_SOURCE_ORDER` | Behavior |
+|---|---|---|
+| Seed | `TRAINER,GENERATOR` | Try trainer shards first, then a compatible peer. Publish the installed version. |
+| Follower | `GENERATOR` | Pull the requested version from a peer and publish it for other followers. |
+
+Use a paired SGLang build that delegates weight restoration to MX. Both
+target runners must have non-overlapping CUDA weights and the same
+quantization, backend, and installed tensor layout, including scale shapes,
+strides, dtypes and swizzled buffers.
+For example, use Qwen3.6-35B-A3B-FP8 with the same MoE backend, model path
+and parallel layout on both engines. The trainer can supply newly packed FP8
+weights to the seed. A follower copies the seed’s installed weights and scales
+without quantizing them again. MX checks layout compatibility at runtime.
+Each backend must expose all weight-dependent state as parameters or
+supported derived buffers, or refresh it locally. Validate each backend
+against a reference before serving.
+
+Set `MX_P2P_METADATA=1` and a reachable `MX_WORKER_HOST` on each rollout worker. Reserve `MX_METADATA_PORT` and `MX_WORKER_GRPC_PORT`
+plus the local GPU ordinal for each worker. Use separate port ranges for
+co-located processes. A peer-enabled rank registers the live parameters with
+a dedicated NIXL agent in addition to any trainer receiver.
+
+The orchestrator must assign trainer slots only to seeds. Wait for every
+seed rank to complete its update, release the trainer publications, then
+request the same version on followers. Keep the logical version READY until
+all followers finish. Do not update the last seed for a version while new
+followers still need it. This sequence requires orchestration outside MX.
+The standard Miles launch below still assigns all engines to the trainer.
+
 #### Launch with Miles
 
 Set `MX_SERVER_ADDRESS` on trainer and rollout workers. Set `MX_WORKER_HOST`

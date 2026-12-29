@@ -51,7 +51,6 @@ def get_modelexpress_generator(model_runner: Any) -> ModelExpressGeneratorClient
                 lease_ttl_seconds=config.get("lease_ttl_seconds"),
                 max_transfer_attempts=config.get("max_transfer_attempts", 3),
                 rpc_timeout_seconds=config.get("rpc_timeout_seconds", 30.0),
-                source_order=(WeightSource.TRAINER,),
             )
         )
     elif weight_source is WeightSource.OBJECT_STORAGE:

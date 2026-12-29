@@ -101,8 +101,17 @@ class BufferedTrainerNixlUpdateMethod(UpdateMethod):
     """Resolve the trainer during prepare and pull into live weights while paused."""
 
     def __init__(
-        self, *, reader_id, device_id, worker_id, tensors, timeout, is_optional=None
+        self,
+        *,
+        reader_id,
+        device_id,
+        worker_id,
+        tensors,
+        timeout,
+        is_optional=None,
+        before_pull=None,
     ):
+        self._before_pull = before_pull
         self._is_optional = is_optional
         self._reader_id = reader_id
         self._tensors = tensors
@@ -165,9 +174,13 @@ class BufferedTrainerNixlUpdateMethod(UpdateMethod):
         if self._poisoned:
             raise RuntimeError("failed trainer pull requires restarting the generator")
         read = prepared.staged
-        tensors = self._tensors()
-        session = self._destination.session(read, tensors, self._timeout)
         try:
+            if self._before_pull is not None:
+                # Restoration can replace storage before the first NIXL write.
+                read.started = True
+                self._before_pull()
+            tensors = self._tensors()
+            session = self._destination.session(read, tensors, self._timeout)
             session.pull_into(tensors, self._is_optional)
         except BaseException:
             # Even a failed open may have reserved a slot for this session.

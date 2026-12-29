@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Reconcile SGLang cold-load runtime state with the donor's tensor catalog."""
+"""Reconcile SGLang runtime state with the donor's tensor catalog."""
 
 from __future__ import annotations
 
@@ -70,8 +70,22 @@ def prepare_runtime_tensors(model: torch.nn.Module, source_tensors: list[TensorD
 @torch.no_grad()
 def finalize_runtime_state(model: torch.nn.Module) -> None:
     """Validate dispatch and refresh host mirrors without reprocessing weights."""
+    _refresh_runtime_state(model, live_refit=False)
+
+
+@torch.no_grad()
+def _refresh_runtime_state(model: torch.nn.Module, *, live_refit: bool) -> None:
     for name, layer in model.named_modules():
-        if getattr(layer, "_mx_block_fp8_manifest_prepared", False):
+        if live_refit:
+            # GemmaRMSNorm caches weight + 1 outside the transferred parameters.
+            refresh = getattr(layer, "refresh_gemma_weight", None)
+            if callable(refresh):
+                refresh()
+
+        # A running model already owns the derived scale buffers. Validate
+        # dispatch against their new contents without allocating replacements.
+        prepared = getattr(layer, "_mx_block_fp8_manifest_prepared", False)
+        if prepared or (live_refit and _block_mxfp8_method(layer) is not None):
             from sglang.srt.layers.quantization.fp8_utils import (
                 block_fp8_scale_to_mxfp8_e8m0,
             )
@@ -94,7 +108,12 @@ def finalize_runtime_state(model: torch.nn.Module) -> None:
                     f"SGLang MXFP8 scales disagree with the donor catalog at {name!r}"
                 )
             layer.block_fp8_mxfp8_ready = ready
-            del layer._mx_block_fp8_manifest_prepared
+            if prepared:
+                del layer._mx_block_fp8_manifest_prepared
+
+        scale = getattr(layer, "weight_scale_inv", None)
+        if live_refit and hasattr(scale, "power_of_two"):
+            scale.power_of_two = bool((torch.frexp(scale)[0] == 0.5).all().item())
 
         # SGLang already normalized these device scales during native loading.
         # Re-running BaseKVCacheMethod would normalize FNUZ a second time.

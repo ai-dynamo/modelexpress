@@ -874,6 +874,41 @@ consistent checkpoint before serving again.
 See [SGLang trainer refit](CONFIGURATION.md#sglang-trainer-refit) for the
 Miles launch flags and the source callback contract.
 
+#### Generator peers during SGLang refit
+
+The SGLang adapter describes each rank's installed weights through
+`InstalledTensorCapability`. The generator runtime creates an
+`InstalledTensorNixlUpdateMethod` only when the source order includes
+`GENERATOR`. Trainer-only refits allocate no peer registration.
+
+With [peer pulls enabled](CONFIGURATION.md#optional-sglang-peer-pulls),
+each rank advertises installed parameters under a P2P source identity whose
+revision is the exact refit version ID. The rank waits for its own READY
+record before returning success. The orchestrator checks the whole seed
+group before directing followers to that version.
+
+The refit version and P2P advertisement have separate lifetimes. A follower
+leases the READY refit version, discovers a compatible rank, and acquires
+a tensor read lease on that worker. Removing trainer shards leaves the
+version available. An active refit lease blocks shard removal even when the
+reader selected a peer, so release trainer shards before starting followers.
+
+SGLang coordinates staging across ranks and calls MX to apply the selected
+artifact. During apply, MX calls SGLang’s `begin_weight_update()` before a
+checkpoint load or before looking up trainer destinations. Both paths run
+SGLang’s post-load processing. A peer pull keeps the installed storage and
+copies the already installed weights and scales, including strided scales and
+derived swizzled buffers. MX checks the installed layout before reading and
+uses the inference P2P finalizer to refresh local dispatch and host KV scales.
+For GemmaRMSNorm layers, MX calls SGLang’s `refresh_gemma_weight()` to
+recompute the local `weight + 1` buffer in place before serving resumes.
+A seed can re-register replacement storage with the same layout after its
+previous publication drains. A layout mismatch stops the transfer.
+
+Before staging returns, MX stops admitting reads of the old publication and
+drains outstanding leases. A drain failure aborts staging. A failed installation or publication
+must be resolved before using the affected rank as a seed.
+
 #### Object storage (`OBJECT_STORAGE`, default)
 
 When `weight_source` is omitted, the factory uses object storage. It resolves

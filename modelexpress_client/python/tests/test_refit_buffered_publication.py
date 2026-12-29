@@ -383,7 +383,8 @@ def test_buffered_pull_copies_new_bytes_after_reusing_the_slot(
     transfer.publish("first")
     if moved:
         old_tensor = targets["first"]
-        targets["first"] = old_tensor.clone()
+        # Loader restoration can change the destination immediately before a pull.
+        transfer.method._before_pull = lambda: targets.update(first=old_tensor.clone())
     with ThreadPoolExecutor(max_workers=1) as executor:
         future = executor.submit(transfer.pull)
         transfer.publication.wait_reusable(0, timeout=2)

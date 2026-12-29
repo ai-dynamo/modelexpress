@@ -9,11 +9,13 @@ import time
 
 import torch
 
+from modelexpress.engines.sglang.runtime_state import _refresh_runtime_state
 from modelexpress_rl.utils import tied_tensor_names
 
 from ...plan import (
     EngineCapabilities,
     EngineInstaller,
+    InstalledRuntimeTensors,
     PreparedArtifact,
     PreparedCheckpointArtifact,
     PreparedRuntimeTensors,
@@ -53,6 +55,11 @@ class _SglangInstaller(EngineInstaller):
             started = time.perf_counter()
             self._install_checkpoint(checkpoint)
             return {"perf/mx_receive_install_time": time.perf_counter() - started}
+        if isinstance(prepared, InstalledRuntimeTensors):
+            # end_weight_update() always runs quantization postprocessing,
+            # even with run_post_load=False. Only refresh local dispatch state.
+            _refresh_runtime_state(self._model_runner.model, live_refit=True)
+            return {}
         if isinstance(prepared, PreparedRuntimeTensors):
             error = self._model_runner.weight_updater.end_weight_update(
                 run_post_load=True
@@ -101,6 +108,7 @@ class _SglangInstaller(EngineInstaller):
         try:
             from sglang.srt.model_loader.utils import set_default_torch_dtype
 
+            runner.weight_updater.begin_weight_update()
             with set_default_torch_dtype(runner.model_config.dtype):
                 loader.load_weights_and_postprocess(
                     runner.model,
