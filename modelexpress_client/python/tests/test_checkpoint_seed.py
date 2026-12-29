@@ -411,3 +411,133 @@ def test_strategy_streams_only_the_adapter_selection(monkeypatch):
     )
     out = CheckpointSeedStrategy().load(result, ctx)
     assert out.loaded == ["dense.weight", "experts.0.w"]
+
+
+def _host_case():
+    """One file: a small tensor, one above a 50-byte host limit, another small one."""
+    src = torch.arange(120, dtype=torch.uint8)
+    tensors = (
+        cs.TensorEntry("a", "U8", (10,), 0, 10),
+        cs.TensorEntry("big", "U8", (100,), 10, 110),
+        cs.TensorEntry("b", "U8", (10,), 110, 120),
+    )
+    files = [cs.SeedFile("s0", 0, cs.FileEntry("a.safetensors", 0, 120, tensors))]
+    return src, files
+
+
+def test_a_tensor_above_the_host_limit_is_a_host_chunk_of_its_own():
+    _, files = _host_case()
+    chunks = cs.plan_chunks(files, 1000, host_bytes=50)
+    assert [([t.name for t, _ in c.tensors], c.host) for c in chunks] == [(["a"], False), (["big"], True), (["b"], False)]
+    assert cs.staging_chunk_bytes(files, 64, host_bytes=50) == 10 + cs.STAGING_ALIGN
+    assert [c.host for c in cs.plan_chunks(files, 1000, {"a", "b"}.__contains__, host_bytes=50)] == [False]
+
+
+def test_a_host_chunk_reads_after_the_chunk_before_it_is_consumed_and_is_yielded_without_a_copy():
+    src, files = _host_case()
+    chunks = cs.plan_chunks(files, 1000, host_bytes=50)
+    staging = [torch.zeros(10 + cs.STAGING_ALIGN, dtype=torch.uint8) for _ in range(2)]
+    events, released = [], []
+
+    def post_read(chunk, buffer):
+        events.append(("post", chunk.tensors[0][0].name, buffer.device.type))
+        for lo, hi, off in chunk.runs:
+            buffer[off : off + hi - lo].copy_(src[lo:hi])
+        return chunk
+
+    def release(chunk, buffer):
+        released.append((chunk.tensors[0][0].name, buffer.data_ptr()))
+
+    got = {}
+    for name, tensor in cs.iterate_chunks(chunks, staging, post_read, lambda _: None, lambda v: v.clone(), release=release):
+        events.append(("yield", name))
+        got[name] = tensor
+    assert events == [
+        ("post", "a", "cpu"),
+        ("yield", "a"),
+        ("post", "big", "cpu"),
+        ("post", "b", "cpu"),
+        ("yield", "big"),
+        ("yield", "b"),
+    ]
+    assert all(torch.equal(got[t.name], src[t.start : t.end]) for c in chunks for t, _ in c.tensors)
+    assert released == [("big", got["big"].data_ptr())]
+
+
+def test_a_host_chunk_is_released_when_the_stream_stops_early():
+    src, files = _host_case()
+    chunks = cs.plan_chunks(files, 1000, host_bytes=50)[1:]
+    staging = [torch.zeros(10 + cs.STAGING_ALIGN, dtype=torch.uint8) for _ in range(2)]
+    released = []
+    stream = cs.iterate_chunks(
+        chunks, staging, lambda chunk, buffer: chunk, lambda _: None, lambda v: v.clone(),
+        release=lambda chunk, buffer: released.append(chunk.tensors[0][0].name),
+    )
+    assert next(stream)[0] == "big"
+    stream.close()
+    assert released == ["big"]
+
+
+class _HostManager:
+    """NIXL stand-in for the seed reader: reads are memmoves, registrations are recorded."""
+
+    def __init__(self, name, device_id):
+        self.accelerator_backend = type("Backend", (), {"nixl_mem_type": "VRAM"})()
+        self.reads, self.dram, self.deregistered = [], [], []
+        _HostManager.last = self
+
+    def initialize(self):
+        pass
+
+    def register_tensors(self, tensors):
+        pass
+
+    def add_remote_agent(self, metadata):
+        return "s0"
+
+    def register_dram_buffer(self, buffer):
+        assert buffer.device.type == "cpu" and buffer.dtype == torch.uint8
+        self.dram.append(buffer.numel())
+        return ("dram", len(self.dram))
+
+    def deregister_memory(self, registered):
+        if registered is not None:
+            self.deregistered.append(registered)
+
+    def post_read_batch(self, agent, ranges, mem_type=None, local_mem_type=None):
+        import ctypes
+
+        for remote, local, n, _ in ranges:
+            ctypes.memmove(local, remote, n)
+        self.reads.append((sum(r[2] for r in ranges), local_mem_type))
+        return type("Posted", (), {"posted_at": 0.0})()
+
+    def await_read_batches(self, posted, timeout_seconds=None):
+        pass
+
+    def shutdown(self):
+        pass
+
+
+def test_the_seed_reader_reads_a_host_chunk_into_registered_host_memory_and_releases_it(monkeypatch):
+    from modelexpress import nixl_transfer
+
+    src, files = _host_case()
+    files = [cs.SeedFile("s0", src.data_ptr(), files[0].entry)]
+    monkeypatch.setattr(cs, "HOST_TENSOR_BYTES", 50)
+    monkeypatch.setattr(cs, "fetch_manifests", lambda urls: [{"agent": "s0", "metadata": ""}])
+    monkeypatch.setattr(cs, "merge_manifests", lambda manifests, fingerprint, revision: files)
+    monkeypatch.setattr(nixl_transfer, "NixlTransferManager", _HostManager)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
+    stats, got, seen = {}, {}, []
+    for name, tensor in cs.stream_from_seeds(["u"], torch.device("cpu"), 0, staging_bytes=0, stats=stats):
+        seen.append((name, list(_HostManager.last.deregistered)))
+        got[name] = tensor.clone()
+        del tensor
+    manager = _HostManager.last
+    assert all(torch.equal(got[t.name], src[t.start : t.end]) for t in files[0].entry.tensors)
+    assert manager.reads == [(10, "VRAM"), (100, "DRAM"), (10, "VRAM")]
+    assert manager.dram == [100] and manager.deregistered == [("dram", 1)]
+    # The host buffer is released once the engine has taken its tensor, before the next one is yielded.
+    assert seen == [("a", []), ("big", []), ("b", [("dram", 1)])]
+    assert stats["bytes"] == 120 and stats["host_bytes"] == 100 and stats["chunks"] == 3

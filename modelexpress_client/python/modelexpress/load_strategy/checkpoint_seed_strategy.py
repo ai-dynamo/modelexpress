@@ -107,8 +107,12 @@ class CheckpointSeedStrategy(WeightsIteratorLoadStrategy):
             logger.warning(f"[Worker {ctx.global_rank}] Checkpoint seed unavailable, falling through: {e}")
             raise StrategyFailed(str(e), mutated=False) from e
 
+        # The peeked tensor must not outlive its load: a host tensor can be tens of GiB.
+        head = [first]
+        del first
+
         def chained():
-            yield first
+            yield head.pop()
             yield from weights_iter
 
         try:
