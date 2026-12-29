@@ -322,6 +322,10 @@ class PreparedRuntimeTensors(PreparedArtifact):
         return dict(getattr(self.staged, "metrics", {}))
 
 
+class InstalledRuntimeTensors(PreparedRuntimeTensors):
+    """A peer already packed these weights and their scales for inference."""
+
+
 @dataclass(frozen=True)
 class PreparedCheckpointArtifact(PreparedArtifact):
     checkpoint: PreparedCheckpoint

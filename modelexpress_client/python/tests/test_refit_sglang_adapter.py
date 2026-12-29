@@ -33,6 +33,7 @@ def _runner(tmp_path):
     checkpoint = tmp_path / "launch"
     return SimpleNamespace(
         model=object(),
+        weight_updater=Mock(),
         device="cpu",
         model_config=SimpleNamespace(
             model_path=str(checkpoint),
@@ -356,6 +357,7 @@ def test_sglang_install_uses_the_prepared_checkpoint(tmp_path, monkeypatch):
     assert isinstance(source, type(loader).Source)
     assert source.allow_patterns_overrides is None
     assert source.model_config is runner.model_config
+    runner.weight_updater.begin_weight_update.assert_called_once_with()
     loader.load_weights_and_postprocess.assert_called_once()
 
 
@@ -423,6 +425,9 @@ def test_packed_refit_uses_engine_and_rank_for_routing(
     runtime = sglang_runtime.create_trainer_engine_runtime(runner)
     assert runtime.buffered_trainer.reader_id == "engine:1234/0"
     assert runtime.buffered_trainer.is_optional is sglang_runtime._is_optional_kv_scale
+    runner.weight_updater.begin_weight_update.assert_not_called()
+    runtime.buffered_trainer.before_pull()
+    runner.weight_updater.begin_weight_update.assert_called_once_with()
 
 
 def test_only_marked_scalar_fp32_kv_scales_are_optional():

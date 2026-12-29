@@ -23,6 +23,7 @@ from .methods import (
     RuntimeTensorNixlUpdateMethod,
 )
 from .methods.buffered_trainer import BufferedTrainerNixlUpdateMethod
+from .methods.installed_tensor import InstalledTensorNixlUpdateMethod
 from .nixl_staged_transfer import _NixlStagedTransfer
 from .plan import (
     EngineInstaller,
@@ -33,7 +34,7 @@ from .plan import (
     WeightSource,
 )
 from .receiver import ObjectStorageGeneratorConfig
-from .session import WeightUpdateSession
+from .session import SessionUpdate, WeightUpdateSession
 from .source import (
     GeneratorSourceResolver,
     ObjectStorageSourceResolver,
@@ -72,6 +73,17 @@ class BufferedTrainerCapability:
     reader_id: str
     parameters: Callable[[], dict[str, Any]]
     is_optional: Callable[[str, Any], bool] | None = None
+    before_pull: Callable[[], None] | None = None
+
+
+@dataclass(frozen=True)
+class InstalledTensorCapability:
+    """Live inference weights that MX can register and serve after installation."""
+
+    device_id: int
+    worker_rank: int
+    parameters: Callable[[], dict[str, Any]]
+    build_identity: Callable[[], p2p_pb2.SourceIdentity]
 
 
 @dataclass(frozen=True)
@@ -82,9 +94,10 @@ class EngineRuntime:
     installer: EngineInstaller
     full_tensor: FullTensorEngineCapability | None = None
     buffered_trainer: BufferedTrainerCapability | None = None
+    installed_tensor: InstalledTensorCapability | None = None
 
     @property
-    def supports_generator_p2p(self) -> bool:
+    def has_loader_peer(self) -> bool:
         return (
             self.full_tensor is not None
             and bool(self.full_tensor.runtime_tensors)
@@ -103,13 +116,39 @@ class GeneratorRuntime:
         session: WeightUpdateSession,
         p2p_client: MxClient | None,
         initial_version_id: str | None,
+        peer: InstalledTensorNixlUpdateMethod | None = None,
     ) -> None:
+        self._peer = peer
         self.engine = engine
         self.methods = methods
         self.session = session
         self.p2p_client = p2p_client
         self.initial_version_id = initial_version_id
         self._closed = False
+
+    def stage(self, version: WeightVersion) -> SessionUpdate:
+        update = self.session.stage(version)
+        # Drain readers before installation can overwrite the advertised storage.
+        if self._peer is not None:
+            try:
+                self._peer.withdraw()
+            except BaseException:
+                self.session.release(update)
+                raise
+        return update
+
+    def publish_installed(self, version_id: str) -> None:
+        if self._peer is not None:
+            # Followers rely on this publication after the trainer releases.
+            self._peer.publish(version_id)
+            return
+        # Loader-owned publications are a best-effort alternative to storage.
+        try:
+            self.publish_runtime_tensors(version_id)
+        except Exception:
+            logger.exception(
+                "failed to publish installed runtime tensors for %s", version_id
+            )
 
     def unpublish_runtime_tensors(self) -> None:
         capability = self.engine.full_tensor
@@ -139,7 +178,7 @@ def _resolve_source_order(
     if source_order is not None:
         if (
             WeightSource.GENERATOR in source_order
-            and not engine.supports_generator_p2p
+            and not engine.has_loader_peer
             and WeightSource.OBJECT_STORAGE in source_order
         ):
             logger.warning(
@@ -152,11 +191,11 @@ def _resolve_source_order(
             )
         return source_order
     if object_storage is not None:
-        if engine.supports_generator_p2p:
+        if engine.has_loader_peer:
             return (WeightSource.GENERATOR, WeightSource.OBJECT_STORAGE)
         return (WeightSource.OBJECT_STORAGE,)
     defaults = []
-    if engine.supports_generator_p2p:
+    if engine.has_loader_peer:
         defaults.append(WeightSource.GENERATOR)
     defaults.append(WeightSource.TRAINER)
     return tuple(defaults)
@@ -174,7 +213,7 @@ def _validate_source_order(
         supported_sources.add(WeightSource.OBJECT_STORAGE)
     if engine.buffered_trainer is not None or engine.full_tensor is not None:
         supported_sources.add(WeightSource.TRAINER)
-    if engine.supports_generator_p2p:
+    if engine.has_loader_peer or engine.installed_tensor is not None:
         supported_sources.add(WeightSource.GENERATOR)
     for source in source_order:
         if source not in supported_sources:
@@ -198,6 +237,7 @@ def _trainer_method_factory(
             worker_id=worker_id,
             tensors=buffered.parameters,
             is_optional=buffered.is_optional,
+            before_pull=buffered.before_pull,
             timeout=envs.MX_TRANSFER_TIMEOUT,
         )
 
@@ -233,6 +273,24 @@ def _create_load_time_tensor_method(
     )
 
 
+def _create_installed_tensor_method(
+    *,
+    capability: InstalledTensorCapability,
+    client: MxClient,
+    worker_id: str,
+    timeout: float,
+) -> InstalledTensorNixlUpdateMethod:
+    return InstalledTensorNixlUpdateMethod(
+        device_id=capability.device_id,
+        worker_rank=capability.worker_rank,
+        parameters=capability.parameters,
+        build_identity=capability.build_identity,
+        client=client,
+        worker_id=worker_id,
+        timeout=timeout,
+    )
+
+
 def _create_runtime_tensor_method(
     *,
     capability: FullTensorEngineCapability,
@@ -257,10 +315,14 @@ def _create_resolvers(
     p2p_client: MxClient | None,
     rpc_timeout_seconds: float,
     service: Callable,
+    peer: InstalledTensorNixlUpdateMethod | None = None,
 ) -> tuple[SourceResolver, ...]:
     resolvers = []
     for source in source_order:
         if source is WeightSource.GENERATOR:
+            if peer is not None:
+                resolvers.append(peer.resolver())
+                continue
             capability = engine.full_tensor
             if (
                 capability is None
@@ -345,6 +407,7 @@ def initialize_generator_runtime(
         trainer_factory = _trainer_method_factory(engine, worker_id, streaming)
     methods: list[UpdateMethod] = []
     p2p_client = None
+    peer = None
     canonical_method = None
     try:
         if WeightSource.OBJECT_STORAGE in resolved_source_order:
@@ -369,18 +432,28 @@ def initialize_generator_runtime(
                 ),
             )
             methods.append(canonical_method)
-        if trainer_factory is not None or WeightSource.GENERATOR in resolved_source_order:
+        if (
+            trainer_factory is not None
+            or WeightSource.GENERATOR in resolved_source_order
+        ):
             p2p_method_start = len(methods)
             try:
                 if trainer_factory is not None:
                     methods.append(trainer_factory())
                 if WeightSource.GENERATOR in resolved_source_order:
                     p2p_client = MxClient(server_url=server_url)
-                    methods.append(
-                        _create_runtime_tensor_method(
-                            capability=engine.full_tensor,
+                    if engine.installed_tensor is not None:
+                        peer = _create_installed_tensor_method(
+                            capability=engine.installed_tensor,
+                            client=p2p_client,
+                            worker_id=worker_id,
+                            timeout=rpc_timeout_seconds,
                         )
-                    )
+                        methods.append(peer)
+                    else:
+                        methods.append(
+                            _create_runtime_tensor_method(capability=engine.full_tensor)
+                        )
             except Exception as error:
                 if WeightSource.OBJECT_STORAGE not in resolved_source_order:
                     raise
@@ -398,10 +471,12 @@ def initialize_generator_runtime(
             WeightSource.OBJECT_STORAGE,
         }.issubset(resolved_source_order)
         runtime = GeneratorRuntime(
+            peer=peer,
             engine=engine,
             methods=method_tuple,
             session=WeightUpdateSession(
                 resolvers=_create_resolvers(
+                    peer=peer,
                     engine=engine,
                     source_order=resolved_source_order,
                     p2p_client=p2p_client,

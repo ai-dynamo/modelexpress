@@ -485,7 +485,7 @@ class ModelExpressGeneratorClient:
                     with timing.active(recorder):
                         with refit_span("control_discovery"):
                             ready = self._get_ready_version(version.version_id)
-                        update = runtime.session.stage(ready)
+                        update = runtime.stage(ready)
                 except BaseException:
                     # Failed preparation has no handle to report the timing later.
                     timing.emit(recorder, logger)
@@ -548,12 +548,10 @@ class ModelExpressGeneratorClient:
                     self._engine_state = _EngineState.READY
                     if not was_applied:
                         try:
-                            runtime.publish_runtime_tensors(staged.version_id)
-                        except Exception:
-                            logger.exception(
-                                "failed to publish installed runtime tensors for %s",
-                                staged.version_id,
-                            )
+                            runtime.publish_installed(staged.version_id)
+                        except BaseException:
+                            self._engine_state = _EngineState.UNCERTAIN
+                            raise
                 # Reported even when the install raised: a refit that failed
                 # after seconds on the wire is exactly the case the split has to
                 # explain, and dropping the record would leave the failure with
