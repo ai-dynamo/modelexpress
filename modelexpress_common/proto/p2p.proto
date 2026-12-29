@@ -336,6 +336,8 @@ service WorkerService {
   // Prepare/Release protect a mutable RL generator's live tensor storage while
   // another generator reads it during active-refit P2P transfer.
   rpc PrepareTensorRead(PrepareTensorReadRequest) returns (PrepareTensorReadResponse);
+  // Checkpoint readers must confirm receipt before submitting any NIXL reads.
+  rpc ActivateTensorRead(ActivateTensorReadRequest) returns (ActivateTensorReadResponse);
   rpc ReleaseTensorRead(ReleaseTensorReadRequest) returns (ReleaseTensorReadResponse);
   rpc GetArtifactManifestHeader(GetArtifactManifestHeaderRequest) returns (GetArtifactManifestHeaderResponse);
   rpc GetArtifactManifestChunks(GetArtifactManifestChunksRequest) returns (GetArtifactManifestChunksResponse);
@@ -387,26 +389,42 @@ message PrepareTensorReadRequest {
   // Exact worker process selected through discovery. Unlike immutable artifact
   // chunks, live tensor addresses become stale when the worker process changes.
   optional string worker_id = 2;
+
+  // Cross-topology readers request a versioned checkpoint representation.
+  // Omit both fields for the normal rank-matched tensor descriptor path.
+  string checkpoint_format = 3;
+  uint64 max_checkpoint_bytes = 4;
 }
 
 message PrepareTensorReadResponse {
   // Lease protecting the returned tensor addresses from donor mutation. The
-  // target releases it after the read; if the target process exits first, the
-  // donor expires it after its bounded server-owned lifetime.
+  // target releases it after the read. Rank-matched leases have a bounded
+  // lifetime. Checkpoint leases expire only until activation.
   string lease_id = 1;
 
   // Tensor addresses and NIXL endpoint captured under this lease. Artifact
   // prepare returns the analogous single-chunk transfer descriptor instead.
   GetTensorManifestResponse manifest = 2;
+
+  // Immutable shard catalog, domains and NIXL bindings in the requested format.
+  // ActivateTensorRead pins this lease until explicit release.
+  bytes checkpoint_manifest = 3;
 }
+
+message ActivateTensorReadRequest {
+  string mx_source_id = 1;
+  optional string worker_id = 2;
+  string lease_id = 3;
+}
+
+message ActivateTensorReadResponse {}
 
 message ReleaseTensorReadRequest {
   // Revalidate that the lease belongs to this source version and worker.
   string mx_source_id = 1;
   optional string worker_id = 2;
 
-  // Lease returned by PrepareTensorRead. Release is best-effort on target
-  // shutdown; donor-side expiry handles SIGKILL, OOM, and node loss.
+  // Lease returned by PrepareTensorRead. Activated checkpoint leases never expire.
   string lease_id = 3;
 }
 
