@@ -78,6 +78,7 @@ class LoadStrategyChain:
         from .tcp_strategy import TcpStrategy
         from .server_cache_strategy import ServerCacheStrategy
         from .instant_tensor_strategy import InstantTensorStrategy
+        from .cross_topology_strategy import CrossTopologyStrategy
         from .checkpoint_seed_strategy import CheckpointSeedStrategy
         from .model_streamer_strategy import ModelStreamerStrategy
         from .gds_strategy import GdsStrategy
@@ -94,6 +95,7 @@ class LoadStrategyChain:
             RdmaStrategy(),
             TcpStrategy(),
             ServerCacheStrategy(),
+            CrossTopologyStrategy(),
             CheckpointSeedStrategy(),
             InstantTensorStrategy(),
             ModelStreamerStrategy(),
