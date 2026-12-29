@@ -548,3 +548,27 @@ def test_tp_ranks_agree_before_writes_and_before_commit(tmp_path, scenario):
     torch.multiprocessing.spawn(
         _run_tp_rank, args=(tmp_path, scenario, ready), nprocs=2
     )
+
+
+def test_load_plan_fallback_applies_all_staged_deltas(case, monkeypatch):
+    from tests.test_refit_inplace import _stage
+
+    target, api, path = case
+    monkeypatch.setattr(target, "_install_in_place", lambda *args, **kwargs: None)
+    monkeypatch.setenv("MX_REFIT_DELTA_SURGICAL", "false")
+    layers = []
+    for index, (before, after) in enumerate(((3.0, 5.0), (5.0, 7.0))):
+        layer = path / f"layer-{index}"
+        values = tuple(
+            torch.full((2, 2), value).view(torch.uint8).flatten().numpy()
+            for value in (before, after)
+        )
+        _stage(layer, {"weight": values}).close()
+        layers.append(layer)
+    checkpoint = PreparedCheckpoint(
+        target_version="v2", path=path, metrics={}, overlay=tuple(layers)
+    )
+    metrics = target.install(PreparedCheckpointArtifact(checkpoint=checkpoint))
+    assert metrics["installation_checkpoint_load_plan"] == 1
+    assert torch.equal(target._model.weight, torch.full((2, 2), 7.0))
+    assert torch.equal(api.sources[0], torch.full((2, 2), 3.0))

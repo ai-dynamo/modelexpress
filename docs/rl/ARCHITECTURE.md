@@ -1924,7 +1924,9 @@ The optional in-place checkpoint installer uses `inference/staging.py` for
 nonzero XOR offsets and values, and vLLM `inplace.py` / `sparse_experts.py` for
 layout-aware installation. It preserves live addresses and zero-initializes
 reload temporaries, including padding. Peers agree on sparse layouts and drain
-remaining collective reads on local failure; failed installs are not atomic.
+remaining collective reads on local failure. Each nonempty TP gather carries
+a validity flag per rank. If a rank cannot supply its share, peers reject the
+run before using its offsets or values. Earlier writes are not rolled back.
 
 In-place installation retains its validated `StagedDelta` mapping through the
 install and final rank agreement. The installer accepts that mapping directly,
@@ -1934,6 +1936,13 @@ locally owned mappings close on every exit, after GPU synchronization on success
 Ranks also agree on backend eligibility and staging-reader allocation before
 any staged-byte gather or live write. A local setup failure closes pending readers
 and makes every rank use the checkpoint reload fallback.
+
+When `MX_REFIT_STAGED_LAYERS` is positive, the checkpoint store can record a
+`STAGED` head. Its version identifies the verified target and its base identifies
+the checkpoint files on disk. Preparation reads those files with the intervening
+XOR deltas applied, as do full and selective reloads. The cache protects the base
+and staged deltas through activation. Writing the accumulated changes advances
+the files to the target version and marks the head `READY`.
 
 The opt-in GPU regression `MX_TEST_INDEXER_PAIR_RELOAD=1 pytest tests/gpu/test_indexer_pair_reload.py`
 (from `modelexpress_client/python`) exercises real vLLM FP8 pair loading and

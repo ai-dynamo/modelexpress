@@ -103,6 +103,30 @@ class StagingCollector(dict):
             self[name] = (size, *join_nonzero(size, ordered))
 
 
+def _metadata(base_version: str, tensors: dict, names: list[str]) -> tuple[str, str]:
+    index = json.dumps(
+        {
+            "names": names,
+            "nbytes": [tensors[name][0] for name in names],
+            "counts": [int(tensors[name][2].size) for name in names],
+        }
+    )
+    return index, json.dumps({"base_version": base_version})
+
+
+def staging_size(base_version: str, tensors: dict) -> int:
+    """Include the index and base record in cache admission."""
+    index, base = _metadata(base_version, tensors, sorted(tensors))
+    return (
+        len(index.encode())
+        + len(base.encode())
+        + sum(
+            positions.nbytes + values.nbytes
+            for _, positions, values in tensors.values()
+        )
+    )
+
+
 def write_staging(
     directory: Path,
     *,
@@ -111,7 +135,7 @@ def write_staging(
 ) -> None:
     """Write tensors as {name: (tensor bytes, offsets, values)} into ``directory``."""
     names = sorted(tensors)
-    sizes, counts = [], []
+    index, base = _metadata(base_version, tensors, names)
     with (
         (directory / POSITIONS_FILE).open("wb") as positions_file,
         (directory / VALUES_FILE).open("wb") as values_file,
@@ -124,14 +148,10 @@ def write_staging(
                 raise ValueError(f"staged delta {name!r} has {positions.dtype} offsets")
             positions_file.write(positions.tobytes())
             values_file.write(values.tobytes())
-            sizes.append(nbytes)
-            counts.append(int(values.size))
     # Parallel lists parse much faster than one record per tensor, and offsets
     # follow from the counts. The base is separate so checking it reads no index.
-    (directory / INDEX_FILE).write_text(
-        json.dumps({"names": names, "nbytes": sizes, "counts": counts})
-    )
-    (directory / BASE_FILE).write_text(json.dumps({"base_version": base_version}))
+    (directory / INDEX_FILE).write_text(index)
+    (directory / BASE_FILE).write_text(base)
 
 
 @dataclass(frozen=True)

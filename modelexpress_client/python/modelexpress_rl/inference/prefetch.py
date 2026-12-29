@@ -25,6 +25,7 @@ from .checkpoint_store import CheckpointRecord, CheckpointState
 from .receiver import (
     _LocalCheckpoint,
     _ObjectStorageVersion,
+    _staged_layers,
     PreparationSuperseded,
     PreparedCheckpoint,
     speculative_version_id,
@@ -95,6 +96,7 @@ class RefitPrefetcher:
         self._resolution_retry: dict[tuple[str, str], tuple[float, float]] = {}
         self._list_retry_at = 0.0
         self._list_delay = POLL_SECONDS
+        self._rewrite_attempted: tuple[str, str | None] | None = None
 
     @classmethod
     def for_client(cls, client: ModelExpressGeneratorClient) -> RefitPrefetcher | None:
@@ -189,6 +191,15 @@ class RefitPrefetcher:
             version = self._next_speculative(state)
             speculative = version is not None
         if version is None:
+            limit = rl_envs.MX_REFIT_STAGED_LAYERS
+            if (
+                state.status is CheckpointState.STAGED
+                and limit > 0
+                and len(_staged_layers(self._store, state)) >= limit
+                and self._rewrite_attempted != (state.version, state.base)
+            ):
+                self._rewrite_attempted = (state.version, state.base)
+                self._checkpoint.materialize_head()
             return None
         self._write_status(phase="preparing", version=version.version_id)
         try:

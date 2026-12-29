@@ -12,6 +12,7 @@ import torch
 
 from modelexpress_rl import refit_pb2, envs
 from modelexpress_rl.inference import prefetch
+from modelexpress_rl.inference.checkpoint_store import CheckpointState
 from modelexpress_rl.inference.receiver import PreparationSuperseded
 from tests.test_refit_s3_receiver import _build, _two_delta_objects, _two_delta_chain
 
@@ -74,6 +75,25 @@ def test_prepares_only_next_version_and_reuses_exact_target(scene):
     adapter._checkpoint.activate(staged)
     adapter.release_staged_weight(staged)
     assert worker.poll_once() == "target-b"
+
+
+def test_idle_prefetch_materializes_activated_head_at_limit(scene, monkeypatch):
+    monkeypatch.setenv("MX_REFIT_STAGED_LAYERS", "1")
+    adapter, _, worker = scene
+    checkpoint = adapter._checkpoint
+    checkpoint.stage_deltas = True
+    del worker._service.versions["target-b"]
+    assert worker.poll_once() == "target-a"
+    staged = adapter.stage_chain(_two_delta_chain()[:1])
+    assert staged.overlay
+    checkpoint.activate(staged)
+    adapter.release_staged_weight(staged)
+    assert worker.poll_once() is None
+    assert checkpoint.store.state().status is CheckpointState.READY
+    assert torch.equal(
+        load_file(checkpoint.local_checkpoint / "model.safetensors")["weight"],
+        torch.tensor([3.0, 4.0]),
+    )
 
 
 def test_does_not_retry_failure_from_same_head(scene, monkeypatch):
@@ -225,11 +245,14 @@ def test_prefer_prepared_keeps_configured_order_for_other_updates(monkeypatch):
     assert session.source_order == (WeightSource.GENERATOR, WeightSource.OBJECT_STORAGE)
 
 
-@pytest.mark.parametrize("inplace", [False, True])
+@pytest.mark.parametrize("inplace,limit", [(False, 0), (True, 0), (True, 2)])
 @pytest.mark.parametrize("sibling_update", [False, True])
-def test_s3_watch_adopts_registered_source(scene, monkeypatch, sibling_update, inplace):
+def test_s3_watch_adopts_registered_source(
+    scene, monkeypatch, sibling_update, inplace, limit
+):
     """Adoption retains the serving base for a subsequent sibling request."""
     adapter, storage, worker = scene
+    monkeypatch.setenv("MX_REFIT_STAGED_LAYERS", str(limit))
     adapter._checkpoint.stage_deltas = inplace
     worker._settings = dataclasses.replace(worker._settings, s3_watch=True)
     registry = worker._service
@@ -287,8 +310,12 @@ def test_s3_watch_adopts_registered_source(scene, monkeypatch, sibling_update, i
     )
     try:
         assert prepared.target_version == "sibling"
+        assert bool(prepared.overlay) == bool(limit)
+        from modelexpress_rl.inference.engines.vllm.inplace import with_staged_deltas
+
+        tensors = load_file(prepared.path / "model.safetensors")
         assert torch.equal(
-            load_file(prepared.path / "model.safetensors")["weight"],
+            dict(with_staged_deltas(tensors.items(), prepared.overlay))["weight"],
             torch.tensor([8.0, 2.0]),
         )
         assert adapter._checkpoint.store.active_version() == "base-a"
