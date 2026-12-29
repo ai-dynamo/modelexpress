@@ -787,10 +787,12 @@ ModelExpress supports GPU-to-GPU model weight transfers between supported infere
 ### Ascend NPU workers
 
 The experimental Ascend path targets vLLM-Ascend inference weight loading on
-910C. Start with a working Linux vLLM-Ascend image and its matched CANN and
-TorchNPU runtime. Use the same image and checkpoint revision on both workers. Install
-the client from `modelexpress_client/python` with `pip install .`. CUDA
-workers that use pool registration or InstantTensor should install `.[cuda]`.
+Ascend NPUs (such as 910C and 950DT). Start with a working Linux vLLM-Ascend
+image and its matched CANN and TorchNPU runtime. Use the same image and
+checkpoint revision on both workers. Install the client from
+`modelexpress_client/python` with `pip install .`. CUDA workers that use pool
+registration or InstantTensor should install `.[cuda]` (without `.[cuda]`,
+CUDA workers fall back to per-tensor registration).
 
 #### Native HIXL
 
@@ -840,7 +842,8 @@ Each worker uses `MX_METADATA_PORT + device_id` for HIXL and
 to each process. Use distinct fixed ports for replicas on the same host.
 Restrict access to trusted peers because the registered allocator segments
 can contain more than the published weight ranges. Loopback addresses are
-for same-host tests only. Cross-node HIXL operation remains unverified.
+for same-host tests only; set `MX_WORKER_HOST` to a reachable node address
+for cross-node transfers.
 
 #### NIXL plugin
 

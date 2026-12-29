@@ -128,6 +128,7 @@ def _receive(manager, p2p=True, ctx=None, leased=True, register=None):
 def test_hixl_receive_uses_engine_endpoint_without_nixl(monkeypatch, p2p):
     monkeypatch.setitem(globals(), "P2P_AGENT", "hixl-peer")
     manager = MagicMock(spec=HixlTransferManager)
+    manager.retains_source_read.return_value = False
     manager.receive_from_peer.return_value = (128, 1, 0.01)
     ctx = _ctx(manager)
     ctx.accelerator_backend.name = "npu"
@@ -141,6 +142,7 @@ def test_hixl_receive_uses_engine_endpoint_without_nixl(monkeypatch, p2p):
 
 def test_hixl_rejects_nixl_agent_and_releases_read():
     manager = MagicMock(spec=HixlTransferManager)
+    manager.retains_source_read.return_value = False
     manager._tensor_lease_release = MagicMock()
     with pytest.raises(SourceTransferError, match="HIXL source"):
         _receive(manager)

@@ -5,6 +5,7 @@
 
 import atexit
 from bisect import bisect_right
+from collections.abc import Callable
 import logging
 import math
 import time
@@ -20,6 +21,8 @@ from .types import ManifestMismatchError, TensorDescriptor
 
 logger = logging.getLogger(__name__)
 _MAX_BATCH_OPS = 128
+_MIN_DISCONNECT_TIMEOUT_MS = 5000
+_MAX_DISCONNECT_TIMEOUT_MS = 10000
 
 
 def _check(operation: str, status: int) -> None:
@@ -31,13 +34,30 @@ def _registration_segments(
     device_id: int, descriptors: list[TensorDescriptor]
 ) -> list[tuple[int, int]]:
     """Register each backing allocation once, including for padded formats."""
-    segments = sorted(
-        (s["address"], s["total_size"])
+    raw_segments = [
+        (s["address"], s["total_size"], bool(s.get("is_expandable", False)))
         for s in npu_runtime().memory_snapshot()
         if s["device"] == device_id
-    )
-    bases = [base for base, _ in segments]
-    for (base, length), next_base in zip(segments, bases[1:]):
+    ]
+    for address, total_size, is_expandable in raw_segments:
+        if total_size <= 0:
+            if is_expandable:
+                raise ValueError(
+                    f"HIXL does not support expandable NPU allocator segments on "
+                    f"NPU {device_id}; set "
+                    "PYTORCH_NPU_ALLOC_CONF=expandable_segments:False"
+                )
+            raise ValueError(
+                f"Invalid NPU allocator segment size {total_size} at 0x{address:x} "
+                f"on NPU {device_id}"
+            )
+        if address <= 0:
+            raise ValueError(
+                f"Invalid NPU allocator segment address 0x{address:x} on NPU {device_id}"
+            )
+    segments = sorted(raw_segments)
+    bases = [base for base, _, _ in segments]
+    for (base, length, _), next_base in zip(segments, bases[1:]):
         if base + length > next_base:
             raise ValueError(f"Overlapping allocator segments on NPU {device_id}")
     selected = set()
@@ -49,7 +69,13 @@ def _registration_segments(
         index = bisect_right(bases, desc.addr) - 1
         if index < 0 or desc.addr <= 0:
             raise ValueError(f"No NPU segment for '{desc.name}'")
-        base, length = segments[index]
+        base, length, is_expandable = segments[index]
+        if is_expandable:
+            raise ValueError(
+                f"HIXL does not support expandable NPU allocator segments "
+                f"(tensor '{desc.name}' on NPU {device_id}); set "
+                "PYTORCH_NPU_ALLOC_CONF=expandable_segments:False"
+            )
         if desc.addr + desc.size > base + length:
             raise ValueError(f"Tensor '{desc.name}' extends past its NPU segment")
         selected.add((base, length))
@@ -188,9 +214,12 @@ class HixlTransferManager:
             self.accelerator_backend.synchronize(self._device_id)
             read_complete = True
         finally:
-            # Always release the connection, even when the read used its full budget.
+            # Always release the connection with a bounded cleanup floor, even
+            # when the read used its full budget.
             remaining = math.ceil(1000 * (deadline - time.monotonic()))
-            cleanup_ms = max(1, min(10000, remaining))
+            cleanup_ms = max(
+                _MIN_DISCONNECT_TIMEOUT_MS, min(_MAX_DISCONNECT_TIMEOUT_MS, remaining)
+            )
             try:
                 _check("disconnect", self._engine.disconnect(endpoint, cleanup_ms))
             except Exception:
@@ -201,6 +230,10 @@ class HixlTransferManager:
                 )
         self._failed = False
         return sum(size for _, _, size in ranges), len(ranges), time.monotonic() - start
+
+    def retains_source_read(self, release_source: Callable[[], None]) -> bool:
+        del release_source
+        return False
 
     def is_healthy(self) -> bool:
         return (
@@ -215,6 +248,14 @@ class HixlTransferManager:
             return
         atexit.unregister(self.shutdown)
         self._engine = None
+        try:
+            self.accelerator_backend.set_device(self._device_id)
+        except Exception:
+            logger.warning(
+                "Failed to select NPU %d before HIXL shutdown",
+                self._device_id,
+                exc_info=True,
+            )
         for handle in reversed(self._handles):
             try:
                 _check("deregister_mem", engine.deregister_mem(handle))

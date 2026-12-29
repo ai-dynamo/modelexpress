@@ -614,13 +614,23 @@ def collect_module_tensors(
             continue
 
         # Preserve the NPU layout before any generic flat byte view can erase it.
+        ranges = local_ranges.get(t.device, ())
         npu_size = None
         if backend.name == "npu" and backend.is_accel_tensor(t):
             try:
                 npu_size, _ = describe_npu_storage(t)
             except ValueError as exc:
+                if ranges and tensor_type == "buffer":
+                    start = t.data_ptr()
+                    span = 1 + sum(
+                        (size - 1) * stride
+                        for size, stride in zip(t.shape, t.stride())
+                    )
+                    end = start + span * t.element_size()
+                    if any(left <= start and end <= right for left, right in ranges):
+                        logger.debug("Preserving local runtime tensor '%s'", name)
+                        continue
                 raise ValueError(f"Cannot transfer '{name}': {exc}") from exc
-        ranges = local_ranges.get(t.device, ())
         if ranges:
             start = t.data_ptr()
             span = 1 + sum(

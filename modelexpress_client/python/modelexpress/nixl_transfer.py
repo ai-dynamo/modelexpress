@@ -560,21 +560,31 @@ class NixlTransferManager:
             and all(t.is_cuda for t in vram_tensors)
         ):
             if self._accelerator_backend.supports_pool_reg():
-                allocations = self._find_cuda_allocations(vram_descriptors)
-                # A tensor that runs past its allocation (e.g. a VA reservation
-                # backed by several mappings) cannot be covered by one
-                # registration: the allocation is too short, and registering
-                # the tensor itself trips cuda_ipc's range assertion.
-                spanning = _spanning_descriptors(vram_descriptors, allocations)
-                if spanning:
-                    first, alloc_base, alloc_size = spanning[0]
-                    raise RuntimeError(
-                        f"{len(spanning)} of {len(vram_descriptors)} tensors "
-                        "extend past the CUDA allocation containing their start "
-                        f"address and cannot be registered. First: {first.name} "
-                        f"at 0x{first.addr:x} ({first.size} bytes) in allocation "
-                        f"[0x{alloc_base:x}, 0x{alloc_base + alloc_size:x})"
+                try:
+                    allocations = self._find_cuda_allocations(vram_descriptors)
+                except ImportError as exc:
+                    allocations = None
+                    logger.warning(
+                        "cuda-python driver bindings are unavailable (%s); falling "
+                        "back to per-tensor registration. Install "
+                        "modelexpress[cuda] to enable CUDA pool registration.",
+                        exc,
                     )
+                if allocations:
+                    # A tensor that runs past its allocation (e.g. a VA reservation
+                    # backed by several mappings) cannot be covered by one
+                    # registration: the allocation is too short, and registering
+                    # the tensor itself trips cuda_ipc's range assertion.
+                    spanning = _spanning_descriptors(vram_descriptors, allocations)
+                    if spanning:
+                        first, alloc_base, alloc_size = spanning[0]
+                        raise RuntimeError(
+                            f"{len(spanning)} of {len(vram_descriptors)} tensors "
+                            "extend past the CUDA allocation containing their start "
+                            f"address and cannot be registered. First: {first.name} "
+                            f"at 0x{first.addr:x} ({first.size} bytes) in allocation "
+                            f"[0x{alloc_base:x}, 0x{alloc_base + alloc_size:x})"
+                        )
             else:
                 allocations = None
                 log = logger.warning if "MX_POOL_REG" in os.environ else logger.info

@@ -91,6 +91,28 @@ def test_discovery_preserves_noncontiguous_nz_format(npu_manager, monkeypatch):
     assert tensor_utils.collect_module_tensors(torch.nn.Module(), backend) == {"w": tensor}
 
 
+def test_discovery_skips_nondense_local_runtime_buffer_alias(npu_manager, monkeypatch):
+    monkeypatch.setattr(sys.modules["torch_npu"], "get_npu_format", lambda t: 2)
+    workspace = torch.ones(4, 4)
+    alias = workspace[:, :2]
+    weight = torch.ones(2, 2)
+    backend = npu_manager.accelerator_backend
+    backend.torch_device_type = "cpu"
+    model = torch.nn.Module()
+    model.register_buffer("workspace", workspace, persistent=False)
+    model.register_buffer("scratch_alias", alias, persistent=False)
+    model.weight = torch.nn.Parameter(weight)
+
+    collected = tensor_utils.collect_module_tensors(
+        model, backend, preserve_local=[workspace]
+    )
+    assert set(collected) == {"weight"}
+
+    model.register_buffer("bad_transfer_buf", torch.ones(4, 4)[:, :2], persistent=False)
+    with pytest.raises(ValueError, match="Cannot transfer 'bad_transfer_buf'"):
+        tensor_utils.collect_module_tensors(model, backend, preserve_local=[workspace])
+
+
 def test_nd_accepts_dense_transpose_and_rejects_gaps_and_overlap(npu_manager, monkeypatch):
     from modelexpress.accelerators.npu_storage import describe_npu_storage
 

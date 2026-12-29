@@ -54,7 +54,7 @@ image ships 2.30.5 and needs the newer library preloaded.
 - Python >= 3.11
 - protobuf >= 5.27.2 and < 7
 - Compatible accelerators and an RDMA-capable transport for device-to-device loading.
-  The experimental Ascend inference path targets 910C with vLLM-Ascend.
+  The experimental Ascend inference path targets Ascend NPUs (such as 910C and 950DT) with vLLM-Ascend.
 - [NIXL](https://github.com/ai-dynamo/nixl) for NIXL transfers or CANN HIXL for Ascend
 - [NCCL M2N](https://pypi.org/project/nccl-extensions/) (`nccl-extensions`, collective refit only)
 - A running [ModelExpress server](https://github.com/ai-dynamo/modelexpress/tree/main/modelexpress_server) for centralized metadata, or the `k8s-service` backend for peer discovery

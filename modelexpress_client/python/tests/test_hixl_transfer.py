@@ -76,6 +76,7 @@ def test_register_whole_segments_read_physical_ranges_only(worker, monkeypatch):
     engine.initialize.assert_called_once_with(LOCAL, {})
     assert manager.agent_name.startswith("hixl-")
     assert not manager.is_healthy()
+    assert not manager.retains_source_read(lambda: None)
     weights = {"a": tensor(4112), "b": tensor(5120), "empty": tensor(0, 0)}
     monkeypatch.setattr(
         tensor_descriptor,
@@ -126,6 +127,48 @@ def test_reject_ambiguous_allocator_segments(worker, monkeypatch):
     monkeypatch.setattr(torch.npu, "memory_snapshot", lambda: snapshot)
     with pytest.raises(ValueError, match="Overlapping"):
         manager.register_tensors({"w": tensor(7000)})
+    engine.register_mem.assert_not_called()
+
+
+def test_reject_expandable_and_invalid_allocator_segments(worker, monkeypatch):
+    manager, engine = worker
+    monkeypatch.setattr(
+        torch.npu,
+        "memory_snapshot",
+        lambda: [dict(device=1, address=4096, total_size=4096, is_expandable=True)],
+    )
+    with pytest.raises(ValueError, match="expandable_segments:False"):
+        manager.register_tensors({"w": tensor(4096)})
+    engine.register_mem.assert_not_called()
+
+    manager.initialize()
+    monkeypatch.setattr(
+        torch.npu,
+        "memory_snapshot",
+        lambda: [dict(device=1, address=4096, total_size=0, is_expandable=True)],
+    )
+    with pytest.raises(ValueError, match="expandable_segments:False"):
+        manager.register_tensors({"w": tensor(4096)})
+    engine.register_mem.assert_not_called()
+
+    manager.initialize()
+    monkeypatch.setattr(
+        torch.npu,
+        "memory_snapshot",
+        lambda: [dict(device=1, address=4096, total_size=0)],
+    )
+    with pytest.raises(ValueError, match="Invalid NPU allocator segment size"):
+        manager.register_tensors({"w": tensor(4096)})
+    engine.register_mem.assert_not_called()
+
+    manager.initialize()
+    monkeypatch.setattr(
+        torch.npu,
+        "memory_snapshot",
+        lambda: [dict(device=1, address=0, total_size=4096)],
+    )
+    with pytest.raises(ValueError, match="Invalid NPU allocator segment address"):
+        manager.register_tensors({"w": tensor(4096)})
     engine.register_mem.assert_not_called()
 
 
@@ -205,7 +248,45 @@ def test_batches_share_one_timeout_budget(worker, monkeypatch):
         manager.receive_from_peer(PEER, manager.tensor_descriptors, 1)
     engine.connect.assert_called_once_with(PEER, 1000)
     engine.transfer_sync.assert_called_once_with(PEER, "read", [(4096, 4096, 256)], 750)
-    engine.disconnect.assert_called_once_with(PEER, 1)
+    engine.disconnect.assert_called_once_with(PEER, 5000)
+    assert not manager.is_healthy()
+
+
+def test_disconnect_uses_floor_timeout_after_slow_completed_read(worker, monkeypatch):
+    manager, engine = worker
+    manager.register_tensors({"a": tensor(4096)})
+    clock = iter([0.0, 0.0, 0.1, 1.5, 1.5])
+    monkeypatch.setattr(
+        hixl_transfer, "time", SimpleNamespace(monotonic=lambda: next(clock))
+    )
+    received, count, _ = manager.receive_from_peer(PEER, manager.tensor_descriptors, 1)
+    assert (received, count) == (256, 1)
+    engine.disconnect.assert_called_once_with(PEER, 5000)
+    assert manager.is_healthy()
+
+
+def test_shutdown_selects_device_before_cleanup(worker):
+    manager, engine = worker
+    manager.register_tensors({"a": tensor(4096)})
+    events = []
+    manager.accelerator_backend.set_device = lambda dev: events.append(("set_device", dev))
+    engine.deregister_mem.side_effect = lambda handle: (events.append(("deregister", handle)) or 0)
+    engine.finalize.side_effect = lambda: events.append(("finalize", None))
+    manager.shutdown()
+    assert events == [("set_device", 1), ("deregister", 4096), ("finalize", None)]
+
+
+def test_shutdown_still_cleans_up_if_set_device_fails(worker):
+    manager, engine = worker
+    manager.register_tensors({"a": tensor(4096)})
+
+    def fail_set_device(_dev):
+        raise RuntimeError("device unavailable")
+
+    manager.accelerator_backend.set_device = fail_set_device
+    manager.shutdown()
+    engine.deregister_mem.assert_called_once_with(4096)
+    engine.finalize.assert_called_once()
     assert not manager.is_healthy()
 
 
