@@ -219,7 +219,6 @@ class NixlP2PStrategy(LoadStrategy):
         if adaptive_enabled():
             if (
                 not ctx.adapter.supports_adaptive_p2p
-                or ctx.p2p_role != "main"
                 or ctx.is_reload
                 or ctx.accelerator_backend.name != "cuda"
                 or getattr(ctx.mx_client, "REQUIRES_P2P_METADATA", False) is True
@@ -644,9 +643,8 @@ class NixlP2PStrategy(LoadStrategy):
         ]
         missing = set(ctx.tensors) - {t.name for t in scoped}
         if missing:
-            # Receiving a partial draft would leave the rest at dummy values;
-            # fail so the chain falls back to storage for the draft.
-            raise RuntimeError(
+            # Reject partial drafts before a READ can leave dummy weights behind.
+            raise ManifestMismatchError(
                 f"source manifest lacks {len(missing)} of {len(ctx.tensors)} "
                 f"draft tensors (first: {sorted(missing)[:5]})"
             )
