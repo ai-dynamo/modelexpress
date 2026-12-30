@@ -29,6 +29,7 @@ from modelexpress.nixl_transfer import (
     NIXL_VRAM_MEM_TYPE,
     NixlTransferManager,
 )
+from modelexpress.transfer_factory import create_transfer_manager
 from modelexpress_rl.refit.reshard import throughput
 from modelexpress_rl.refit.reshard.alloc_scope import registered_buffer_alloc_scope
 from modelexpress_rl.refit.reshard.rendezvous import (
@@ -255,7 +256,7 @@ class _NixlStagedTransfer:
         self._timeout = float(
             envs.MX_TRANSFER_TIMEOUT if timeout_seconds is None else timeout_seconds
         )
-        self._manager = NixlTransferManager(
+        self._manager = create_transfer_manager(
             agent_name=agent_name,
             device_id=device_id,
             listen_port=listen_port,

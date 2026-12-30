@@ -77,6 +77,12 @@ if TYPE_CHECKING:
     MX_K8S_SOURCE_RETRIES: str
     MX_K8S_SOURCE_BACKOFF_SECONDS: str
     # NIXL / transport
+    MX_TRANSFER_BACKEND: str
+    MX_MOONCAKE_PROTOCOL: str
+    MX_MOONCAKE_DEVICE_NAME: str
+    MX_MOONCAKE_HOST: str
+    MX_MOONCAKE_CHUNK_BYTES: int
+    MX_MOONCAKE_MAX_RETRIES: int
     MX_NIXL_BACKEND: str
     MX_NIXL_METADATA_TIMEOUT: float
     MX_POOL_REG: bool
@@ -314,6 +320,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "MX_K8S_SOURCE_BACKOFF_SECONDS", ""
     ),
     # ── NIXL / transport ───────────────────────────────────────────────────
+    "MX_TRANSFER_BACKEND": lambda: (
+        os.environ.get("MX_TRANSFER_BACKEND", "nixl").strip().lower() or "nixl"
+    ),
+    "MX_MOONCAKE_PROTOCOL": lambda: (
+        os.environ.get("MX_MOONCAKE_PROTOCOL", "tcp").strip().lower() or "tcp"
+    ),
+    "MX_MOONCAKE_DEVICE_NAME": lambda: os.environ.get(
+        "MX_MOONCAKE_DEVICE_NAME", ""
+    ).strip(),
+    "MX_MOONCAKE_HOST": lambda: os.environ.get("MX_MOONCAKE_HOST", "").strip(),
+    "MX_MOONCAKE_CHUNK_BYTES": lambda: max(
+        0, _env_int("MX_MOONCAKE_CHUNK_BYTES", 0)
+    ),
+    "MX_MOONCAKE_MAX_RETRIES": lambda: max(
+        1, _env_int("MX_MOONCAKE_MAX_RETRIES", 3)
+    ),
     "MX_NIXL_BACKEND": lambda: os.environ.get("MX_NIXL_BACKEND", "UCX").strip().upper(),
     "MX_NIXL_METADATA_TIMEOUT": lambda: _env_positive_float(
         "MX_NIXL_METADATA_TIMEOUT", 120.0
