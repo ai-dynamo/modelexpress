@@ -20,6 +20,7 @@ from modelexpress_rl.inference.plan import (
     EngineInstaller,
     MethodCapabilities,
     PreparedEngineTensors,
+    PreparedRuntimeTensors,
     PreparedStreamingTensors,
     StreamingSettings,
     UpdateMethod,
@@ -415,6 +416,48 @@ def test_runtime_validates_streaming_support_before_allocating_transfers(
             create_transfer.return_value.close.assert_called_once_with()
         else:
             create_transfer.assert_not_called()
+
+
+def test_packed_trainer_runtime_accepts_direct_installation(monkeypatch):
+    monkeypatch.setenv("MX_TRANSFER_TIMEOUT", "123")
+    register = Mock()
+    monkeypatch.setattr(
+        "modelexpress_rl.inference.methods.buffered_trainer.RegisteredDestination._register",
+        register,
+    )
+    engine = _full_tensor_engine()
+    installer = Mock(
+        capabilities=EngineCapabilities(frozenset({PreparedRuntimeTensors}))
+    )
+    monkeypatch.setattr(
+        engines_module,
+        "_create_engine_runtime",
+        lambda _context: EngineRuntime(
+            model_name=engine.model_name,
+            installer=installer,
+            buffered_trainer=runtime_module.BufferedTrainerCapability(0, "3", dict),
+        ),
+    )
+    create_transfer = Mock()
+    monkeypatch.setattr(runtime_module, "_NixlStagedTransfer", create_transfer)
+    runtime = initialize_generator_runtime(
+        engine_context=GeneratorEngineContext(),
+        worker_id="generator-3",
+        server_url="mx:8000",
+        object_storage=None,
+        source_order=(WeightSource.TRAINER,),
+        max_transfer_attempts=3,
+        rpc_timeout_seconds=30,
+        service=Mock(),
+        start_lease=Mock(),
+    )
+    try:
+        assert runtime.methods[0].capabilities.artifact_type is PreparedRuntimeTensors
+        assert runtime.methods[0]._timeout == 123
+        register.assert_called_once_with({})
+        create_transfer.assert_not_called()
+    finally:
+        runtime.close()
 
 
 def test_trainer_only_runtime_does_not_open_generator_listener(monkeypatch):

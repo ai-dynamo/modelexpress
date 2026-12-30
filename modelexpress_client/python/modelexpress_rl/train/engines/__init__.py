@@ -4,7 +4,12 @@
 """Training-engine adapters for ModelExpress RL."""
 
 from ..adapter import NixlMetadataProvider, TrainerEngineAdapter
-from ..context import FSDPTrainerContext, MegatronTrainerContext, TrainerEngineContext
+from ..context import (
+    BufferedTrainerContext,
+    FSDPTrainerContext,
+    MegatronTrainerContext,
+    TrainerEngineContext,
+)
 
 
 def _create_trainer_adapter(
@@ -23,6 +28,10 @@ def _create_trainer_adapter(
         from .megatron import MegatronTrainerAdapter
 
         adapter_type = MegatronTrainerAdapter
+    elif isinstance(context, BufferedTrainerContext):
+        from .buffered import BufferedSlotAdapter
+
+        adapter_type = BufferedSlotAdapter
     else:
         raise TypeError(f"unsupported trainer context {type(context).__name__}")
     return adapter_type(

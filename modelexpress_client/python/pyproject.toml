@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "modelexpress"
-version = "0.8.0"
+version = "0.10.0"
 description = "Python client for ModelExpress P2P GPU transfer service"
 readme = "README.md"
 license = "Apache-2.0"
@@ -44,6 +44,7 @@ dependencies = [
     "zstandard>=0.22.0",
     "safetensors>=0.8.0",
     "s3transfer>=0.10.0",
+    "packaging",
 ]
 
 [project.optional-dependencies]

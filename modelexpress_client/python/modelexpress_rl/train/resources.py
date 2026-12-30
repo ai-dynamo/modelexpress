@@ -14,6 +14,7 @@ from typing import Any
 import grpc
 
 from modelexpress import envs
+from modelexpress.accelerators import current_accelerator_backend
 
 from .. import envs as rl_envs
 from .. import refit_pb2_grpc
@@ -50,7 +51,11 @@ class _TrainerResources:
         device_id: int,
         agent_name: str | None = None,
     ) -> _TrainerResources:
-        """Start the configured transfer manager and worker-local manifest service."""
+        """Start the configured transfer manager and worker-local manifest service.
+
+        ``device_id`` is an ordinal only, so the accelerator family comes from
+        the process's active torch accelerator.
+        """
         from modelexpress.transfer_factory import create_transfer_manager
 
         host = _required(
@@ -67,6 +72,7 @@ class _TrainerResources:
             agent_name=agent_name,
             device_id=device_id,
             listen_port=envs.MX_METADATA_PORT + device_id,
+            accelerator_backend=current_accelerator_backend(),
         )
         manager.initialize()
 

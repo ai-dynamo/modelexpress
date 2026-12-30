@@ -484,6 +484,8 @@ impl MetadataBackend for KubernetesBackend {
                 accelerator: worker_status.accelerator.clone(),
                 source_load: worker_status.source_load,
                 topology: worker_status.topology.clone(),
+                // TODO: store replica_key in the CRD so Kubernetes can list ready replicas.
+                replica_key: String::new(),
                 artifact_source: worker_status
                     .artifact_source
                     .clone()
@@ -622,6 +624,8 @@ impl MetadataBackend for KubernetesBackend {
                 accelerator,
                 source_load,
                 topology,
+                // TODO: store replica_key in the CRD so Kubernetes can list ready replicas.
+                replica_key: String::new(),
                 // The current CRD list shape does not round-trip
                 // SourceIdentity.extra_parameters.
                 training_step: None,

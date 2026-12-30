@@ -539,7 +539,7 @@ def _vllm_artifact_ready_fn(
     source_roots: tuple[ArtifactCacheRoot, ...],
     ctx: LoadContext,
 ):
-    return _artifact_lifecycle.artifact_ready_fn(
+    return _artifact_lifecycle.ArtifactReadiness(
         source_roots, ctx.artifact_ready_fn or (lambda: False)
     )
 

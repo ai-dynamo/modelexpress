@@ -167,7 +167,7 @@ spec:
           - >-
             exec "$(python3 -c 'import os,vllm; print(os.path.join(os.path.dirname(vllm.__file__), "vllm-rs"))')"
             serve ${MODEL_NAME} --host 0.0.0.0 --port 8000 --grpc-port 50051
-            --tensor-parallel-size 1 --enable-sleep-mode
+            --tensor-parallel-size 1
             --load-format modelexpress
             --weight-transfer-config '{"backend":"modelexpress"}'
             --gpu-memory-utilization 0.5 --max-model-len 512 --max-num-seqs 8
@@ -186,6 +186,7 @@ spec:
           - {name: VLLM_PLUGINS, value: modelexpress_rl}
           - {name: AWS_ENDPOINT_URL, value: "http://mx-s3-refit-seaweedfs:9000"}
           - {name: AWS_DEFAULT_REGION, value: us-east-1}
+          - {name: RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING, value: "0"}
           - {name: AWS_EC2_METADATA_DISABLED, value: "true"}
           - name: AWS_ACCESS_KEY_ID
             valueFrom:

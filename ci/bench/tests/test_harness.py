@@ -24,7 +24,7 @@ PORTABLE_ENV = {
     "default_paths": "both",
     "extra_worker_resources": {"vpc.amazonaws.com/efa": "1"},
     "worker_env": {"MX_NIXL_BACKEND": "LIBFABRIC"},
-    "peer_transfer_marker": "RDMA transfer complete:",
+    "peer_transfer_marker": "P2P transfer complete",
     "worker_node_selector": {"test.example/gpu": "accelerator"},
     "images": {
         "server": "registry.example/server@sha256:" + "a" * 64,
@@ -116,6 +116,14 @@ def test_rendered_workloads_share_profile_and_mount_all_runtime_code(
     assert (out / "worker-peer.yaml").exists() == (paths == "both")
     with pytest.raises(FileExistsError):
         render(model, out, model + "-test", paths)
+
+
+def test_renderer_defaults_to_current_transfer_marker(tmp_path):
+    environment = {k: v for k, v in PORTABLE_ENV.items() if k != "peer_transfer_marker"}
+    config = render(
+        "nemotron", tmp_path / "out", "nemotron-test", "s3", environment=environment
+    )
+    assert config["peer_transfer_marker"] == "P2P transfer complete"
 
 
 def test_renderer_rejects_unpinned_image(tmp_path, monkeypatch):
@@ -234,7 +242,7 @@ def saved_run(tmp_path):
             "[Worker 0] Model streamer weight loading complete\n"
             "[Worker 1] Model streamer weight loading complete\n"
             if role == "s3"
-            else "RDMA transfer complete: test\n"
+            else "P2P transfer complete (channel=auto): test\n"
         )
         (tmp_path / f"{role}-worker.log").write_text(log)
         (tmp_path / f"{role}-pod.json").write_text(

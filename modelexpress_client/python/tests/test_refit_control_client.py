@@ -171,13 +171,13 @@ def test_control_client_links_version_to_trainer_mesh():
     server.start()
     control = ModelExpressControlClient.connect(server_url=f"127.0.0.1:{port}")
     try:
-        version = control.create_weight_version(
+        version = control.create_full_tensor_version(
             model_name="test/model",
             idempotency_key="step-a",
-            payload_format=WeightPayloadFormat.FULL_TENSOR,
             trainer_mesh_id="mesh-a",
             version_number=7,
         )
+        assert version.payload_format is WeightPayloadFormat.FULL_TENSOR
         fetched = control.get_weight_version(version.version_id)
         assert control.list_weight_versions(model_name="test/model", trainer_mesh_id="mesh-a") == [version]
         assert control.list_weight_versions(model_name="other/model") == []

@@ -123,7 +123,6 @@ spec:
   - name: Frontend
     type: frontend
     replicas: 1
-    runtimeVersionOverride: "1.5.0"
     podTemplate:
       metadata:
         labels: {app: vime-delta-refit}
@@ -133,7 +132,7 @@ spec:
         - {name: nvcr-imagepullsecret}
         containers:
         - name: main
-          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend-nightly:20260909-c3e05f0
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.5.1
           env:
           - {name: DYN_ENABLE_RL, value: "true"}
           ports:
@@ -176,6 +175,7 @@ spec:
           - {name: VLLM_PLUGINS, value: modelexpress_rl}
           - {name: AWS_ENDPOINT_URL, value: "http://vime-delta-refit-seaweedfs:9000"}
           - {name: AWS_DEFAULT_REGION, value: us-east-1}
+          - {name: RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING, value: "0"}
           - {name: AWS_EC2_METADATA_DISABLED, value: "true"}
           - name: AWS_ACCESS_KEY_ID
             valueFrom:

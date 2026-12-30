@@ -175,6 +175,7 @@ mod tests {
                 accelerator: "cuda".into(),
                 source_load: None,
                 topology: Default::default(),
+                replica_key: String::new(),
                 training_step: None,
                 layout_signature: None,
             }])
@@ -209,6 +210,7 @@ mod tests {
                 accelerator: "cuda".into(),
                 source_load: None,
                 topology: Default::default(),
+                replica_key: String::new(),
                 training_step: None,
                 layout_signature: None,
             }])
@@ -235,6 +237,7 @@ mod tests {
             accelerator: "cuda".into(),
             source_load: None,
             topology: Default::default(),
+            replica_key: String::new(),
             training_step: None,
             layout_signature: None,
         }
@@ -312,6 +315,7 @@ mod tests {
                 accelerator: "cuda".into(),
                 source_load: None,
                 topology: Default::default(),
+                replica_key: String::new(),
                 training_step: None,
                 layout_signature: None,
             }])

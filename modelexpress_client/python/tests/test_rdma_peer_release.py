@@ -37,6 +37,7 @@ def _descriptor(name="w0", mem_type=p2p_pb2.TENSOR_MEMORY_TYPE_VRAM):
 
 def _manager():
     mgr = MagicMock()
+    mgr.retains_source_read.return_value = False
     mgr.receive_from_source.return_value = (128, 1, 0.01)
     mgr.add_remote_agent.return_value = BLOB_AGENT
     mgr.remove_remote_agent.return_value = True
@@ -51,6 +52,7 @@ def _ctx(manager):
     adapter = MagicMock()
     adapter.requires_exact_tensor_catalog.return_value = False
     return SimpleNamespace(
+        p2p_state=None,
         global_rank=0,
         worker_rank=0,
         worker_id="target-0",
@@ -102,13 +104,13 @@ def _receive(manager, p2p=True, ctx=None, leased=True, register=None):
             return None
 
     with (
-        patch("modelexpress.load_strategy.rdma_strategy.register_tensors", side_effect=register),
+        patch("modelexpress.load_strategy.nixl_p2p_strategy.register_tensors", side_effect=register),
         patch(
             "modelexpress.metadata.worker_server.prepare_tensor_read",
             return_value=(_Lease(), 0),
         ) as prepare_read,
         patch(
-            "modelexpress.load_strategy.rdma_strategy.worker_tensor_descriptors",
+            "modelexpress.load_strategy.nixl_p2p_strategy.worker_tensor_descriptors",
             return_value=[_descriptor()],
         ),
     ):
@@ -200,6 +202,44 @@ class TestReleaseOnTheLoadPath:
 
 
 class TestReleaseOnFailure:
+    @pytest.mark.parametrize("p2p", [False, True])
+    def test_pending_read_keeps_source_connection_and_lease(self, p2p):
+        mgr = _manager()
+        mgr.receive_cleanup_pending = True
+        mgr.retains_source_read.return_value = True
+        mgr.receive_from_source.side_effect = TimeoutError("Transfer timed out")
+        mgr._tensor_lease_release = MagicMock()
+
+        with pytest.raises(SourceTransferError):
+            _receive(mgr, p2p=p2p)
+
+        mgr.remove_remote_agent.assert_not_called()
+        mgr._tensor_lease_release.assert_not_called()
+        if p2p:
+            release = mgr.receive_from_source.call_args.kwargs["release_source"]
+            release()
+            mgr._tensor_lease_release.assert_called_once()
+
+    def test_older_pending_read_does_not_retain_new_source_lease(self):
+        from modelexpress.nixl_transfer import NixlTransferManager, _PendingWeightRead
+
+        mgr = _manager()
+        old_release = MagicMock()
+        pending = NixlTransferManager("target", 0, accelerator_backend=MagicMock())
+        pending._agent = MagicMock()
+        pending._pending_weight_read = _PendingWeightRead({}, release_source=old_release)
+        mgr.receive_cleanup_pending = True
+        mgr.receive_from_source.side_effect = pending.receive_from_source
+        mgr.retains_source_read.side_effect = pending.retains_source_read
+        mgr._tensor_lease_release = MagicMock()
+
+        with pytest.raises(SourceTransferError, match="Previous model READ"):
+            _receive(mgr)
+
+        mgr._tensor_lease_release.assert_called_once()
+        old_release.assert_not_called()
+        assert pending.retains_source_read(old_release)
+
     def test_a_failed_transfer_still_releases_the_source(self):
         """The wedged-source case. A reader that times out and moves to the next
         candidate must not leave connection state behind on the way out."""
@@ -297,7 +337,7 @@ def test_donor_preparation_precedes_registration(p2p):
         lambda result, tensors: events.append(("prepare", [t.name for t in tensors]))
     )
     _receive(manager, p2p=p2p, ctx=ctx,
-             register=lambda *args: events.append(("register", None)))
+             register=lambda *args, **kwargs: events.append(("register", None)))
     assert events == [("prepare", ["w0"]), ("register", None)]
 
 
@@ -321,7 +361,7 @@ def test_draft_preparation_uses_model_names_before_namespaced_registration():
     desc = _descriptor(name)
     with patch(__name__ + "._descriptor", return_value=desc):
         _receive(manager, ctx=ctx,
-                 register=lambda *args: ctx.tensors.update({name: object()}))
+                 register=lambda *args, **kwargs: ctx.tensors.update({name: object()}))
     args = ctx.adapter.prepare_rdma_target_from_manifest.call_args.args
     assert [t.name for t in args[1]] == ["w0"]
     assert manager.receive_from_source.call_args.kwargs["source_tensors"][0].name == name

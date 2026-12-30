@@ -1,0 +1,54 @@
+--- a/src/prime_rl/transports/weights/modelexpress.py
++++ b/src/prime_rl/transports/weights/modelexpress.py
+@@ -134,5 +134,10 @@
+         offered = broadcast_bytes(offered.encode() if offered is not None else None).decode()
+         version = WeightVersionRef(offered)
++        started = time.perf_counter()
+         self._trainer.publish_version(version=version)
++        elapsed = time.perf_counter() - started
++        with open("/tmp/mx-publication.jsonl", "a") as f:
++            print(json.dumps(dict(step=step, uid=offered, publish_s=elapsed,
++                                  gpu=str(torch.cuda.get_device_properties(0).uuid))), file=f)
+
+         # Installation acknowledgment is a PrimeRL outcome, not MX retirement.
+--- a/src/prime_rl/orchestrator/watcher.py
++++ b/src/prime_rl/orchestrator/watcher.py
+@@ -6,4 +6,5 @@
+
+ import asyncio
++import json
+ import time
+ from collections.abc import Awaitable, Callable
+@@ -123,4 +124,6 @@
+             await self.receiver.receive(next_step)
+             self.last_update_weights_time = time.perf_counter() - t1
++            with open("/tmp/mx-watcher.jsonl", "a") as f:
++                print(json.dumps(dict(step=next_step, inference_update_s=self.last_update_weights_time)), file=f)
+             self.update_count += 1
+             self.policy.version = next_step
+--- a/src/prime_rl/inference/vllm/worker/modelexpress.py
++++ b/src/prime_rl/inference/vllm/worker/modelexpress.py
+@@ -2,4 +2,5 @@
+
+ import atexit
++import json
+ import os
+ import uuid
+@@ -120,7 +121,16 @@
+             raise ValueError("modelexpress requires version_uid")
+         version = WeightVersionRef(version_uid)
++        torch.cuda.reset_peak_memory_stats(self.device)
++        if not hasattr(self, "_ci_baseline"):
++            self._ci_baseline = torch.cuda.memory_allocated(self.device)
+         staged = self._generator.stage_weight(version=version)
+         try:
+-            self._generator.apply_weight(staged)
++            metrics = self._generator.apply_weight(staged)
++            extra = torch.cuda.max_memory_allocated(self.device) - self._ci_baseline
++            with open("/tmp/mx-apply.jsonl", "a") as f:
++                print(json.dumps(dict(uid=version_uid, extra_allocated_bytes=extra,
++                                      gpu=str(torch.cuda.get_device_properties(self.device).uuid),
++                                      streaming_apply_s=metrics.get("streaming_apply_s"),
++                                      wire_s=metrics.get("wire_s"))), file=f)
+         finally:
+             staged.release()

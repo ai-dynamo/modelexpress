@@ -19,6 +19,9 @@ import bisect
 import ipaddress
 import logging
 import os
+import threading
+from contextlib import contextmanager
+from typing import Literal
 import socket
 import time
 from collections.abc import Callable, Iterable
@@ -27,15 +30,13 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from . import envs
-from . import p2p_pb2
-from . import ucx_utils
-from .metrics import metrics as transfer_metrics
-from ._nixl import load_nixl_api
+from . import envs, p2p_pb2, ucx_utils
+from ._nixl import load_nixl_api, require_ephemeral_listener
 from .accelerators import (
     AcceleratorBackend,
     CudaAcceleratorBackend,
 )
+from .metrics import metrics as transfer_metrics
 from .types import ManifestMismatchError, TensorDescriptor
 
 if TYPE_CHECKING:
@@ -46,10 +47,12 @@ logger = logging.getLogger("modelexpress.nixl_transfer")
 NIXL_AVAILABLE = False
 NixlAgent = None
 nixl_agent_config = None
+_NIXL_NOT_POSTED_ERRORS: tuple[type[Exception], ...] = ()
 _nixl_api = load_nixl_api()
 if _nixl_api is not None:
     NixlAgent = _nixl_api.nixl_agent
     nixl_agent_config = _nixl_api.nixl_agent_config
+    _NIXL_NOT_POSTED_ERRORS = (_nixl_api.nixlBind.nixlNotPostedError,)
     NIXL_AVAILABLE = True
 
 
@@ -63,6 +66,10 @@ NIXL_MEM_TYPES = (NIXL_VRAM_MEM_TYPE, NIXL_DRAM_MEM_TYPE)
 _TENSOR_MEM_TYPES = frozenset(
     {p2p_pb2.TENSOR_MEMORY_TYPE_VRAM, p2p_pb2.TENSOR_MEMORY_TYPE_DRAM}
 )
+
+
+class DeviceSynchronizationError(RuntimeError):
+    """The local accelerator failed to synchronize after a completed READ."""
 
 
 def _resolve_metadata_host(host: str, port: int) -> str:
@@ -93,9 +100,17 @@ def _resolve_metadata_host(host: str, port: int) -> str:
     raise RuntimeError(f"No IPv4 or IPv6 address found for NIXL metadata host {host!r}")
 
 
-def is_nixl_available() -> bool:
-    """Check if NIXL is available."""
-    return NIXL_AVAILABLE
+def is_nixl_available(*, ephemeral_listener: bool = False) -> bool:
+    """Check NIXL availability and, when requested, random-port listener support."""
+    if not NIXL_AVAILABLE:
+        return False
+    if ephemeral_listener:
+        try:
+            require_ephemeral_listener(_nixl_api)
+        except RuntimeError as error:
+            logger.info("Skipping NIXL ephemeral receiver: %s", error)
+            return False
+    return True
 
 
 def _resolve_nixl_backend() -> str:
@@ -131,6 +146,10 @@ def _pool_reg_enabled() -> bool:
     return envs.MX_POOL_REG
 
 
+class ReadPreparationError(RuntimeError):
+    """NIXL failed to prepare a READ before calling transfer()."""
+
+
 @dataclass
 class PostedRead:
     """A batched RDMA READ that has been posted but not yet waited on.
@@ -147,9 +166,45 @@ class PostedRead:
     posted_at: float = field(default_factory=time.perf_counter)
 
 
+@dataclass
+class _PendingWeightRead:
+    tensors: dict[str, torch.Tensor]
+    handles: list[Any] = field(default_factory=list)
+    descriptors: list[Any] = field(default_factory=list)
+    submitted: int = 0
+    completed: bool = False
+    release_source: Callable[[], None] | None = None
+
+
 def _has_memory_range(size: int, addr: int) -> bool:
     """True when a tensor owns allocated bytes that can be registered and read."""
     return size > 0 and addr != 0
+
+
+def _outermost_descriptors(
+    descriptors: list[TensorDescriptor],
+) -> list[TensorDescriptor]:
+    """Descriptors whose range is not inside another descriptor's range.
+
+    Tied weights and views reach per-tensor registration as several names for
+    the same bytes. NIXL rejects agent metadata that describes one region more
+    than once, so only the outermost range of each nested group is registered;
+    a contained tensor is still reachable through it. Exact duplicates keep the
+    first entry. Partially overlapping ranges are both kept. Input order is
+    preserved.
+    """
+    keep: set[int] = set()
+    max_end = -1
+    order = sorted(
+        range(len(descriptors)),
+        key=lambda i: (descriptors[i].addr, -descriptors[i].size, i),
+    )
+    for i in order:
+        end = descriptors[i].addr + descriptors[i].size
+        if end > max_end:
+            keep.add(i)
+            max_end = end
+    return [d for i, d in enumerate(descriptors) if i in keep]
 
 
 def _spanning_descriptors(
@@ -170,6 +225,9 @@ def _spanning_descriptors(
     return spanning
 
 
+_UCX_INIT_LOCK = threading.Lock()
+
+
 class NixlTransferManager:
     """Manage one NIXL agent, registered memory, and RDMA operations.
 
@@ -188,6 +246,8 @@ class NixlTransferManager:
         device_id: int,
         listen_port: int | None = None,
         accelerator_backend: AcceleratorBackend | None = None,
+        *,
+        ucx_mode: Literal["auto", "tcp"] = "auto",
     ):
         self._agent_name = agent_name
         self._device_id = device_id
@@ -196,6 +256,11 @@ class NixlTransferManager:
 
         self._backend = _resolve_nixl_backend()
         self._backends = [self._backend]
+        if ucx_mode not in ("auto", "tcp"):
+            raise ValueError(f"Unknown UCX mode: {ucx_mode!r}")
+        if ucx_mode == "tcp" and self._backend != "UCX":
+            raise ValueError("TCP receive contexts require the UCX backend")
+        self._ucx_mode = ucx_mode
 
         self._agent: Any = None
         self._metadata: bytes = b""
@@ -225,6 +290,7 @@ class NixlTransferManager:
         # has been observed on a transfer this manager issued.
         self._data_plane_error: str | None = None
         self._atexit_registered = False
+        self._pending_weight_read: _PendingWeightRead | None = None
 
     @property
     def agent_name(self) -> str:
@@ -261,7 +327,40 @@ class NixlTransferManager:
         """Get tensor descriptors for registered tensors."""
         return self._tensor_descriptors
 
+    @property
+    def ucx_mode(self) -> str:
+        return self._ucx_mode
+
+    @contextmanager
+    def _ucx_environment(self):
+        keys = ("UCX_TLS", "UCX_NET_DEVICES") if self._ucx_mode == "tcp" else ("UCX_TLS",)
+        saved = {key: os.environ.get(key) for key in keys}
+        try:
+            if self._ucx_mode == "tcp":
+                os.environ["UCX_TLS"] = "tcp,cuda_copy"
+                os.environ["UCX_NET_DEVICES"] = "all"
+            else:
+                if envs.NIXL_UCX_TLS:
+                    os.environ["UCX_TLS"] = envs.NIXL_UCX_TLS
+                elif saved["UCX_TLS"] == "tcp":
+                    os.environ.pop("UCX_TLS", None)
+                ucx_utils.apply_nic_pin_for_device(self._device_id)
+            yield
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
     def initialize(self) -> None:
+        """Create this agent without exposing temporary UCX settings to other MX creators."""
+        with _UCX_INIT_LOCK:
+            if self._agent is None:
+                with self._ucx_environment():
+                    self._initialize()
+
+    def _initialize(self) -> None:
         """Initialize the NIXL agent.
 
         Temporarily overrides UCX_TLS to allow NIXL's UCX context to
@@ -288,25 +387,10 @@ class NixlTransferManager:
         if self._agent is not None:
             return
 
+        if self._listen_port == 0:
+            require_ephemeral_listener(_nixl_api)
+
         self._accelerator_backend.set_device(self._device_id)
-
-        # Let UCX auto-detect transports (RoCE, TCP, etc).
-        # OMPI_MCA_pml=ob1 keeps MPI on TCP independently.
-        # Only override UCX_TLS if explicitly set to "tcp" (legacy compat).
-        saved_ucx_tls = envs.UCX_TLS
-        nixl_ucx_tls = envs.NIXL_UCX_TLS
-        if nixl_ucx_tls:
-            os.environ["UCX_TLS"] = nixl_ucx_tls
-            logger.info(f"NIXL UCX_TLS override: {nixl_ucx_tls} (was: {saved_ucx_tls})")
-        elif saved_ucx_tls == "tcp":
-            os.environ.pop("UCX_TLS", None)
-            logger.info("NIXL: removed UCX_TLS=tcp for auto-detection")
-
-        # Optional per-rank NIC pinning, set permanently for the worker's
-        # lifetime so any subsequently-created UCP contexts also pin.
-        # No-op unless MX_RDMA_NIC_PIN is set. See ucx_utils for full env
-        # semantics and the topology probe.
-        ucx_utils.apply_nic_pin_for_device(self._device_id)
 
         # Opt-in UCX_MEM_EVENTS=n (MX_UCX_DISABLE_MEM_EVENTS): off by
         # default. This is process-wide, not scoped to this agent - UCX's
@@ -331,36 +415,39 @@ class NixlTransferManager:
                 "invalidation)"
             )
 
-        try:
-            if self._listen_port is not None and nixl_agent_config:
-                config = nixl_agent_config(
-                    backends=self._backends,
-                    enable_listen_thread=True,
-                    listen_port=self._listen_port,
-                )
-                logger.info(f"NIXL listen thread enabled on port {self._listen_port}")
-            elif nixl_agent_config:
-                config = nixl_agent_config(backends=self._backends)
-            else:
-                config = None
-            self._agent = NixlAgent(self._agent_name, config)
-            self._register_atexit()
-            logger.info(
-                f"NIXL agent '{self._agent_name}' created on device "
-                f"{self._device_id} (backend={self._backend})"
+        if self._listen_port is not None and nixl_agent_config:
+            config = nixl_agent_config(
+                backends=self._backends,
+                enable_listen_thread=True,
+                listen_port=self._listen_port,
             )
-        finally:
-            if saved_ucx_tls is not None:
-                os.environ["UCX_TLS"] = saved_ucx_tls
-            elif envs.is_set("UCX_TLS"):
-                os.environ.pop("UCX_TLS")
+            logger.info(f"NIXL listen thread enabled on port {self._listen_port}")
+        elif nixl_agent_config:
+            config = nixl_agent_config(backends=self._backends)
+        else:
+            config = None
+        self._agent = NixlAgent(self._agent_name, config)
+        self._register_atexit()
+        logger.info(
+            f"NIXL agent '{self._agent_name}' created on device "
+            f"{self._device_id} (backend={self._backend})"
+        )
 
     def _register_atexit(self) -> None:
         """Register manager-owned process teardown once."""
         if self._atexit_registered:
             return
-        atexit.register(self.shutdown)
+        atexit.register(self._shutdown_at_exit)
         self._atexit_registered = True
+
+    def _shutdown_at_exit(self) -> None:
+        self._atexit_registered = False
+        try:
+            self.shutdown()
+        except Exception as exc:
+            if not self.receive_cleanup_pending:
+                raise
+            logger.warning("Model READ cleanup incomplete at process exit: %s", exc)
 
     def _build_tensor_descriptors(
         self, tensors: dict[str, torch.Tensor]
@@ -423,7 +510,7 @@ class NixlTransferManager:
         return self._accelerator_backend.nixl_mem_type
 
     def _register_dram_descriptors(self, descriptors: list[TensorDescriptor]) -> Any:
-        """Register host-memory tensors as NIXL DRAM, one region per tensor."""
+        """Register host-memory tensors as NIXL DRAM, one region per outermost range."""
         not_dram = [
             d.name for d in descriptors if d.mem_type != p2p_pb2.TENSOR_MEMORY_TYPE_DRAM
         ]
@@ -485,12 +572,7 @@ class NixlTransferManager:
             if _has_memory_range(descriptor.size, descriptor.addr)
             and descriptor.mem_type == p2p_pb2.TENSOR_MEMORY_TYPE_DRAM
         ]
-        vram_names = {descriptor.name for descriptor in vram_descriptors}
-        vram_tensors = [
-            tensor
-            for name, tensor in self._tensors.items()
-            if name in vram_names
-        ]
+        vram_tensors = [self._tensors[d.name] for d in vram_descriptors]
 
         # Phase 1: Discover CUDA allocation boundaries (if pool reg enabled)
         alloc_discovery_start = time.perf_counter()
@@ -549,25 +631,30 @@ class NixlTransferManager:
                 (base, base + size) for base, size in allocations
             ]
         elif vram_tensors:
+            outermost = _outermost_descriptors(vram_descriptors)
             self._registered_memory.append(
                 self._agent.register_memory(
-                    vram_tensors, backends=self._backends
+                    [self._tensors[d.name] for d in outermost],
+                    backends=self._backends,
                 )
             )
-            reg_count = len(vram_tensors)
+            reg_count = len(outermost)
             self._base_registration_ranges = [
-                (d.addr, d.addr + d.size) for d in vram_descriptors
+                (d.addr, d.addr + d.size) for d in outermost
             ]
         else:
             reg_count = 0
             self._base_registration_ranges = []
+        dram_reg_count = 0
         if dram_descriptors:
+            dram_outermost = _outermost_descriptors(dram_descriptors)
             self._registered_memory.append(
-                self._register_dram_descriptors(dram_descriptors)
+                self._register_dram_descriptors(dram_outermost)
             )
-            reg_count += len(dram_descriptors)
+            dram_reg_count = len(dram_outermost)
+            reg_count += dram_reg_count
             self._base_registration_ranges += [
-                (d.addr, d.addr + d.size) for d in dram_descriptors
+                (d.addr, d.addr + d.size) for d in dram_outermost
             ]
         nixl_reg_time = time.perf_counter() - nixl_reg_start
 
@@ -590,7 +677,7 @@ class NixlTransferManager:
         )
         logger.info(
             f"Registered {reg_count} regions "
-            f"({reg_count - len(dram_descriptors)} VRAM, {len(dram_descriptors)} DRAM) "
+            f"({reg_count - dram_reg_count} VRAM, {dram_reg_count} DRAM) "
             f"from {len(tensor_descriptors)} tensors "
             f"({reduction:.1f}% reduction), {total_bytes / 1e9:.2f} GB total"
         )
@@ -757,6 +844,7 @@ class NixlTransferManager:
         """
         if self._agent is None:
             raise RuntimeError("NIXL agent not initialized")
+        self._cleanup_weight_read()
         removed = {name for name in names if name in self._appended_registrations}
         if not removed:
             return
@@ -824,6 +912,9 @@ class NixlTransferManager:
         """
         if self._agent is None:
             raise RuntimeError("NIXL agent not initialized")
+
+        if self._ucx_mode == "tcp":
+            return self.register_tensors(tensors, force_per_tensor=True)
 
         tensor_descriptors = self._build_tensor_descriptors(tensors)
 
@@ -913,12 +1004,14 @@ class NixlTransferManager:
             )
         )
         self._base_registration_ranges = [(base, base + used)]
+        dram_outermost = []
         if dram_descriptors:
+            dram_outermost = _outermost_descriptors(dram_descriptors)
             self._registered_memory.append(
-                self._register_dram_descriptors(dram_descriptors)
+                self._register_dram_descriptors(dram_outermost)
             )
             self._base_registration_ranges += [
-                (d.addr, d.addr + d.size) for d in dram_descriptors
+                (d.addr, d.addr + d.size) for d in dram_outermost
             ]
         nixl_reg_time = time.perf_counter() - nixl_reg_start
 
@@ -931,11 +1024,11 @@ class NixlTransferManager:
         logger.info(
             f"[TIMING] register_arena: {nixl_reg_time + metadata_time:.3f}s total "
             f"(nixl_register={nixl_reg_time:.3f}s "
-            f"[1 arena region, {used / 1e9:.2f} GB, {len(dram_descriptors)} DRAM], "
+            f"[1 arena region, {used / 1e9:.2f} GB, {len(dram_outermost)} DRAM], "
             f"get_metadata={metadata_time:.3f}s [{len(self._metadata)} bytes])"
         )
         logger.info(
-            f"Registered arena as 1 region ({len(dram_descriptors)} DRAM regions "
+            f"Registered arena as 1 region ({len(dram_outermost)} DRAM regions "
             f"beside it) from {len(tensor_descriptors)} tensors "
             f"({reduction:.1f}% reduction), {total_bytes / 1e9:.2f} GB live in "
             f"{used / 1e9:.2f} GB arena bump range"
@@ -1000,6 +1093,8 @@ class NixlTransferManager:
         handles: list,
         timeout_seconds: float | None,
         label: str,
+        *,
+        poll_before_timeout: bool = False,
     ) -> None:
         """Poll several NIXL handles until all complete or one fails.
 
@@ -1018,7 +1113,8 @@ class NixlTransferManager:
         wait_start = time.perf_counter()
         while pending:
             if (
-                timeout_seconds is not None
+                not poll_before_timeout
+                and timeout_seconds is not None
                 and time.perf_counter() - wait_start >= timeout_seconds
             ):
                 self._data_plane_error = (
@@ -1030,6 +1126,7 @@ class NixlTransferManager:
                 raise TimeoutError(
                     f"{label} timed out with {len(pending)} transfer(s) outstanding"
                 )
+            poll_before_timeout = False
             still_pending = []
             for handle in pending:
                 status = self._agent.check_xfer_state(handle)
@@ -1143,6 +1240,19 @@ class NixlTransferManager:
         self._remote_agents.setdefault(remote_agent_name, None)
         return remote_agent_name
 
+    def send_local_metadata(self, host: str, port: int) -> None:
+        """Advertise this agent to an existing NIXL metadata listener."""
+        self._agent.send_local_metadata(ip_addr=_resolve_metadata_host(host, port), port=port)
+
+    def has_remote_metadata(self, agent_name: str) -> bool:
+        return self._agent.check_remote_metadata(agent_name)
+
+    def send_notification(self, agent_name: str, message: bytes) -> None:
+        self._agent.send_notif(agent_name, message)
+
+    def receive_notifications(self) -> dict[str, list[bytes]]:
+        return self._agent.get_new_notifs(backends=self._backends)
+
     def remove_remote_agent(self, remote_agent_name: str) -> bool:
         """Disconnect from a remote agent and drop its cached metadata.
 
@@ -1159,7 +1269,7 @@ class NixlTransferManager:
             return False
         try:
             self._agent.remove_remote_agent(remote_agent_name)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - best-effort peer teardown
             # NOT_FOUND is expected if the peer was already invalidated, e.g. it
             # sent us NIXLCOMM:INVL on its way out.
             logger.warning(
@@ -1194,6 +1304,7 @@ class NixlTransferManager:
         require_exact_match: bool = False,
         destination_tensors: dict[str, torch.Tensor] | None = None,
         on_transfer_start: Callable[[], None] | None = None,
+        release_source: Callable[[], None] | None = None,
     ) -> tuple[int, int, float]:
         """
         Receive weights from a remote source via NIXL RDMA.
@@ -1223,6 +1334,8 @@ class NixlTransferManager:
                 name matching. Defaults to the most recently registered catalog.
             on_transfer_start: Optional callback invoked immediately before the
                 NIXL transfer is submitted.
+            release_source: Retain this source lease if READ cleanup is pending;
+                release it only after the outstanding requests can be freed.
 
         Returns:
             Tuple of (total_bytes, total_tensors, duration)
@@ -1238,6 +1351,9 @@ class NixlTransferManager:
         """
         if self._agent is None:
             raise RuntimeError("NIXL agent not initialized")
+
+        if self.receive_cleanup_pending:
+            raise RuntimeError("Previous model READ cleanup is still pending")
 
         start_time = time.perf_counter()
         self._accelerator_backend.set_device(self._device_id)
@@ -1395,7 +1511,10 @@ class NixlTransferManager:
         # Prepare every group before starting any transfer, so a preparation
         # failure leaves local memory untouched and on_transfer_start unfired.
         prep_start = time.perf_counter()
-        handles = []
+        pending = _PendingWeightRead(local_tensors)
+        self._pending_weight_read = pending
+        handles = pending.handles
+        transfer_failed = False
         try:
             for (remote_mem_type, local_mem_type), (
                 remote_descs,
@@ -1407,12 +1526,14 @@ class NixlTransferManager:
                     mem_type=self._nixl_mem_type_name(remote_mem_type),
                     backends=self._backends,
                 )
+                pending.descriptors.append(src_prepped)
                 dst_prepped = self._agent.prep_xfer_dlist(
                     agent_name="",
                     xfer_list=local_descs,
                     mem_type=self._nixl_mem_type_name(local_mem_type),
                     backends=self._backends,
                 )
+                pending.descriptors.append(dst_prepped)
                 indices = list(range(len(remote_descs)))
                 handles.append(
                     self._agent.make_prepped_xfer(
@@ -1432,15 +1553,31 @@ class NixlTransferManager:
             if on_transfer_start is not None:
                 on_transfer_start()
             for handle in handles:
+                # Submission can raise after posting only part of a request.
+                pending.submitted += 1
                 self._agent.transfer(handle)
             self._wait_for_xfers(handles, timeout_seconds, "Transfer")
+            pending.completed = True
+        except BaseException:
+            transfer_failed = True
+            raise
         finally:
-            for handle in handles:
-                self._release_xfer_handle(handle)
+            try:
+                self._cleanup_weight_read()
+            except Exception as error:
+                pending.release_source = release_source
+                self._register_atexit()
+                self._data_plane_error = f"Model READ cleanup failed: {error}"
+                if not transfer_failed:
+                    raise
+                logger.warning(self._data_plane_error)
 
         # CRITICAL: Synchronize the device to ensure RDMA writes are visible.
         # GPUDirect RDMA writes bypass torch streams, so we must sync.
-        self._accelerator_backend.synchronize(self._device_id)
+        try:
+            self._accelerator_backend.synchronize(self._device_id)
+        except Exception as error:
+            raise DeviceSynchronizationError(str(error)) from error
 
         duration = time.perf_counter() - start_time
         bandwidth_gbps = (total_bytes * 8) / (duration * 1e9) if duration > 0 else 0.0
@@ -1541,7 +1678,6 @@ class NixlTransferManager:
             )
 
         posted_at = time.perf_counter()
-        handle = None
         try:
             src_prepped = self._agent.prep_xfer_dlist(
                 agent_name=remote_agent_name,
@@ -1564,12 +1700,13 @@ class NixlTransferManager:
                 remote_indices=indices,
                 backends=self._backends,
             )
+        except Exception as exc:
+            raise ReadPreparationError(str(exc)) from exc
+        try:
             self._agent.transfer(handle)
         except Exception:
-            # Nothing is in flight for this batch, so drop its handle here rather
-            # than handing a dead batch to await_read_batches.
-            if handle is not None:
-                self._release_xfer_handle(handle)
+            # A submission error does not prove DMA stopped.
+            self._release_xfer_handle(handle)
             raise
 
         return PostedRead(
@@ -1616,6 +1753,8 @@ class NixlTransferManager:
                 [p.handle for p in batches],
                 timeout_seconds,
                 "NIXL reshard READ batch",
+                # Prefetched reads may have completed while the caller was busy.
+                poll_before_timeout=True,
             )
         finally:
             for batch in batches:
@@ -1739,10 +1878,51 @@ class NixlTransferManager:
         """Last data-plane failure observed on a transfer, or None."""
         return self._data_plane_error
 
+    @property
+    def receive_cleanup_pending(self) -> bool:
+        return self._pending_weight_read is not None
+
+    def retains_source_read(self, release_source: Callable[[], None]) -> bool:
+        pending = self._pending_weight_read
+        return pending is not None and pending.release_source == release_source
+
+    def _cleanup_weight_read(self) -> None:
+        pending = self._pending_weight_read
+        if pending is None:
+            return
+        while pending.handles:
+            handle = pending.handles[0]
+            if not pending.completed and pending.submitted:
+                try:
+                    state = self._agent.check_xfer_state(handle)
+                except _NIXL_NOT_POSTED_ERRORS:
+                    pass
+                else:
+                    # NIXL latches ERR; it does not prove all UCX writes stopped.
+                    if state in ("ERR", "ERROR", "FAIL"):
+                        raise RuntimeError(
+                            "Model READ cleanup cannot confirm completion after "
+                            f"{state}; resources retained until process exit"
+                        )
+                    if state not in ("DONE", "SUCCESS"):
+                        raise RuntimeError(f"Model READ cleanup is incomplete: {state}")
+            self._agent.release_xfer_handle(handle)
+            pending.handles.pop(0)
+            pending.submitted = max(0, pending.submitted - 1)
+        self._pending_weight_read = None
+        if pending.release_source is not None:
+            try:
+                pending.release_source()
+            except Exception:
+                logger.warning(
+                    "Failed to release completed model READ source lease", exc_info=True,
+                )
+
     def shutdown(self) -> None:
         """Disconnect remote agents before releasing local NIXL resources."""
+        self._cleanup_weight_read()
         if self._atexit_registered:
-            atexit.unregister(self.shutdown)
+            atexit.unregister(self._shutdown_at_exit)
             self._atexit_registered = False
         disconnected = self.disconnect_remote_agents()
         if self._agent is not None:
