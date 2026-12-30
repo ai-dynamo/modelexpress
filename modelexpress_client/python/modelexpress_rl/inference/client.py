@@ -216,7 +216,9 @@ class StagedWeightHandle:
     def _installation_failed(self) -> bool:
         if self._update is None:
             return False
-        return self._update.installation_started and not self._update.applied
+        return not self._update.applied and (
+            self._update.installation_started or self._update.preflight_rejected
+        )
 
     @property
     def is_streamed(self) -> bool:
@@ -530,7 +532,7 @@ class ModelExpressGeneratorClient:
                 with timing.active(staged._timing):
                     result = runtime.session.apply(staged._update)
             except BaseException:
-                if staged._installation_failed:
+                if staged._update.installation_started and not staged._update.applied:
                     self._engine_state = _EngineState.UNCERTAIN
                 elif not staged._update.applied and restore_version_id is not None:
                     try:

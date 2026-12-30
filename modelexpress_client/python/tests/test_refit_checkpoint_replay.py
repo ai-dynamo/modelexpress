@@ -13,7 +13,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 from modelexpress_rl import envs
-from modelexpress_rl.inference.engines.vllm.installer import _VllmInstaller
+from modelexpress_rl.inference.engines.vllm.layerwise import _LazyWeightLayerwiseInstaller
 from modelexpress_rl.inference.plan import PreparedCheckpointArtifact
 from modelexpress_rl.inference.receiver import PreparedCheckpoint
 from modelexpress_rl.refit.reshard.types import IncompleteRefit
@@ -41,7 +41,7 @@ def _make_case(tmp_path, monkeypatch):
     seed = tmp_path / "seed"
     seed.mkdir()
     save_file({"weight": torch.zeros(2, 2)}, seed / "model.safetensors")
-    target = _VllmInstaller(
+    target = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=config,
         model_config=SimpleNamespace(
@@ -247,7 +247,7 @@ def test_load_plan_skips_a_stale_tied_alias(tmp_path, monkeypatch, tied):
         },
         tied,
     )
-    target = _VllmInstaller(
+    target = _LazyWeightLayerwiseInstaller(
         model=model,
         vllm_config=SimpleNamespace(
             quant_config=None, load_config=SimpleNamespace(load_format="auto")

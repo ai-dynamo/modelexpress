@@ -117,7 +117,7 @@ def test_replay_scratch_analysis_is_reused_until_generation_changes(harness, mon
     assert analyze.call_count == cold_calls * 2
 
 
-def test_replay_rejects_oversized_write_before_native_setup(harness):
+def test_replay_rejects_sub_alignment_arena_before_native_setup(harness):
     h = harness
     h.capture.source_replay = True
     h.transfer._streaming = StreamingSettings(255)

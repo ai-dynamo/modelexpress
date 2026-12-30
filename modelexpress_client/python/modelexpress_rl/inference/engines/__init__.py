@@ -6,13 +6,16 @@
 from __future__ import annotations
 
 from ..adapter import GeneratorEngineContext
+from ..plan import WeightSource
 from ..runtime import EngineRuntime
 from .sglang import SglangGeneratorContext
 from .stage_only import StageOnlyGeneratorContext
 from .vllm import VllmGeneratorContext
 
 
-def _create_engine_runtime(engine_context: GeneratorEngineContext) -> EngineRuntime:
+def _create_engine_runtime(
+    engine_context: GeneratorEngineContext, *, source_order: tuple[WeightSource, ...]
+) -> EngineRuntime:
     """Expose engine-specific installation and target geometry."""
     if isinstance(engine_context, SglangGeneratorContext):
         from .sglang import _create_sglang_engine_runtime
@@ -21,7 +24,7 @@ def _create_engine_runtime(engine_context: GeneratorEngineContext) -> EngineRunt
     if isinstance(engine_context, VllmGeneratorContext):
         from .vllm import _create_vllm_engine_runtime
 
-        return _create_vllm_engine_runtime(engine_context)
+        return _create_vllm_engine_runtime(engine_context, source_order=source_order)
     if isinstance(engine_context, StageOnlyGeneratorContext):
         from .stage_only import _create_stage_only_engine_runtime
 

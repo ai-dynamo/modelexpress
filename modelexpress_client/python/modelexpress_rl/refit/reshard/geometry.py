@@ -674,25 +674,29 @@ class LazyWeight(torch.Tensor):
         dim = dim % (parts[0].dim() + 1)
         return cls._concatenate([part.unsqueeze(dim) for part in parts], dim)
 
+    def _copy_pieces(self, dest):
+        """Pair each published source view with its destination view."""
+        pieces = ((self, dest),)
+        if self._concat is not None:
+            pieces = self._concat.split(self._meta(), dest)
+            if pieces is None:
+                raise UnsupportedReshard(
+                    f"copy of concatenated sources on lazy {self._name!r} "
+                    "is not a view of each source"
+                )
+            pieces = tuple((self._child(view), target) for view, target in pieces)
+            if any(lazy._concat is not None for lazy, _ in pieces):
+                raise UnsupportedReshard(
+                    f"copy of concatenated sources on lazy {self._name!r} "
+                    "is not a view of each source"
+                )
+        return pieces
+
     @classmethod
     def _record_copy(cls, dest, src):
         """The recording sink: note where the slice lands; do NOT copy."""
-        pieces = ((src, dest),)
-        if src._concat is not None:
-            pieces = src._concat.split(src._meta(), dest)
-            if pieces is None:
-                raise UnsupportedReshard(
-                    f"copy of concatenated sources on lazy {src._name!r} "
-                    "is not a view of each source"
-                )
-            pieces = tuple((src._child(view), target) for view, target in pieces)
-            if any(lazy._concat is not None for lazy, _ in pieces):
-                raise UnsupportedReshard(
-                    f"copy of concatenated sources on lazy {src._name!r} "
-                    "is not a view of each source"
-                )
         rec = src._recorder
-        for lazy, target in pieces:
+        for lazy, target in src._copy_pieces(dest):
             destination = rec.resolve(target) if rec is not None else None
             if destination is not None:
                 rec.copies.append(

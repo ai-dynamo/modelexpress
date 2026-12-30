@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """FSDP/DTensor implementation of the trainer-engine adapter contract.
 
-Setup is one-time; the per-step source geometry is re-read from the state_dict
+Setup is one-time; the current local views are re-read from the state_dict
 the client passes each stage, so a trainer that re-materializes its state_dict
 (CPU offload, gathered state dict) still publishes the latest weights:
 
@@ -54,8 +54,9 @@ from modelexpress_rl.refit.reshard.verify import tensor_digest
 from .publisher import (
     WIRE_DTYPE,
     LocalTensorShard,
+    _ShardGeometryCache,
+    _capture_local_shards,
     build_fsdp_reshard_manifest,
-    capture_local_shards,
 )
 
 
@@ -88,6 +89,7 @@ class FSDPTrainerAdapter(TrainerEngineAdapter):
         self._bound_manifest: bytes | None = None
         self._initialized = False
         self._staging_mode: TrainerStagingMode | None = None
+        self._shard_geometry: _ShardGeometryCache = {}
         # name -> (global_shape, shard_offset, local_shape) fixed at initialize().
         self._expected_layout: dict[
             str, tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]
@@ -375,7 +377,7 @@ class FSDPTrainerAdapter(TrainerEngineAdapter):
                 raise ValueError(
                     f"wire dtype override requires a floating state_dict tensor: {name}"
                 )
-        shards = capture_local_shards(tensors)
+        shards = _capture_local_shards(tensors, self._shard_geometry)
         if not shards:
             raise ValueError("no local FSDP shards to publish")
         return shards

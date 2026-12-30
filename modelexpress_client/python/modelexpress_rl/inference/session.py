@@ -7,19 +7,22 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import grpc
-from modelexpress_rl.refit.timing import refit_span
+
 from modelexpress.adapter import StrategyRecoveryError
 from modelexpress.types import ManifestMismatchError
+from modelexpress_rl.refit.timing import refit_span
 
 from ..control import WeightVersion
 from ..train import WeightPayloadFormat
 from .plan import (
-    ResolvedSource,
     EngineInstaller,
+    PreparedStreamingTensors,
+    ResolvedSource,
+    ResolvedTrainerSource,
     SourceResolver,
     UpdateMethod,
     WeightSource,
@@ -41,6 +44,13 @@ class SessionUpdate:
     apply_result: Any = None
     released: bool = False
     installation_started: bool = False
+
+    @property
+    def preflight_rejected(self) -> bool:
+        return (
+            isinstance(self.prepared, PreparedStreamingTensors)
+            and self.prepared._preflight_rejected
+        )
 
     @property
     def metrics(self) -> dict[str, float]:
@@ -215,6 +225,20 @@ class WeightUpdateSession:
             return WeightUpdatePlan(version, source, method, self._installer)
         return None
 
+    def _candidate_sources(self, version, resolver):
+        """Share one lazy attempt budget across staging and deferred planning."""
+        candidates = iter(resolver.candidates(version))
+        only_source = None
+        for attempt in range(self._max_transfer_attempts):
+            try:
+                source = next(candidates)
+                only_source = source if attempt == 0 else None
+            except StopIteration:
+                if only_source is None or resolver.kind is WeightSource.GENERATOR:
+                    return
+                source = only_source
+            yield source
+
     def _prepare_candidates(
         self,
         version: WeightVersion,
@@ -223,18 +247,8 @@ class WeightUpdateSession:
     ) -> tuple[WeightUpdatePlan, Any]:
         last_error = None
         if resolver.supports(version):
-            candidates = iter(resolver.candidates(version))
-            seen = 0
-            only_source = None
-            for _ in range(self._max_transfer_attempts):
-                try:
-                    source = next(candidates)
-                    seen += 1
-                    only_source = source if seen == 1 else None
-                except StopIteration:
-                    if seen != 1 or resolver.kind is WeightSource.GENERATOR:
-                        break
-                    source = only_source
+            candidates = self._candidate_sources(version, resolver)
+            for source in candidates:
                 plan = self._plan(version, source)
                 if plan is None:
                     continue
@@ -246,6 +260,8 @@ class WeightUpdateSession:
                     type(plan.installer).__name__,
                 )
                 try:
+                    if isinstance(source, ResolvedTrainerSource):
+                        source = replace(source, _alternates=candidates)
                     prepared = plan.method.prepare(version=version, source=source)
                 except (grpc.RpcError, RuntimeError, ManifestMismatchError) as error:
                     plan.method.recover_preparation(error)
@@ -331,6 +347,8 @@ class WeightUpdateSession:
     def apply(self, update: SessionUpdate) -> Any:
         if update.released:
             raise RuntimeError("staged weight has already been released")
+        if update.preflight_rejected:
+            raise RuntimeError("preflight failed; stage a fresh transaction")
         primary_error: BaseException | None = None
         try:
             if update.applied:
@@ -359,6 +377,8 @@ class WeightUpdateSession:
             return update.apply_result
         except BaseException as error:
             primary_error = error
+            if update.preflight_rejected:
+                update.installation_started = False
             if not update.installation_started:
                 update.installation_started = (
                     update.plan.method.mutated_during_installation_context(

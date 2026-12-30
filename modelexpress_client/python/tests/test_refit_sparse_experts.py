@@ -9,7 +9,7 @@ import pytest
 import torch
 from modelexpress_rl.refit.reshard.types import IncompleteRefit
 from modelexpress_rl.inference.engines.vllm import inplace as inplace_module
-from modelexpress_rl.inference.engines.vllm import installer as installer_module
+from modelexpress_rl.inference.engines.vllm import layerwise as installer_module
 from modelexpress_rl.inference.engines.vllm import sparse_experts
 from modelexpress_rl.inference.engines.vllm.surgical import (
     checkpoint_module,

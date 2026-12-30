@@ -20,7 +20,7 @@ from safetensors.torch import load_file, save_file
 
 from modelexpress_rl.inference import receiver as receiver_module
 from modelexpress_rl.inference.engines.vllm import inplace as inplace_module
-from modelexpress_rl.inference.engines.vllm import installer as installer_module
+from modelexpress_rl.inference.engines.vllm import layerwise as installer_module
 from modelexpress_rl.inference.plan import PreparedCheckpointArtifact
 from modelexpress_rl.inference.receiver import PreparedCheckpoint
 from modelexpress_rl.inference.staging import (
@@ -1146,7 +1146,7 @@ def test_xor_into_handles_strided_live_tensors():
 
 
 def _installer():
-    return installer_module._VllmInstaller(
+    return installer_module._LazyWeightLayerwiseInstaller(
         model=torch.nn.Module(),
         vllm_config=SimpleNamespace(
             load_config=SimpleNamespace(load_format="modelexpress"), quant_config=None

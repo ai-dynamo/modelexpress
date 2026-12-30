@@ -1,0 +1,1363 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Compiled layer replay for staged and streaming vLLM weight updates.
+
+ModelExpress stages independent source slices and replays captured writes in order.
+One reload plan materializes each owner before its first write, invokes native
+post-load processing after its last dependency, and restores graph-bound storage.
+Native finalization handles deferred attention after every layer has arrived.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import logging
+import time
+from collections import OrderedDict
+from collections.abc import Callable, Mapping
+from contextlib import ExitStack, nullcontext, closing
+from dataclasses import dataclass
+from functools import cached_property
+from pathlib import Path
+from typing import TYPE_CHECKING
+from weakref import ref
+
+import torch
+from modelexpress import envs
+from modelexpress_rl.refit.reshard.geometry import (
+    capture_weights,
+    convert_source_weights,
+    overlapping_destination_groups,
+)
+from modelexpress_rl.refit.reshard.types import IncompleteRefit
+from modelexpress_rl.refit.timing import refit_span
+
+from modelexpress_rl import envs as rl_envs
+from modelexpress_rl.inference.staging import StagedDelta
+from modelexpress_rl.inference.engines.vllm.inplace import (
+    InPlaceInstaller,
+    InPlaceUnsupported,
+    Peers,
+    xor_into,
+    xor_restore,
+)
+from modelexpress_rl.inference.engines.vllm.surgical import (
+    changed_since,
+    module_groups,
+)
+from modelexpress_rl.inference.engines.vllm.stream_windows import (
+    layer_windows,
+    windowed_weights,
+)
+
+from modelexpress_rl.inference.engines.vllm.checkpoint_load_plan import (
+    checkpoint_loader,
+)
+from modelexpress_rl.inference.engines.vllm.install_plan import (
+    EngineInstallPlan,
+    SourceInstallPlan,
+    _EngineRuntimeBindings,
+    _InputOwner,
+    _InputSlot,
+    _is_deferred_attention_layer,
+    _tensor_geometry,
+)
+from modelexpress_rl.inference.plan import (
+    EngineCapabilities,
+    PreparedArtifact,
+    PreparedCheckpointArtifact,
+    PreparedEngineTensors,
+    PreparedRuntimeTensors,
+    PreparedStreamingTensors,
+    SourceReplayBatch,
+)
+from modelexpress_rl.inference.receiver import PreparedCheckpoint
+from modelexpress_rl.utils import index_checkpoint_tensors
+
+from ...methods.load_time_tensor import LoadTimeTensorNixlUpdateMethod
+from .installer import _VllmInstaller
+
+if TYPE_CHECKING:
+    from modelexpress_rl.inference.streaming_checkpoint import StreamedCheckpoint
+    from modelexpress_rl.refit.reshard.types import CaptureResult
+    from torch.nn import Module
+
+logger = logging.getLogger("modelexpress_rl.inference.engines.vllm.installer")
+_LAYERWISE_LOGGER = "vllm.model_executor.model_loader.reload.layerwise"
+
+
+class _UnloadedLayerFilter(logging.Filter):
+    """Count vLLM's per-layer warning for layers a delta leaves untouched."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.count = 0
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.msg == "%s: Failed to load weights":
+            self.count += 1
+            return False
+        return True
+
+
+_MODULE_GETATTRIBUTE = torch.nn.Module.__getattribute__
+_MODULE_GETATTR = torch.nn.Module.__getattr__
+_MODULE_GET_SUBMODULE = torch.nn.Module.get_submodule
+_MODULE_SETATTR = torch.nn.Module.__setattr__
+_MODULE_REGISTER_PARAMETER = torch.nn.Module.register_parameter
+
+
+def _runtime_tensor_layout(module):
+    return tuple(
+        (registry, name, _tensor_geometry(tensor))
+        for registry in ("_parameters", "_buffers")
+        for name, tensor in getattr(module, registry).items()
+        if tensor is not None
+    )
+
+
+def _validate_runtime_tensor_layout(path, module, layout):
+    for registry, name, geometry in layout:
+        tensor = getattr(module, registry).get(name)
+        if (
+            not isinstance(tensor, torch.Tensor)
+            or getattr(module, name, None) is not tensor
+            or _tensor_geometry(tensor) != geometry
+        ):
+            raise IncompleteRefit(
+                f"runtime tensor {path}.{name} disappeared or changed storage/geometry"
+            )
+
+
+@dataclass(frozen=True)
+class _AliasEdge:
+    path: str
+    parent: Module
+    name: str
+    child: Module
+
+
+@dataclass(frozen=True)
+class _ParameterAliases:
+    root: Module
+    owners: tuple[tuple[str, Module], ...]
+    edges: tuple[_AliasEdge, ...] | None
+    groups: tuple[tuple[tuple[Module, str], ...], ...]
+    ties: tuple[tuple[tuple[Module, str], ...], ...]
+    writers: tuple[tuple[Module, type], ...]
+    attributes: tuple[tuple[type, str], ...]
+
+    @cached_property
+    def by_owner(self):
+        """Share each complete tie group with every layer that can change it."""
+        modules = {"": self.root}
+        if self.edges is None:
+            return None
+        for edge in self.edges:
+            modules[edge.path] = edge.child
+        owners = iter(self.owners)
+        groups_by_owner = {}
+        for group in self.groups:
+            named = tuple((next(owners)[0], module, leaf) for module, leaf in group)
+            for module in dict.fromkeys(module for module, _ in group):
+                groups_by_owner.setdefault(module, []).append(named)
+        return {
+            module: _compile_parameter_aliases(self.root, groups, modules)
+            for module, groups in groups_by_owner.items()
+        }
+
+
+def _compile_parameter_aliases(model, groups, modules) -> _ParameterAliases:
+    groups = tuple(groups)
+    owners, edges, full_groups, ties, writers, attributes = [], {}, [], [], {}, {}
+    visited_paths = set()
+    complete_paths = modules.get("") is model
+    for group in groups:
+        if len(group) < 2:
+            continue
+        slots = {}
+        full_groups.append(tuple((module, leaf) for _, module, leaf in group))
+        for path, module, leaf in group:
+            owners.append((path, module))
+            if modules.get(path) is not module:
+                complete_paths = False
+            slots.setdefault((id(module), leaf), (module, leaf))
+            writers.setdefault(id(module), (module, type(module)))
+            attributes.setdefault((type(module), leaf), None)
+            pending = []
+            if (
+                type(path) is not str
+                or path.startswith(".")
+                or path.endswith(".")
+                or ".." in path
+            ):
+                parent_path = ""
+                for name in path.split(".") if path else ():
+                    child_path = f"{parent_path}.{name}" if parent_path else name
+                    pending.append((parent_path, name, child_path))
+                    parent_path = child_path
+                pending.reverse()
+            else:
+                child_path = path
+                while child_path and child_path not in visited_paths:
+                    parent_path, _, name = child_path.rpartition(".")
+                    pending.append((parent_path, name, child_path))
+                    child_path = parent_path
+            for parent_path, name, child_path in reversed(pending):
+                if parent_path not in modules or child_path not in modules:
+                    complete_paths = False
+                    break
+                parent, child = modules[parent_path], modules[child_path]
+                key = (id(parent), name)
+                edge = edges.get(key)
+                if edge is None:
+                    edges[key] = _AliasEdge(child_path, parent, name, child)
+                elif edge.child is not child:
+                    complete_paths = False
+                visited_paths.add(child_path)
+        if len(slots) > 1:
+            ties.append(tuple(slots.values()))
+    return _ParameterAliases(
+        model,
+        tuple(owners),
+        tuple(edges.values()) if complete_paths else None,
+        tuple(full_groups),
+        tuple(ties),
+        tuple(writers.values()),
+        tuple(attributes),
+    )
+
+
+def _has_descriptor(cls, name):
+    for base in cls.__mro__:
+        if name in base.__dict__:
+            return hasattr(type(base.__dict__[name]), "__get__")
+    return False
+
+
+def _standard_lookup_containers(attributes):
+    try:
+        return (
+            type(attributes.get("_parameters")) is dict
+            and type(attributes.get("_buffers")) is dict
+            and type(attributes.get("_modules")) is dict
+        )
+    except StopIteration as error:
+        # Preserve the failure classification used by preparation retries.
+        raise RuntimeError("generator raised StopIteration") from error
+
+
+def _standard_module_access(module, name, checked_classes, checked_attributes):
+    cls = type(module)
+    if cls not in checked_classes:
+        if (
+            cls.__getattribute__ is not _MODULE_GETATTRIBUTE
+            or getattr(cls, "__getattr__", None) is not _MODULE_GETATTR
+        ):
+            return False
+        checked_classes.add(cls)
+    key = (cls, name)
+    if key not in checked_attributes:
+        if _has_descriptor(cls, name):
+            return False
+        checked_attributes.add(key)
+    # Custom lookup containers can also make repeated attribute reads dynamic.
+    attributes = object.__getattribute__(module, "__dict__")
+    return _standard_lookup_containers(attributes)
+
+
+def _standard_parameter_writes(aliases: _ParameterAliases) -> bool:
+    from torch.nn.modules.module import _global_parameter_registration_hooks
+
+    if _global_parameter_registration_hooks:
+        return False
+    checked = set()
+    for module, cls in aliases.writers:
+        attributes = object.__getattribute__(module, "__dict__")
+        if (
+            type(module) is not cls
+            or "register_parameter" in attributes
+            or not _standard_lookup_containers(attributes)
+        ):
+            return False
+        if cls not in checked:
+            if (
+                cls.__setattr__ is not _MODULE_SETATTR
+                or cls.register_parameter is not _MODULE_REGISTER_PARAMETER
+                or cls.__getattribute__ is not _MODULE_GETATTRIBUTE
+                or getattr(cls, "__getattr__", None) is not _MODULE_GETATTR
+            ):
+                return False
+            checked.add(cls)
+    if any(_has_descriptor(cls, name) for cls, name in aliases.attributes):
+        return False
+    # Recheck ordinary registries without repeating custom truth callbacks.
+    hooks = torch.nn.modules.module._global_parameter_registration_hooks
+    if type(hooks) is dict or type(hooks) is OrderedDict:
+        return not hooks
+    return hooks is _global_parameter_registration_hooks
+
+
+def _reserve_runtime_buffer_slots(model: Module, layerwise_info) -> None:
+    """Keep late-created kernel buffers registered while PWAL runs again."""
+    for layer in model.modules():
+        info = layerwise_info.get(layer)
+        if info is None or info.kernel_tensors is None:
+            continue
+        _, buffers = info.kernel_tensors
+        for name, buffer in buffers.items():
+            if name in layer._buffers:
+                continue
+            if hasattr(layer, name):
+                raise IncompleteRefit(
+                    f"{type(layer).__name__}.{name} conflicts with a runtime buffer"
+                )
+            layer.register_buffer(name, buffer)
+
+
+_PENDING_FP8_INDEXER_WK = "_pending_indexer_wk_fp8"
+
+
+def _clear_pending_fp8_indexer_wk(model: Module) -> None:
+    pending = getattr(model, _PENDING_FP8_INDEXER_WK, None)
+    if pending:
+        logger.warning(
+            "Discarding stale FP8 indexer wk entries before reload: %s", sorted(pending)
+        )
+        pending.clear()
+
+
+def _require_no_pending_fp8_indexer_wk(model: Module) -> None:
+    pending = getattr(model, _PENDING_FP8_INDEXER_WK, None)
+    if pending:
+        raise IncompleteRefit(
+            f"FP8 indexer wk weight and scale pairs left pending after reload: {sorted(pending)}"
+        )
+
+
+def _tensor_parallel_peers() -> Peers | None:
+    """The tensor-parallel ranks of this pipeline stage, which share staged bytes."""
+    try:
+        from vllm.distributed.parallel_state import get_tp_group
+
+        group = get_tp_group()
+    except (ImportError, AssertionError):
+        return None
+    if group.world_size == 1:
+        return None
+
+    def agree(flags: torch.Tensor) -> torch.Tensor:
+        agreed = flags.clone()
+        torch.distributed.all_reduce(
+            agreed, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group
+        )
+        return agreed
+
+    return Peers(
+        group.rank_in_group,
+        group.world_size,
+        lambda tensor: group.all_gather(tensor, dim=0),
+        agree,
+    )
+
+
+class _LazyWeightLayerwiseInstaller(_VllmInstaller):
+    """Capture engine load geometry and run native vLLM installation.
+
+    Own the captured source plan and enter vLLM's graph-safe reload window. Delegate
+    ordered write progress and owner processing to the plan's execution, and bounded
+    batch lifetime to the streaming artifact. Preserve graph-bound storage while
+    vLLM performs its native post-load processing and finalization.
+    """
+
+    trainer_update_method = LoadTimeTensorNixlUpdateMethod
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        # Version whose checkpoint bytes the engine holds; None when unknown.
+        self._live_version: str | None = None
+        self._inplace: InPlaceInstaller | None = None
+        self._debug_validate_generator_layout = (
+            rl_envs.MX_REFIT_DEBUG_VALIDATE_GENERATOR_LAYOUT
+        )
+        self.source_install_plan = None
+        self._tied_input_peak_bytes = 0
+        self._checkpoint_load_plan = None
+
+    @cached_property
+    def _original_loader(self) -> Callable:
+        try:
+            from vllm.model_executor.model_loader.reload.layerwise import (
+                _get_original_loader,
+            )
+        except (ImportError, AttributeError) as error:
+            raise RuntimeError(
+                "ModelExpress refit requires vLLM's layerwise reload APIs"
+            ) from error
+        return _get_original_loader
+
+    def capture_generator_fingerprint(self):
+        if not self._debug_validate_generator_layout:
+            return ()
+
+        original_loader = self._original_loader
+
+        def function_identity(function):
+            return (
+                id(getattr(function, "__func__", function)),
+                id(function.__self__) if hasattr(function, "__self__") else None,
+            )
+
+        parameters = tuple(
+            (
+                name,
+                id(parameter),
+                parameter.data_ptr(),
+                tuple(parameter.shape),
+                tuple(parameter.stride()),
+                parameter.dtype,
+                parameter.device,
+                function_identity(original_loader(parameter)),
+            )
+            for name, parameter in self._model.named_parameters(remove_duplicate=False)
+        )
+        modules = tuple(
+            (name, id(module), function_identity(getattr(module, "load_weights", None)))
+            for name, module in self._model.named_modules()
+        )
+        buffers = tuple(
+            (
+                name,
+                id(buffer),
+                buffer.data_ptr(),
+                tuple(buffer.shape),
+                tuple(buffer.stride()),
+                buffer.dtype,
+                buffer.device,
+                function_identity(original_loader(buffer)),
+                None
+                if buffer.is_floating_point() or buffer.is_complex()
+                else (
+                    hashlib.sha256(
+                        buffer.detach().cpu().contiguous().numpy().tobytes()
+                    ).digest()
+                    if buffer.is_inference()
+                    else buffer._version
+                ),
+            )
+            for name, buffer in self._model.named_buffers(remove_duplicate=False)
+        )
+        return (
+            parameters,
+            modules,
+            buffers,
+            id(self._convert_native_to_hf),
+        )
+
+    @property
+    def capabilities(self) -> EngineCapabilities:
+        return EngineCapabilities(
+            artifact_types=frozenset(
+                {
+                    PreparedEngineTensors,
+                    PreparedRuntimeTensors,
+                    PreparedCheckpointArtifact,
+                    PreparedStreamingTensors,
+                }
+            ),
+            staged_checkpoints=True,
+            streamed_checkpoints=(
+                getattr(
+                    getattr(self._vllm_config, "parallel_config", None),
+                    "tensor_parallel_size",
+                    1,
+                )
+                == 1
+                or envs.MX_MS_DISTRIBUTED
+            ),
+        )
+
+    def validate_installation(self, prepared: PreparedArtifact) -> None:
+        if self._checkpoint_load_plan is None:
+            return
+        self._checkpoint_load_plan.check_healthy()
+        peers = _tensor_parallel_peers()
+        if peers is None:
+            return
+        # Rendezvous after staging, before a shared lock can block another
+        # rank's bootstrap or a peer read can overwrite live weights.
+        checkpoint = isinstance(prepared, PreparedCheckpointArtifact)
+        routes = torch.tensor(
+            [
+                checkpoint and not prepared.is_streamed,
+                checkpoint and prepared.is_streamed,
+                isinstance(prepared, PreparedRuntimeTensors),
+                isinstance(prepared, PreparedEngineTensors),
+                isinstance(prepared, PreparedStreamingTensors),
+            ],
+            dtype=torch.int32,
+            device="cpu",
+        )
+        if not peers.agree(routes).any():
+            raise IncompleteRefit(
+                "tensor-parallel ranks selected different installation paths; "
+                "retry with a common source on all ranks"
+            )
+
+    def _install(self, prepared: PreparedArtifact) -> dict[str, float]:
+        if self._checkpoint_load_plan is not None:
+            self._checkpoint_load_plan.check_healthy()
+        self._tied_input_peak_bytes = 0
+        metrics = prepared.metrics
+        live_version, self._live_version = self._live_version, None
+        if isinstance(prepared, PreparedEngineTensors):
+            self.install_tensors(prepared.staged.tensors)
+        elif isinstance(prepared, PreparedCheckpointArtifact):
+            checkpoint = prepared.checkpoint
+            if not isinstance(checkpoint, PreparedCheckpoint):
+                raise TypeError("checkpoint preparation has an invalid value")
+            if checkpoint.streaming is not None:
+                self.install_streamed_checkpoint(checkpoint.streaming)
+                metrics.update(checkpoint.streaming.cache_metrics)
+            else:
+                inplace = self._install_in_place(checkpoint, live_version=live_version)
+                if inplace is None:
+                    changed = (
+                        changed_since(
+                            checkpoint.delta_changes,
+                            live_version=live_version,
+                            target_version=checkpoint.target_version,
+                        )
+                        if rl_envs.MX_REFIT_DELTA_SURGICAL
+                        else None
+                    )
+                    if changed is None:
+                        self.install_checkpoint(checkpoint.path)
+                        metrics["installation_checkpoint_load_plan"] = float(
+                            self._checkpoint_load_plan is not None
+                        )
+                    else:
+                        metrics.update(
+                            self.install_changed_tensors(checkpoint.path, changed)
+                        )
+                else:
+                    metrics.update(inplace)
+            self._live_version = checkpoint.target_version
+        else:
+            metrics = super()._install(prepared)
+        metrics["installation_tied_input_peak_bytes"] = self._tied_input_peak_bytes
+        return metrics
+
+    @property
+    def _is_quantized(self) -> bool:
+        """Whether the live model uses a post-load quantized kernel layout."""
+        return getattr(self._vllm_config, "quant_config", None) is not None
+
+    @staticmethod
+    def _parameter_aliases(model: Module) -> _ParameterAliases:
+        groups: dict[int, list[tuple[str, Module, str]]] = {}
+        modules = {}
+        for path, module in model.named_modules(remove_duplicate=False):
+            modules[path] = module
+            for name, parameter in module._parameters.items():
+                if parameter is not None:
+                    groups.setdefault(id(parameter), []).append((path, module, name))
+        return _compile_parameter_aliases(model, groups.values(), modules)
+
+    def _validate_alias_owners(self, aliases: _ParameterAliases) -> None:
+        if self._model is not aliases.root:
+            raise IncompleteRefit("parameter alias root was replaced during refit")
+        standard = (
+            aliases.edges is not None
+            and type(self._model).get_submodule is _MODULE_GET_SUBMODULE
+            and "get_submodule" not in object.__getattribute__(self._model, "__dict__")
+        )
+        checked_classes, checked_attributes = set(), set()
+        if standard:
+            for edge in aliases.edges:
+                if not _standard_module_access(
+                    edge.parent, edge.name, checked_classes, checked_attributes
+                ):
+                    standard = False
+                    break
+                try:
+                    current = getattr(edge.parent, edge.name)
+                except AttributeError as error:
+                    raise IncompleteRefit(
+                        f"parameter alias owner {edge.path!r} disappeared during refit"
+                    ) from error
+                if current is not edge.child:
+                    raise IncompleteRefit(
+                        f"parameter alias owner {edge.path!r} was replaced during refit"
+                    )
+        if standard:
+            return
+        for path, module in aliases.owners:
+            try:
+                current = self._model.get_submodule(path)
+            except AttributeError as error:
+                raise IncompleteRefit(
+                    f"parameter alias owner {path!r} disappeared during refit"
+                ) from error
+            if current is not module:
+                raise IncompleteRefit(
+                    f"parameter alias owner {path!r} was replaced during refit"
+                )
+
+    def _load_time_parameter_aliases(
+        self, aliases: _ParameterAliases, layerwise_info: Mapping
+    ) -> _ParameterAliases:
+        """Exclude runtime-only slots using vLLM's recorded load-time metadata."""
+        self._validate_alias_owners(aliases)
+        owners = iter(aliases.owners)
+        groups = []
+        changed = False
+        for group in aliases.groups:
+            load_group = []
+            for module, name in group:
+                path, _ = next(owners)
+                info = layerwise_info.get(module)
+                metadata = getattr(info, "restore_metadata", None)
+                if metadata is not None and name not in metadata[0]:
+                    changed = True
+                    continue
+                load_group.append((path, module, name))
+            groups.append(load_group)
+        if not changed:
+            return aliases
+        modules = dict(self._model.named_modules(remove_duplicate=False))
+        return _compile_parameter_aliases(self._model, groups, modules)
+
+    @staticmethod
+    def _runtime_alias_slots(
+        aliases: _ParameterAliases, layerwise_info: Mapping
+    ) -> frozenset[str]:
+        """Name alias slots that vLLM's reload keeps live beside a reloaded slot.
+
+        vLLM rebuilds only the tensors it recorded at load. A slot it leaves out
+        (an MoE kernel's ``e_score_correction_bias`` holding the router's bias
+        parameter, say) keeps the live tensor while the recorded slot in its
+        group gets a load-time skeleton. The reload copies the recorded slot back
+        into that same live tensor, so the left-out slot is written through it
+        and is not a destination of its own.
+        """
+        owners = iter(aliases.owners)
+        names = set()
+        for group in aliases.groups:
+            loaded, runtime = [], []
+            for module, name in group:
+                path, _ = next(owners)
+                info = layerwise_info.get(module)
+                metadata = getattr(info, "restore_metadata", None)
+                full_name = f"{path}.{name}" if path else name
+                if metadata is not None and name not in metadata[0]:
+                    runtime.append(full_name)
+                else:
+                    loaded.append(full_name)
+            if loaded:
+                names.update(runtime)
+        return frozenset(names)
+
+    def _restore_parameter_aliases(self, aliases: _ParameterAliases) -> None:
+        # vLLM restores metadata separately for each module. Reconnect shared
+        # parameters so a tied loader still covers one canonical destination.
+        self._validate_alias_owners(aliases)
+        standard = _standard_parameter_writes(aliases)
+        for group in aliases.ties if standard else aliases.groups:
+            first_module, first_name = group[0]
+            parameter = getattr(first_module, first_name)
+            for module, name in group[1:]:
+                other = getattr(module, name)
+                if other.shape != parameter.shape or other.dtype != parameter.dtype:
+                    raise IncompleteRefit(
+                        "tied parameters have incompatible load-time layouts"
+                    )
+                if not standard or other is not parameter:
+                    setattr(module, name, parameter)
+
+    def capture(
+        self, manifest: list[tuple[str, torch.dtype, tuple[int, ...]]]
+    ) -> tuple[
+        CaptureResult,
+        dict[str, tuple[tuple[int, ...], torch.dtype]],
+    ]:
+        """Record how published tensors map into vLLM's load-time parameters.
+
+        Captures on the LIVE model with its params reverted to engine load-time
+        skeletons via layerwise reload; graph-bound kernel tensors are restored
+        afterward without finalizing (finalizing would commit the empty skeletons
+        and corrupt the live params).
+        """
+
+        gen_key = self.capture_generator_fingerprint()
+
+        cached = self.source_install_plan
+        if cached is not None and cached.cache_key == (gen_key, tuple(manifest)):
+            logger.info(
+                "reusing cached vLLM load layout (%d copies)",
+                len(cached.capture_result[0].copies),
+            )
+            return copy.deepcopy(cached.capture_result)
+        self.source_install_plan = None
+        self.__dict__.pop("_reload_plan", None)
+        try:
+            from vllm.config import set_current_vllm_config
+            from vllm.model_executor.model_loader.reload.layerwise import (
+                LAYERWISE_INFO,
+                _place_kernel_tensors,
+                initialize_layerwise_reload,
+            )
+            from vllm.model_executor.model_loader.weight_utils import (
+                default_weight_loader,
+            )
+        except (ImportError, AttributeError) as error:
+            raise RuntimeError(
+                "ModelExpress refit requires vLLM's layerwise reload APIs"
+            ) from error
+
+        original_loader = self._original_loader
+        model = self._model
+        aliases = self._reload_plan.load_aliases
+        with torch.device(self._device), set_current_vllm_config(self._vllm_config):
+            initialize_layerwise_reload(model)
+            try:
+                self._restore_parameter_aliases(aliases)
+                engine = self._capture_engine_install_plan()
+                # Trace the ORIGINAL loaders, not the reload shims they were wrapped in.
+                for _, param in (*model.named_parameters(), *model.named_buffers()):
+                    param.weight_loader = original_loader(param)
+                # The explicit default loader stamps params without a custom
+                # weight_loader (norms) so their copies are attributed, not dropped.
+                capture = capture_weights(
+                    model,
+                    convert_source_weights(
+                        self._convert_native_to_hf, manifest, device=self._device
+                    ),
+                    default_weight_loader=default_weight_loader,
+                    source_replay=True,
+                )
+                runtime_slots = self._reload_plan.runtime_alias_slots
+                param_layout = {
+                    name: (tuple(p.shape), p.dtype)
+                    for name, p in model.named_parameters()
+                    if name not in runtime_slots
+                }
+                copied = {item.param_name for item in capture.copies}
+                persistent_names = frozenset(
+                    name
+                    for name, value in (
+                        *model.named_parameters(),
+                        *model.named_buffers(),
+                    )
+                    if name in copied and not value.is_meta
+                )
+                load_buffer_names = frozenset(
+                    name for name, _ in model.named_buffers() if name in copied
+                )
+                param_layout.update(
+                    (name, (tuple(buffer.shape), buffer.dtype))
+                    for name, buffer in model.named_buffers()
+                    if name in load_buffer_names
+                )
+            finally:
+                for layer in model.modules():
+                    info = LAYERWISE_INFO.get(layer)
+                    if info is not None:
+                        if info.kernel_tensors is not None:
+                            _place_kernel_tensors(layer, info)
+                        info.reset()
+                if hasattr(model, "_original_do_torchao_reload"):
+                    model._do_torchao_reload = model._original_do_torchao_reload
+        logger.info(
+            "captured %d copies and %d unsupported sources (quantized=%s)",
+            len(capture.copies),
+            len(capture.unsupported),
+            self._is_quantized,
+        )
+        gen_key = self.capture_generator_fingerprint()
+        capture.generator_fingerprint = gen_key
+        self.source_install_plan = SourceInstallPlan.compile(
+            engine=engine,
+            capture=capture,
+            buffer_names=load_buffer_names,
+            persistent_names=persistent_names,
+            cache_key=(gen_key, tuple(manifest)),
+            capture_result=(capture, param_layout),
+        )
+        return capture, param_layout
+
+    def install_tensors(self, tensors: SourceReplayBatch) -> None:
+        """Replay verified source writes without changing graph addresses."""
+        if not isinstance(tensors, SourceReplayBatch):
+            raise IncompleteRefit("vLLM installation requires ordered source replay")
+
+        captured = self._captured_source_plan()
+
+        def load(aliases: _ParameterAliases) -> None:
+            execution = captured.new_execution(
+                self._model, self._restore_parameter_aliases
+            )
+            execution.apply(tensors)
+            execution.finish()
+            self._tied_input_peak_bytes = execution.tied_input_peak_bytes
+
+        self._reload(load)
+        # Synchronization is paid once per install, separately from per-layer work.
+        with refit_span("post_install"):
+            self._synchronize()
+
+    def _drain_streaming(self) -> None:
+        self._synchronize()
+
+    @torch.no_grad()
+    def install_streaming(self, prepared: PreparedStreamingTensors) -> None:
+        """Replay source writes into engine storage before arena reuse."""
+        metrics = prepared.transfer_metrics
+        load_s = 0.0
+        live_storages = {
+            tensor.untyped_storage().data_ptr()
+            for tensor in (*self._model.parameters(), *self._model.buffers())
+            if tensor.device.type != "meta"
+        }
+        captured = self._captured_source_plan()
+
+        def load(initial_aliases: _ParameterAliases) -> None:
+            nonlocal load_s
+            load_started = time.perf_counter()
+            execution = captured.new_execution(
+                self._model, self._restore_parameter_aliases, bounded=True
+            )
+            if captured.replay_id != prepared.replay_id:
+                raise IncompleteRefit(
+                    "captured replay plan was invalidated before installation"
+                )
+
+            def install_batch(tensors):
+                if not isinstance(tensors, SourceReplayBatch):
+                    raise IncompleteRefit(
+                        "vLLM installation requires ordered source replay"
+                    )
+                received_storages = {
+                    tensor.untyped_storage().data_ptr() for tensor in tensors.values()
+                }
+                if (received_storages & live_storages) - {0}:
+                    raise IncompleteRefit(
+                        "received streaming tensor aliases live storage"
+                    )
+                execution.apply(tensors)
+
+            prepared.apply(install_batch)
+            execution.finish()
+            self._tied_input_peak_bytes = execution.tied_input_peak_bytes
+            load_s = time.perf_counter() - load_started
+
+        reload_started = time.perf_counter()
+        with prepared.consume(self._drain_streaming):
+            self._reload(load)
+            reload_s = time.perf_counter() - reload_started - load_s
+
+        metrics["reload_s"] = reload_s
+
+    def install_streamed_checkpoint(self, checkpoint: StreamedCheckpoint) -> None:
+        """Stream once through graph-safe reload and tee to one writer per node."""
+        from vllm.distributed import get_world_group
+        from vllm.model_executor.model_loader.runai_streamer_loader import (
+            RunaiModelStreamerLoader,
+        )
+        from vllm.model_executor.model_loader.weight_utils import (
+            runai_safetensors_weights_iterator,
+        )
+
+        tp_size = getattr(
+            getattr(self._vllm_config, "parallel_config", None),
+            "tensor_parallel_size",
+            1,
+        )
+        load_config = copy.copy(self._vllm_config.load_config)
+        extra = dict(getattr(load_config, "model_loader_extra_config", None) or {})
+        extra["distributed"] = tp_size > 1 and envs.MX_MS_DISTRIBUTED
+        object.__setattr__(load_config, "model_loader_extra_config", extra)
+        loader = RunaiModelStreamerLoader(load_config)
+        window_layers = rl_envs.MX_REFIT_STREAM_WINDOW_LAYERS
+        if window_layers:
+            weights = windowed_weights(
+                list(checkpoint.shard_uris),
+                layer_windows(checkpoint.tensor_metadata, window_layers),
+                is_distributed=loader._is_distributed,
+            )
+        else:
+            weights = runai_safetensors_weights_iterator(
+                list(checkpoint.shard_uris),
+                load_config.use_tqdm_on_load,
+                is_distributed=loader._is_distributed,
+            )
+        cache = get_world_group().local_rank == 0
+        with (
+            closing(weights),
+            closing(checkpoint.validate(weights, cache=cache)) as verified,
+        ):
+            self._reload(lambda _aliases: self._model.load_weights(verified))
+        if not checkpoint._complete:
+            raise RuntimeError("full checkpoint stream was not completely consumed")
+        with refit_span("post_install"):
+            self._synchronize()
+
+    def record_live_version(self, version_id: str) -> None:
+        """Record the version whose checkpoint bytes the engine holds."""
+        self._live_version = version_id
+
+    def _install_in_place(
+        self, checkpoint: PreparedCheckpoint, *, live_version: str | None
+    ) -> dict[str, float] | None:
+        """XOR a staged delta into live weights, or return None to reload instead."""
+        if not rl_envs.MX_REFIT_INPLACE:
+            return None
+        with ExitStack() as resources:
+            peers = _tensor_parallel_peers()
+            eligible = (
+                checkpoint.staging is not None
+                and live_version is not None
+                and checkpoint.staging_base == live_version
+            )
+            if eligible:
+                try:
+                    validated = StagedDelta(checkpoint.staging)
+                    resources.callback(validated.close)
+                    if self._inplace is None:
+                        self._inplace = InPlaceInstaller(
+                            self._model,
+                            device=self._device,
+                            generic_reload=lambda load: self._reload(load, xor=True),
+                            peers=peers,
+                        )
+                except Exception:
+                    logger.warning(
+                        "Staging is unavailable; coordinating checkpoint reload",
+                        exc_info=True,
+                    )
+                    eligible = False
+            if peers is not None:
+                eligible = bool(
+                    peers.agree(torch.tensor([int(eligible)], dtype=torch.int32))[0]
+                )
+            if not eligible:
+                return None
+            error = None
+            status = 2
+            try:
+                metrics = self._inplace.install(
+                    checkpoint.path,
+                    validated,
+                    reload_values=lambda names: self.install_changed_tensors(
+                        checkpoint.path, frozenset(names)
+                    ),
+                )
+            except InPlaceUnsupported as failure:
+                error, status = failure, 1
+            except Exception as failure:
+                error, status = failure, 0
+            if peers is not None:
+                status = int(peers.agree(torch.tensor([status], dtype=torch.int32))[0])
+            if status == 0:
+                if error is not None:
+                    raise error
+                raise RuntimeError(
+                    "in-place installation failed on a tensor-parallel peer; recover every rank"
+                )
+            if status == 1:
+                logger.warning(
+                    "In-place install unavailable on a peer; reloading checkpoint: %s",
+                    error,
+                )
+                return None
+            logger.info(
+                "In-place install version=%s expert_layers=%d sparse_expert_layers=%d "
+                "generic_tensors=%d value_tensors=%d seconds=%.3f",
+                checkpoint.target_version,
+                int(metrics["perf/mx_receive_inplace_expert_layers"]),
+                int(metrics["perf/mx_receive_inplace_sparse_expert_layers"]),
+                int(metrics["perf/mx_receive_inplace_generic_tensors"]),
+                int(metrics["perf/mx_receive_inplace_value_tensors"]),
+                metrics["perf/mx_receive_inplace_time"],
+            )
+            return metrics
+
+    def configure_checkpoint(self, seed_checkpoint_path: str | Path | None) -> None:
+        if not rl_envs.MX_REFIT_CHECKPOINT_LOAD_PLAN:
+            return
+        from .checkpoint_load_plan import CheckpointLoadPlanInstaller
+
+        if self._is_quantized or self._convert_native_to_hf is not None:
+            raise IncompleteRefit(
+                "checkpoint load plans require an unquantized HF checkpoint "
+                "without a native-to-HF converter"
+            )
+        self._checkpoint_load_plan = CheckpointLoadPlanInstaller(
+            self._model,
+            self._vllm_config,
+            self._model_config,
+            self._device,
+            self._synchronize,
+            seed_checkpoint_path=seed_checkpoint_path,
+        )
+
+    def install_checkpoint(self, path: str | Path) -> None:
+        """Reload a prepared safetensors checkpoint into the live model."""
+        if self._checkpoint_load_plan is not None:
+            self._checkpoint_load_plan.install(path, peers=_tensor_parallel_peers())
+            return
+        load_config = copy.copy(self._vllm_config.load_config)
+        try:
+            load_config.load_format = "safetensors"
+        except AttributeError:
+            object.__setattr__(load_config, "load_format", "safetensors")
+        model_config = copy.copy(self._model_config)
+        model_config.model = str(path)
+        model_config.revision = None
+        try:
+            loader = checkpoint_loader(load_config, path)
+        except (ImportError, AttributeError) as error:
+            raise RuntimeError(
+                "ModelExpress refit requires vLLM's default model loader"
+            ) from error
+
+        self._reload(lambda _aliases: loader.load_weights(self._model, model_config))
+        # Same synchronize as install_tensors, so a checkpoint refit
+        # reports the stage too rather than charging it to the caller's total.
+        with refit_span("post_install"):
+            self._synchronize()
+
+    def install_changed_tensors(
+        self, path: str | Path, changed: frozenset[str]
+    ) -> dict[str, float]:
+        """Reload only the modules whose checkpoint tensors a delta changed.
+
+        Untouched layers receive no weights, so vLLM's finalize places their
+        existing kernel tensors back. If a fed module is still incomplete, the
+        rest of the checkpoint is streamed through the same reload, which is
+        then exactly a full reload.
+        """
+        from safetensors import safe_open
+        from vllm.model_executor.model_loader.reload.layerwise import LAYERWISE_INFO
+
+        started = time.perf_counter()
+        _, locations, _ = index_checkpoint_tensors(path)
+        packed: dict[str, list[str]] = {}
+        for module in self._model.modules():
+            packed.update(getattr(module, "packed_modules_mapping", None) or {})
+        names = module_groups(changed, locations, packed)
+        by_file: dict[Path, list[str]] = {}
+        for name in sorted(
+            names, key=lambda n: (str(locations[n][0]), locations[n][1])
+        ):
+            by_file.setdefault(locations[name][0], []).append(name)
+        fallback = False
+
+        def subset():
+            for file, file_names in by_file.items():
+                with safe_open(str(file), framework="pt") as tensors:
+                    for name in file_names:
+                        yield name, tensors.get_tensor(name)
+
+        def load(_aliases: _ParameterAliases) -> None:
+            nonlocal fallback
+            self._model.load_weights(subset())
+            incomplete = [
+                type(layer).__name__
+                for layer, info in LAYERWISE_INFO.items()
+                if info.can_load()
+                and 0 < info.load_numel < info.load_numel_total
+                and not _is_deferred_attention_layer(layer)
+            ]
+            if not incomplete:
+                return
+            fallback = True
+            logger.warning(
+                "Surgical checkpoint install left %d modules incomplete (%s); "
+                "loading the rest of the checkpoint",
+                len(incomplete),
+                sorted(set(incomplete))[:5],
+            )
+            load_config = copy.copy(self._vllm_config.load_config)
+            object.__setattr__(load_config, "load_format", "safetensors")
+            model_config = copy.copy(self._model_config)
+            model_config.model = str(path)
+            model_config.revision = None
+            rest = checkpoint_loader(load_config, path).get_all_weights(
+                model_config, self._model
+            )
+            self._model.load_weights(
+                (name, tensor) for name, tensor in rest if name not in names
+            )
+
+        unloaded = _UnloadedLayerFilter()
+        layerwise_logger = logging.getLogger(_LAYERWISE_LOGGER)
+        layerwise_logger.addFilter(unloaded)
+        try:
+            self._reload(load)
+        finally:
+            layerwise_logger.removeFilter(unloaded)
+        with refit_span("post_install"):
+            self._synchronize()
+        logger.info(
+            "Surgical checkpoint install changed=%d loaded=%d untouched_layers=%d "
+            "fallback=%s seconds=%.3f",
+            len(changed),
+            len(names),
+            unloaded.count,
+            fallback,
+            time.perf_counter() - started,
+        )
+        return {
+            "perf/mx_receive_surgical_tensors": float(len(names)),
+            "perf/mx_receive_surgical_fallback": float(fallback),
+        }
+
+    def _capture_engine_install_plan(self):
+        inputs = []
+        runtime_slots = self._reload_plan.runtime_alias_slots
+        for path, layer in self._model.named_modules():
+            slots = []
+            for is_buffer, values in (
+                (False, layer._parameters),
+                (True, layer._buffers),
+            ):
+                for leaf, tensor in values.items():
+                    name = f"{path}.{leaf}" if path else leaf
+                    if tensor is not None and name not in runtime_slots:
+                        slots.append(_InputSlot(name, leaf, id(tensor), is_buffer))
+            inputs.append(_InputOwner(path, ref(layer), tuple(slots)))
+        return EngineInstallPlan(self._reload_plan, tuple(inputs))
+
+    def _captured_source_plan(self):
+        plan = self.source_install_plan
+        if plan is None:
+            raise IncompleteRefit(
+                "trainer installation requires a captured source replay plan"
+            )
+        return plan
+
+    @cached_property
+    def _reload_plan(self):
+        from vllm.model_executor.model_loader.reload.layerwise import LAYERWISE_INFO
+
+        # Deferred post-load hooks can replace bare tensors and registered buffers.
+        # Preserve both for graph consumers and ModelExpress tensor registrations.
+        owners = tuple(
+            (path, ref(module))
+            for path, module in self._model.named_modules(remove_duplicate=False)
+        )
+        runtime_layouts = {}
+        for path, reference in owners:
+            module = reference()
+            if module is not None and id(module) not in runtime_layouts:
+                runtime_layouts[id(module)] = (
+                    path,
+                    reference,
+                    _runtime_tensor_layout(module),
+                )
+        del module
+        bare_tensors = [
+            (
+                path,
+                module,
+                {
+                    name: (
+                        value,
+                        _tensor_geometry(value),
+                        name not in module._non_persistent_buffers_set
+                        if name in module._buffers
+                        else None,
+                    )
+                    for name, value in {**module.__dict__, **module._buffers}.items()
+                    if isinstance(value, torch.Tensor)
+                    and value.device.type == self._device.type
+                    and (
+                        self._device.index is None
+                        or value.device.index == self._device.index
+                    )
+                },
+            )
+            for path, module in ((path, reference()) for path, reference in owners)
+            if module is not None
+        ]
+        bare_tensors = [entry for entry in bare_tensors if entry[2]]
+        runtime_tensors = dict(
+            (
+                *self._model.named_parameters(remove_duplicate=False),
+                *self._model.named_buffers(remove_duplicate=False),
+            )
+        )
+        replay_groups = overlapping_destination_groups(runtime_tensors.items())
+        replay_tensors = {
+            name: runtime_tensors[name]
+            for group in replay_groups
+            if len({id(runtime_tensors[name]) for name in group}) > 1
+            for name in group
+        }
+        aliases = self._parameter_aliases(self._model)
+        load_aliases = self._load_time_parameter_aliases(aliases, LAYERWISE_INFO)
+        runtime_alias_slots = self._runtime_alias_slots(aliases, LAYERWISE_INFO)
+
+        return _EngineRuntimeBindings(
+            owners,
+            runtime_layouts,
+            bare_tensors,
+            replay_groups,
+            replay_tensors,
+            aliases,
+            load_aliases,
+            runtime_alias_slots,
+        )
+
+    @torch.no_grad()
+    def _reload(
+        self, load: Callable[[_ParameterAliases], None], *, xor: bool = False
+    ) -> None:
+        """Run one weight loader inside vLLM's graph-safe reload window.
+
+        With ``xor``, processed tensors are XORed into live storage instead of
+        copied, for installing a delta in place. A failure there can leave
+        tensors partly XORed that a fallback reload would not rewrite, so it
+        fails the refit.
+        """
+        with xor_restore() if xor else nullcontext():
+            try:
+                self._reload_window(load, xor=xor)
+            except InPlaceUnsupported as error:
+                if not xor:
+                    raise
+                raise IncompleteRefit(
+                    f"in-place reload stopped partway: {error}"
+                ) from error
+
+    def _reload_window(
+        self, load: Callable[[_ParameterAliases], None], *, xor: bool = False
+    ) -> None:
+        """Run one weight loader inside vLLM's graph-safe reload window."""
+        try:
+            from vllm.config import set_current_vllm_config
+            from vllm.model_executor.layers.quantization.base_config import (
+                QuantizeMethodBase,
+            )
+            from vllm.model_executor.model_loader.reload.layerwise import (
+                LAYERWISE_INFO,
+                _copy_and_restore_kernel_tensors,
+                finalize_layerwise_reload,
+                initialize_layerwise_reload,
+            )
+            from vllm.model_executor.model_loader.reload.meta import materialize_layer
+        except (ImportError, AttributeError) as error:
+            raise RuntimeError(
+                f"ModelExpress refit requires vLLM's layerwise reload APIs: {error}"
+            ) from error
+
+        if not all(
+            callable(api)
+            for api in (
+                QuantizeMethodBase,
+                _copy_and_restore_kernel_tensors,
+                materialize_layer,
+                initialize_layerwise_reload,
+                finalize_layerwise_reload,
+            )
+        ):
+            raise RuntimeError(
+                "ModelExpress refit requires vLLM's layerwise reload APIs"
+            )
+
+        runtime = (
+            self.source_install_plan.engine.runtime
+            if self.source_install_plan is not None
+            else self._reload_plan
+        )
+        owners = runtime.modules
+        runtime_layouts = runtime.layouts
+        bare_tensors = runtime.bare_tensors
+        aliases = runtime.aliases
+        load_aliases = runtime.load_aliases
+
+        # Native materialization enters each layer's recorded restore device.
+        # PWAL also creates host tensors, so it must keep the ambient device.
+        with set_current_vllm_config(self._vllm_config):
+            initialize_layerwise_reload(self._model)
+            self._restore_parameter_aliases(load_aliases)
+            _reserve_runtime_buffer_slots(self._model, LAYERWISE_INFO)
+            _clear_pending_fp8_indexer_wk(self._model)
+            load(load_aliases)
+            _require_no_pending_fp8_indexer_wk(self._model)
+            finalize_layerwise_reload(self._model, self._model_config)
+            for path, reference in owners:
+                try:
+                    module = self._model.get_submodule(path)
+                except AttributeError as error:
+                    raise IncompleteRefit(
+                        f"reload owner {path!r} disappeared during refit"
+                    ) from error
+                if module is not reference():
+                    raise IncompleteRefit(
+                        f"reload owner {path!r} was replaced during refit"
+                    )
+            self._restore_parameter_aliases(aliases)
+            self._validate_alias_owners(aliases)
+
+            # Preserve storage referenced by existing graph consumers.
+            for path, module, attributes in bare_tensors:
+                if self._model.get_submodule(path) is not module:
+                    raise IncompleteRefit(
+                        f"graph-bound tensor owner {path!r} was replaced"
+                    )
+                for name, (
+                    graph_tensor,
+                    original_geometry,
+                    persistent,
+                ) in attributes.items():
+                    current = getattr(module, name, None)
+                    if (
+                        not isinstance(current, torch.Tensor)
+                        or _tensor_geometry(graph_tensor) != original_geometry
+                        or current.shape != graph_tensor.shape
+                        or current.dtype != graph_tensor.dtype
+                        or current.device != graph_tensor.device
+                    ):
+                        raise IncompleteRefit(
+                            f"graph-bound tensor {path}.{name} disappeared or changed geometry"
+                        )
+                    if current is not graph_tensor:
+                        if xor:
+                            xor_into(graph_tensor, current)
+                        else:
+                            graph_tensor.copy_(current)
+                    if persistent is None:
+                        # A plain attribute, possibly holding another module's
+                        # Parameter (vLLM's routed experts keep the gate's
+                        # hash-routing table this way). Module.__setattr__ would
+                        # register it as a parameter of this module.
+                        module.__dict__[name] = graph_tensor
+                        continue
+                    setattr(module, name, graph_tensor)
+                    if persistent:
+                        module._non_persistent_buffers_set.discard(name)
+                    else:
+                        module._non_persistent_buffers_set.add(name)
+            for path, reference, layout in runtime_layouts.values():
+                _validate_runtime_tensor_layout(path, reference(), layout)
+
+        # A parameter left on meta has no backing storage. CUDA-graph replay would
+        # read an invalid address, so reject the update and let the framework
+        # restart the engine.
+        meta_parameters = [
+            name
+            for name, parameter in self._model.named_parameters()
+            if parameter.device.type == "meta"
+        ]
+        if meta_parameters:
+            raise IncompleteRefit(
+                "vLLM refit left parameters on the meta device; "
+                f"count={len(meta_parameters)}, names={meta_parameters[:10]}"
+            )
+
+
+__all__: list[str] = []

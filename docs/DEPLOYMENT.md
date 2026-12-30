@@ -11,6 +11,12 @@ For RL generator checkpoint-cache capacity and
 `MX_REFIT_CHECKPOINT_MAX_SIZE_GB`, see the
 [RL checkpoint-cache configuration](rl/CONFIGURATION.md#generator-refit-checkpoint-cache).
 
+Inference workers automatically select vLLM Load Plan for eligible trainer
+refits by default. To disable it, set `MX_REFIT_VLLM_ENABLE_LOAD_PLAN=0`
+before starting the workers. See
+[load-plan installation](rl/ARCHITECTURE.md#vllm-load-plan-installation) for
+vLLM API requirements, supported sources, and staging-memory limits.
+
 For canonical S3 refit and recovery downloads, `MX_S3_DOWNLOAD_BACKEND=preallocated`
 opts in to parallel reads into a preallocated buffer. TransferManager remains
 the default. See [S3 transfer tuning](../modelexpress_client/python/README.md#canonical-s3-transfer-tuning)
