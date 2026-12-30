@@ -263,7 +263,7 @@ def _coarsen_view(exact, root, view, source, suffix, count, nbytes, limit, budge
     """Try the compact source box, then widen from the innermost axis out."""
     slices, layout = _source_view_ops(root, view)
     best = exact, suffix
-    best_cost = count - limit, nbytes
+    best_cost = count * nbytes
     for prefix in range(len(slices), -1, -1):
         shape = list(root.shape)
         for _, (axis, _, length), _ in slices[:prefix]:
@@ -278,19 +278,17 @@ def _coarsen_view(exact, root, view, source, suffix, count, nbytes, limit, budge
         reads, wire = pull_metrics(
             candidate, source.global_shape, source.dtype, source.elsize, source.shards,
         )
-        # Widen TP columns through TP8, never a selected expert or a stack
-        # of packed weights just because the whole stack fits in the arena.
         if wire > 8 * nbytes:
             break
-        cost = max(0, reads - limit), wire
+        # Widen only when the descriptor reduction factor exceeds the wire
+        # amplification. A selected inner index can fragment every outer row.
+        cost = reads * wire
         if cost < best_cost:
             best_cost = cost
             replay = slices[prefix:] + layout if prefix else exact.op_chain
             best = candidate, replay + suffix
             if reads <= limit:
                 break
-        if prefix and slices[prefix - 1][1][2] == 1:
-            break
     return best
 
 

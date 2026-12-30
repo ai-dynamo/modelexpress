@@ -93,9 +93,56 @@ def test_source_replay_coarsens_excessive_descriptors(operation):
     assert torch.equal(_replay(plan, table)[0], expected)
 
 
-@pytest.mark.parametrize("axis", [0, 1, 2])
-@pytest.mark.parametrize("experts", [4, 16])
-def test_packed_slice_cost_depends_on_geometry_not_indexing(axis, experts):
+def test_interleaved_index_uses_one_bounded_read():
+    source = torch.arange(256 * 1024 * 2, dtype=torch.float32).reshape(256, 1024, 2)
+    expected = source[:, :, 1]
+    ops = (("__getitem__", ((slice(None), slice(None), 1),), ()),)
+    capture, table = _inputs(source, ops, expected)
+    plan = plan_transfer(capture, table, max_staging_bytes=1 << 30)
+    assert plan.exact_descriptor_count == 262144
+    assert plan.descriptor_count() == 1
+    assert plan.bytes_planned() == 2 * expected.nbytes
+    assert torch.equal(_replay(plan, table)[0], expected)
+
+
+@pytest.mark.parametrize(
+    "rows_per_shard, budget, descriptors",
+    [
+        (2, 1024, 128),  # Halving descriptor count does not justify twice the bytes.
+        (4, 1024, 32),
+        (4, 1023, 128),
+    ],
+)
+def test_interleaved_read_cost_across_shards(rows_per_shard, budget, descriptors):
+    source = torch.arange(256, dtype=torch.float32).reshape(128, 2)
+    shards = [
+        Shard((row, 0), (rows_per_shard, 2), str(row), source[row].data_ptr(), 4)
+        for row in range(0, 128, rows_per_shard)
+    ]
+    expected = source[:, 1]
+    capture, table = _inputs(source, (("select", (1, 1), ()),), expected, shards)
+    plan = plan_transfer(capture, table, max_staging_bytes=budget)
+    assert plan.descriptor_count() == descriptors
+    assert plan.bytes_planned() == (
+        source.nbytes if descriptors == 32 else expected.nbytes
+    )
+    assert torch.equal(_replay(plan, table)[0], expected)
+
+
+@pytest.mark.parametrize(
+    "axis, experts, amplification, descriptors",
+    [
+        (0, 4, 2, 1),
+        (0, 16, 2, 1),
+        (1, 4, 8, 1),
+        (1, 16, 1, 128),
+        (2, 4, 8, 1),
+        (2, 16, 1, 4096),
+    ],
+)
+def test_packed_slice_cost_depends_on_geometry_not_indexing(
+    axis, experts, amplification, descriptors
+):
     shape = [128, 64]
     shape.insert(axis, experts)
     source = torch.arange(128 * 64 * experts, dtype=torch.float32).reshape(shape)
@@ -108,7 +155,8 @@ def test_packed_slice_cost_depends_on_geometry_not_indexing(axis, experts):
     ):
         capture, table = _inputs(source, ops, expected)
         plan = plan_transfer(capture, table)
-        assert plan.bytes_planned() == expected.nbytes * (2 if axis == 0 else 1)
+        assert plan.bytes_planned() == expected.nbytes * amplification
+        assert plan.descriptor_count() == descriptors
         assert torch.equal(_replay(plan, table)[0], expected)
 
 

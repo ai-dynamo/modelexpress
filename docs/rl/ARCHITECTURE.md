@@ -1340,14 +1340,17 @@ When a replay read exceeds `MX_RESHARD_MAX_SEGMENTS_PER_COPY`, the planner
 derives the requested box from the source view. It tries staging the box in
 source order, then widens slices from the innermost axis out. Candidates must
 fit the aligned arena budget and transfer at most eight times the exact wire
-bytes so TP4 and TP8 column slices can use contiguous reads. Widening stops
-at a single selected index, keeping packed experts separate.
+bytes so TP4 and TP8 column slices can use contiguous reads. The planner
+accepts a wider read only when the descriptor reduction factor exceeds the
+wire byte increase factor. For example, reading both lanes of an interleaved
+pair can replace thousands of reads with one. Reading adjacent experts in
+a contiguous stack adds bytes without reducing the number of reads.
 For eligible column-sharded matrices, both installers can read one contiguous
 region per trainer and interleave the columns at installation. Direct reload
 preserves the strides of vLLM destination views.
-The planner selects the smallest region that meets the descriptor target.
-If none does, it keeps the best descriptor reduction within those bounds,
-or the exact read when widening would not help. The installer applies the
+The planner stops when an accepted region meets the descriptor target.
+Otherwise it keeps the lowest product of descriptor count and wire bytes,
+preferring fewer bytes on ties. The installer applies the
 remaining slices, layout changes and conversions locally. Preparation reports
 exact and planned descriptor counts, descriptor savings and extra wire bytes,
 including on warm updates.
