@@ -11,6 +11,8 @@
 -- KEYS[6]: cold hash
 -- KEYS[7]: suspect hash
 -- KEYS[8]: expiries zset
+-- Checkpoint mode only: KEYS[9..10] snapshot and per-rank heartbeats,
+-- ARGV[6..9] publication, generation, source heartbeat TTL and part count.
 -- ARGV[1]: replica_key
 -- ARGV[2]: mx_source_id
 -- ARGV[3]: assignment_id
@@ -55,10 +57,42 @@ if tonumber(lease_expiry) <= now or tonumber(deadline) <= now then
 end
 
 if outcome == 'SUCCESS' then
+  if KEYS[9] then
+    if decision == 'COLD' then
+      local pending = redis.call('HGET', replica_state_key, 'pending_snapshot')
+      if ARGV[6] == '' or tonumber(ARGV[9]) ~= world or (pending and pending ~= ARGV[6]) then
+        return {'MISMATCH'}
+      end
+      redis.call('HSET', replica_state_key, 'pending_snapshot', ARGV[6])
+    elseif ARGV[6] ~= '' then
+      return {'MISMATCH'}
+    else
+      local earliest = redis.call('ZRANGE', KEYS[10], 0, 0, 'WITHSCORES')
+      if not earliest[2] or tonumber(earliest[2]) <= now
+          or redis.call('HGET', KEYS[9], 'owner') ~= source
+          or redis.call('HGET', KEYS[9], 'publication')
+            ~= redis.call('HGET', replica_state_key, 'pinned_snapshot') then
+        free_slot(replica_state_key, ranks_done_key, xfer_key, inflight_key, cold_key,
+          expiries_key, replica)
+        return {'STALE'}
+      end
+    end
+  end
   redis.call('SADD', ranks_done_key, rank)
   if redis.call('SCARD', ranks_done_key) < world then
     redis.call('PEXPIRE', ranks_done_key, REPLICA_TTL_MS)
     return {'OK'}
+  end
+  if KEYS[9] and decision == 'COLD' then
+    local ttl = tonumber(ARGV[8])
+    redis.call('HSET', KEYS[9], 'owner', replica, 'assignment', ARGV[3],
+      'publication', ARGV[6], 'generation', ARGV[7], 'world', world)
+    redis.call('DEL', KEYS[10])
+    for r = 0, world - 1 do
+      redis.call('ZADD', KEYS[10], now + ttl, r)
+    end
+    redis.call('PEXPIRE', KEYS[9], ttl)
+    redis.call('PEXPIRE', KEYS[10], ttl)
   end
   -- The source just served a full pull, and this replica is newly loaded:
   -- reports about either no longer apply.

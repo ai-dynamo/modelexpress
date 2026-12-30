@@ -7,8 +7,8 @@
 use std::sync::LazyLock;
 
 use async_trait::async_trait;
-use redis::Script;
 use redis::aio::ConnectionManager;
+use redis::{AsyncCommands, Script};
 
 use super::{
     AcquireOutcome, AcquireRequest, Assignment, ColdPool, Decision, DomainEnforcement,
@@ -29,6 +29,9 @@ static RENEW_SCRIPT: LazyLock<Script> =
     LazyLock::new(|| with_common(include_str!("redis/scripts/renew.lua")));
 static RELEASE_SCRIPT: LazyLock<Script> =
     LazyLock::new(|| with_common(include_str!("redis/scripts/release.lua")));
+
+static HEARTBEAT_SCRIPT: LazyLock<Script> =
+    LazyLock::new(|| with_common(include_str!("redis/scripts/heartbeat.lua")));
 
 /// Keys of one fan-out group, every mx_source_id of a model and revision,
 /// under one hash tag so a script's keys share a cluster slot. The model name
@@ -174,57 +177,7 @@ impl RedisFanoutBackend {
 #[async_trait]
 impl FanoutBackend for RedisFanoutBackend {
     async fn acquire(&self, request: &AcquireRequest) -> FanoutResult<AcquireOutcome> {
-        let replica = &request.replica;
-        check_replica(replica)?;
-        let (domain, enforcement) = match &request.transfer_domain {
-            Some(transfer_domain) => {
-                check_name("transfer_domain", &transfer_domain.domain, false)?;
-                let enforcement = match transfer_domain.enforcement {
-                    DomainEnforcement::Required => "REQUIRED",
-                    DomainEnforcement::Preferred => "PREFERRED",
-                };
-                (transfer_domain.domain.as_str(), enforcement)
-            }
-            None => ("", ""),
-        };
-        for candidate in &request.candidates {
-            check_name("candidate replica_key", &candidate.replica_key, false)?;
-            check_name("candidate domain", &candidate.domain, true)?;
-        }
-
-        let keys = GroupKeys::new(replica);
-        let limits = &request.limits;
-        let mut invocation = ACQUIRE_SCRIPT.prepare_invoke();
-        invocation
-            .key(keys.replica("replica", &replica.replica_key))
-            .key(keys.replica("tried", &replica.replica_key))
-            .key(keys.replica("ranks_done", &replica.replica_key))
-            .key(keys.group("xfer_n"))
-            .key(keys.group("inflight"))
-            .key(keys.group("cold"))
-            .key(keys.group("suspect"))
-            .key(keys.group("expiries"))
-            .key(keys.group("seq"))
-            .arg(&replica.replica_key)
-            .arg(&replica.mx_source_id)
-            .arg(domain)
-            .arg(enforcement)
-            .arg(request.replica_world_size)
-            .arg(replica.worker_rank)
-            .arg(pool_name(request.cold_pool))
-            .arg(limits.max_transfers_per_source)
-            .arg(limits.max_cold_starts)
-            .arg(limits.lease_ttl_ms)
-            .arg(limits.deadline_ms)
-            .arg(if request.existing_sources { "1" } else { "0" });
-        for candidate in &request.candidates {
-            invocation.arg(format!("{}|{}", candidate.replica_key, candidate.domain));
-        }
-        let reply: Vec<String> = invocation
-            .invoke_async(&mut self.redis.clone())
-            .await
-            .map_err(redis_error)?;
-        parse_acquire(&reply)
+        self.acquire_inner(request, None).await
     }
 
     async fn renew(
@@ -260,9 +213,106 @@ impl FanoutBackend for RedisFanoutBackend {
         assignment_id: &str,
         outcome: TransferOutcome,
     ) -> FanoutResult<()> {
+        self.release_inner(replica, assignment_id, outcome, None)
+            .await
+    }
+}
+
+pub(crate) struct SnapshotRelease {
+    pub publication: String,
+    pub generation: String,
+    pub world: usize,
+    pub ttl_ms: u64,
+}
+
+impl RedisFanoutBackend {
+    pub(crate) async fn acquire_inner(
+        &self,
+        request: &AcquireRequest,
+        checkpoint_grace_ms: Option<u64>,
+    ) -> FanoutResult<AcquireOutcome> {
+        let replica = &request.replica;
+        check_replica(replica)?;
+        let (domain, enforcement) = match &request.transfer_domain {
+            Some(transfer_domain) => {
+                check_name("transfer_domain", &transfer_domain.domain, false)?;
+                let enforcement = match transfer_domain.enforcement {
+                    DomainEnforcement::Required => "REQUIRED",
+                    DomainEnforcement::Preferred => "PREFERRED",
+                };
+                (transfer_domain.domain.as_str(), enforcement)
+            }
+            None => ("", ""),
+        };
+        for candidate in &request.candidates {
+            check_name("candidate replica_key", &candidate.replica_key, false)?;
+            check_name("candidate domain", &candidate.domain, true)?;
+        }
+
+        let keys = GroupKeys::new(replica);
+        let limits = &request.limits;
+        let mut invocation = ACQUIRE_SCRIPT.prepare_invoke();
+        invocation
+            .key(keys.replica("replica", &replica.replica_key))
+            .key(keys.replica("tried", &replica.replica_key))
+            .key(keys.replica("ranks_done", &replica.replica_key))
+            .key(keys.group("xfer_n"))
+            .key(keys.group("inflight"))
+            .key(keys.group("cold"))
+            .key(keys.group("suspect"))
+            .key(keys.group("expiries"))
+            .key(keys.group("seq"));
+        if checkpoint_grace_ms.is_some() {
+            invocation
+                .key(keys.group("snapshot"))
+                .key(keys.group("heartbeats"));
+            let oldest: Vec<String> = self
+                .redis
+                .clone()
+                .zrange(keys.group("expiries"), 0, 7)
+                .await
+                .map_err(redis_error)?;
+            for key in oldest {
+                invocation
+                    .key(keys.replica("replica", &key))
+                    .key(keys.replica("ranks_done", &key));
+            }
+        }
+        invocation
+            .arg(&replica.replica_key)
+            .arg(&replica.mx_source_id)
+            .arg(domain)
+            .arg(enforcement)
+            .arg(request.replica_world_size)
+            .arg(replica.worker_rank)
+            .arg(pool_name(request.cold_pool))
+            .arg(limits.max_transfers_per_source)
+            .arg(limits.max_cold_starts)
+            .arg(limits.lease_ttl_ms)
+            .arg(limits.deadline_ms)
+            .arg(if request.existing_sources { "1" } else { "0" })
+            .arg(checkpoint_grace_ms.unwrap_or_default());
+        for candidate in &request.candidates {
+            invocation.arg(format!("{}|{}", candidate.replica_key, candidate.domain));
+        }
+        let reply: Vec<String> = invocation
+            .invoke_async(&mut self.redis.clone())
+            .await
+            .map_err(redis_error)?;
+        parse_acquire(&reply)
+    }
+
+    pub(crate) async fn release_inner(
+        &self,
+        replica: &ReplicaRank,
+        assignment_id: &str,
+        outcome: TransferOutcome,
+        snapshot: Option<SnapshotRelease>,
+    ) -> FanoutResult<()> {
         check_replica(replica)?;
         let keys = GroupKeys::new(replica);
-        let reply: Vec<String> = RELEASE_SCRIPT
+        let mut invocation = RELEASE_SCRIPT.prepare_invoke();
+        invocation
             .key(keys.replica("replica", &replica.replica_key))
             .key(keys.replica("tried", &replica.replica_key))
             .key(keys.replica("ranks_done", &replica.replica_key))
@@ -275,7 +325,61 @@ impl FanoutBackend for RedisFanoutBackend {
             .arg(&replica.mx_source_id)
             .arg(assignment_id)
             .arg(replica.worker_rank)
-            .arg(outcome_name(outcome))
+            .arg(outcome_name(outcome));
+        if let Some(snapshot) = snapshot {
+            invocation
+                .key(keys.group("snapshot"))
+                .key(keys.group("heartbeats"))
+                .arg(snapshot.publication)
+                .arg(snapshot.generation)
+                .arg(snapshot.ttl_ms)
+                .arg(snapshot.world);
+        }
+        let reply: Vec<String> = invocation
+            .invoke_async(&mut self.redis.clone())
+            .await
+            .map_err(redis_error)?;
+        match reply.as_slice() {
+            [status] if status == "OK" => Ok(()),
+            _ => Err(script_error(&reply)),
+        }
+    }
+
+    pub(crate) async fn snapshot(
+        &self,
+        replica: &ReplicaRank,
+        assignment: &str,
+    ) -> FanoutResult<String> {
+        let keys = GroupKeys::new(replica);
+        let (current, publication): (Option<String>, Option<String>) = redis::cmd("HMGET")
+            .arg(keys.replica("replica", &replica.replica_key))
+            .arg("assignment_id")
+            .arg("pinned_snapshot")
+            .query_async(&mut self.redis.clone())
+            .await
+            .map_err(redis_error)?;
+        if current.as_deref() != Some(assignment) {
+            return Err(FanoutBackendError::Stale);
+        }
+        publication.ok_or(FanoutBackendError::Stale)
+    }
+
+    pub(crate) async fn heartbeat(
+        &self,
+        replica: &ReplicaRank,
+        assignment: &str,
+        generation: &str,
+        ttl_ms: u64,
+    ) -> FanoutResult<()> {
+        let keys = GroupKeys::new(replica);
+        let reply: Vec<String> = HEARTBEAT_SCRIPT
+            .key(keys.group("snapshot"))
+            .key(keys.group("heartbeats"))
+            .arg(&replica.replica_key)
+            .arg(assignment)
+            .arg(generation)
+            .arg(replica.worker_rank)
+            .arg(ttl_ms)
             .invoke_async(&mut self.redis.clone())
             .await
             .map_err(redis_error)?;
@@ -1044,5 +1148,186 @@ mod tests {
                 Err(FanoutBackendError::InvalidArgument(_))
             ));
         }
+    }
+
+    async fn checkpoint_assignment(
+        backend: &RedisFanoutBackend,
+        req: &AcquireRequest,
+    ) -> Assignment {
+        match backend
+            .acquire_inner(req, Some(0))
+            .await
+            .expect("checkpoint acquire")
+        {
+            AcquireOutcome::Assigned(slot) => slot,
+            other => panic!("expected assignment, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Redis at MX_TEST_REDIS_URL"]
+    async fn checkpoint_grace_expires_once_for_the_whole_replica() {
+        let backend = backend().await;
+        let model = new_model();
+        let mut early = request(&model, "early", &[]);
+        assert!(matches!(
+            backend.acquire_inner(&early, Some(20)).await,
+            Ok(AcquireOutcome::Wait { .. })
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        early.replica.worker_rank = 1;
+        let Ok(AcquireOutcome::Assigned(slot)) = backend.acquire_inner(&early, Some(20)).await
+        else {
+            panic!("another rank must see the expired grace period")
+        };
+        assert_eq!(
+            slot.decision,
+            Decision::ColdStart {
+                pool: ColdPool::Storage
+            }
+        );
+        early.replica.worker_rank = 0;
+        assert!(matches!(
+            backend.acquire_inner(&early, Some(20)).await,
+            Ok(AcquireOutcome::Assigned(other)) if other.assignment_id == slot.assignment_id
+        ));
+        let late = request(&model, "late", &[]);
+        assert!(matches!(
+            backend.acquire_inner(&late, Some(0)).await,
+            Ok(AcquireOutcome::Wait { .. })
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Redis at MX_TEST_REDIS_URL"]
+    async fn checkpoint_waiter_reclaims_a_dead_cold_reader() {
+        let backend = backend().await;
+        let model = new_model();
+        let mut cold = request(&model, "dead", &[]);
+        let other = request(&model, "next", &[]);
+        cold.limits.lease_ttl_ms = 20;
+        let slot = checkpoint_assignment(&backend, &cold).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let next = checkpoint_assignment(&backend, &other).await;
+        assert_ne!(next.assignment_id, slot.assignment_id);
+        assert_eq!(
+            next.decision,
+            Decision::ColdStart {
+                pool: ColdPool::Storage
+            }
+        );
+        assert!(matches!(
+            backend.renew(&cold.replica, &slot.assignment_id, 100).await,
+            Err(FanoutBackendError::Stale)
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Redis at MX_TEST_REDIS_URL"]
+    async fn checkpoint_requires_all_ranks_and_stops_when_one_heartbeat_expires() {
+        let backend = backend().await;
+        let model = new_model();
+        let cold = request(&model, "source", &[]);
+        let mut reader = request(&model, "target", &[]);
+        reader.limits.max_transfers_per_source = 1;
+        let mut later = request(&model, "later", &[]);
+        let assignment = checkpoint_assignment(&backend, &cold).await;
+        let id = &assignment.assignment_id;
+        let publication = |marker: &str| {
+            Some(SnapshotRelease {
+                publication: marker.into(),
+                generation: "gen".into(),
+                world: 2,
+                ttl_ms: 30_000,
+            })
+        };
+        backend
+            .release_inner(
+                &cold.replica,
+                id,
+                TransferOutcome::Success,
+                publication("v1"),
+            )
+            .await
+            .expect("rank 0");
+        assert!(matches!(
+            backend.acquire_inner(&reader, Some(0)).await,
+            Ok(AcquireOutcome::Wait { .. })
+        ));
+        let rank1 = rank(&model, "source", 1);
+        assert!(matches!(
+            backend
+                .release_inner(&rank1, id, TransferOutcome::Success, publication("wrong"))
+                .await,
+            Err(FanoutBackendError::Mismatch(_))
+        ));
+        backend
+            .release_inner(&rank1, id, TransferOutcome::Success, publication("v1"))
+            .await
+            .expect("rank 1");
+        let Ok(AcquireOutcome::Assigned(assigned)) =
+            backend.acquire_inner(&reader, Some(25_000)).await
+        else {
+            panic!("a complete publication must bypass the cold grace period")
+        };
+        assert_eq!(assigned.decision, pull("source"));
+        assert_eq!(
+            backend
+                .snapshot(&reader.replica, &assigned.assignment_id)
+                .await
+                .expect("snapshot"),
+            "v1"
+        );
+        later.limits.max_transfers_per_source = 1;
+        assert!(matches!(
+            backend.acquire_inner(&later, Some(0)).await,
+            Ok(AcquireOutcome::Wait { .. })
+        ));
+        assert!(matches!(
+            backend.heartbeat(&rank1, id, "old", 30_000).await,
+            Err(FanoutBackendError::Stale)
+        ));
+        backend
+            .heartbeat(&cold.replica, id, "gen", 30_000)
+            .await
+            .expect("renew");
+        // Expire only rank 1 without relying on sub-second test scheduling.
+        let _: usize = backend
+            .redis
+            .clone()
+            .zadd(GroupKeys::new(&rank1).group("heartbeats"), 1, 0)
+            .await
+            .expect("expire");
+        assert!(matches!(
+            backend.heartbeat(&rank1, id, "gen", 30_000).await,
+            Err(FanoutBackendError::Stale)
+        ));
+        assert_eq!(
+            checkpoint_assignment(&backend, &later).await.decision,
+            Decision::ColdStart {
+                pool: ColdPool::Storage
+            }
+        );
+        assert!(matches!(
+            backend.acquire_inner(&reader, Some(0)).await,
+            Err(FanoutBackendError::Stale)
+        ));
+        let empty = SnapshotRelease {
+            publication: String::new(),
+            generation: String::new(),
+            world: 0,
+            ttl_ms: 30_000,
+        };
+        assert!(matches!(
+            backend
+                .release_inner(
+                    &reader.replica,
+                    &assigned.assignment_id,
+                    TransferOutcome::Success,
+                    Some(empty)
+                )
+                .await,
+            Err(FanoutBackendError::Stale)
+        ));
     }
 }

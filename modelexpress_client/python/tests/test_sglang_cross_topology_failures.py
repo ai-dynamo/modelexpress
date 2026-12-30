@@ -116,15 +116,20 @@ def _check_rank_enablement(rank, rendezvous):
                 "_load_model_via_nixl",
                 Mock(side_effect=AssertionError("entered regular loader")),
             )
-            key = "MX_P2P_CROSS_TOPOLOGY"
-            for missing in (None, ""):
+            for key, value, missing in (
+                ("MX_P2P_CROSS_TOPOLOGY", '{"role":"source"}', None),
+                ("MX_P2P_CROSS_TOPOLOGY", '{"role":"source"}', ""),
+                ("MX_CROSSTOP", "1", None),
+                ("MX_CROSSTOP", "1", "0"),
+                ("MX_CROSSTOP", "1", "invalid"),
+            ):
+                patch.delenv("MX_CROSSTOP", raising=False)
+                patch.delenv("MX_P2P_CROSS_TOPOLOGY", raising=False)
                 if rank == 0:
-                    patch.setenv(key, '{"role":"source"}')
-                elif missing is None:
-                    patch.delenv(key, raising=False)
-                else:
+                    patch.setenv(key, value)
+                elif missing is not None:
                     patch.setenv(key, missing)
-                with pytest.raises(ValueError, match="MX_P2P_CROSS_TOPOLOGY.*ranks"):
+                with pytest.raises(ValueError, match=rf"{key}.*ranks"):
                     MxModelLoader(None).load_model(
                         model=torch.nn.Module(),
                         model_config=SimpleNamespace(),

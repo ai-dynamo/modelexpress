@@ -340,7 +340,7 @@ def test_slow_readiness_check_does_not_delay_next_renewal():
 
 def test_donor_renewal_cap_uses_configured_timeout(monkeypatch):
     ctx = context()
-    monkeypatch.setattr(cold_start.envs, "MX_P2P_COLD_START_WAIT_TIMEOUT_SECS", 45)
+    monkeypatch.setenv("MX_P2P_COLD_START_WAIT_TIMEOUT_SECS", "45")
     with (
         patch.object(cold_start.threading, "Thread") as thread,
         patch.object(cold_start.atexit, "register"),

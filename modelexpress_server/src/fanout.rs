@@ -5,3 +5,4 @@
 //! and the server decides who pulls from whom. See `fanout.proto`.
 
 pub mod backend;
+pub(crate) mod service;

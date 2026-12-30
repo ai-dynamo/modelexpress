@@ -18,7 +18,7 @@ SPDX_HEADER="# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATIO
 
 # Generate protobuf files. Keep the inference and RL surfaces in separate
 # Python modules even though they are built from the same proto directory.
-for package_proto in "${OUT_DIR}:p2p" "${OUT_DIR}:model" "${RL_OUT_DIR}:refit" "${RL_OUT_DIR}:refit_collective"; do
+for package_proto in "${OUT_DIR}:p2p" "${OUT_DIR}:fanout" "${OUT_DIR}:model" "${RL_OUT_DIR}:refit" "${RL_OUT_DIR}:refit_collective"; do
     package_dir="${package_proto%%:*}"
     proto="${package_proto##*:}"
     echo "Generating protobuf files from ${PROTO_DIR}/${proto}.proto..."
@@ -27,6 +27,10 @@ for package_proto in "${OUT_DIR}:p2p" "${OUT_DIR}:model" "${RL_OUT_DIR}:refit" "
         "--python_out=${package_dir}" \
         "--grpc_python_out=${package_dir}" \
         "${PROTO_DIR}/${proto}.proto"
+
+    if [[ "$proto" == fanout ]]; then
+        sed -i 's/^import p2p_pb2 as/from . import p2p_pb2 as/' "${package_dir}/fanout_pb2.py"
+    fi
 
     # Fix relative imports in gRPC files.
     grpc_file="${package_dir}/${proto}_pb2_grpc.py"

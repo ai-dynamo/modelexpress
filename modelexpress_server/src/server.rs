@@ -8,6 +8,8 @@
 use std::future::Future;
 use std::sync::Arc;
 
+use crate::fanout::service::CheckpointFanout;
+use modelexpress_common::grpc::fanout::fanout_service_server::FanoutServiceServer;
 use modelexpress_common::grpc::{
     api::api_service_server::ApiServiceServer, health::health_service_server::HealthServiceServer,
     model::model_service_server::ModelServiceServer, p2p::p2p_service_server::P2pServiceServer,
@@ -152,6 +154,19 @@ pub async fn run_server(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     info!("Starting ModelExpress server...");
     config.print_config();
+    let fanout = if config.cross_topology {
+        let BackendConfig::Redis { url } = &backend else {
+            return Err("MX_CROSSTOP requires Redis".into());
+        };
+        let service = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            CheckpointFanout::connect(url),
+        )
+        .await??;
+        Some(FanoutServiceServer::new(service))
+    } else {
+        None
+    };
 
     // Get server address
     let addr = config.socket_addr().map_err(|e| {
@@ -442,12 +457,14 @@ pub async fn run_server(
             .add_service(layer.layer(api))
             .add_service(layer.layer(model))
             .add_service(layer.layer(p2p))
+            .add_optional_service(fanout.map(|service| layer.layer(service)))
             .add_optional_service(refit.map(|service| layer.layer(service)))
             .add_optional_service(collective.map(|service| layer.layer(service))),
         None => router
             .add_service(api)
             .add_service(model)
             .add_service(p2p)
+            .add_optional_service(fanout)
             .add_optional_service(refit)
             .add_optional_service(collective),
     };

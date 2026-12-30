@@ -213,6 +213,9 @@ pub struct ServerArgs {
 /// Complete server configuration
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ServerConfig {
+    /// Explicit environment opt-in for experimental checkpoint fan-out.
+    #[serde(skip)]
+    pub cross_topology: bool,
     /// Server settings
     pub server: ServerSettings,
     /// Cache configuration
@@ -339,6 +342,9 @@ impl ServerConfig {
                 Self::default(),
             )?
         };
+
+        config.cross_topology =
+            modelexpress_common::envs::cross_topology().map_err(ConfigError::Message)?;
 
         // Apply command line overrides (same for both modes)
         if let Some(port) = args.port {

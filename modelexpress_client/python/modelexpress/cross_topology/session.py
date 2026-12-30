@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import weakref
+from contextlib import ExitStack
 from threading import Lock, Thread
 
 import grpc
@@ -29,12 +30,14 @@ class SourceSession:
         self.manager = manager
         self.registrations = registrations
         self.generation = generation
+        self.on_close = ExitStack()
         self._lock = Lock()
 
     def close(self, timeout=30.0, *, final=False):
         with self._lock:
             if self.server is None:
                 return
+            self.on_close.close()
             self.server.drain_tensor_reads(timeout, final=final)
             self.server.stop()
             self.manager.shutdown()
