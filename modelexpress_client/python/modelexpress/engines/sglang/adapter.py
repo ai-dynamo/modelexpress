@@ -648,7 +648,9 @@ def _sglang_load_group(draft_load_config: LoadConfig | None):
             # SGLang 0.5.21 masks PP too, but has no saved load group.
             from sglang.srt.runtime_context import get_context
 
-            pp_size = get_context().config_bag("parallel").pp_size
+            config_bag = getattr(get_context(), "config_bag", None)
+            if config_bag is not None:
+                pp_size = config_bag("parallel").pp_size
         return parallel.tp_group if pp_size > 1 else parallel.world_group
 
     from sglang.srt.distributed import parallel_state

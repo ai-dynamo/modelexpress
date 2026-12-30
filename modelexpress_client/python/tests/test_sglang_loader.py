@@ -124,6 +124,8 @@ def sglang_parallel(request, monkeypatch):
 
     monkeypatch.setitem(sys.modules, "sglang", sglang_mod)
     monkeypatch.setitem(sys.modules, "sglang.srt", srt_mod)
+    # Keep the stub runtime from picking up an installed SGLang's server args.
+    monkeypatch.setitem(sys.modules, "sglang.srt.server_args", None)
     monkeypatch.setitem(sys.modules, "sglang.srt.distributed", distributed_mod)
     monkeypatch.setitem(
         sys.modules, "sglang.srt.distributed.parallel_state", parallel_state_mod
@@ -202,6 +204,27 @@ def test_sglang_all_gather_state_uses_the_world_cpu_group(
         ("rdma", "failed"),
     )
     assert calls == ["world-cpu-group"]
+
+
+@pytest.mark.parametrize("sglang_parallel", ["runtime_context"], indirect=True)
+def test_sglang_pp1_draft_without_config_bag_uses_world_group(
+    sglang_parallel, monkeypatch
+):
+    """SGLang 0.5.14–0.5.16 expose get_context() but not config_bag()."""
+    runtime_context = sys.modules["sglang.srt.runtime_context"]
+    monkeypatch.setattr(runtime_context, "get_context", SimpleNamespace)
+    sglang_parallel.pp_size = 1
+    sglang_parallel.world_group = SimpleNamespace(world_size=2, cpu_group="world")
+
+    def gather(output, state, group):
+        assert group == "world"
+        output[:] = [state, "peer"]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    adapter = SglangAdapter(
+        _load_config(), _model_config(is_draft_model=True), _device_config()
+    )
+    assert adapter.all_gather_state("ok") == ("ok", "peer")
 
 
 @pytest.mark.parametrize("tp_size", [1, 2, 4])

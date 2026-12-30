@@ -885,7 +885,11 @@ For pipeline-parallel speculative decoding, only the last stage loads the
 draft. Its strategy votes use the CPU group of the stage's TP ranks, so a
 failed transfer still makes those ranks fall back together. SGLang can save
 this group in `LoadConfig.load_group` before it masks the pipeline topology
-for the draft. When a draft loads on a subset of ranks, ModelStreamer reads
+for the draft. If SGLang reports PP1 and lacks `LoadConfig.load_group`, the
+adapter checks the configured pipeline size via `RuntimeContext.config_bag()`.
+On older runtimes without that method, it keeps the world group.
+
+When a draft loads on a subset of ranks, ModelStreamer reads
 the selected shards independently because its distributed reader discovers
 peers across the entire world. Main loads and non-pipelined drafts retain
 world-wide agreement.
