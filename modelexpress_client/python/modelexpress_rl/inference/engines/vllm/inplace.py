@@ -714,6 +714,13 @@ def process_like_weights(
                 tensor.data.zero_()
         if hasattr(layer, "_already_called_process_weights_after_loading"):
             delattr(layer, "_already_called_process_weights_after_loading")
+        # vLLM refills derived MoE scales in place. Keep temporary conversion
+        # from overwriting the live kernel's constants through their aliases.
+        for name, value in layer_state.items():
+            if isinstance(value, torch.Tensor) and (
+                name in ("_a1_gscale", "_a2_gscale") or name.startswith("_experts_")
+            ):
+                vars(layer).pop(name, None)
         method.process_weights_after_loading(layer)
         return {name: getattr(layer, name).data for name in arranged}
     finally:
@@ -1441,11 +1448,14 @@ class InPlaceInstaller:
             tensors = list(module.named_parameters(recurse=False)) + list(
                 module.named_buffers(recurse=False)
             )
-            tensors.extend(
-                (name, value)
-                for name, value in vars(module).items()
-                if isinstance(value, torch.Tensor)
-            )
+            # vLLM binds the attention cache as a plain tensor. Weight loaders
+            # never write it, so omit it from both the host budget and snapshots.
+            for name, value in vars(module).items():
+                if not isinstance(value, torch.Tensor):
+                    continue
+                if name == "kv_cache" and callable(getattr(module, "bind_kv_cache", None)):
+                    continue
+                tensors.append((name, value))
             for name, tensor in tensors:
                 if tensor.device.type != "meta":
                     found.setdefault(f"{path}.{name}", tensor)
