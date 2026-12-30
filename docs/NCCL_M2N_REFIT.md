@@ -222,6 +222,61 @@ class RefitCtx:
 `pre`, the wire op and `post` run on one CUDA stream. Section 6.1 lists the
 common patterns.
 
+### vLLM receiver
+
+The `modelexpress` vLLM weight-transfer backend can be the generator side of a
+refit group. It ships a `Loader`, so a vLLM deployment needs no code of its own:
+the trainer side sends the group's description in the initialization payload.
+
+```python
+{
+    "transport": "nccl_m2n",          # default "nixl"
+    "model_name": "policy",
+    "server_url": "modelexpress-server:8001",
+    "collective": {
+        "plan": plan_to_dict(plan),    # modelexpress_rl.collective
+        "layer_groups": [["model.layers.0..."], ...],  # optional
+        "trainer_slots": ["t0", "t1"],
+        "generator_slots": ["g0", "g1"],
+        "generator_slot_offset": 0,    # optional
+        "operation_key_prefix": "run-42",
+    },
+}
+```
+
+- `plan` and `layer_groups` must be the ones the Publisher declares; the plan
+  digest covers both, so a mismatch is refused before any communicator exists.
+- Every worker receives the same payload and takes slot
+  `generator_slot_offset + data_parallel_index * world_size + rank`. Several
+  deployments share one group by using different offsets.
+- `operation_key_prefix` is the `key_prefix` every participant passes to
+  `create_operation`.
+- Each update carries the round's version as `version_id`. Here it is a label for
+  the round, not a ModelExpress WeightVersion.
+
+Initialization joins the group and returns once it is READY, and each update runs
+one round, so the trainer ranks must run the matching `compute_plan` and round
+concurrently. Generation must be paused for the round, as for any in-place update.
+Open the next round only after `update_weights` has returned on every worker: the
+server refuses a new operation while the previous one is in flight.
+
+Destination placements must be `REPLICATE`: each worker receives whole tensors,
+and one vLLM reload per round (`start_reload`, `load_weights`, `finish_reload`)
+splits, fuses and post-processes them. That needs vLLM 0.33 or newer. Receive
+buffers live from submission until their layer group is installed, so without
+`layer_groups` they hold the whole model, and
+`MX_NCCL_REFIT_RECEIVE_WINDOW_BYTES` does not bound them. Quantized models and
+pipeline parallelism are refused.
+
+A failed round can leave the live model partly updated. The worker leaves the
+group and has to be initialized again before the next update. When the group has
+to re-form, send the initialization payload to every worker again: a worker that
+is still a member leaves and rejoins. On a `CommunicatorWedgedError` the worker
+process exits by itself (section 8.2), because vLLM's own error handling would
+block on the stuck kernel. The engine then shuts down and has to be restarted.
+A dead trainer is noticed after `MX_NCCL_REFIT_TRANSFER_TIMEOUT_S` (600 seconds
+by default), and until then the update call blocks.
+
 ### Call sequence for one refit round
 
 The flowchart in section 2.B shows the same order.

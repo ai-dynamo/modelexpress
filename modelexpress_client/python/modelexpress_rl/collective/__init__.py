@@ -29,6 +29,8 @@ from .plan import (
     is_bulk_param,
     is_expert_param,
     plan_digest,
+    plan_from_dict,
+    plan_to_dict,
     validate_coverage,
 )
 from .rendezvous import (
@@ -90,6 +92,8 @@ __all__ = [
     "is_bulk_param",
     "is_expert_param",
     "plan_digest",
+    "plan_from_dict",
+    "plan_to_dict",
     "resolve_specs",
     "validate_coverage",
 ]
