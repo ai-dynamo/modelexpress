@@ -1412,7 +1412,23 @@ desired UID, so a failed or mismatched reconciliation cannot admit the worker.
 
 ## Generator peer lease behavior
 
-RL generator-to-generator active refit calls `PrepareTensorRead` while preparing the update, then holds the bounded lease until the staged update is released or the NIXL transfer completes. These donor-timed leases protect the donor's live tensor storage while another generator reads it; the donor drains existing readers before overwriting that storage, and if the drain times out, refit fails before mutation. Completion and ordinary failures release immediately. A pre-transfer retry obtains a fresh lease and revalidates the exact source version and worker instead of reusing the consumed manifest. If the target pod exits without cleanup because of `SIGKILL`, OOM, or node loss, the donor expires the abandoned lease after its bounded lifetime. Ordinary inference loading continues to use `GetTensorManifest` without this RL-specific mutation fence. For file-backed cache artifacts, targets call `PrepareArtifactChunk` and `ReleaseArtifactChunk` while bytes move through NIXL into target-local staging, then install the staged artifact into the runtime cache directory.
+During staging, `PrepareTensorRead` reserves the donor's published tensor
+addresses for a limited time. Reusing a staged handle does not renew that
+reservation. At apply time, the receiver calls `ActivateTensorRead` for the
+selected source, worker and lease before starting the NIXL read. Activation
+and donor drain use the same lock. If the lease expired or the donor started
+draining, activation fails before the receiver writes any live tensors. A
+pre-transfer retry obtains a fresh lease and revalidates the source and worker.
+
+Activation removes the lease deadline. The donor must wait for explicit
+release before overwriting the tensors. A drain timeout aborts the donor's
+update. If an activation reply is lost, the receiver releases the lease
+without submitting a read. If a transfer times out with reads outstanding,
+the NIXL manager retains the lease and peer metadata until it can confirm
+completion. If the receiver dies after activation, the donor may need a
+restart to clear the abandoned lease.
+
+Ordinary inference loading continues to use `GetTensorManifest` without this RL-specific mutation fence. For file-backed cache artifacts, targets call `PrepareArtifactChunk` and `ReleaseArtifactChunk` while bytes move through NIXL into target-local staging, then install the staged artifact into the runtime cache directory.
 
 Active refit of a generator that publishes runtime tensors requires this default P2P metadata path. With `MX_P2P_METADATA=0`, ModelExpress cannot account for readers of tensor addresses stored in the central coordinator, so it fails the refit before mutation instead of risking a mixed-version transfer.
 

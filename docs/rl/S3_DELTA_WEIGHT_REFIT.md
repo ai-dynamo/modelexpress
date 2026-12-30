@@ -294,9 +294,13 @@ for staging and installation. `mode=abort` clears active requests and vLLM
 caches before the weight update.
 
 Generator P2P and object storage support staging in either fallback order.
-Apply a staged peer update promptly because the donor holds a time-limited
-read lease. On older vLLM builds or if the source order includes `TRAINER`,
-omit `/stage_weights` to prepare weights during the pause.
+Apply a staged peer update promptly. At installation, the receiver activates
+the [donor read lease](ARCHITECTURE.md#generator-peer-lease-behavior) before
+copying weights. An expired lease requires a fresh staging attempt.
+Both inline and staged peer updates require donors that support runtime
+`ActivateTensorRead`. Upgrade donors first or use `OBJECT_STORAGE` alone
+during a rolling upgrade. On older vLLM builds or if the source order includes
+`TRAINER`, omit `/stage_weights` to prepare weights during the pause.
 
 ```python
 import requests

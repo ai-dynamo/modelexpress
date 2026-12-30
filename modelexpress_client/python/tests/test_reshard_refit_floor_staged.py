@@ -150,6 +150,8 @@ def _peer_receive(monkeypatch, *, nbytes: int, wire_s: float):
     """Run receive_peer() with the manager reporting a scripted transfer."""
 
     class _Manager:
+        receive_cleanup_pending = False
+
         def add_remote_agent(self, metadata) -> str:
             return "peer-agent"
 
@@ -182,6 +184,9 @@ def _peer_receive(monkeypatch, *, nbytes: int, wire_s: float):
     class _Lease:
         def __init__(self):
             self.manifest = manifest
+
+        def activate(self):
+            pass
 
         def close(self):
             pass

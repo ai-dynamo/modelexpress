@@ -333,10 +333,9 @@ message WorkerMetadata {
 // source-side registered DRAM range and returns its transfer descriptor.
 service WorkerService {
   rpc GetTensorManifest(GetTensorManifestRequest) returns (GetTensorManifestResponse);
-  // Prepare/Release protect a mutable RL generator's live tensor storage while
-  // another generator reads it during active-refit P2P transfer.
+  // Reserve a time-limited read of the source's published tensors.
   rpc PrepareTensorRead(PrepareTensorReadRequest) returns (PrepareTensorReadResponse);
-  // Checkpoint readers must confirm receipt before submitting any NIXL reads.
+  // Checkpoint and RL generator readers activate before submitting NIXL reads.
   rpc ActivateTensorRead(ActivateTensorReadRequest) returns (ActivateTensorReadResponse);
   rpc ReleaseTensorRead(ReleaseTensorReadRequest) returns (ReleaseTensorReadResponse);
   rpc GetArtifactManifestHeader(GetArtifactManifestHeaderRequest) returns (GetArtifactManifestHeaderResponse);
@@ -397,9 +396,8 @@ message PrepareTensorReadRequest {
 }
 
 message PrepareTensorReadResponse {
-  // Lease protecting the returned tensor addresses from donor mutation. The
-  // target releases it after the read. Rank-matched leases have a bounded
-  // lifetime. Checkpoint leases expire only until activation.
+  // Activation pins these tensor addresses against donor mutation until
+  // explicit release. Expired leases cannot be activated.
   string lease_id = 1;
 
   // Tensor addresses and NIXL endpoint captured under this lease. Artifact
@@ -424,7 +422,7 @@ message ReleaseTensorReadRequest {
   string mx_source_id = 1;
   optional string worker_id = 2;
 
-  // Lease returned by PrepareTensorRead. Activated checkpoint leases never expire.
+  // Release only after all submitted reads have finished.
   string lease_id = 3;
 }
 

@@ -60,7 +60,7 @@ class _PreparedRuntimeTensorRead:
 class RuntimeTensorNixlUpdateMethod(UpdateMethod):
     """Validate generator peers and read into live runtime tensors.
 
-    Acquire and retain a donor lease during preparation, then transfer at the caller's
+    Reserve a donor lease during preparation, then activate it at the caller's
     safe point. Track whether a failed attempt may have written live storage. Borrow
     the engine's existing NIXL manager; the engine retains its lifecycle ownership.
     """
@@ -122,6 +122,7 @@ class RuntimeTensorNixlUpdateMethod(UpdateMethod):
             tensor_read = self._prepare_peer_read(read.source)
             read.tensor_read = tensor_read
         try:
+            tensor_read.activate()
             read.metrics.update(self._receive_peer(read))
         finally:
             read.close()
@@ -233,7 +234,8 @@ class RuntimeTensorNixlUpdateMethod(UpdateMethod):
     def _receive_peer(self, read: _PreparedRuntimeTensorRead) -> dict[str, Any]:
         """Pull a peer's runtime tensors directly into live engine storage."""
         started = time.perf_counter()
-        manifest = read.tensor_read.manifest
+        lease = read.tensor_read
+        manifest = lease.manifest
         source_tensors = self._validate_peer_manifest(
             manifest,
             read.tensors,
@@ -256,10 +258,15 @@ class RuntimeTensorNixlUpdateMethod(UpdateMethod):
                     require_exact_match=True,
                     destination_tensors=read.tensors,
                     on_transfer_start=read.mark_transfer_started,
+                    release_source=lease.close,
                 )
             )
         finally:
-            self._manager.remove_remote_agent(remote_agent_name)
+            if not self._manager.receive_cleanup_pending:
+                self._manager.remove_remote_agent(remote_agent_name)
+            elif self._manager.retains_source_read(lease.close):
+                # NIXL still owns the lease and peer metadata until DMA stops.
+                read.tensor_read = None
 
         throughput.warn_if_below_floor(
             wire_bytes=bytes_received,

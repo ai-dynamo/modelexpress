@@ -2,11 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
+import grpc
 import modelexpress_rl.inference.methods.runtime_tensor as runtime_module
 import pytest
 import torch
 from modelexpress import p2p_pb2
+from modelexpress.metadata import worker_server
 from modelexpress.types import ManifestMismatchError
 
 from modelexpress_rl import MeshIdentity, WeightPayloadFormat
@@ -40,6 +43,7 @@ def _peer(identity=_IDENTITY):
 
 class _Manager:
     bounded_staging = False
+    receive_cleanup_pending = False
 
     def __init__(self, accelerator="cuda"):
         self.accelerator = accelerator
@@ -75,7 +79,7 @@ class _Manager:
                 dtype=str(tensor.dtype), device_id=0,
             ) for name, tensor in self.sources.items()],
         )
-        self.lease = SimpleNamespace(manifest=manifest, closed=False)
+        self.lease = SimpleNamespace(manifest=manifest, activate=Mock(), closed=False)
         lease = self.lease
         lease.close = lambda: setattr(lease, "closed", True)
         return self.lease, 0
@@ -131,6 +135,7 @@ def test_runtime_method_defers_direct_receive_until_installation(monkeypatch):
     assert transfer.prepared_tensors is runtime_tensors
     assert transfer.receive_tensors is None
     assert transfer.lease.closed is False
+    transfer.lease.activate.assert_not_called()
     assert transfer.mx_source_id == "source-1"
     assert transfer.worker_id == "worker-1"
     assert method.capabilities.payload_formats == frozenset(
@@ -138,6 +143,7 @@ def test_runtime_method_defers_direct_receive_until_installation(monkeypatch):
     )
 
     with method.installation_context(prepared):
+        transfer.lease.activate.assert_called_once_with()
         assert transfer.receive_tensors is runtime_tensors
         assert method.mutated_during_installation_context(prepared) is True
 
@@ -147,6 +153,110 @@ def test_runtime_method_defers_direct_receive_until_installation(monkeypatch):
         assert torch.equal(tensor, transfer.sources[name])
     assert transfer.removed == ["donor"]
     method.close()
+
+
+@pytest.fixture
+def staged_peer(monkeypatch):
+    clock = Mock(return_value=0)
+    monkeypatch.setattr(worker_server, "time", SimpleNamespace(monotonic=clock, sleep=Mock()))
+    donor = torch.ones(1)
+    transfer = _Manager()
+    transfer.sources = {"weight": donor}
+    method = RuntimeTensorNixlUpdateMethod(
+        manager=transfer,
+        device_id=0,
+        accelerator="cuda",
+        runtime_tensors={"weight": torch.zeros_like(donor)},
+        timeout_seconds=2,
+    )
+    peer = _peer()
+    server = worker_server.WorkerGrpcServer(
+        tensor_protos=[
+            p2p_pb2.TensorDescriptor(
+                name="weight", addr=donor.data_ptr(), size=donor.nbytes, dtype=str(donor.dtype)
+            )
+        ],
+        mx_source_id=peer.mx_source_id,
+        worker_id=peer.worker_id,
+        bind_host="127.0.0.1",
+        metadata_endpoint="donor:19000",
+        agent_name="donor",
+        accelerator="cuda",
+    )
+    peer.worker.worker_grpc_endpoint = f"127.0.0.1:{server.start()}"
+    try:
+        prepared = method.prepare(version="v1", source=peer)
+        yield method, prepared, transfer, server, clock
+    finally:
+        method.close()
+        server.stop()
+
+
+def test_runtime_method_rejects_expired_lease_before_writing_live_tensors(staged_peer):
+    method, prepared, transfer, server, clock = staged_peer
+    clock.return_value = worker_server._tensor_read_lease_timeout_seconds()
+    server.drain_tensor_reads(timeout=0)
+    transfer.sources["weight"].fill_(2)  # v2 reuses v1's address.
+
+    with pytest.raises(grpc.RpcError) as error:
+        with method.installation_context(prepared):
+            pytest.fail("expired lease allowed installation")
+    assert error.value.code() == grpc.StatusCode.NOT_FOUND
+    assert prepared.staged.tensors["weight"].item() == 0
+    assert transfer.receive_tensors is None
+    assert not method.mutated_during_installation_context(prepared)
+
+
+def test_runtime_method_releases_donor_after_lost_activation_reply(monkeypatch, request):
+    service = worker_server.WorkerServiceServicer
+    activate = service.ActivateTensorRead
+    release = service.ReleaseTensorRead
+    releases = []
+
+    def lose_reply(self, req, context):
+        activate(self, req, context)
+        context.abort(grpc.StatusCode.DEADLINE_EXCEEDED, "lost activation reply")
+
+    def unavailable_once(self, req, context):
+        releases.append(req.lease_id)
+        if len(releases) == 1:
+            context.abort(grpc.StatusCode.UNAVAILABLE, "retry release")
+        return release(self, req, context)
+
+    monkeypatch.setattr(service, "ActivateTensorRead", lose_reply)
+    monkeypatch.setattr(service, "ReleaseTensorRead", unavailable_once)
+    method, prepared, transfer, server, _ = request.getfixturevalue("staged_peer")
+    with pytest.raises(grpc.RpcError) as error:
+        with method.installation_context(prepared):
+            pytest.fail("missing activation reply allowed installation")
+    assert error.value.code() == grpc.StatusCode.DEADLINE_EXCEEDED
+    assert not transfer.received_leases
+    assert len(releases) == 2 and releases[0] == releases[1]
+    server.drain_tensor_reads(timeout=0)
+
+
+def test_runtime_method_keeps_donor_pinned_until_pending_read_completes(staged_peer):
+    method, prepared, transfer, server, clock = staged_peer
+
+    def timeout(*, on_transfer_start, release_source, **kwargs):
+        on_transfer_start()
+        transfer.receive_cleanup_pending = True
+        transfer.release_source = release_source
+        raise TimeoutError("read pending")
+
+    transfer.receive_from_source = timeout
+    transfer.retains_source_read = lambda release: release == transfer.release_source
+    with pytest.raises(TimeoutError, match="read pending"):
+        with method.installation_context(prepared):
+            pytest.fail("pending read allowed installation")
+    method.release(prepared)
+
+    clock.return_value = worker_server._tensor_read_lease_timeout_seconds()
+    with pytest.raises(TimeoutError, match="tensor readers"):
+        server.drain_tensor_reads(timeout=0)
+    assert not transfer.removed
+    transfer.release_source()
+    server.drain_tensor_reads(timeout=0)
 
 
 def test_runtime_method_keeps_pretransfer_failure_recoverable(monkeypatch):

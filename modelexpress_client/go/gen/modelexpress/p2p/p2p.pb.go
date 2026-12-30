@@ -1448,9 +1448,8 @@ func (x *PrepareTensorReadRequest) GetMaxCheckpointBytes() uint64 {
 
 type PrepareTensorReadResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Lease protecting the returned tensor addresses from donor mutation. The
-	// target releases it after the read. Rank-matched leases have a bounded
-	// lifetime. Checkpoint leases expire only until activation.
+	// Activation pins these tensor addresses against donor mutation until
+	// explicit release. Expired leases cannot be activated.
 	LeaseId string `protobuf:"bytes,1,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
 	// Tensor addresses and NIXL endpoint captured under this lease. Artifact
 	// prepare returns the analogous single-chunk transfer descriptor instead.
@@ -1614,7 +1613,7 @@ type ReleaseTensorReadRequest struct {
 	// Revalidate that the lease belongs to this source version and worker.
 	MxSourceId string  `protobuf:"bytes,1,opt,name=mx_source_id,json=mxSourceId,proto3" json:"mx_source_id,omitempty"`
 	WorkerId   *string `protobuf:"bytes,2,opt,name=worker_id,json=workerId,proto3,oneof" json:"worker_id,omitempty"`
-	// Lease returned by PrepareTensorRead. Activated checkpoint leases never expire.
+	// Release only after all submitted reads have finished.
 	LeaseId       string `protobuf:"bytes,3,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

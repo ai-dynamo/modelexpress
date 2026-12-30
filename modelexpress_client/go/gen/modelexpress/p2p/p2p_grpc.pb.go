@@ -321,10 +321,9 @@ const (
 // source-side registered DRAM range and returns its transfer descriptor.
 type WorkerServiceClient interface {
 	GetTensorManifest(ctx context.Context, in *GetTensorManifestRequest, opts ...grpc.CallOption) (*GetTensorManifestResponse, error)
-	// Prepare/Release protect a mutable RL generator's live tensor storage while
-	// another generator reads it during active-refit P2P transfer.
+	// Reserve a time-limited read of the source's published tensors.
 	PrepareTensorRead(ctx context.Context, in *PrepareTensorReadRequest, opts ...grpc.CallOption) (*PrepareTensorReadResponse, error)
-	// Checkpoint readers must confirm receipt before submitting any NIXL reads.
+	// Checkpoint and RL generator readers activate before submitting NIXL reads.
 	ActivateTensorRead(ctx context.Context, in *ActivateTensorReadRequest, opts ...grpc.CallOption) (*ActivateTensorReadResponse, error)
 	ReleaseTensorRead(ctx context.Context, in *ReleaseTensorReadRequest, opts ...grpc.CallOption) (*ReleaseTensorReadResponse, error)
 	GetArtifactManifestHeader(ctx context.Context, in *GetArtifactManifestHeaderRequest, opts ...grpc.CallOption) (*GetArtifactManifestHeaderResponse, error)
@@ -432,10 +431,9 @@ func (c *workerServiceClient) ReleaseArtifactChunk(ctx context.Context, in *Rele
 // source-side registered DRAM range and returns its transfer descriptor.
 type WorkerServiceServer interface {
 	GetTensorManifest(context.Context, *GetTensorManifestRequest) (*GetTensorManifestResponse, error)
-	// Prepare/Release protect a mutable RL generator's live tensor storage while
-	// another generator reads it during active-refit P2P transfer.
+	// Reserve a time-limited read of the source's published tensors.
 	PrepareTensorRead(context.Context, *PrepareTensorReadRequest) (*PrepareTensorReadResponse, error)
-	// Checkpoint readers must confirm receipt before submitting any NIXL reads.
+	// Checkpoint and RL generator readers activate before submitting NIXL reads.
 	ActivateTensorRead(context.Context, *ActivateTensorReadRequest) (*ActivateTensorReadResponse, error)
 	ReleaseTensorRead(context.Context, *ReleaseTensorReadRequest) (*ReleaseTensorReadResponse, error)
 	GetArtifactManifestHeader(context.Context, *GetArtifactManifestHeaderRequest) (*GetArtifactManifestHeaderResponse, error)
