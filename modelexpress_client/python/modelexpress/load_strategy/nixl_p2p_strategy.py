@@ -22,6 +22,7 @@ from ..metadata.source_id import compute_mx_source_id
 from ..metrics import metrics as selection_metrics
 from ..nixl_transfer import DeviceSynchronizationError, is_nixl_available
 from ..source_selection import (
+    MAX_SOURCE_RETRIES,
     configured_policy_label,
     get_configured_selector,
 )
@@ -56,7 +57,6 @@ from .context import (
 
 logger = logging.getLogger("modelexpress.strategy_rdma")
 
-MAX_SOURCE_RETRIES = 3
 MAX_DRAFT_SOURCE_METADATA_LOOKUPS = 10
 
 
