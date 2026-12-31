@@ -20,7 +20,7 @@ class TestProtobufCompatibility:
     """Guard against generated protobuf code drifting from the installed runtime."""
 
     def test_p2p_pb2_gencode_supports_runtime_major_version(self):
-        """Keep protobuf 5 gencode usable on supported 5.x and 6.x runtimes."""
+        """Keep protobuf 5 gencode usable on supported 5.x, 6.x and 7.x runtimes."""
         import modelexpress.p2p_pb2 as pb2
 
         with open(pb2.__file__) as f:
@@ -30,7 +30,7 @@ class TestProtobufCompatibility:
         gencode_major = int(m.group(1))
         runtime_major = int(_pb_version.split(".")[0])
         assert gencode_major == 5, "checked-in bindings must remain protobuf 5 gencode"
-        assert runtime_major in {5, 6}, (
+        assert runtime_major in {5, 6, 7}, (
             f"unsupported protobuf runtime major: {runtime_major}"
         )
 

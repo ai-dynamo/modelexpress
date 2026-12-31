@@ -245,6 +245,8 @@ jobs:
             protobuf_spec: "protobuf==5.27.2"
           - protobuf_major: 6
             protobuf_spec: "protobuf>=6.30.2,<7.0.0"
+          - protobuf_major: 7
+            protobuf_spec: "protobuf>=7.0.0,<8.0.0"
 
     steps:
     - name: Checkout repository
