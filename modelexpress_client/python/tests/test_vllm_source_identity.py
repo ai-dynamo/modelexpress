@@ -185,8 +185,7 @@ def test_expert_parallel_config_never_reads_a_nonexistent_attribute():
 @pytest.mark.parametrize("field", [
     "data_parallel_size", "prefill_context_parallel_size", "decode_context_parallel_size"
 ])
-def test_cold_start_identity_scopes_parallel_topology(monkeypatch, field):
-    monkeypatch.setenv("MX_P2P_COLD_START", "1")
+def test_identity_scopes_parallel_topology(field):
     first = build_source_identity(_vllm_config(_parallel_config()), _model_config())
     second = build_source_identity(
         _vllm_config(_parallel_config(**{field: 2})), _model_config()
@@ -194,10 +193,19 @@ def test_cold_start_identity_scopes_parallel_topology(monkeypatch, field):
     assert first.extra_parameters != second.extra_parameters
 
 
-def test_default_identity_remains_unchanged(monkeypatch):
-    monkeypatch.delenv("MX_P2P_COLD_START", raising=False)
-    identity = build_source_identity(_vllm_config(_parallel_config()), _model_config())
-    assert not identity.extra_parameters
+def test_identity_scopes_kv_cache_dtype():
+    """The KV-cache dtype decides how attention scales are stored and used."""
+    identities = [
+        build_source_identity(
+            SimpleNamespace(
+                parallel_config=_parallel_config(),
+                cache_config=SimpleNamespace(cache_dtype=cache_dtype),
+            ),
+            _model_config(),
+        )
+        for cache_dtype in ("fp8_ds_mla", "nvfp4_ds_mla")
+    ]
+    assert identities[0].extra_parameters != identities[1].extra_parameters
 
 
 def test_identity_separates_vllm_versions(monkeypatch):

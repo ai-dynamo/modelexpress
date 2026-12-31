@@ -93,19 +93,32 @@ def build_source_identity(
         # Parameter names and post-processed layouts can change between vLLM
         # releases, so workers on different versions must not share a source.
         backend_framework_version=_vllm_version(),
-        extra_parameters=(
-            {
-                f"vllm_{name}": str(getattr(parallel, name, 1) or 1)
-                for name in (
-                    "data_parallel_size",
-                    "prefill_context_parallel_size",
-                    "decode_context_parallel_size",
-                )
-            }
-            if envs.MX_P2P_COLD_START
-            else {}
-        ),
+        extra_parameters=_runtime_layout_parameters(vllm_config),
     )
+
+
+def _runtime_layout_parameters(vllm_config) -> dict[str, str]:
+    """Engine settings that change which tensors a rank holds or what they mean.
+
+    Data and context parallelism shard the post-processed tensors differently
+    (decode context parallelism adds per-rank MLA projections), and the KV-cache
+    dtype selects how attention scales are stored and used. Workers that differ
+    in any of these must not share a source.
+    """
+    parallel = vllm_config.parallel_config
+    parameters = {
+        f"vllm_{name}": str(getattr(parallel, name, 1) or 1)
+        for name in (
+            "data_parallel_size",
+            "prefill_context_parallel_size",
+            "decode_context_parallel_size",
+        )
+    }
+    cache_config = getattr(vllm_config, "cache_config", None)
+    parameters["vllm_kv_cache_dtype"] = str(
+        getattr(cache_config, "cache_dtype", None) or "auto"
+    )
+    return parameters
 
 
 def _resolve_model_revision(model_config) -> str:

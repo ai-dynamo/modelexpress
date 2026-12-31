@@ -39,7 +39,7 @@ Every source is identified by a `SourceIdentity` proto containing all fields tha
 | `expert_parallel_size` | `4` | EP world size, `1` when expert parallelism is off (MoE models) |
 | `dtype` | `"bfloat16"` | Weight data type |
 | `quantization` | `"fp8"`, `""` | Quantization method |
-| `extra_parameters` | `{}` | Framework-specific config |
+| `extra_parameters` | `{"vllm_kv_cache_dtype": "fp8", ...}` | Framework-specific config that changes the transferred tensors; vLLM adds DP and prefill/decode context-parallel sizes and the KV-cache dtype |
 
 The server computes `mx_source_id = SHA256(canonical_json(identity))[:16]` -- a 16-char hex key used to address all metadata for sources with identical configuration. This is content-addressed: two sources with the same identity hash to the same `mx_source_id`, enabling automatic peer discovery.
 
