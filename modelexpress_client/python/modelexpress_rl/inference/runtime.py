@@ -72,6 +72,7 @@ class BufferedTrainerCapability:
     """Live parameters addressed by the trainer using the rollout rank."""
 
     device_id: int
+    device: Any
     reader_id: str
     parameters: Callable[[], dict[str, Any]]
     is_optional: Callable[[str, Any], bool] | None = None
@@ -166,6 +167,7 @@ def _trainer_method_factory(
         return lambda: BufferedTrainerNixlUpdateMethod(
             reader_id=buffered.reader_id,
             device_id=buffered.device_id,
+            accelerator_backend=accelerator_backend_for(buffered.device),
             worker_id=worker_id,
             tensors=buffered.parameters,
             is_optional=buffered.is_optional,

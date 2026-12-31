@@ -47,6 +47,7 @@ def create_trainer_engine_runtime(runner) -> EngineRuntime:
         ),
         buffered_trainer=BufferedTrainerCapability(
             device_id=runner.gpu_id,
+            device=torch.device(runner.device, runner.gpu_id),
             reader_id=buffered_reader_id(engine, parallel.tp_rank, role),
             parameters=lambda: dict(runner.model.named_parameters()),
             is_optional=_is_optional_kv_scale,

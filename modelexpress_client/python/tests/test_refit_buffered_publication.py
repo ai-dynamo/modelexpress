@@ -11,6 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from modelexpress.accelerators.cuda import CudaAcceleratorBackend
 
 from modelexpress_rl.inference.methods import buffered_session, buffered_trainer
 from modelexpress_rl.inference.plan import ResolvedTrainerSource, TrainerSourceSnapshot
@@ -236,11 +237,11 @@ def test_registration_rejects_overlapping_writes_but_accepts_interleaved_views(r
     weights = torch.zeros(4)
     with pytest.raises(ValueError, match="overlap.*first.*second"):
         buffered_trainer.RegisteredDestination(
-            "rollout", 0, {"first": weights, "second": weights[1:3]}
+            "rollout", 0, CudaAcceleratorBackend(), {"first": weights, "second": weights[1:3]}
         )
     rollout.initialize.assert_not_called()
     destination = buffered_trainer.RegisteredDestination(
-        "rollout", 0, {"first": weights[::2], "second": weights[1::2]}
+        "rollout", 0, CudaAcceleratorBackend(), {"first": weights[::2], "second": weights[1::2]}
     )
     rollout.register_tensors.assert_called_once()
     destination.close()
@@ -251,7 +252,9 @@ def test_register_mixed_destination_dtypes_once(rollout):
         str(dtype): torch.zeros(2, dtype=dtype)
         for dtype in (torch.float16, torch.bfloat16, torch.float32)
     }
-    destination = buffered_trainer.RegisteredDestination("rollout", 0, tensors)
+    destination = buffered_trainer.RegisteredDestination(
+        "rollout", 0, CudaAcceleratorBackend(), tensors
+    )
     rollout.initialize.assert_called_once_with()
     for version in ("v1", "v2"):
         read = buffered_session.BufferedRead(
@@ -266,6 +269,39 @@ def test_register_mixed_destination_dtypes_once(rollout):
     rollout.register_additional_tensors.assert_called_once()
     destination.close()
     rollout.shutdown.assert_called_once_with()
+
+
+def test_register_destination_uses_engine_accelerator(rollout, monkeypatch):
+    """XPU rollout weights register through the engine backend without pinned headers."""
+    manager_kwargs = {}
+
+    def create_manager(**kwargs):
+        manager_kwargs.update(kwargs)
+        return rollout
+
+    monkeypatch.setattr(buffered_trainer, "NixlTransferManager", create_manager)
+    empty = Mock(
+        return_value=torch.empty(buffered_trainer.BUFFERED_HEADER_BYTES, dtype=torch.uint8)
+    )
+    monkeypatch.setattr(buffered_trainer.torch, "empty", empty)
+    backend = SimpleNamespace(
+        name="xpu",
+        torch_device_type="xpu",
+        is_accel_tensor=lambda tensor: tensor.device_type == "xpu",
+    )
+    weight = Mock(device_type="xpu", dtype=torch.bfloat16, shape=(2,))
+    monkeypatch.setattr(buffered_trainer, "overlapping_destination_groups", lambda _: [])
+    monkeypatch.setattr(buffered_trainer, "storage_span", lambda tensor: tensor)
+
+    buffered_trainer.RegisteredDestination(
+        "rollout", 0, backend, {"weight": weight}
+    ).close()
+    assert manager_kwargs["accelerator_backend"] is backend
+    assert empty.call_args.kwargs["pin_memory"] is False
+
+    weight = Mock(device_type="cpu", dtype=torch.bfloat16, shape=(2,))
+    with pytest.raises(ValueError, match="requires xpu weights"):
+        buffered_trainer.RegisteredDestination("rollout", 0, backend, {"weight": weight})
 
 
 def test_mixed_bucket_uses_each_parameter_dtype_and_rejects_equal_width_mismatch():
@@ -303,6 +339,7 @@ def transfer(monkeypatch, rollout):
     method = buffered_trainer.BufferedTrainerNixlUpdateMethod(
         reader_id="engine:1234/0",
         device_id=0,
+        accelerator_backend=CudaAcceleratorBackend(),
         worker_id="rollout",
         tensors=lambda: targets.copy(),
         timeout=2,

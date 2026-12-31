@@ -35,16 +35,21 @@ from .buffered_session import BufferedRead, PullSession
 class RegisteredDestination:
     """Keep the NIXL agent and its peer alive while rollout storage is stable."""
 
-    def __init__(self, worker_id, device_id, tensors):
+    def __init__(self, worker_id, device_id, accelerator_backend, tensors):
         self._worker_id = worker_id
         self._device_id = device_id
+        self._backend = accelerator_backend
         self._source: tuple[str, bytes, str] | None = None
         self._registered: dict | None = None
         self._register(tensors)
 
     def _register(self, tensors) -> None:
-        if not tensors or any(not param.is_cuda for param in tensors.values()):
-            raise ValueError("buffered trainer pull requires CUDA weights")
+        if not tensors or any(
+            not self._backend.is_accel_tensor(param) for param in tensors.values()
+        ):
+            raise ValueError(
+                f"buffered trainer pull requires {self._backend.name} weights"
+            )
         overlaps = overlapping_destination_groups(tensors.items())
         if overlaps:
             raise ValueError(f"overlapping rollout weights: {', '.join(overlaps[0])}")
@@ -54,14 +59,18 @@ class RegisteredDestination:
             agent_name=f"mx-buffered-generator-{self._worker_id}-{uuid.uuid4().hex}",
             device_id=self._device_id,
             listen_port=None,
+            accelerator_backend=self._backend,
         )
         self._manager.initialize()
         try:
             self._manager.register_tensors(
                 {name: storage_span(t) for name, t in tensors.items()}
             )
+            # XPU pinned memory is SYCL host USM, which ibv_reg_mr rejects.
             header = torch.empty(
-                BUFFERED_HEADER_BYTES, dtype=torch.uint8, pin_memory=True
+                BUFFERED_HEADER_BYTES,
+                dtype=torch.uint8,
+                pin_memory=self._backend.torch_device_type == "cuda",
             )
             self._manager.register_additional_tensors({BUFFERED_HEADER_PREFIX: header})
         except BaseException:
@@ -101,14 +110,24 @@ class BufferedTrainerNixlUpdateMethod(UpdateMethod):
     """Resolve the trainer during prepare and pull into live weights while paused."""
 
     def __init__(
-        self, *, reader_id, device_id, worker_id, tensors, timeout, is_optional=None
+        self,
+        *,
+        reader_id,
+        device_id,
+        accelerator_backend,
+        worker_id,
+        tensors,
+        timeout,
+        is_optional=None,
     ):
         self._is_optional = is_optional
         self._reader_id = reader_id
         self._tensors = tensors
         self._timeout = timeout
         self._poisoned = False
-        self._destination = RegisteredDestination(worker_id, device_id, tensors())
+        self._destination = RegisteredDestination(
+            worker_id, device_id, accelerator_backend, tensors()
+        )
 
     @property
     def capabilities(self) -> MethodCapabilities:
