@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import http.client
 import importlib.util
 import io
 import json
@@ -80,6 +81,27 @@ class GetTests(unittest.TestCase):
         errors = [http_error(502), http_error(503), http_error(504)]
         with patch("urllib.request.urlopen", side_effect=errors) as urlopen, patch("time.sleep"):
             with self.assertRaises(urllib.error.HTTPError):
+                baseline.get(URL, "token")
+        self.assertEqual(urlopen.call_count, 3)
+
+    def test_retries_a_dropped_connection(self):
+        ok = FakeResponse(json.dumps({"ok": True}).encode())
+        dropped = http.client.RemoteDisconnected("Remote end closed connection without response")
+        with patch("urllib.request.urlopen", side_effect=[dropped, ok]) as urlopen, patch("time.sleep"):
+            self.assertEqual(baseline.get(URL, "token"), {"ok": True})
+        self.assertEqual(urlopen.call_count, 2)
+
+    def test_retries_a_connection_error(self):
+        ok = FakeResponse(json.dumps({"ok": True}).encode())
+        reset = urllib.error.URLError(ConnectionResetError(104, "Connection reset by peer"))
+        with patch("urllib.request.urlopen", side_effect=[reset, ok]) as urlopen, patch("time.sleep"):
+            self.assertEqual(baseline.get(URL, "token"), {"ok": True})
+        self.assertEqual(urlopen.call_count, 2)
+
+    def test_gives_up_after_three_dropped_connections(self):
+        errors = [http.client.RemoteDisconnected("Remote end closed connection without response") for _ in range(3)]
+        with patch("urllib.request.urlopen", side_effect=errors) as urlopen, patch("time.sleep"):
+            with self.assertRaises(http.client.RemoteDisconnected):
                 baseline.get(URL, "token")
         self.assertEqual(urlopen.call_count, 3)
 
