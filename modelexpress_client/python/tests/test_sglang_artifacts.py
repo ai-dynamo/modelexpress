@@ -10,8 +10,10 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+import torch
 
 from modelexpress import p2p_pb2
+from modelexpress.accelerators import XpuAcceleratorBackend
 from modelexpress.engines.sglang import artifacts
 from modelexpress.engines.vllm import artifacts as vllm_artifacts
 from modelexpress.metadata.source_id import compute_mx_source_id
@@ -64,7 +66,7 @@ def test_sglang_torch_compile_artifact_identity_uses_sglang_criteria(monkeypatch
     monkeypatch.setattr(
         artifacts._common_artifacts,
         "gpu_arch",
-        lambda device_id: f"sm90-{device_id}",
+        lambda ctx: f"sm90-{ctx.device_id}",
     )
     ctx = SimpleNamespace(
         device_id=2,
@@ -131,7 +133,7 @@ def test_sglang_artifact_transfers_use_sglang_backend(monkeypatch, tmp_path):
     monkeypatch.setattr(
         artifacts._common_artifacts,
         "gpu_arch",
-        lambda device_id: "sm90",
+        lambda ctx: "sm90",
     )
     ctx = SimpleNamespace(
         worker_rank=1,
@@ -222,7 +224,7 @@ def test_sglang_tvm_ffi_identity_includes_runtime_version(monkeypatch):
     monkeypatch.setattr(
         artifacts._common_artifacts,
         "gpu_arch",
-        lambda device_id: "sm90",
+        lambda ctx: "sm90",
     )
     ctx = SimpleNamespace(
         device_id=0,
@@ -377,7 +379,7 @@ def _sglang_kernel_cache_identity(monkeypatch, source_type, digest):
         ("flashinfer_version", "0.4.0"),
     ):
         monkeypatch.setattr(artifacts._common_artifacts, name, lambda value=value: value)
-    monkeypatch.setattr(artifacts._common_artifacts, "gpu_arch", lambda device_id: "sm90")
+    monkeypatch.setattr(artifacts._common_artifacts, "gpu_arch", lambda ctx: "sm90")
     if digest is None:
         monkeypatch.delenv("MX_ARTIFACT_COMPILE_CONFIG_DIGEST", raising=False)
     else:
@@ -440,3 +442,35 @@ def test_http_readiness_precedes_cache_settling(
     assert ready()
     (tmp_path / "kernel.so").write_bytes(b"later compilation")
     assert not ready()
+
+
+@pytest.mark.parametrize(
+    "source_type",
+    [p2p_pb2.MX_SOURCE_TYPE_TORCH_COMPILE_CACHE, p2p_pb2.MX_SOURCE_TYPE_TRITON_CACHE],
+)
+def test_sglang_artifacts_from_different_xpu_products_get_different_source_ids(
+    monkeypatch, source_type
+):
+    names = ["Intel(R) Arc(TM) Pro B60 Graphics", "Intel(R) Arc(TM) Pro B70 Graphics"]
+    monkeypatch.setattr(
+        torch, "xpu", SimpleNamespace(get_device_name=names.__getitem__), raising=False
+    )
+
+    source_ids = {
+        compute_mx_source_id(
+            artifacts._artifact_identity(
+                SimpleNamespace(
+                    device_id=device_id,
+                    accelerator_backend=XpuAcceleratorBackend(),
+                    identity=p2p_pb2.SourceIdentity(
+                        model_name="test/model",
+                        backend_framework=p2p_pb2.BACKEND_FRAMEWORK_SGLANG,
+                    ),
+                ),
+                source_type,
+            )
+        )
+        for device_id in range(len(names))
+    }
+
+    assert len(source_ids) == len(names)

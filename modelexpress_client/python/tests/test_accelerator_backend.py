@@ -206,6 +206,16 @@ class TestXpuAcceleratorBackend:
         with pytest.raises(ValueError, match="cuda"):
             backend.tensor_mem_type(FakeTensor("cuda"))
 
+    def test_xpu_backend_device_arch_names_the_product(self, monkeypatch):
+        names = ["Intel(R) Arc(TM) Pro B60 Graphics", "Intel(R) Arc(TM) Pro B70 Graphics"]
+        monkeypatch.setattr(
+            torch, "xpu", SimpleNamespace(get_device_name=names.__getitem__), raising=False
+        )
+        backend = XpuAcceleratorBackend()
+
+        assert backend.device_arch(0) == f"xpu:{names[0]}"
+        assert backend.device_arch(1) == f"xpu:{names[1]}"
+
     def test_xpu_backend_torch_device(self):
         assert XpuAcceleratorBackend().torch_device(1) == torch.device("xpu", 1)
 

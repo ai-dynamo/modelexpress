@@ -65,6 +65,11 @@ class XpuAcceleratorBackend:
     def torch_device(self, device_id: int) -> torch.device:
         return torch.device(self.torch_device_type, device_id)
 
+    def device_arch(self, device_id: int) -> str:
+        # torch.xpu documents its "architecture" property as experimental, so
+        # partition by product name instead.
+        return f"xpu:{self._xpu().get_device_name(device_id)}"
+
     def is_accel_tensor(self, tensor: torch.Tensor) -> bool:
         return tensor.device.type == self.torch_device_type
 

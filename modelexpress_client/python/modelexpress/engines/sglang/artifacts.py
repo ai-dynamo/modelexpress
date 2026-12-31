@@ -243,7 +243,7 @@ def _torch_compile_cache_identity(ctx: LoadContext) -> p2p_pb2.SourceIdentity:
         torch_version=torch.__version__,
         cuda_version=torch.version.cuda or "",
         triton_version=_common_artifacts.triton_version(),
-        gpu_arch=_common_artifacts.gpu_arch(ctx.device_id),
+        gpu_arch=_common_artifacts.gpu_arch(ctx),
         compile_config_digest=envs.MX_ARTIFACT_COMPILE_CONFIG_DIGEST,
     )
     _set_extra_if_present(identity, "triton_key", _common_artifacts.triton_key())
@@ -257,7 +257,7 @@ def _triton_cache_identity(ctx: LoadContext) -> p2p_pb2.SourceIdentity:
         backend_framework=p2p_pb2.BACKEND_FRAMEWORK_SGLANG,
         cuda_version=torch.version.cuda or "",
         triton_version=_common_artifacts.triton_version(),
-        gpu_arch=_common_artifacts.gpu_arch(ctx.device_id),
+        gpu_arch=_common_artifacts.gpu_arch(ctx),
         compile_config_digest=envs.MX_ARTIFACT_COMPILE_CONFIG_DIGEST,
     )
     _set_extra_if_present(identity, "triton_key", _common_artifacts.triton_key())
@@ -278,7 +278,7 @@ def _tvm_ffi_cache_identity(ctx: LoadContext) -> p2p_pb2.SourceIdentity:
         backend_framework_version=_sglang_version(),
         torch_version=torch.__version__,
         cuda_version=torch.version.cuda or "",
-        gpu_arch=_common_artifacts.gpu_arch(ctx.device_id),
+        gpu_arch=_common_artifacts.gpu_arch(ctx),
         compile_config_digest=envs.MX_ARTIFACT_COMPILE_CONFIG_DIGEST,
     )
     _set_extra_if_present(
@@ -295,7 +295,7 @@ def _deep_gemm_cache_identity(ctx: LoadContext) -> p2p_pb2.SourceIdentity:
         model_name=ctx.identity.model_name,
         backend_framework=p2p_pb2.BACKEND_FRAMEWORK_SGLANG,
         cuda_version=torch.version.cuda or "",
-        gpu_arch=_common_artifacts.gpu_arch(ctx.device_id),
+        gpu_arch=_common_artifacts.gpu_arch(ctx),
         compile_config_digest=envs.MX_ARTIFACT_COMPILE_CONFIG_DIGEST,
     )
     _set_extra_if_present(
@@ -312,7 +312,7 @@ def _tilelang_cache_identity(ctx: LoadContext) -> p2p_pb2.SourceIdentity:
         model_name=ctx.identity.model_name,
         backend_framework=p2p_pb2.BACKEND_FRAMEWORK_SGLANG,
         cuda_version=torch.version.cuda or "",
-        gpu_arch=_common_artifacts.gpu_arch(ctx.device_id),
+        gpu_arch=_common_artifacts.gpu_arch(ctx),
         compile_config_digest=envs.MX_ARTIFACT_COMPILE_CONFIG_DIGEST,
     )
     _set_extra_if_present(
@@ -329,7 +329,7 @@ def _cute_dsl_cache_identity(ctx: LoadContext) -> p2p_pb2.SourceIdentity:
         model_name=ctx.identity.model_name,
         backend_framework=p2p_pb2.BACKEND_FRAMEWORK_SGLANG,
         cuda_version=torch.version.cuda or "",
-        gpu_arch=_common_artifacts.gpu_arch(ctx.device_id),
+        gpu_arch=_common_artifacts.gpu_arch(ctx),
         compile_config_digest=envs.MX_ARTIFACT_COMPILE_CONFIG_DIGEST,
     )
     _set_extra_if_present(
@@ -347,7 +347,7 @@ def _flashinfer_cache_identity(ctx: LoadContext) -> p2p_pb2.SourceIdentity:
         backend_framework=p2p_pb2.BACKEND_FRAMEWORK_SGLANG,
         torch_version=torch.__version__,
         cuda_version=torch.version.cuda or "",
-        gpu_arch=_common_artifacts.gpu_arch(ctx.device_id),
+        gpu_arch=_common_artifacts.gpu_arch(ctx),
         compile_config_digest=envs.MX_ARTIFACT_COMPILE_CONFIG_DIGEST,
     )
     _set_extra_if_present(
