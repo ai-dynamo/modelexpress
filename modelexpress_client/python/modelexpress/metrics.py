@@ -502,7 +502,7 @@ class MetricsCollector:
             "Duration of one phase of a model load: artifact_install, "
             "model_init, chain or publish. The phases partition the load, so "
             "their sum is bounded by mx_load_seconds.",
-            ["engine", "model", "phase", "scheme"],
+            ["engine", "model", "model_role", "phase", "scheme"],
             buckets=_XSLOW_BUCKETS,
             registry=registry,
         )
@@ -878,14 +878,20 @@ class MetricsCollector:
                 pass
 
     def observe_load_phase_seconds(
-        self, engine: str, model: object, phase: str, seconds: float
+        self,
+        engine: str,
+        model: object,
+        model_role: str,
+        phase: str,
+        seconds: float,
     ) -> None:
         """Record one phase of a load (L1).
 
         An unknown phase is dropped rather than clamped. The phases are supposed
         to partition the load, and folding a stray name into an existing bucket
         would inflate that phase's total while leaving the sum looking sound --
-        a wrong number that reads as a right one.
+        a wrong number that reads as a right one. Unrecognized ``engine`` and
+        ``model_role`` values clamp to ``other``.
         """
         if self._ensure():
             try:
@@ -893,8 +899,10 @@ class MetricsCollector:
                     return
                 if engine not in LOAD_ENGINES:
                     engine = "other"
+                if model_role not in LOAD_MODEL_ROLES:
+                    model_role = "other"
                 self.load_phase_seconds.labels(
-                    engine, _model_label(model), phase, self.scheme
+                    engine, _model_label(model), model_role, phase, self.scheme
                 ).observe(seconds)
             except Exception:
                 pass
@@ -970,7 +978,7 @@ class MetricsCollector:
         )
 
     @contextlib.contextmanager
-    def time_load_phase(self, engine: str, model: object, phase: str):
+    def time_load_phase(self, engine: str, model: object, model_role: str, phase: str):
         """Time one phase of a load (L1).
 
         A phase that raises is still recorded: the elapsed time was really spent
@@ -982,7 +990,7 @@ class MetricsCollector:
             yield
         finally:
             self.observe_load_phase_seconds(
-                engine, model, phase, time.perf_counter() - start
+                engine, model, model_role, phase, time.perf_counter() - start
             )
 
 

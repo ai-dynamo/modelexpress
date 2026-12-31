@@ -212,3 +212,41 @@ def test_cleanup_releases_all_resources_when_shutdown_fails(monkeypatch):
     manager.shutdown.assert_called_once_with()
     assert context.nixl_manager is None
     context.mx_client.close.assert_called_once_with()
+
+
+def test_loader_times_chain_phase_as_main(monkeypatch):
+    from contextlib import nullcontext
+
+    context = Mock()
+    context.identity.model_name = "meta-llama/Llama-3.1-8B-Instruct"
+    context.adapter.rdma_loaded = True
+    context.adapter.rdma_transform_protocol_version = 1
+    context.adapter.current_model = None
+    model = Mock()
+    loads = []
+    phases = []
+
+    class _MetricsSpy:
+        def time_load(self, engine, model_name, model_role):
+            loads.append((engine, model_name, model_role))
+            return nullcontext()
+
+        def time_load_phase(self, engine, model_name, model_role, phase):
+            phases.append((engine, model_name, model_role, phase))
+            return nullcontext()
+
+    monkeypatch.setattr(
+        "modelexpress.engines.trtllm.loader.build_trtllm_load_context",
+        lambda **kwargs: context,
+    )
+    monkeypatch.setattr(
+        "modelexpress.engines.trtllm.loader.run_load_strategy_chain",
+        Mock(return_value=model),
+    )
+    monkeypatch.setattr("modelexpress.engines.trtllm.loader.metrics", _MetricsSpy())
+
+    loader = MxModelLoader(**_loader_kwargs())
+    loader.load_model(model)
+
+    assert loads == [("trtllm", "meta-llama/Llama-3.1-8B-Instruct", "main")]
+    assert phases == [("trtllm", "meta-llama/Llama-3.1-8B-Instruct", "main", "chain")]

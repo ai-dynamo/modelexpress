@@ -467,13 +467,15 @@ class MxModelLoader(BaseModelLoader):
                 release_idle = vmm_hook.pool_release_safe_in_pool_scope()
             with maybe_enter_vmm_arena(ctx, release_idle=release_idle):
                 if ctx.p2p_enabled and ctx.p2p_role == "main":
-                    with metrics.time_load_phase("vllm", model_id, "artifact_install"):
+                    with metrics.time_load_phase(
+                        "vllm", model_id, model_role, "artifact_install"
+                    ):
                         install_vllm_cache_artifacts(ctx)
                 with set_default_torch_dtype(model_config.dtype):
                     with ctx.target_device:
                         if model is None:
                             with metrics.time_load_phase(
-                                "vllm", model_id, "model_init"
+                                "vllm", model_id, model_role, "model_init"
                             ):
                                 model = initialize_model(
                                     vllm_config=vllm_config,
@@ -492,7 +494,7 @@ class MxModelLoader(BaseModelLoader):
 
                         coordinate(ctx, cold_start_expected_workers(vllm_config))
 
-                    with metrics.time_load_phase("vllm", model_id, "chain"):
+                    with metrics.time_load_phase("vllm", model_id, model_role, "chain"):
                         model = self._run_load_strategy_chain(model, ctx)
 
                     if ctx.p2p_enabled and ctx.p2p_role == "draft":
@@ -512,7 +514,9 @@ class MxModelLoader(BaseModelLoader):
                         # Scheduling the publish, not completing it: the work is
                         # handed to a background thread, so this phase measures
                         # the handoff and never the upload.
-                        with metrics.time_load_phase("vllm", model_id, "publish"):
+                        with metrics.time_load_phase(
+                            "vllm", model_id, model_role, "publish"
+                        ):
                             # NIXL artifacts are served by the worker gRPC
                             # server, which only a P2P source starts.
                             if (

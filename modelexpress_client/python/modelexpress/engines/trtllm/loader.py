@@ -97,7 +97,7 @@ class MxModelLoader:
         # whole.
         with metrics.time_load("trtllm", self._ctx.identity.model_name, "main"):
             with metrics.time_load_phase(
-                "trtllm", self._ctx.identity.model_name, "chain"
+                "trtllm", self._ctx.identity.model_name, "main", "chain"
             ):
                 value = run_load_strategy_chain(model, self._ctx)
         total_time = time.perf_counter() - load_start
