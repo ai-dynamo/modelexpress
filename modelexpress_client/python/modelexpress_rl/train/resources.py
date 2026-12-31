@@ -51,12 +51,12 @@ class _TrainerResources:
         device_id: int,
         agent_name: str | None = None,
     ) -> _TrainerResources:
-        """Start NIXL and the worker-local manifest service.
+        """Start the configured transfer manager and worker-local manifest service.
 
         ``device_id`` is an ordinal only, so the accelerator family comes from
         the process's active torch accelerator.
         """
-        from modelexpress.nixl_transfer import NixlTransferManager
+        from modelexpress.transfer_factory import create_transfer_manager
 
         host = _required(
             envs.MX_WORKER_HOST or socket.gethostbyname(socket.gethostname()),
@@ -68,7 +68,7 @@ class _TrainerResources:
             rank = rl_envs.RANK
             rank_segment = f"{rank}-" if rank is not None else ""
             agent_name = f"modelexpress-trainer-{rank_segment}{process_id}"
-        manager = NixlTransferManager(
+        manager = create_transfer_manager(
             agent_name=agent_name,
             device_id=device_id,
             listen_port=envs.MX_METADATA_PORT + device_id,
