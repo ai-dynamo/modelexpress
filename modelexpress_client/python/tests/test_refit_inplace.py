@@ -861,6 +861,28 @@ def test_checkpoint_layers_the_rank_does_not_serve_are_skipped(
     staged.close()
 
 
+def test_snapshots_exclude_only_the_bound_attention_cache(monkeypatch):
+    class Attention(torch.nn.Module):
+        def bind_kv_cache(self, cache):
+            self.kv_cache = cache
+
+    model = torch.nn.Module()
+    model.attn = Attention()
+    model.attn.bind_kv_cache(torch.empty(4096))
+    model.attn.mirror = torch.ones(4)
+    model.attn.register_buffer("scale", torch.ones(1))
+    model.attn.weight = torch.nn.Parameter(torch.ones(4))
+    model.kv_cache = torch.ones(2)
+    monkeypatch.setattr(inplace_module, "_routed_experts_class", lambda: None)
+    installer = inplace_module.InPlaceInstaller(
+        model, device=torch.device("cpu"), generic_reload=lambda load: load(None)
+    )
+
+    live = installer._live_tensors({None})
+
+    assert set(live) == {"attn.weight", "attn.mirror", "attn.scale", ".kv_cache"}
+
+
 def test_generic_install_handles_loaders_that_write_live_storage(monkeypatch, tmp_path):
     class Layer(torch.nn.Module):
         def __init__(self):
@@ -1055,11 +1077,28 @@ def test_processing_a_delta_leaves_the_kernel_on_live_storage(monkeypatch):
             layer.w13_weight.data.add_(1)
             self.kernel_weight = layer.w13_weight
             layer.extra = "set during processing"
+            # vLLM's refill_derived reuses storage held by the live NVFP4 kernel.
+            scales = {
+                "_a1_gscale": 1 / layer.w13_input_scale,
+                "_a2_gscale": 1 / layer.w2_input_scale,
+                "_experts_g1_scale_c": layer.w13_weight_scale_2 / layer.w2_input_scale,
+            }
+            for name, value in scales.items():
+                old = getattr(layer, name, None)
+                setattr(layer, name, value if old is None else old.copy_(value))
 
     layer = torch.nn.Module()
     layer.register_parameter(
         "w13_weight", torch.nn.Parameter(torch.tensor([5, 5]), requires_grad=False)
     )
+    layer.w13_input_scale = torch.nn.Parameter(torch.tensor(0.125), requires_grad=False)
+    layer.w2_input_scale = torch.nn.Parameter(torch.tensor(0.0625), requires_grad=False)
+    layer.w13_weight_scale_2 = torch.nn.Parameter(
+        torch.tensor(0.25), requires_grad=False
+    )
+    expected = {"_a1_gscale": 8.0, "_a2_gscale": 16.0, "_experts_g1_scale_c": 4.0}
+    live_scales = {name: torch.tensor(value) for name, value in expected.items()}
+    vars(layer).update(live_scales)
     layer.quant_method = Method()
     live = layer.w13_weight
     layer.quant_method.kernel_weight = live
@@ -1071,6 +1110,9 @@ def test_processing_a_delta_leaves_the_kernel_on_live_storage(monkeypatch):
     assert processed["w13_weight"].tolist() == [2, 3]
     assert layer.w13_weight is live and live.tolist() == [5, 5]
     assert layer.quant_method.kernel_weight is live
+    for name, scale in live_scales.items():
+        assert getattr(layer, name) is scale
+        assert scale.item() == expected[name]
     assert not hasattr(layer, "extra")
 
 
