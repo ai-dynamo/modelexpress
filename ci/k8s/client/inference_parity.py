@@ -243,7 +243,8 @@ def replay_mismatch(url: str, model: str, original: dict, report: Path) -> None:
     import urllib.request
 
     payload = {
-        "model": model, "messages": original["messages"], "max_tokens": ANSWER_TOKENS,
+        "model": model, "messages": original["messages"],
+        "max_completion_tokens": ANSWER_TOKENS, "stop": ["\n"],
         "temperature": 0, "seed": 0, "stream": False,
         "chat_template_kwargs": {"enable_thinking": False}, "logprobs": True, "top_logprobs": 5,
     }

@@ -324,6 +324,9 @@ def test_replay_preserves_variation_logprobs_and_request_errors(monkeypatch, tmp
     assert result["replays"][2]["response"]["choices"][0]["text"] == "second"
     assert all(p == payloads[0] for p in payloads)
     assert payloads[0]["temperature"] == payloads[0]["seed"] == 0
+    assert payloads[0]["stop"] == ["\n"]
+    assert payloads[0]["max_completion_tokens"] == inference_parity.ANSWER_TOKENS
+    assert "max_tokens" not in payloads[0]
 
 
 def test_failed_hardware_probe_preserves_parity_failure(monkeypatch, tmp_path):
