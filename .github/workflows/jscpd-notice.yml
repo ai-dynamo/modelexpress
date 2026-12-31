@@ -1,0 +1,96 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Advisory duplicate-code notice. Runs jscpd over the PR head, keeps only the
+# clones where one side overlaps lines the PR adds, and keeps one sticky PR
+# comment up to date with them. Every step is continue-on-error and the job
+# never fails. On fork PRs the token is read-only, so the report goes to the
+# job summary only.
+name: Duplicate code notice
+
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  jscpd-notice:
+    name: Report duplicated code in added lines
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      JSCPD_VERSION: 4.3.0
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      IS_FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Run jscpd
+        continue-on-error: true
+        run: |
+          npx --yes "jscpd@${JSCPD_VERSION}" --config .jscpd.json \
+            --reporters json --output "$RUNNER_TEMP/jscpd" --silent . || true
+
+      - name: Select clones that touch added lines
+        id: select
+        continue-on-error: true
+        run: |
+          git -c core.quotePath=false diff --unified=0 --no-color --no-ext-diff \
+            "${BASE_SHA}...${HEAD_SHA}" > "$RUNNER_TEMP/pr.diff"
+          python3 .github/scripts/jscpd_pr_notice.py \
+            --report "$RUNNER_TEMP/jscpd/jscpd-report.json" \
+            --diff "$RUNNER_TEMP/pr.diff" \
+            --out "$RUNNER_TEMP/jscpd-notice.md" \
+            --summary "$RUNNER_TEMP/jscpd-summary.md" \
+            --repo "$GITHUB_REPOSITORY" \
+            --sha "$HEAD_SHA"
+          if [ -f "$RUNNER_TEMP/jscpd-summary.md" ]; then
+            cat "$RUNNER_TEMP/jscpd-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$IS_FORK" = "true" ]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "Fork PR: the token is read-only, so no PR comment was posted." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Update sticky PR comment
+        if: env.IS_FORK == 'false' && steps.select.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COUNT: ${{ steps.select.outputs.count }}
+        run: |
+          body="$RUNNER_TEMP/jscpd-notice.md"
+          if [ ! -f "$body" ]; then
+            echo "No notice body was produced; leaving the PR comment alone."
+            exit 0
+          fi
+          existing=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | contains("<!-- jscpd-notice -->"))) | .id' \
+            | head -n 1)
+          if [ -n "$existing" ]; then
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing}" -F "body=@${body}" > /dev/null
+            echo "Updated comment ${existing}."
+          elif [ "${COUNT:-0}" -gt 0 ]; then
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" -F "body=@${body}" > /dev/null
+            echo "Posted a new comment."
+          else
+            echo "No clones touch added lines and there is no earlier comment; nothing to post."
+          fi
