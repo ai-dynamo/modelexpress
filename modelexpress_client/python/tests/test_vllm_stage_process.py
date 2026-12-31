@@ -3,16 +3,14 @@
 
 """The vLLM adapter with a stage process, driven as vLLM's worker drives it.
 
-vLLM has no staging step: the trainer pauses generation, then the worker calls
-``start_weight_update``, ``update_weights`` and ``finish_weight_update``. The
-adapter stages and installs inside ``update_weights``. With a stage process the
-download and decode run in that process while the update waits for it. Behind
-the adapter are the real generator client, update session and node checkpoint
-store; the engine installer, object storage and the MX server are stand-ins.
+The worker can stage before the pause or prepare inline during ``update_weights``.
+Both paths use the real generator client, update session and node checkpoint
+store. The engine installer, object storage and the MX server are stand-ins.
 """
 
 import logging
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -200,6 +198,21 @@ def vllm(harness, monkeypatch):
     finally:
         for rig in rigs:
             rig.worker.shutdown()
+
+
+@_stage_process_modes
+def test_prepared_version_is_reused_during_update(vllm, harness, stage_process):
+    rig = vllm(stage_process=stage_process)
+    info = rig.engine.update_info_cls(version_id="v1")
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        worker.submit(rig.engine.stage_weights, info).result(timeout=60)
+
+    assert rig.installed() == []
+    assert [version for version, _ in rig.stage_calls] == ["v1"]
+    rig.update("v1")
+    assert rig.installed() == ["v1"]
+    assert len(rig.stage_calls) == 1
+    _wait_until(lambda: not harness.service.leases, "leases to be released")
 
 
 @_stage_process_modes

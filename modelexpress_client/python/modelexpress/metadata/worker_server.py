@@ -247,12 +247,10 @@ class WorkerServiceServicer(p2p_pb2_grpc.WorkerServiceServicer):
             request.worker_id if request.HasField("worker_id") else None,
             context,
         )
-        if not self._checkpoint_manifests:
-            context.abort(grpc.StatusCode.FAILED_PRECONDITION, "not a checkpoint source")
         try:
             self._tensor_read_leases.activate(request.lease_id)
         except KeyError:
-            context.abort(grpc.StatusCode.NOT_FOUND, "checkpoint lease expired or unknown")
+            context.abort(grpc.StatusCode.NOT_FOUND, "tensor read lease expired or unknown")
         except RuntimeError as error:
             context.abort(grpc.StatusCode.UNAVAILABLE, str(error))
         return p2p_pb2.ActivateTensorReadResponse()
@@ -683,7 +681,7 @@ class WorkerGrpcServer:
         self._servicer.drain_tensor_reads(timeout, final=final)
 
 
-def _try_checkpoint_release(stub, request, timeout, *, retry=True):
+def _try_tensor_release(stub, request, timeout, *, retry=True):
     try:
         stub.ReleaseTensorRead(request, timeout=timeout)
     except grpc.RpcError as error:
@@ -700,7 +698,7 @@ def _try_checkpoint_release(stub, request, timeout, *, retry=True):
     return True
 
 
-def _retry_checkpoint_release(endpoint, request, timeout):
+def _retry_tensor_release(endpoint, request, timeout):
     """Own just the pending release, independent of the loader and its channel."""
     with grpc.insecure_channel(endpoint) as channel:
         stub = p2p_pb2_grpc.WorkerServiceStub(channel)
@@ -708,30 +706,30 @@ def _retry_checkpoint_release(endpoint, request, timeout):
         while True:
             time.sleep(delay)
             try:
-                if _try_checkpoint_release(stub, request, timeout):
-                    logger.info("Released deferred checkpoint lease %s", request.lease_id)
+                if _try_tensor_release(stub, request, timeout):
+                    logger.info("Released deferred tensor read lease %s", request.lease_id)
                     return
             except grpc.RpcError:
-                logger.exception("Cannot release checkpoint lease %s", request.lease_id)
+                logger.exception("Cannot release tensor read lease %s", request.lease_id)
                 return
             delay = min(delay * 2, 30.0)
 
 
-def _release_checkpoint_read(endpoint, stub, request, timeout):
+def _release_tensor_read(endpoint, stub, request, timeout):
     """Only called when no DMA was submitted or all reads have finished."""
     for delay in (0.05, 0.1):
-        if _try_checkpoint_release(stub, request, timeout):
+        if _try_tensor_release(stub, request, timeout):
             return
         time.sleep(delay)
-    if _try_checkpoint_release(stub, request, timeout, retry=bool(endpoint)):
+    if _try_tensor_release(stub, request, timeout, retry=bool(endpoint)):
         return
     logger.warning(
-        "Retrying checkpoint lease %s on %s in the background",
+        "Retrying tensor read lease %s on %s in the background",
         request.lease_id,
         request.mx_source_id,
     )
     Thread(
-        target=_retry_checkpoint_release,
+        target=_retry_tensor_release,
         args=(endpoint, request, timeout),
         daemon=True,
     ).start()
@@ -754,7 +752,7 @@ class TensorReadLease:
         endpoint: str | None = None,
     ) -> None:
         self.checkpoint_manifest = checkpoint_manifest
-        self._checkpoint = bool(checkpoint_manifest)
+        self._activation_requested = False
         self._endpoint = endpoint
         self._channel = channel
         self._stub = stub
@@ -765,6 +763,18 @@ class TensorReadLease:
         self._released = False
         self.manifest = manifest
 
+    def activate(self) -> None:
+        """Pin the prepared source until explicit release, before submitting reads."""
+        request = p2p_pb2.ActivateTensorReadRequest(
+            mx_source_id=self._mx_source_id,
+            lease_id=self._lease_id,
+        )
+        if self._worker_id:
+            request.worker_id = self._worker_id
+        # A lost activation reply can still leave the donor pinned.
+        self._activation_requested = True
+        self._stub.ActivateTensorRead(request, timeout=self._timeout)
+
     def release(self) -> None:
         if self._released:
             return
@@ -774,8 +784,8 @@ class TensorReadLease:
         )
         if self._worker_id:
             request.worker_id = self._worker_id
-        if self._checkpoint:
-            _release_checkpoint_read(self._endpoint, self._stub, request, self._timeout)
+        if self._activation_requested:
+            _release_tensor_read(self._endpoint, self._stub, request, self._timeout)
         else:
             self._stub.ReleaseTensorRead(request, timeout=self._timeout)
         self._released = True
@@ -785,7 +795,7 @@ class TensorReadLease:
             self.release()
         finally:
             # Deferred releases own a separate channel and only the release request.
-            if self._released or not self._checkpoint:
+            if self._released or not self._activation_requested:
                 self._channel.close()
 
     def __enter__(self) -> "TensorReadLease":
@@ -847,13 +857,6 @@ def prepare_tensor_read(
                 )
             if checkpoint_format and not (0 < len(response.checkpoint_manifest) <= max_checkpoint_bytes):
                 raise RuntimeError("missing or oversized checkpoint manifest")
-            if checkpoint_format:
-                activation = p2p_pb2.ActivateTensorReadRequest(
-                    mx_source_id=mx_source_id, lease_id=response.lease_id
-                )
-                if manifest.HasField("worker_id"):
-                    activation.worker_id = manifest.worker_id
-                stub.ActivateTensorRead(activation, timeout=timeout)
             lease = TensorReadLease(
                 endpoint=endpoint,
                 channel=channel,
@@ -865,6 +868,8 @@ def prepare_tensor_read(
                 checkpoint_manifest=response.checkpoint_manifest,
                 timeout=timeout,
             )
+            if checkpoint_format:
+                lease.activate()
             return lease, response.ByteSize()
         except (RuntimeError, grpc.RpcError) as error:
             # A lost activation reply still leaves us with the ID to release.
@@ -878,7 +883,7 @@ def prepare_tensor_read(
                     release_request.worker_id = manifest.worker_id
                 try:
                     if checkpoint_format:
-                        _release_checkpoint_read(endpoint, stub, release_request, timeout)
+                        _release_tensor_read(endpoint, stub, release_request, timeout)
                     else:
                         stub.ReleaseTensorRead(release_request, timeout=timeout)
                 except grpc.RpcError as release_error:

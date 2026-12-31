@@ -1177,9 +1177,7 @@ def test_generator_dispatches_canonical_s3_without_fetching_a_worker_manifest(
         object_storage=True,
     )
     assert generator._runtime.p2p_client is None
-    assert [
-        resolver.kind for resolver in generator._runtime.session._resolvers
-    ] == [WeightSource.OBJECT_STORAGE]
+    assert generator.source_order == (WeightSource.OBJECT_STORAGE,)
 
     try:
         staged = generator.stage_weight(version=WeightVersionRef("version-a"))

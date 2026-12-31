@@ -924,10 +924,25 @@ selects the object-storage path, which accepts `S3` or `AZURE`. The payload
 can also override the MX server through `server_url` and the storage connection
 for S3 through `object_storage_endpoint_url` and `object_storage_region_name`. Each
 update carries the opaque MX `version_id`.
-`start_weight_update()` opens the update window, `receive_weights()` stages and
-applies the version through `ModelExpressGeneratorClient`, and
-`finish_weight_update()` releases its staged handle. Each session accepts one
-version; calls before initialization, out-of-order calls, and a second update
+
+The vLLM bridge advertises `supports_staging` so vLLM dispatches explicit
+`stage_weights()` requests to MX while inference continues. The hook uses
+the generator's resolved source order, including fallback between generator
+peers and object storage. A peer read reserves a donor lease and defers the
+transfer into live weights until apply. Trainer NIXL resharding can capture a
+load plan on the live model and synchronize the GPU. The hook therefore
+rejects any source order containing `TRAINER`, even as a fallback.
+
+The bridge holds one prepared version per rank. Staging the same version
+reuses the handle. Staging a different version releases the previous handle
+first.
+
+`start_weight_update()` opens the paused update window. `receive_weights()`
+applies the matching handle through `ModelExpressGeneratorClient`. A version
+mismatch releases the handle and aborts the update before installation.
+When the caller skips staging, `receive_weights()` prepares the version inline.
+`finish_weight_update()` releases the applied handle. Each session accepts one
+version. Calls before initialization, out-of-order calls, and a second update
 raise instead of reporting success. vLLM's reset hook releases staged resources
 and clears the session after an update error, including invalid payloads rejected
 before receiving weights. A failed finish retains the session so cleanup can be
@@ -938,6 +953,8 @@ the bridge merges staging
 and installation metrics and logs each numeric `perf/` phase as a separate INFO
 line in deterministic key order. `perf/mx_receive_stage_weight_time` covers the
 complete `ModelExpressGeneratorClient.stage_weight()` wall-clock call.
+`perf/mx_receive_prestaged=1` indicates that the apply consumed a handle
+prepared before the pause. Its staging time falls outside the paused interval.
 `perf/mx_receive_prepare_lock_wait` is the part spent waiting for the node's
 preparation lock, which another rank's preparation, a streamed full checkpoint's
 cache writer, or the background seed copy may hold.
@@ -1549,7 +1566,23 @@ desired UID, so a failed or mismatched reconciliation cannot admit the worker.
 
 ## Generator peer lease behavior
 
-RL generator-to-generator active refit calls `PrepareTensorRead` while preparing the update, then holds the bounded lease until the staged update is released or the NIXL transfer completes. These donor-timed leases protect the donor's live tensor storage while another generator reads it; the donor drains existing readers before overwriting that storage, and if the drain times out, refit fails before mutation. Completion and ordinary failures release immediately. A pre-transfer retry obtains a fresh lease and revalidates the exact source version and worker instead of reusing the consumed manifest. If the target pod exits without cleanup because of `SIGKILL`, OOM, or node loss, the donor expires the abandoned lease after its bounded lifetime. Ordinary inference loading continues to use `GetTensorManifest` without this RL-specific mutation fence. For file-backed cache artifacts, targets call `PrepareArtifactChunk` and `ReleaseArtifactChunk` while bytes move through NIXL into target-local staging, then install the staged artifact into the runtime cache directory.
+During staging, `PrepareTensorRead` reserves the donor's published tensor
+addresses for a limited time. Reusing a staged handle does not renew that
+reservation. At apply time, the receiver calls `ActivateTensorRead` for the
+selected source, worker and lease before starting the NIXL read. Activation
+and donor drain use the same lock. If the lease expired or the donor started
+draining, activation fails before the receiver writes any live tensors. A
+pre-transfer retry obtains a fresh lease and revalidates the source and worker.
+
+Activation removes the lease deadline. The donor must wait for explicit
+release before overwriting the tensors. A drain timeout aborts the donor's
+update. If an activation reply is lost, the receiver releases the lease
+without submitting a read. If a transfer times out with reads outstanding,
+the NIXL manager retains the lease and peer metadata until it can confirm
+completion. If the receiver dies after activation, the donor may need a
+restart to clear the abandoned lease.
+
+Ordinary inference loading continues to use `GetTensorManifest` without this RL-specific mutation fence. For file-backed cache artifacts, targets call `PrepareArtifactChunk` and `ReleaseArtifactChunk` while bytes move through NIXL into target-local staging, then install the staged artifact into the runtime cache directory.
 
 Active refit of a generator that publishes runtime tensors requires this default P2P metadata path. With `MX_P2P_METADATA=0`, ModelExpress cannot account for readers of tensor addresses stored in the central coordinator, so it fails the refit before mutation instead of risking a mixed-version transfer.
 

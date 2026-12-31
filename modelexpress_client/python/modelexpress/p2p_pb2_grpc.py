@@ -368,15 +368,14 @@ class WorkerServiceServicer(object):
         raise NotImplementedError('Method not implemented!')
 
     def PrepareTensorRead(self, request, context):
-        """Prepare/Release protect a mutable RL generator's live tensor storage while
-        another generator reads it during active-refit P2P transfer.
+        """Reserve a time-limited read of the source's published tensors.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def ActivateTensorRead(self, request, context):
-        """Checkpoint readers must confirm receipt before submitting any NIXL reads.
+        """Checkpoint and RL generator readers activate before submitting NIXL reads.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')

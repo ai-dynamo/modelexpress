@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -144,9 +145,25 @@ def test_weight_transfer_engine_parses_vime_object_storage_init_info(
     assert config.object_storage.region_name == "us-west-2"
 
 
-def test_weight_transfer_engine_defers_env_source_order_until_init(monkeypatch):
-    monkeypatch.setenv("MX_GENERATOR_SOURCE_ORDER", "GENERATOR,OBJECT_STORAGE")
-    initialize = MagicMock(return_value=MagicMock())
+@pytest.mark.parametrize(
+    ("configured", "resolved_order"),
+    [
+        (
+            "GENERATOR,OBJECT_STORAGE",
+            (WeightSource.GENERATOR, WeightSource.OBJECT_STORAGE),
+        ),
+        (
+            "OBJECT_STORAGE,GENERATOR",
+            (WeightSource.OBJECT_STORAGE, WeightSource.GENERATOR),
+        ),
+        ("GENERATOR,OBJECT_STORAGE", (WeightSource.OBJECT_STORAGE,)),
+    ],
+)
+def test_weight_transfer_engine_uses_resolved_source_order(
+    monkeypatch, configured, resolved_order
+):
+    monkeypatch.setenv("MX_GENERATOR_SOURCE_ORDER", configured)
+    initialize = MagicMock(return_value=MagicMock(source_order=resolved_order))
     monkeypatch.setattr(
         weight_transfer_engine.ModelExpressGeneratorClient,
         "initialize",
@@ -173,10 +190,23 @@ def test_weight_transfer_engine_defers_env_source_order_until_init(monkeypatch):
     )
 
     config = initialize.call_args.args[0]
-    assert config.source_order == (
-        WeightSource.GENERATOR,
-        WeightSource.OBJECT_STORAGE,
+    assert config.source_order == tuple(
+        WeightSource[name] for name in configured.split(",")
     )
+    assert engine.supports_staging
+    info = engine.update_info_cls(version_id="version-a")
+    client = initialize.return_value
+    staged = client.stage_weight.return_value
+    staged.version_id = info.version_id
+    engine.stage_weights(info)
+    client.apply_weight.assert_not_called()
+    engine.start_weight_update()
+    engine.receive_weights(info)
+    engine.finish_weight_update()
+    client.stage_weight.assert_called_once()
+    client.apply_weight.assert_called_once_with(staged)
+    staged.release.assert_called_once_with()
+    engine.shutdown()
 
 
 @pytest.mark.parametrize(
@@ -226,6 +256,164 @@ def test_weight_transfer_engine_applies_one_exact_version(monkeypatch):
     assert version.version_id == "version-a"
     client.apply_weight.assert_called_once_with(staged)
     staged.release.assert_called_once_with()
+
+
+@pytest.fixture
+def storage_engine(monkeypatch):
+    engine, client = _engine(monkeypatch, initialize=False)
+    client.source_order = (WeightSource.OBJECT_STORAGE,)
+    engine.init_transfer_engine(
+        engine.init_info_cls(
+            object_storage_type="S3",
+            initial_base_version_id="base-a",
+            refit_checkpoint_dir="/cache/modelexpress",
+        )
+    )
+    client.stage_weight.return_value = SimpleNamespace(
+        version_id="version-a", metrics={}, release=MagicMock()
+    )
+    return engine, client
+
+
+def test_stage_weights_prepares_once_and_applies_only_inside_pause(
+    storage_engine, monkeypatch, caplog
+):
+    engine, client = storage_engine
+    staged = client.stage_weight.return_value
+    info = engine.update_info_cls(version_id="version-a")
+    clock = iter([10.0, 14.5])
+    monkeypatch.setattr(weight_transfer_engine, "perf_counter", lambda: next(clock))
+
+    assert engine.supports_staging
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        worker.submit(engine.stage_weights, info).result()
+        worker.submit(engine.stage_weights, info).result()
+    client.apply_weight.assert_not_called()
+    engine.start_weight_update()
+    with pytest.raises(RuntimeError, match="has not received a version"):
+        engine.finish_weight_update()
+    with pytest.raises(RuntimeError, match="during a weight update"):
+        engine.stage_weights(info)
+    with caplog.at_level(logging.INFO, logger=weight_transfer_engine.__name__):
+        engine.update_weights({"version_id": "version-a"})
+
+    client.stage_weight.assert_called_once()
+    assert client.stage_weight.call_args.kwargs["version"].version_id == "version-a"
+    client.apply_weight.assert_called_once_with(staged)
+    assert "perf/mx_receive_stage_weight_time=4.5" in caplog.text
+    assert "perf/mx_receive_prestaged=1" in caplog.text
+    staged.release.assert_not_called()
+    engine.finish_weight_update()
+    staged.release.assert_called_once_with()
+
+
+def test_stage_weights_replaces_pending_version(storage_engine):
+    engine, client = storage_engine
+    first = client.stage_weight.return_value
+    second = SimpleNamespace(version_id="version-b", metrics={}, release=MagicMock())
+    client.stage_weight.side_effect = [first, second]
+
+    engine.stage_weights(engine.update_info_cls(version_id="version-a"))
+    engine.stage_weights(engine.update_info_cls(version_id="version-b"))
+    first.release.assert_called_once_with()
+    engine.start_weight_update()
+    engine.update_weights({"version_id": "version-b"})
+    engine.finish_weight_update()
+    client.apply_weight.assert_called_once_with(second)
+    second.release.assert_called_once_with()
+
+
+def test_failed_release_does_not_reuse_stale_handle(storage_engine):
+    engine, client = storage_engine
+    first = client.stage_weight.return_value
+    first.release.side_effect = RuntimeError("lease expired")
+    retry = SimpleNamespace(version_id="version-a", metrics={}, release=MagicMock())
+    client.stage_weight.side_effect = [first, retry]
+    info = engine.update_info_cls(version_id="version-a")
+    engine.stage_weights(info)
+    with pytest.raises(RuntimeError, match="lease expired"):
+        engine.stage_weights(engine.update_info_cls(version_id="version-b"))
+    engine.stage_weights(info)
+    engine.start_weight_update()
+    engine.receive_weights(info)
+    engine.finish_weight_update()
+    client.apply_weight.assert_called_once_with(retry)
+
+
+def test_stage_weights_rejects_mismatched_apply(storage_engine):
+    engine, client = storage_engine
+    engine.stage_weights(engine.update_info_cls(version_id="version-a"))
+    engine.start_weight_update()
+    with pytest.raises(ValueError, match="version-a does not match.*version-b"):
+        engine.update_weights({"version_id": "version-b"})
+    client.apply_weight.assert_not_called()
+    client.stage_weight.return_value.release.assert_called_once_with()
+    engine.start_weight_update()
+
+
+def test_failed_restage_drops_old_version_and_allows_retry(storage_engine):
+    engine, client = storage_engine
+    first = client.stage_weight.return_value
+    second = SimpleNamespace(version_id="version-b", metrics={}, release=MagicMock())
+    client.stage_weight.side_effect = [first, RuntimeError("fetch failed"), second]
+    engine.stage_weights(engine.update_info_cls(version_id="version-a"))
+    info = engine.update_info_cls(version_id="version-b")
+    with pytest.raises(RuntimeError, match="fetch failed"):
+        engine.stage_weights(info)
+    first.release.assert_called_once_with()
+    engine.stage_weights(info)
+    engine.start_weight_update()
+    engine.receive_weights(info)
+    engine.finish_weight_update()
+    client.apply_weight.assert_called_once_with(second)
+
+
+@pytest.mark.parametrize("cleanup", ["reset_weight_update_target", "shutdown"])
+def test_stage_weights_cleanup_before_apply(storage_engine, cleanup):
+    engine, client = storage_engine
+    engine.stage_weights(engine.update_info_cls(version_id="version-a"))
+    getattr(engine, cleanup)()
+    engine.shutdown()
+    client.apply_weight.assert_not_called()
+    client.stage_weight.return_value.release.assert_called_once_with()
+
+
+def test_stage_weights_reserves_peer_until_reset(monkeypatch):
+    engine, client = _engine(monkeypatch, initialize=False)
+    client.source_order = (WeightSource.GENERATOR,)
+    engine.init_transfer_engine(engine.init_info_cls())
+    engine.stage_weights(engine.update_info_cls(version_id="version-a"))
+    staged = client.stage_weight.return_value
+    staged.release.assert_not_called()
+    engine.reset_weight_update_target()
+    staged.release.assert_called_once_with()
+    client.apply_weight.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "sources",
+    [
+        (WeightSource.TRAINER,),
+        (WeightSource.GENERATOR, WeightSource.TRAINER),
+        (WeightSource.TRAINER, WeightSource.GENERATOR),
+    ],
+)
+def test_stage_weights_rejects_trainer_in_any_position(monkeypatch, sources):
+    engine, client = _engine(monkeypatch, initialize=False)
+    info = engine.update_info_cls(version_id="version-a")
+    with pytest.raises(RuntimeError, match="not initialized"):
+        engine.stage_weights(info)
+    client.source_order = sources
+    engine.init_transfer_engine(engine.init_info_cls())
+    assert engine.supports_staging
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        future = worker.submit(engine.stage_weights, info)
+        order = ",".join(source.value for source in sources)
+        with pytest.raises(RuntimeError, match=f"source order {order}") as error:
+            future.result()
+    assert "Omit stage_weights" in str(error.value)
+    client.stage_weight.assert_not_called()
+    client.apply_weight.assert_not_called()
 
 
 def test_weight_transfer_engine_logs_lifecycle(monkeypatch, caplog):

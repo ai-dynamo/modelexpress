@@ -24,6 +24,7 @@ from modelexpress_rl.inference.client import (
     ModelExpressGeneratorConfig,
     StagedWeightHandle,
 )
+from modelexpress_rl.inference.plan import WeightSource
 from modelexpress_rl.inference.receiver import (
     ObjectStorageGeneratorConfig,
 )
@@ -78,6 +79,9 @@ class ModelExpressWeightTransferEngine(WeightTransferEngine):
     init_info_cls = ModelExpressWeightTransferInitInfo
     update_info_cls = ModelExpressWeightTransferUpdateInfo
     supports_draft_weight_update = False
+    # vLLM silently skips the hook when this is false. Report unsupported
+    # source orders from the staging thread so the caller sees the failure.
+    supports_staging = True
 
     @staticmethod
     def trainer_send_weights(
@@ -107,6 +111,7 @@ class ModelExpressWeightTransferEngine(WeightTransferEngine):
         self._update_active = False
         self._active_version_id: str | None = None
         self._staged: StagedWeightHandle | None = None
+        self._stage_weight_time = 0.0
         self._closed = False
 
     def init_transfer_engine(
@@ -179,6 +184,38 @@ class ModelExpressWeightTransferEngine(WeightTransferEngine):
         )
         logger.info("ModelExpress weight transfer initialized model=%s", model_name)
 
+    def _stage_weight(
+        self, client: ModelExpressGeneratorClient, version_id: str
+    ) -> StagedWeightHandle:
+        started = perf_counter()
+        staged = client.stage_weight(version=WeightVersionRef(version_id))
+        self._stage_weight_time = perf_counter() - started
+        return staged
+
+    def stage_weights(self, update_info: ModelExpressWeightTransferUpdateInfo) -> None:
+        """Prepare one version on vLLM's staging thread without changing live weights."""
+        if self._update_active:
+            raise RuntimeError("cannot stage weights during a weight update")
+        if self._client is None:
+            raise RuntimeError("weight transfer engine is not initialized")
+        sources = self._client.source_order
+        if WeightSource.TRAINER in sources:
+            order = ",".join(source.value for source in sources)
+            raise RuntimeError(
+                f"ModelExpress stage_weights is unsupported for source order {order}. "
+                "TRAINER can require live model layout capture. Omit stage_weights "
+                "and prepare trainer weights during the paused update."
+            )
+
+        version_id = update_info.version_id
+        if self._staged is not None:
+            if self._staged.version_id == version_id:
+                return
+            previous, self._staged = self._staged, None
+            previous.release()
+        self._staged = self._stage_weight(self._client, version_id)
+        logger.info("ModelExpress weight update staged version=%s", version_id)
+
     def start_weight_update(self) -> None:
         if self._closed or self._client is None:
             raise RuntimeError(
@@ -187,8 +224,6 @@ class ModelExpressWeightTransferEngine(WeightTransferEngine):
         if self._update_active:
             raise RuntimeError("weight update is already active")
         self._update_active = True
-        self._active_version_id = None
-        self._staged = None
         logger.info("ModelExpress weight update started")
 
     def receive_weights(
@@ -196,27 +231,31 @@ class ModelExpressWeightTransferEngine(WeightTransferEngine):
     ) -> None:
         if not self._update_active or self._client is None:
             raise RuntimeError("weight update has not been started")
-        if self._staged is not None:
+        if self._active_version_id is not None:
             raise RuntimeError("weight update already received a version")
 
         client = self._client
 
-        staged: StagedWeightHandle | None = None
+        staged = self._staged
         try:
             logger.info(
                 "ModelExpress weight update receiving version=%s",
                 update_info.version_id,
             )
-            stage_started = perf_counter()
-            staged = client.stage_weight(
-                version=WeightVersionRef(update_info.version_id)
-            )
-            stage_weight_time = perf_counter() - stage_started
+            if staged is None:
+                staged = self._stage_weight(client, update_info.version_id)
+            elif staged.version_id != update_info.version_id:
+                raise ValueError(
+                    f"staged version {staged.version_id} does not match "
+                    f"requested version {update_info.version_id}"
+                )
             metrics = staged.metrics
             apply_metrics = client.apply_weight(staged)
             if isinstance(apply_metrics, dict):
                 metrics.update(apply_metrics)
-            metrics["perf/mx_receive_stage_weight_time"] = stage_weight_time
+            metrics["perf/mx_receive_stage_weight_time"] = self._stage_weight_time
+            if self._staged is not None:
+                metrics["perf/mx_receive_prestaged"] = 1
             for key, value in sorted(metrics.items()):
                 if key.startswith("perf/") and isinstance(value, (int, float)):
                     logger.info("ModelExpress receiver metric %s=%s", key, value)
@@ -245,7 +284,7 @@ class ModelExpressWeightTransferEngine(WeightTransferEngine):
     def finish_weight_update(self) -> None:
         if not self._update_active:
             raise RuntimeError("weight update has not been started")
-        if self._staged is None:
+        if self._staged is None or self._active_version_id is None:
             raise RuntimeError("weight update has not received a version")
         staged = self._staged
         version_id = self._active_version_id
