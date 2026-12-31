@@ -166,6 +166,7 @@ def test_rl_mtp_draft_keeps_same_checkpoint_p2p_after_desired_version_load(
     main_loader.load_config = SimpleNamespace(load_format="modelexpress")
     draft_loader = object.__new__(RLMxModelLoader)
     draft_loader._ctx = None
+    draft_loader._draft_ctx = None
     draft_loader.load_config = SimpleNamespace(load_format="modelexpress")
 
     def run_chain(model, ctx):

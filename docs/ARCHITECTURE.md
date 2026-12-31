@@ -761,6 +761,13 @@ flowchart LR
 - An RDMA reload skips target-side post-processing and keeps state derived at the original load, so RDMA is only eligible when the reload's `SourceIdentity` matches the identity of the weights the model holds (snapshotted when the reload starts, so it follows refits). Otherwise a streaming strategy reprocesses the weights. The check is as strong as the identity's `revision`: an empty or branch revision only proves the same model name.
 - Streaming reloads use vLLM's `start_reload` / `finish_reload` to honor its selected direct or layerwise mode; older vLLM versions retain the layerwise hooks. Only a successful attempt runs the finish hook. A failed direct attempt clears reload bookkeeping without post-processing incomplete weights; this currently depends on vLLM's private lifecycle state because it exposes no public abort hook.
 - A strategy that fails mid-reload, or an RDMA candidate that does, is not followed by `reinit_for_retry`: the engine retains the model it passed in, so the next strategy or candidate overwrites that same model in full. Abort does not restore the old weights. The caller must keep inference paused until a complete reload succeeds, including when every strategy fails.
+
+**vLLM draft reload.** The draft loader retains its last successful weight identity and tensor catalog. The main loader owns the shared publication. A draft reload takes the main loader's reload lock, checks that the owner is still current, and rejects writes to storage shared with the main model. Disjoint views of the same allocation are allowed. A fresh loader cannot replace a published draft without its prior catalog.
+
+Before overwriting weights, the owner drains tensor readers, pauses JIT publication, stops the metadata publisher and waits for worker RPC handlers to exit. Registered workers are marked STALE even if they never sent READY. Failed demotion or cleanup retains the resources needed to retry. JIT buffers stay alive until the old agent shuts down. Central publication without a reader barrier rejects the reload. All ranks must finish preparation successfully before any rank writes weights.
+
+The replacement agent registers the unchanged main tensors. After the strategy chain loads the draft in place, the owner publishes the updated catalog. If only draft registration fails, the owner publishes the main model alone. If the replacement agent cannot be initialized or registered, storage loading can continue after successful cleanup with publication disabled. A failed load invalidates the draft's identity and leaves publication stopped until a successful retry. A worker without a shared source stays local-only.
+
 ### SGLang Refit Integration
 
 SGLang obtains its rank-local refit client through the public factory:
