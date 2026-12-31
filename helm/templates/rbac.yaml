@@ -15,14 +15,14 @@ metadata:
 rules:
   # P2P metadata (MX_METADATA_BACKEND=kubernetes)
   - apiGroups: ["modelexpress.nvidia.com"]
-    resources: ["modelmetadatas", "modelmetadatas/status"]
+    resources: ["modelmetadatas", "modelmetadatas/status", "modelmetadatas/finalizers"]
     verbs: ["get", "list", "create", "update", "patch", "delete"]
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["get", "list", "create", "update", "patch", "delete"]
   # Model registry (MX_METADATA_BACKEND=kubernetes)
   - apiGroups: ["modelexpress.nvidia.com"]
-    resources: ["modelcacheentries", "modelcacheentries/status"]
+    resources: ["modelcacheentries", "modelcacheentries/status", "modelcacheentries/finalizers"]
     verbs: ["get", "list", "create", "update", "patch", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
