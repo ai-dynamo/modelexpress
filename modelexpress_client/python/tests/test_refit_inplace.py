@@ -1145,6 +1145,34 @@ def test_xor_into_handles_strided_live_tensors():
     assert torch.equal(inplace_module.bits(storage), inplace_module.bits(value).t())
 
 
+@pytest.mark.parametrize(
+    ("device", "expected"),
+    [
+        (torch.device("xpu", 1), [("xpu", 1)]),
+        (torch.device("cuda", 1), [("cuda", 1)]),
+        (torch.device("cpu"), []),
+    ],
+)
+def test_in_place_install_synchronizes_the_engine_device(monkeypatch, device, expected):
+    calls = []
+    monkeypatch.setattr(
+        torch,
+        "xpu",
+        SimpleNamespace(
+            is_available=lambda: True,
+            synchronize=lambda index: calls.append(("xpu", index)),
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        torch.cuda, "synchronize", lambda index: calls.append(("cuda", index))
+    )
+
+    inplace_module._synchronize(device)
+
+    assert calls == expected
+
+
 def _installer():
     return installer_module._LazyWeightLayerwiseInstaller(
         model=torch.nn.Module(),
