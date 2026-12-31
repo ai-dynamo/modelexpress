@@ -137,6 +137,8 @@ def test_triton_artifact_identity_uses_runtime_cache_criteria(monkeypatch):
             mx_source_type=p2p_pb2.MX_SOURCE_TYPE_WEIGHTS,
             model_name="test/model",
             tensor_parallel_size=8,
+            pipeline_parallel_size=2,
+            expert_parallel_size=4,
             dtype="bfloat16",
             revision="abc123",
             extra_parameters={"weight_only": "not-artifact"},
@@ -152,7 +154,9 @@ def test_triton_artifact_identity_uses_runtime_cache_criteria(monkeypatch):
     assert identity.gpu_arch == "sm90"
     assert identity.extra_parameters["triton_key"] == "triton-key"
     assert identity.model_name == "test/model"
-    assert identity.tensor_parallel_size == 0
+    assert identity.tensor_parallel_size == 8
+    assert identity.pipeline_parallel_size == 2
+    assert identity.expert_parallel_size == 4
     assert identity.dtype == ""
     assert identity.revision == ""
     assert identity.backend_framework_version == ""
@@ -172,6 +176,8 @@ def test_deep_gemm_artifact_identity_uses_deep_gemm_cache_criteria(monkeypatch):
             model_name="test/model",
             backend_framework=p2p_pb2.BACKEND_FRAMEWORK_VLLM,
             tensor_parallel_size=8,
+            pipeline_parallel_size=2,
+            expert_parallel_size=4,
             dtype="bfloat16",
             revision="abc123",
             extra_parameters={"weight_only": "not-artifact"},
@@ -189,7 +195,9 @@ def test_deep_gemm_artifact_identity_uses_deep_gemm_cache_criteria(monkeypatch):
     assert identity.gpu_arch == "sm90"
     assert identity.extra_parameters["deep_gemm_jit_key"] == "deep-gemm-key"
     assert identity.model_name == "test/model"
-    assert identity.tensor_parallel_size == 0
+    assert identity.tensor_parallel_size == 8
+    assert identity.pipeline_parallel_size == 2
+    assert identity.expert_parallel_size == 4
     assert identity.dtype == ""
     assert identity.revision == ""
     assert identity.backend_framework_version == ""
@@ -238,6 +246,8 @@ def test_tilelang_artifact_identity_uses_tilelang_cache_criteria(monkeypatch):
         identity=p2p_pb2.SourceIdentity(
             model_name="deepseek-ai/DeepSeek-V4-Pro",
             tensor_parallel_size=8,
+            pipeline_parallel_size=2,
+            expert_parallel_size=4,
             revision="abc123",
         ),
     )
@@ -253,7 +263,9 @@ def test_tilelang_artifact_identity_uses_tilelang_cache_criteria(monkeypatch):
     assert identity.cuda_version == "13.0"
     assert identity.gpu_arch == "sm100"
     assert identity.extra_parameters["tilelang_version"] == "0.1.11"
-    assert identity.tensor_parallel_size == 0
+    assert identity.tensor_parallel_size == 8
+    assert identity.pipeline_parallel_size == 2
+    assert identity.expert_parallel_size == 4
     assert identity.revision == ""
 
 
@@ -1129,10 +1141,23 @@ KERNEL_CACHE_SOURCE_TYPES = [
     p2p_pb2.MX_SOURCE_TYPE_CUTE_DSL_CACHE,
     p2p_pb2.MX_SOURCE_TYPE_FLASHINFER_CACHE,
 ]
+ALL_VLLM_CACHE_SOURCE_TYPES = [
+    p2p_pb2.MX_SOURCE_TYPE_TORCH_COMPILE_CACHE,
+    *KERNEL_CACHE_SOURCE_TYPES,
+]
 
 
-def _kernel_cache_identity(monkeypatch, source_type, digest):
+def _kernel_cache_identity(
+    monkeypatch,
+    source_type,
+    digest,
+    *,
+    tensor_parallel_size=0,
+    pipeline_parallel_size=0,
+    expert_parallel_size=0,
+):
     for name, value in (
+        ("_vllm_version", "0.17.1"),
         ("_triton_version", "3.4.0"),
         ("_triton_key", "triton-key"),
         ("_deep_gemm_jit_key", "deep-gemm-key"),
@@ -1152,6 +1177,9 @@ def _kernel_cache_identity(monkeypatch, source_type, digest):
         identity=p2p_pb2.SourceIdentity(
             model_name="test/model",
             backend_framework=p2p_pb2.BACKEND_FRAMEWORK_VLLM,
+            tensor_parallel_size=tensor_parallel_size,
+            pipeline_parallel_size=pipeline_parallel_size,
+            expert_parallel_size=expert_parallel_size,
         ),
     )
     return artifacts._artifact_identity(ctx, source_type)
@@ -1180,3 +1208,36 @@ def test_kernel_cache_identity_without_digest_keeps_existing_source_id(monkeypat
 
     assert identity.compile_config_digest == ""
     assert compute_mx_source_id(identity) == compute_mx_source_id(without_field)
+
+
+@pytest.mark.parametrize("source_type", ALL_VLLM_CACHE_SOURCE_TYPES)
+@pytest.mark.parametrize(
+    ("field", "value_a", "value_b"),
+    [
+        ("tensor_parallel_size", 4, 8),
+        ("pipeline_parallel_size", 1, 2),
+        ("expert_parallel_size", 1, 4),
+    ],
+)
+def test_vllm_cache_identity_partitions_by_parallel_sizes(
+    monkeypatch, source_type, field, value_a, value_b
+):
+    base = {
+        "tensor_parallel_size": 4,
+        "pipeline_parallel_size": 1,
+        "expert_parallel_size": 1,
+    }
+    first = _kernel_cache_identity(
+        monkeypatch, source_type, None, **{**base, field: value_a}
+    )
+    second = _kernel_cache_identity(
+        monkeypatch, source_type, None, **{**base, field: value_b}
+    )
+    repeat = _kernel_cache_identity(
+        monkeypatch, source_type, None, **{**base, field: value_a}
+    )
+
+    assert getattr(first, field) == value_a
+    assert getattr(second, field) == value_b
+    assert compute_mx_source_id(first) != compute_mx_source_id(second)
+    assert compute_mx_source_id(first) == compute_mx_source_id(repeat)
