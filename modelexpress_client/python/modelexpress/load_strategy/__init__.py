@@ -78,6 +78,7 @@ class LoadStrategyChain:
         from .tcp_strategy import TcpStrategy
         from .server_cache_strategy import ServerCacheStrategy
         from .instant_tensor_strategy import InstantTensorStrategy
+        from .checkpoint_seed_strategy import CheckpointSeedStrategy
         from .model_streamer_strategy import ModelStreamerStrategy
         from .gds_strategy import GdsStrategy
         from .default_strategy import DefaultStrategy
@@ -93,6 +94,7 @@ class LoadStrategyChain:
             RdmaStrategy(),
             TcpStrategy(),
             ServerCacheStrategy(),
+            CheckpointSeedStrategy(),
             InstantTensorStrategy(),
             ModelStreamerStrategy(),
             GdsStrategy(),
