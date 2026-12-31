@@ -254,6 +254,11 @@ def fake_nccl(monkeypatch):
         collective_backend, "loaded_nccl_version", lambda: collective_backend.MIN_NCCL
     )
     monkeypatch.setattr(
+        collective_backend,
+        "required_nccl_floor",
+        lambda: (collective_backend.MIN_NCCL, "test"),
+    )
+    monkeypatch.setattr(
         collective_client,
         "_bootstrap_barrier",
         lambda lane, device, **kwargs: None,
