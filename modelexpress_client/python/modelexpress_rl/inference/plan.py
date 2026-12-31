@@ -11,6 +11,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
 import time
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID
@@ -82,6 +83,7 @@ class EngineCapabilities:
 
     artifact_types: frozenset[type[PreparedArtifact]]
     streamed_checkpoints: bool = False
+    staged_checkpoints: bool = False
 
 
 @dataclass(frozen=True)
@@ -135,6 +137,9 @@ class ResolvedTrainerSource:
 
     snapshot: TrainerSourceSnapshot
     checksums: Mapping[ShardChecksumKey, str] = field(default_factory=dict)
+    _alternates: Iterator[ResolvedTrainerSource] | None = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
     kind = WeightSource.TRAINER
     payload_format = WeightPayloadFormat.FULL_TENSOR
 
@@ -195,6 +200,10 @@ class PreparedEngineTensors(PreparedArtifact):
         return dict(getattr(self.staged, "metrics", {}))
 
 
+class _PreparationCleanupError(ValueError):
+    """Native resources may still be live after failed transfer preparation."""
+
+
 @dataclass
 class PreparedStreamingTensors(PreparedArtifact):
     """Own deferred batch consumption, synchronization, and cleanup.
@@ -207,8 +216,11 @@ class PreparedStreamingTensors(PreparedArtifact):
     """
 
     _batch_factory: Callable[[], Iterator[dict[str, Any] | SourceReplayBatch]]
-    replay_id: UUID
+    # Install-time planning only assigns a replay ID to the batches it produces.
+    replay_id: UUID | None
     transfer_metrics: dict[str, float]
+    _preflight_rejected: bool = field(default=False, init=False, repr=False)
+    _plan_before_reads: Callable[[], None] | None = field(default=None, repr=False)
     _iterator: Iterator | None = field(default=None, init=False, repr=False)
     _batch: Any = field(default=None, init=False, repr=False)
     _uncertain: bool = field(default=False, init=False, repr=False)
@@ -234,6 +246,12 @@ class PreparedStreamingTensors(PreparedArtifact):
         if self._uncertain:
             raise IncompleteRefit("streaming cleanup is unproven; reset the process")
         if self._iterator is None:
+            if self._plan_before_reads is not None:
+                try:
+                    self._plan_before_reads()
+                except _PreparationCleanupError:
+                    self._uncertain = True
+                    raise
             try:
                 self._iterator = iter(self._batch_factory())
             except BaseException:
@@ -450,6 +468,12 @@ class EngineInstaller(ABC):
     @abstractmethod
     def capabilities(self) -> EngineCapabilities:
         """Return prepared artifact kinds accepted by this installer."""
+
+    def configure_checkpoint(self, seed_checkpoint_path: str | Path | None) -> None:
+        """Configure optional checkpoint installation before starting the receiver."""
+
+    def validate_installation(self, prepared: PreparedArtifact) -> None:
+        """Check the staged choice before the method takes locks or starts writes."""
 
     @abstractmethod
     def install(self, prepared: PreparedArtifact) -> Any:

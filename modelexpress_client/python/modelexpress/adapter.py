@@ -76,6 +76,9 @@ class EngineAdapter:
     safe extension points around an already-selected strategy.
     """
 
+    # Opt in after validating cross-channel recovery and rank agreement.
+    supports_adaptive_p2p: bool = False
+
     @gated_capability
     def build_identity(self) -> p2p_pb2.SourceIdentity:
         """Return the stable identity used to match compatible source workers."""
@@ -163,6 +166,11 @@ class EngineAdapter:
         ...
 
     @gated_capability
+    def load_with_checkpoint_capture(self, result: LoadResult, transform) -> LoadResult:
+        """Pass the engine's original HF iterator through transform before loading."""
+        ...
+
+    @gated_capability
     def reinit_for_retry(self, result: LoadResult) -> LoadResult:
         """Restore a possibly-mutated model to freshly initialized state.
 
@@ -184,6 +192,10 @@ class EngineAdapter:
 
     def is_cuda_alike(self) -> bool:
         """Return whether this engine is running on a CUDA-like platform."""
+        return False
+
+    def uses_main_checkpoint(self) -> bool:
+        """Return whether a draft can inherit the main ModelStreamer URI."""
         return False
 
     def requires_exact_tensor_catalog(self) -> bool:
@@ -208,13 +220,19 @@ class EngineAdapter:
         return None
 
     def end_streaming_reload(self, result: LoadResult) -> None:
-        """Leave the engine's layerwise reload.
+        """Leave the engine's streaming reload on successful load.
 
-        Always paired with begin_streaming_reload(): from the strategy's
-        finalize() on success and its abort() on failure, so a fallback never
-        starts against a model left half-materialized.
+        Always paired with begin_streaming_reload().
         """
         return None
+
+    def abort_streaming_reload(self, result: LoadResult) -> None:
+        """Leave or reset the engine's streaming reload after a failed load.
+
+        Defaults to end_streaming_reload() so engines using deferred meta
+        materialization do not leave a fallback against half-materialized layers.
+        """
+        self.end_streaming_reload(result)
 
     def prepare_rdma_target(self, result: LoadResult) -> LoadResult:
         """Prepare target-side model storage before receiving RDMA weights."""

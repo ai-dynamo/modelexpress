@@ -37,12 +37,16 @@ _K8S_SERVICE_ALIASES = frozenset({"k8s-service", "service"})
 def create_metadata_client(
     worker_rank: int | None = None,
     server_url: str | None = None,
+    port_offset: int = 0,
+    listener_device_id: int | None = None,
 ) -> MxClientBase:
     """Create the metadata client dictated by ``MX_METADATA_BACKEND``.
 
     ``worker_rank`` is only consumed by backends that resolve a rank-
     specific endpoint (currently :class:`MxK8sServiceClient`);
-    others ignore it.
+    others ignore it. ``port_offset`` selects an independent model session's
+    listener when using a rank-specific service endpoint. ``listener_device_id``
+    selects its automatic port when the device differs from the logical rank.
     """
     backend = envs.MX_METADATA_BACKEND
     if backend in _CENTRAL_BACKEND_ALIASES:
@@ -54,7 +58,11 @@ def create_metadata_client(
             "(backend=%r, worker_rank=%s)",
             backend, worker_rank,
         )
-        return MxK8sServiceClient(worker_rank=worker_rank)
+        return MxK8sServiceClient(
+            worker_rank=worker_rank,
+            port_offset=port_offset,
+            listener_device_id=listener_device_id,
+        )
     raise ValueError(
         f"Unknown MX_METADATA_BACKEND value {backend!r}. "
         f"Supported: {sorted(_CENTRAL_BACKEND_ALIASES | _K8S_SERVICE_ALIASES)}"

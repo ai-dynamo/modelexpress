@@ -13,7 +13,7 @@ backends.
 The ``MX_K8S_SERVICE_PATTERN`` pattern decides how rank is encoded:
 
 - **Pattern with explicit port** (e.g. ``mx-sources-rank-{rank}:6555``):
-  used verbatim after ``{rank}`` substitution. Rank is encoded in the
+  used as the base port after ``{rank}`` substitution. Rank is encoded in the
   hostname; caller hits one Service per rank, each with a label
   selector that scopes to pods holding that rank. Fits the
   1-GPU-per-pod topology.
@@ -21,7 +21,10 @@ The ``MX_K8S_SERVICE_PATTERN`` pattern decides how rank is encoded:
   ``:{MX_WORKER_GRPC_PORT + rank}``. Rank is encoded in the port;
   caller hits one Service with N named ports, each targeting the
   matching in-pod port. Fits the multi-GPU-per-pod topology where every
-  pod has every rank.
+  pod has every rank. Stage-local SGLang drafts use the listener's
+  device ID in the port while keeping the logical rank for matching.
+
+Independent model sessions add their port offset in either case.
 
 Rank-matching is enforced two ways regardless of shape:
 
@@ -75,8 +78,12 @@ class MxK8sServiceClient(MxClientBase):
         service_pattern: str | None = None,
         max_retries: int | None = None,
         backoff_seconds: float | None = None,
+        port_offset: int = 0,
+        listener_device_id: int | None = None,
     ):
         self._worker_rank = worker_rank
+        self._port_offset = port_offset
+        self._listener_device_id = listener_device_id
         self._service_pattern = service_pattern or envs.MX_K8S_SERVICE_PATTERN
         env_retries = envs.MX_K8S_SOURCE_RETRIES
         self._max_retries = (
@@ -303,13 +310,19 @@ class MxK8sServiceClient(MxClientBase):
         """Substitute ``{rank}`` into the pattern; auto-append port if absent.
 
         If the pattern resolves to a string containing ``:`` (explicit
-        ``host:port``), it is used verbatim. If the pattern is a bare
-        hostname, the client appends ``:{MX_WORKER_GRPC_PORT + rank}`` so
-        the multi-GPU-per-pod Shape-2 topology (one Service with N named
-        ports) works without any explicit port encoding in the pattern.
+        ``host:port``), that port is used as the base. If the pattern is a bare
+        hostname, the client adds the listener device ID (defaulting to
+        the worker rank) to ``MX_WORKER_GRPC_PORT``.
+        Independent model sessions add their port offset in either case.
         """
         resolved = self._service_pattern.format(rank=self._worker_rank)
         if ":" in resolved:
-            return resolved
-        base_port = envs.MX_WORKER_GRPC_PORT
-        return f"{resolved}:{base_port + self._worker_rank}"
+            if not self._port_offset:
+                return resolved
+            host, port = resolved.rsplit(":", 1)
+            return f"{host}:{int(port) + self._port_offset}"
+        base_port = envs.MX_WORKER_GRPC_PORT + self._port_offset
+        index = self._listener_device_id
+        if index is None:
+            index = self._worker_rank
+        return f"{resolved}:{base_port + index}"

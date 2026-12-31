@@ -10,9 +10,15 @@ from .client import (
     ObjectStorageConfig,
     StagedWeightVersionShard,
 )
-from .context import FSDPTrainerContext, MegatronTrainerContext, TrainerEngineContext
+from .context import (
+    BufferedTensorSource,
+    FSDPTrainerContext,
+    MegatronTrainerContext,
+    TrainerEngineContext,
+)
 
 __all__ = [
+    "BufferedTensorSource",
     "FSDPTrainerContext",
     "MegatronTrainerContext",
     "ModelExpressTrainerClient",

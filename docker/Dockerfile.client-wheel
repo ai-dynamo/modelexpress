@@ -4,7 +4,7 @@
 #
 # Builds the modelexpress Python client distributions for the target
 # platform (linux/amd64 or linux/arm64):
-#   - manylinux_2_28 wheels for cp310, cp311, cp312, cp313 (each compiles
+#   - manylinux_2_28 wheels for cp311, cp312, cp313 (each compiles
 #     the modelexpress.vmm._alloc_ext shim against the matching CPython ABI
 #     and is hardened with `auditwheel repair`)
 #   - py3-none-any pure-Python wheel built with MX_SKIP_EXT=1 (no compiled
@@ -39,8 +39,7 @@ RUN /opt/python/cp313-cp313/bin/pip install --upgrade uv auditwheel==6.7.0
 RUN set -eux; \
     arch=$(uname -m); \
     mkdir -p /tmp/raw /dist; \
-    for PY in /opt/python/cp310-cp310/bin/python \
-              /opt/python/cp311-cp311/bin/python \
+    for PY in /opt/python/cp311-cp311/bin/python \
               /opt/python/cp312-cp312/bin/python \
               /opt/python/cp313-cp313/bin/python; do \
         uv build --wheel --python "$PY" --out-dir /tmp/raw .; \

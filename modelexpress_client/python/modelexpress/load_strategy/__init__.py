@@ -75,6 +75,7 @@ class LoadStrategyChain:
         Raises RuntimeError if no strategy succeeds.
         """
         from .rdma_strategy import RdmaStrategy
+        from .tcp_strategy import TcpStrategy
         from .server_cache_strategy import ServerCacheStrategy
         from .instant_tensor_strategy import InstantTensorStrategy
         from .model_streamer_strategy import ModelStreamerStrategy
@@ -83,8 +84,14 @@ class LoadStrategyChain:
         from .. import envs
         from ..plugins import get_plugin, initialize_plugins, validate_plugin_names
 
+        if envs.MX_LOAD_STRATEGY_CHAIN == "RDMA_ONLY":
+            if envs.MX_LOAD_PLUGIN:
+                raise ValueError("RDMA_ONLY does not allow MX_LOAD_PLUGIN")
+            return execute_load_strategies(model, ctx, [RdmaStrategy()])
+
         all_strategies: list[LoadStrategy] = [
             RdmaStrategy(),
+            TcpStrategy(),
             ServerCacheStrategy(),
             InstantTensorStrategy(),
             ModelStreamerStrategy(),
@@ -152,8 +159,13 @@ def _strategy_phases(
     _prepare_all_ranks(strategy, result, ctx, recovery_failure)
     try:
         yield
-    except BaseException:
-        strategy.abort(result, ctx)
+    except BaseException as failure:
+        try:
+            strategy.abort(result, ctx)
+        except Exception as abort_error:
+            if isinstance(failure, StrategyRecoveryError):
+                raise failure from abort_error
+            raise
         raise
     _finalize_all_ranks(strategy, result, ctx)
 
@@ -272,7 +284,15 @@ def _prepare_all_ranks(
     if failure is None and all(peer_outcome == _SUCCEEDED for peer_outcome in outcomes):
         return
     if outcome == _SUCCEEDED:
-        strategy.abort(result, ctx)
+        try:
+            strategy.abort(result, ctx)
+        except Exception as abort_error:
+            if _FATAL in outcomes:
+                raise StrategyRecoveryError(
+                    f"[Worker {ctx.global_rank}] Another rank could not recover "
+                    f"before {strategy.name}; abort also failed locally"
+                ) from abort_error
+            raise
     if outcome == _FATAL or _FATAL in outcomes:
         if isinstance(failure, StrategyRecoveryError):
             raise failure
@@ -381,6 +401,7 @@ def execute_load_strategies(
     strategies: list[LoadStrategy],
 ) -> nn.Module:
     """Execute an ordered policy using the common fallback lifecycle."""
+    ctx.p2p_state = None
     eligible = _eligible_on_every_rank(strategies, ctx)
     logger.info(f"Eligible loaders: {[strategy.name for strategy in eligible]}")
 
@@ -441,10 +462,10 @@ def validate_load_strategy_chain() -> None:
     """Reject policies that require a separate engine integration."""
     from .. import envs
 
-    if envs.MX_LOAD_STRATEGY_CHAIN != "INFERENCE":
+    if envs.MX_LOAD_STRATEGY_CHAIN not in ("INFERENCE", "RDMA_ONLY"):
         raise ValueError(
             f"Loading policy {envs.MX_LOAD_STRATEGY_CHAIN!r} requires its engine "
-            "integration plugin; the base loader supports only 'INFERENCE'"
+            "integration plugin; the base loader supports 'INFERENCE' and 'RDMA_ONLY'"
         )
 
 

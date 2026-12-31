@@ -43,7 +43,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption("--worker-port", default=_port(os.environ.get("WORKER_PORT", "8002")), type=_port)
     parser.addoption(
         "--p2p-marker",
-        default=os.environ.get("P2P_MARKER", "RDMA transfer complete"),
+        default=os.environ.get("P2P_MARKER", "P2P transfer complete"),
         help="String that must appear in target pod logs to confirm P2P transfer ran.",
     )
     parser.addoption(

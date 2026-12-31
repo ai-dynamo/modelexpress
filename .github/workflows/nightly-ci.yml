@@ -67,7 +67,7 @@ jobs:
           fi
 
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -285,7 +285,7 @@ jobs:
             platform: linux/arm64
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -385,16 +385,15 @@ jobs:
       actions: read
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          # Keep in step with the cp310-cp313 wheels built by docker/Dockerfile.client-wheel.
+          # Keep in step with the cp311-cp313 wheels built by docker/Dockerfile.client-wheel.
           python-version: |
-            3.10
             3.11
             3.12
             3.13
@@ -436,7 +435,7 @@ jobs:
           EXTRAS=$(python3 -c 'import tomllib; d = tomllib.load(open("modelexpress_client/python/pyproject.toml", "rb"))["project"].get("optional-dependencies", {}); print(",".join(sorted(set(d) - {"dev", "codegen"})))')
           WHEEL_SRC="./modelexpress_client/python${EXTRAS:+[${EXTRAS}]}"
           REPORTS=()
-          for PY in 3.10 3.11 3.12 3.13; do
+          for PY in 3.11 3.12 3.13; do
             "python${PY}" -m pip install --quiet --dry-run --ignore-installed \
               --report "${RUNNER_TEMP}/pip-report-${PY}.json" "${WHEEL_SRC}"
             REPORTS+=(--pip-report "${RUNNER_TEMP}/pip-report-${PY}.json")
@@ -493,7 +492,7 @@ jobs:
           done
 
       - name: Upload container compliance results
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: compliance-${{ github.sha }}-modelexpress-server
           path: osrb-out/compliance/
@@ -502,7 +501,7 @@ jobs:
           overwrite: true
 
       - name: Upload source and crate compliance results
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: license-${{ github.sha }}-modelexpress
           path: osrb-out/license/
@@ -560,14 +559,14 @@ jobs:
       staged_crates: ${{ steps.package.outputs.staged_crates }}
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Install build prerequisites
         run: |
           set -euo pipefail
-          sudo apt-get update && sudo apt-get install -y protobuf-compiler pkg-config libssl-dev build-essential
+          bash .github/scripts/apt-install.sh protobuf-compiler pkg-config libssl-dev build-essential
           if ! command -v cargo >/dev/null; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
           fi
@@ -593,7 +592,10 @@ jobs:
           ${{ !cancelled() &&
               needs.preflight.outputs.release == 'true' &&
               steps.package.outputs.staged_crates != '' }}
-        uses: jfrog/setup-jfrog-cli@279b1f629f43dd5bc658d8361ac4802a7ef8d2d5 # v4.9.1
+        uses: jfrog/setup-jfrog-cli@6675b0cafba62cbd35fa7ea400b8add57b450719 # v5.3.7
+        with:
+          # v5 changes the default CLI to 2.137.0; keep the CLI that v4.9.1 installed.
+          version: "2.88.0"
         env:
           JF_URL: ${{ secrets.ARTIFACTORY_URL }}
           JF_ACCESS_TOKEN: ${{ secrets.ARTIFACTORY_TOKEN }}
@@ -623,7 +625,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -659,7 +661,7 @@ jobs:
       staged_helm: ${{ steps.push.outputs.staged_helm }}
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -883,7 +885,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -1050,7 +1052,7 @@ jobs:
     if: always()
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 

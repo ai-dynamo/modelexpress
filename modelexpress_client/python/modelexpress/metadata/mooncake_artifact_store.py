@@ -283,6 +283,22 @@ class _MooncakeNativeConfig:
     local_buffer_size: int
 
 
+def _replicate_config(replicate_config_cls, *, soft_pin: bool):
+    """Build a ``ReplicateConfig`` with soft pinning set on either Mooncake API.
+
+    Mooncake 0.3.13 replaced the ``with_soft_pin`` bool with ``soft_pin_action``
+    (``SoftPinAction.ENABLE`` / ``DISABLE``); older releases only have the bool.
+    """
+    config = replicate_config_cls()
+    if hasattr(config, "soft_pin_action"):
+        from mooncake.store import SoftPinAction
+
+        config.soft_pin_action = SoftPinAction.ENABLE if soft_pin else SoftPinAction.DISABLE
+    else:
+        config.with_soft_pin = soft_pin
+    return config
+
+
 class _MooncakeNativeStore:
     """Registered-buffer wrapper around MooncakeDistributedStore."""
 
@@ -314,10 +330,8 @@ class _MooncakeNativeStore:
                 f"master_server={config.master_server}, "
                 f"protocol={config.protocol}, device_name={config.device_name}"
             )
-        self._artifact_replicate_config = ReplicateConfig()
-        self._artifact_replicate_config.with_soft_pin = True
-        self._repair_replicate_config = ReplicateConfig()
-        self._repair_replicate_config.with_soft_pin = False
+        self._artifact_replicate_config = _replicate_config(ReplicateConfig, soft_pin=True)
+        self._repair_replicate_config = _replicate_config(ReplicateConfig, soft_pin=False)
 
     def get_size(self, key: str) -> int | None:
         get_size = getattr(self._store, "get_size", None)

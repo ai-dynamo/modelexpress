@@ -237,6 +237,26 @@ def _view_to_box_perm(
     return [tuple(b) for b in box], perm
 
 
+def _source_view_ops(source, part):
+    """Express a box view as source-axis slices followed by local layout changes."""
+    box, permutation = _view_to_box_perm(
+        part.storage_offset(), tuple(part.shape), tuple(part.stride()), source.shape
+    )
+    slices = tuple(
+        ("narrow", (axis, start, stop - start), ())
+        for axis, (start, stop) in enumerate(box)
+        if start != 0 or stop != source.shape[axis]
+    )
+    layout = []
+    axes = tuple(permutation) + tuple(
+        axis for axis in range(source.ndim) if axis not in permutation
+    )
+    if axes != tuple(range(source.ndim)):
+        layout.append(("permute", (axes,), ()))
+    layout.append(("reshape", (tuple(part.shape),), ()))
+    return slices, tuple(layout)
+
+
 def resolve_slice(copy: RecordedCopy, global_shape) -> tuple:
     """Resolve a copy's op-chain to ``(needed_box, dest_stride_in_source_order)`` -
     the one entry point ``plan_pull`` uses; it hides all op-chain detail.

@@ -118,11 +118,14 @@ def sglang_parallel(request, monkeypatch):
     parallel_state_mod.get_pipeline_model_parallel_world_size = lambda: parallel.pp_size
     parallel_state_mod.get_moe_expert_parallel_world_size = lambda: parallel.moe_ep_size
     parallel_state_mod.get_world_group = lambda: parallel.world_group
+    parallel_state_mod.get_tp_group = lambda: parallel.tp_group
     distributed_mod.parallel_state = parallel_state_mod
     srt_mod.distributed = distributed_mod
 
     monkeypatch.setitem(sys.modules, "sglang", sglang_mod)
     monkeypatch.setitem(sys.modules, "sglang.srt", srt_mod)
+    # Keep the stub runtime from picking up an installed SGLang's server args.
+    monkeypatch.setitem(sys.modules, "sglang.srt.server_args", None)
     monkeypatch.setitem(sys.modules, "sglang.srt.distributed", distributed_mod)
     monkeypatch.setitem(
         sys.modules, "sglang.srt.distributed.parallel_state", parallel_state_mod
@@ -139,8 +142,12 @@ def sglang_parallel(request, monkeypatch):
             setattr(distributed_mod, name, getattr(parallel_state_mod, name))
         monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", None)
     else:
+        parallel.configured = SimpleNamespace(pp_size=parallel.pp_size)
         context_mod = ModuleType("sglang.srt.runtime_context")
         context_mod.get_parallel = lambda: parallel
+        context_mod.get_context = lambda: SimpleNamespace(
+            config_bag=lambda name: parallel.configured
+        )
         monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", context_mod)
     monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
@@ -165,10 +172,19 @@ def test_sglang_context_separates_worker_rank_from_global_rank(sglang_parallel):
     assert ctx.mx_client.server_url == "mx.example:9000"
 
 
-def test_sglang_all_gather_state_uses_the_world_cpu_group(sglang_parallel, monkeypatch):
-    """The chain's rank agreement must span every SGLang engine rank."""
+@pytest.mark.parametrize(
+    "is_draft,pp_size,has_load_group", [(False, 2, True), (True, 1, True), (True, 1, False)]
+)
+def test_sglang_all_gather_state_uses_the_world_cpu_group(
+    sglang_parallel, monkeypatch, is_draft, pp_size, has_load_group
+):
+    """Main loads and non-pipelined drafts still agree across the world."""
+    sglang_parallel.pp_size = pp_size
+    if hasattr(sglang_parallel, "configured"):
+        sglang_parallel.configured.pp_size = pp_size
     sglang_parallel.world_group.world_size = 2
     sglang_parallel.world_group.cpu_group = "world-cpu-group"
+    sglang_parallel.tp_group = SimpleNamespace(world_size=1, cpu_group="tp-cpu-group")
     calls = []
 
     def all_gather_object(output, state, group=None):
@@ -176,13 +192,115 @@ def test_sglang_all_gather_state_uses_the_world_cpu_group(sglang_parallel, monke
         output[:] = [state, ("rdma", "failed")]
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
-    adapter = SglangAdapter(_load_config(), _model_config(), _device_config())
+    config = _load_config()
+    if has_load_group:
+        config.load_group = object() if is_draft else sglang_parallel.tp_group
+    adapter = SglangAdapter(
+        config, _model_config(is_draft_model=is_draft), _device_config()
+    )
 
     assert adapter.all_gather_state(("rdma", "loaded")) == (
         ("rdma", "loaded"),
         ("rdma", "failed"),
     )
     assert calls == ["world-cpu-group"]
+
+
+@pytest.mark.parametrize("sglang_parallel", ["runtime_context"], indirect=True)
+def test_sglang_pp1_draft_without_config_bag_uses_world_group(
+    sglang_parallel, monkeypatch
+):
+    """SGLang 0.5.14–0.5.16 expose get_context() but not config_bag()."""
+    runtime_context = sys.modules["sglang.srt.runtime_context"]
+    monkeypatch.setattr(runtime_context, "get_context", SimpleNamespace)
+    sglang_parallel.pp_size = 1
+    sglang_parallel.world_group = SimpleNamespace(world_size=2, cpu_group="world")
+
+    def gather(output, state, group):
+        assert group == "world"
+        output[:] = [state, "peer"]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    adapter = SglangAdapter(
+        _load_config(), _model_config(is_draft_model=True), _device_config()
+    )
+    assert adapter.all_gather_state("ok") == ("ok", "peer")
+
+
+@pytest.mark.parametrize("tp_size", [1, 2, 4])
+@pytest.mark.parametrize("saved_group", [True, False])
+def test_sglang_pp_draft_agrees_only_with_loading_ranks(
+    sglang_parallel, monkeypatch, tp_size, saved_group
+):
+    """PP8/TP1, PP4/TP2 and PP2/TP4 load the draft on just the last stage."""
+    stage = SimpleNamespace(world_size=tp_size, cpu_group="stage-cpu-group")
+    sglang_parallel.world_group = SimpleNamespace(world_size=8, cpu_group="world")
+    sglang_parallel.pp_size = 8 // tp_size
+    sglang_parallel.tp_group = stage
+    config = _load_config()
+    if hasattr(sglang_parallel, "configured"):
+        sglang_parallel.configured.pp_size = sglang_parallel.pp_size
+        sglang_parallel.pp_size = 1
+    if saved_group:
+        # EAGLE captures the stage group before draft_pp_context masks PP
+        # and draft_tp_context can further narrow the visible TP group.
+        config.load_group = stage
+        sglang_parallel.tp_group = SimpleNamespace(world_size=1, cpu_group="draft-tp")
+
+    def gather(output, state, group):
+        assert group == stage.cpu_group
+        assert len(output) == tp_size > 1
+        output[:] = [state] * (tp_size - 1) + [("load:rdma", "failed")]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    adapter = SglangAdapter(config, _model_config(is_draft_model=True), _device_config())
+    state = ("load:rdma", "succeeded")
+    if tp_size == 1:
+        assert adapter.all_gather_state(state) == (state,)
+    else:
+        assert adapter.all_gather_state(state) == (state,) * (tp_size - 1) + (
+            ("load:rdma", "failed"),
+        )
+
+
+@pytest.mark.parametrize(
+    "tp_size,tp_rank,device_id,is_draft,pattern,expected",
+    [
+        (1, 0, 7, True, "seed-{rank}", "seed-0:26562"),
+        (2, 0, 6, True, "seed-{rank}", "seed-0:26561"),
+        (2, 1, 7, True, "seed-{rank}", "seed-1:26562"),
+        (4, 2, 6, True, "seed-{rank}", "seed-2:26561"),
+        (4, 2, 0, True, "seed-{rank}", "seed-2:26555"),
+        (1, 0, 7, True, "seed-{rank}:16555", "seed-0:26555"),
+        (8, 3, 7, True, "seed-{rank}", "seed-3:26558"),
+        (2, 1, 7, False, "seed-{rank}", "seed-1:16556"),
+    ],
+)
+def test_sglang_k8s_service_port_keeps_logical_rank(
+    sglang_parallel, monkeypatch, tp_size, tp_rank, device_id, is_draft, pattern, expected
+):
+    """A PP draft sees PP rank zero while its listener stays on the last stage."""
+    monkeypatch.setenv("MX_METADATA_BACKEND", "k8s-service")
+    monkeypatch.setenv("MX_K8S_SERVICE_PATTERN", pattern)
+    monkeypatch.setenv("MX_WORKER_GRPC_PORT", "16555")
+    monkeypatch.setenv("MX_METADATA_PORT", "15555")
+    monkeypatch.delenv("MX_DRAFT_PORT_OFFSET", raising=False)
+    monkeypatch.delenv("MX_DISABLE_DRAFT_P2P", raising=False)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 8)
+    sglang_parallel.pp_size = 1 if is_draft else 8 // tp_size
+    sglang_parallel.pp_rank = 0
+    sglang_parallel.tp_size = tp_size
+    sglang_parallel.tp_rank = tp_rank
+    group = SimpleNamespace(world_size=tp_size, cpu_group="stage-cpu-group")
+    ctx = build_sglang_load_context(
+        _load_config(load_group=group),
+        _model_config(is_draft_model=is_draft),
+        _device_config(gpu_id=device_id),
+    )
+
+    assert ctx.worker_rank == tp_rank
+    assert ctx.mx_client.list_sources(ctx.identity).instances[0].worker_rank == tp_rank
+    assert ctx.mx_client._resolve_endpoint() == expected
 
 
 def test_sglang_all_gather_state_is_local_without_torch_distributed(monkeypatch):
@@ -295,6 +413,40 @@ def test_collect_sglang_tensors_includes_named_buffers(
 
     assert "weight" in tensors
     assert "w_kc" in tensors
+
+
+@pytest.mark.parametrize("is_draft_model", [False, True])
+def test_sglang_discovery_keeps_humming_stream_k_locks_local(
+    mock_accelerator_backend_cls, is_draft_model,
+):
+    adapter = SglangAdapter(
+        _load_config(), _model_config(is_draft_model=is_draft_model), _device_config()
+    )
+    adapter.accelerator_backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+
+    def make_model(lock_value: int) -> nn.Module:
+        model = nn.Module()
+        model.experts = nn.Module()
+        model.experts.humming_metas = {"w13": object(), "w2": object()}
+        model.experts.weight = nn.Parameter(torch.ones(4))
+        locks = torch.full((1024,), lock_value, dtype=torch.int32)
+        model.experts.register_buffer("locks", locks)
+        model.experts.register_buffer("lock_view", locks[1:])
+        model.experts.register_buffer("weight_scale", torch.ones(4))
+        model.other = nn.Module()
+        model.other.register_buffer("locks", torch.zeros_like(locks))
+        return model
+
+    donor = make_model(-2)
+    receiver = make_model(0)
+    donor_catalog = adapter.discover_tensors(SimpleNamespace(model=donor))
+    receiver_catalog = adapter.discover_tensors(SimpleNamespace(model=receiver))
+
+    assert set(donor_catalog) == set(receiver_catalog) == {
+        "experts.weight", "experts.weight_scale", "other.locks",
+    }
+    assert torch.all(donor.experts.locks == -2)
+    assert torch.all(receiver.experts.locks == 0)
 
 
 def test_capture_then_collect_registers_bare_tensor_assign(
@@ -675,6 +827,31 @@ def test_sglang_adapter_enables_distributed_model_streamer(monkeypatch):
     }
 
 
+@pytest.mark.parametrize("stage_size", [1, 2, 4, 8])
+def test_sglang_draft_streamer_avoids_world_discovery_for_stage_loads(
+    monkeypatch, stage_size
+):
+    loader_cls = MagicMock()
+    loader_cls.return_value._get_all_weights.return_value = iter([])
+    _install_sglang_runai_loader_modules(
+        monkeypatch, loader_cls, SimpleNamespace(RUNAI_STREAMER="runai_streamer")
+    )
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 8)
+    config = _load_config(
+        load_group=SimpleNamespace(world_size=stage_size, cpu_group=object()),
+        model_loader_extra_config={"concurrency": 4, "distributed": True},
+    )
+    adapter = SglangAdapter(config, _model_config(is_draft_model=True), _device_config())
+    monkeypatch.setattr(adapter, "_model_streamer_distributed_enabled", lambda: True)
+    list(adapter.build_model_streamer_weight_iter("/model", model=nn.Linear(2, 2)))
+    assert loader_cls.call_args.args[0].model_loader_extra_config == {
+        "concurrency": 4,
+        "distributed": stage_size == 8,
+    }
+    assert config.model_loader_extra_config["distributed"] is True
+
+
 def test_sglang_model_streamer_requires_initialized_model(monkeypatch):
     loader_cls = MagicMock()
     load_format = SimpleNamespace(RUNAI_STREAMER="runai_streamer")
@@ -851,6 +1028,61 @@ def test_sglang_retry_reuses_root_for_native_fallback(monkeypatch):
     assert torch.all(initial_model.weight == 7)
 
 
+def test_cross_topology_rejects_artifact_transfer_for_main_only(monkeypatch):
+    monkeypatch.setenv("MX_P2P_CROSS_TOPOLOGY", '{"role":"target"}')
+    monkeypatch.setenv("MX_ARTIFACT_TRANSFER", "1")
+    loader = MxModelLoader(_load_config(modelexpress_transport="nixl"))
+    with patch.object(loader, "_load_model_via_nixl") as regular:
+        loader.load_model(
+            model=nn.Linear(2, 2),
+            model_config=_model_config(is_draft_model=True),
+            device_config=_device_config(),
+        )
+        regular.assert_called_once()
+        with pytest.raises(
+            ValueError, match="MX_ARTIFACT_TRANSFER=1.*MX_P2P_CROSS_TOPOLOGY"
+        ):
+            loader.load_model(
+                model=nn.Linear(2, 2),
+                model_config=_model_config(),
+                device_config=_device_config(),
+            )
+
+
+def test_cross_topology_only_handles_main_model(monkeypatch):
+    monkeypatch.setenv("MX_P2P_CROSS_TOPOLOGY", '{"role":"target"}')
+    loader = MxModelLoader(_load_config(modelexpress_transport="nixl"))
+    model = nn.Linear(2, 2)
+    with (
+        patch("modelexpress.engines.sglang.cross_topology.load_cross_topology") as load,
+        patch.object(loader, "_load_model_via_nixl") as regular,
+    ):
+        for draft, expected in ((True, regular), (False, load)):
+            result = loader.load_model(
+                model=model,
+                model_config=_model_config(is_draft_model=draft),
+                device_config=_device_config(),
+            )
+            assert result is expected.return_value
+        regular.assert_called_once()
+        load.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("transport", "policy"), [("transfer_engine", "INFERENCE"), ("nixl", "RDMA_ONLY")]
+)
+def test_cross_topology_rejects_incompatible_policy(monkeypatch, transport, policy):
+    monkeypatch.setenv("MX_P2P_CROSS_TOPOLOGY", '{"role":"source"}')
+    monkeypatch.setenv("MX_LOAD_STRATEGY_CHAIN", policy)
+    loader = MxModelLoader(_load_config(modelexpress_transport=transport))
+    with pytest.raises(ValueError, match="requires NIXL and INFERENCE"):
+        loader.load_model(
+            model=nn.Linear(2, 2),
+            model_config=_model_config(),
+            device_config=_device_config(),
+        )
+
+
 def test_mx_model_loader_delegates_to_shared_strategy_chain():
     model = nn.Linear(2, 2)
     loader = MxModelLoader(_load_config(modelexpress_transport="nixl"))
@@ -972,6 +1204,7 @@ def test_transfer_engine_ticket_runtime_requirement_is_receive_only(has_source):
         global_rank=0,
         identity=SimpleNamespace(model_name="model"),
         adapter=adapter,
+        p2p_enabled=True,
     )
     with patch(
         "modelexpress.engines.sglang.loader.build_sglang_load_context", return_value=ctx
@@ -1043,10 +1276,14 @@ def test_transfer_engine_pending_warnings_are_periodic(
     assert ticket.drained
 
 
+@pytest.mark.parametrize("draft", [False, True])
 @pytest.mark.parametrize(
     "failure", ["drained_failure", "later_batch", "submission_exception", "drain_exception", "interrupted", "validation"]
 )
-def test_transfer_engine_receive_failure_waits_for_safe_fallback(failure, monkeypatch):
+def test_transfer_engine_receive_failure_waits_for_safe_fallback(
+    failure, draft, monkeypatch
+):
+    monkeypatch.setenv("MX_DISABLE_DRAFT_P2P", "0")
     transfer_engine = MagicMock()
     transfer_engine.register_memory.return_value = 0
 
@@ -1105,12 +1342,10 @@ def test_transfer_engine_receive_failure_waits_for_safe_fallback(failure, monkey
     ]
     adapter.reinit_for_retry.return_value = fresh_result
     adapter.load_via_native.return_value = native_result
-    ctx = SimpleNamespace(
-        global_rank=0,
-        identity=SimpleNamespace(model_name="model"),
-        adapter=adapter,
-        tensors={},
-    )
+    model_config = _model_config(is_draft_model=draft)
+    ctx = build_sglang_load_context(load_config, model_config, _device_config())
+    ctx.adapter = adapter
+    assert ctx.p2p_role == ("draft" if draft else "main")
     source_worker = p2p_pb2.WorkerMetadata(
         transfer_engine_session_id="source-session",
         tensors=[
@@ -1146,7 +1381,7 @@ def test_transfer_engine_receive_failure_waits_for_safe_fallback(failure, monkey
             with pytest.raises(error):
                 loader._load_model_via_transfer_engine(
                     model=initial_model,
-                    model_config=_model_config(),
+                    model_config=model_config,
                     device_config=_device_config(),
                 )
             assert list(sglang_loader._pending_transfer_engine_receives.values()) == [
@@ -1160,7 +1395,7 @@ def test_transfer_engine_receive_failure_waits_for_safe_fallback(failure, monkey
             return
         loaded = loader._load_model_via_transfer_engine(
             model=initial_model,
-            model_config=_model_config(),
+            model_config=model_config,
             device_config=_device_config(),
         )
         assert not sglang_loader._pending_transfer_engine_receives
@@ -1177,10 +1412,18 @@ def test_transfer_engine_receive_failure_waits_for_safe_fallback(failure, monkey
     transfer_engine.unregister_memory.assert_called_once_with(4096)
     adapter.reinit_for_retry.assert_called_once_with(prepared_result)
     adapter.load_via_native.assert_called_once_with(fresh_result)
-    publish.assert_called_once()
-    assert publish.call_args.kwargs["weight_info"] == {
-        "native": (native_tensor.data_ptr(), native_tensor.numel(), native_tensor.element_size())
-    }
+    adapter.after_rdma_receive.assert_not_called()
+    publish.assert_called_once_with(
+        ctx=ctx,
+        session_id="target-session",
+        weight_info={
+            "native": (
+                native_tensor.data_ptr(),
+                native_tensor.numel(),
+                native_tensor.element_size(),
+            )
+        },
+    )
 
 
 def test_transfer_engine_source_registration_failure_keeps_native_model():
@@ -1200,12 +1443,8 @@ def test_transfer_engine_source_registration_failure_keeps_native_model():
     adapter = MagicMock()
     adapter.load_via_native.return_value = native_result
     adapter.discover_tensors.return_value = {"first": first, "second": second}
-    ctx = SimpleNamespace(
-        global_rank=0,
-        identity=SimpleNamespace(model_name="model"),
-        adapter=adapter,
-        tensors={},
-    )
+    ctx = build_sglang_load_context(load_config, _model_config(), _device_config())
+    ctx.adapter = adapter
 
     with patch(
         "modelexpress.engines.sglang.loader.build_sglang_load_context",
@@ -1372,7 +1611,7 @@ def test_transfer_engine_receive_uses_discovered_tensor_map():
     loader = MxModelLoader(_load_config(modelexpress_transport="transfer_engine"))
     tensor = torch.randn(2, 3)
     empty = torch.empty(0)
-    ctx = SimpleNamespace(global_rank=0)
+    ctx = build_sglang_load_context(_load_config(), _model_config(), _device_config())
     transferred = {}
     source_worker = p2p_pb2.WorkerMetadata(
         transfer_engine_session_id="te-session",
@@ -1429,6 +1668,7 @@ def test_transfer_engine_publish_starts_non_nixl_heartbeat(
         worker_rank=3,
         worker_id="worker-id",
         device_id=1,
+        publication_namespace="",
         tensors={"weight": torch.zeros(4, dtype=torch.float16)},
         identity=p2p_pb2.SourceIdentity(model_name="sglang-model"),
         mx_client=SimpleNamespace(),
@@ -1492,6 +1732,7 @@ def test_transfer_engine_publish_failure_is_deferred_to_publisher():
         worker_rank=3,
         worker_id="worker-id",
         device_id=1,
+        publication_namespace="",
         tensors={"weight": torch.zeros(4, dtype=torch.float16)},
         identity=p2p_pb2.SourceIdentity(model_name="sglang-model"),
         accelerator_backend=SimpleNamespace(name="cuda"),
@@ -1739,455 +1980,6 @@ def test_te_find_source_records_the_funnel_on_success(monkeypatch):
     assert observed["listed"] == 2
 
 
-# ---------------------------------------------------------------------------
-# Speculative draft (MTP / NextN) second load on the same worker
-# ---------------------------------------------------------------------------
-
-
-@pytest.fixture
-def _clean_sglang_registries():
-    from modelexpress.engines.sglang import loader as loader_mod
-
-    yield loader_mod
-    for registry in (
-        loader_mod._tensor_registry,
-        loader_mod._nixl_managers,
-        loader_mod._loader_registry,
-        loader_mod._draft_publication_gates,
-    ):
-        registry.clear()
-
-
-def _run_nixl_pass(
-    model_config, chain, *, ready_url="", expects_draft=False, model=None
-):
-    loader = MxModelLoader(_load_config(modelexpress_transport="nixl"))
-    captured = {}
-
-    def run(model, ctx):
-        captured["ctx"] = ctx
-        return chain(model, ctx)
-
-    with patch.dict(os.environ, {"MX_ARTIFACT_READY_URL": ready_url}), patch(
-        "modelexpress.engines.sglang.loader.run_load_strategy_chain",
-        side_effect=run,
-    ), patch(
-        "modelexpress.engines.sglang.loader.install_sglang_cache_artifacts",
-    ) as install, patch(
-        "modelexpress.engines.sglang.loader.schedule_sglang_cache_artifact_publish",
-    ) as schedule, patch(
-        "modelexpress.engines.sglang.loader._speculative_server_args",
-        return_value=(
-            SimpleNamespace(speculative_algorithm="NEXTN") if expects_draft else None
-        ),
-    ):
-        loader.load_model(
-            model=model if model is not None else nn.Linear(2, 2),
-            model_config=model_config,
-            device_config=_device_config(),
-        )
-    return loader, captured["ctx"], install, schedule
-
-
-class Qwen3_5MoeForCausalLM(nn.Module):
-    pass
-
-
-class Qwen3_5ForCausalLMMTP(nn.Module):
-    pass
-
-
-def _target_chain(manager, tensors):
-    def chain(model, ctx):
-        ctx.nixl_manager = manager
-        ctx.tensors = tensors
-        return model
-
-    return chain
-
-
-@pytest.mark.parametrize("disable_draft_p2p", [None, "0", "1"])
-def test_sglang_draft_adopts_main_agent_and_extends_registry(
-    _clean_sglang_registries, monkeypatch, disable_draft_p2p,
-):
-    if disable_draft_p2p is None:
-        monkeypatch.delenv("MX_DISABLE_DRAFT_P2P", raising=False)
-    else:
-        monkeypatch.setenv("MX_DISABLE_DRAFT_P2P", disable_draft_p2p)
-    enabled = disable_draft_p2p != "1"
-    loader_mod = _clean_sglang_registries
-    manager = MagicMock()
-    target_weight = torch.zeros(1)
-    with patch(
-        "modelexpress.engines.sglang.loader._sglang_version", return_value="0.5.16"
-    ):
-        main_loader, main_ctx, _, _ = _run_nixl_pass(
-            _model_config(),
-            _target_chain(manager, {"target.weight": target_weight}),
-            model=Qwen3_5MoeForCausalLM(), expects_draft=True,
-        )
-    assert main_ctx.p2p_role == "main"
-
-    draft_weight = torch.zeros(1)
-
-    def draft_chain(model, ctx):
-        if not enabled:
-            assert ctx.p2p_enabled is False
-            assert ctx.shared_nixl_manager is None
-            return model
-        # Registration adopts the shared agent (see register_tensors).
-        assert ctx.shared_nixl_manager is manager
-        assert ctx.draft_tensor_namespace.startswith("mx_draft::")
-        assert ctx.draft_tensor_namespace != "mx_draft::"
-        ctx.nixl_manager = ctx.shared_nixl_manager
-        ctx.tensors = {ctx.draft_tensor_namespace + "model.layers.0.w": draft_weight}
-        ctx.draft_published = True
-        return model
-
-    with patch(
-        "modelexpress.engines.sglang.loader._sglang_version", return_value="0.5.16"
-    ):
-        draft_loader, draft_ctx, install, schedule = _run_nixl_pass(
-            _model_config(is_draft_model=True), draft_chain,
-            model=Qwen3_5ForCausalLMMTP(),
-        )
-
-    assert draft_ctx.p2p_role == "draft"
-    assert main_ctx.p2p_enabled is True
-    assert draft_ctx.p2p_enabled is enabled
-    if enabled:
-        assert main_ctx.source_ready_fn()
-    else:
-        assert main_ctx.source_ready_fn is None
-    install.assert_not_called()
-    schedule.assert_not_called()
-    assert loader_mod._loader_registry[0] is main_loader
-    assert loader_mod._nixl_managers[0] is manager
-    assert loader_mod._tensor_registry[0] is main_ctx.tensors
-    expected = {"target.weight": target_weight}
-    if enabled:
-        expected[draft_ctx.draft_tensor_namespace + "model.layers.0.w"] = draft_weight
-    assert loader_mod._tensor_registry[0] == expected
-    assert main_loader.tensors is main_ctx.tensors
-    assert draft_loader._ctx is None
-
-
-@pytest.mark.parametrize(
-    ("main_class", "draft_class", "layer"),
-    [
-        ("DeepseekV32ForCausalLM", "DeepseekV3ForCausalLMNextN", 61),
-        ("Glm4MoeForCausalLM", "Glm4MoeForCausalLMNextN", 92),
-        ("GlmMoeDsaForCausalLM", "GlmMoeDsaForCausalLMNextN", 78),
-    ],
-)
-def test_sglang_nextn_draft_reuses_main_nixl_agent(
-    _clean_sglang_registries, main_class, draft_class, layer
-):
-    def model_for(name):
-        model_type = type(name, (nn.Module,), {})
-        model = model_type()
-        model.config = SimpleNamespace(
-            num_hidden_layers=layer, num_nextn_predict_layers=1
-        )
-        return model
-
-    manager = MagicMock()
-    with patch(
-        "modelexpress.engines.sglang.loader._sglang_version", return_value="0.5.16"
-    ):
-        _run_nixl_pass(
-            _model_config(), _target_chain(manager, {"main.weight": torch.zeros(1)}),
-            model=model_for(main_class),
-        )
-
-        def draft_chain(model, ctx):
-            assert ctx.shared_nixl_manager is manager
-            assert ctx.draft_tensor_namespace.startswith("mx_draft::")
-            ctx.nixl_manager = manager
-            ctx.draft_published = True
-            return model
-
-        _, draft_ctx, _, _ = _run_nixl_pass(
-            _model_config(is_draft_model=True),
-            draft_chain,
-            model=model_for(draft_class),
-        )
-    assert draft_ctx.p2p_enabled is True
-    assert draft_ctx.p2p_role == "draft"
-
-
-def test_sglang_unknown_draft_uses_storage_fallback_not_unsafe_peer(
-    _clean_sglang_registries,
-):
-    _run_nixl_pass(
-        _model_config(),
-        _target_chain(MagicMock(), {"target.weight": torch.zeros(1)}),
-    )
-    _, draft_ctx, _, _ = _run_nixl_pass(
-        _model_config(is_draft_model=True), lambda model, ctx: model
-    )
-
-    assert draft_ctx.p2p_enabled is False
-
-
-def test_sglang_draft_with_other_identity_stays_out_of_p2p(
-    _clean_sglang_registries, monkeypatch,
-):
-    monkeypatch.setenv("MX_MODEL_URI", "s3://main/weights")
-    loader_mod = _clean_sglang_registries
-    _run_nixl_pass(
-        _model_config(),
-        _target_chain(MagicMock(), {"target.weight": torch.zeros(1)}),
-    )
-
-    _, draft_ctx, _, _ = _run_nixl_pass(
-        _model_config(model_path="org/eagle-head", is_draft_model=True),
-        lambda model, ctx: model,
-    )
-
-    from modelexpress.load_strategy.model_streamer_strategy import _resolve_model_uri
-    assert _resolve_model_uri(draft_ctx) == "org/eagle-head"
-    assert draft_ctx.p2p_enabled is False
-    assert draft_ctx.shared_nixl_manager is None
-    assert set(loader_mod._tensor_registry[0]) == {"target.weight"}
-
-
-def test_sglang_draft_register_never_binds_a_second_port(monkeypatch):
-    from modelexpress.load_strategy.base import register_tensors
-
-    shared = MagicMock()
-    shared.tensor_descriptors = [MagicMock()]
-    ctx = build_sglang_load_context(
-        _load_config(),
-        _model_config(is_draft_model=True),
-        _device_config(),
-    )
-    ctx.p2p_role = "draft"
-    ctx.shared_nixl_manager = shared
-    ctx.adapter = MagicMock()
-    ctx.adapter.discover_tensors.return_value = {"w": torch.zeros(4)}
-    monkeypatch.setenv("MX_SERVER_ADDRESS", "localhost:8001")
-    with patch(
-        "modelexpress.load_strategy.base.is_nixl_available", return_value=True
-    ), patch("modelexpress.load_strategy.base._init_nixl_manager") as init:
-        register_tensors(nn.Module(), ctx)
-
-    init.assert_not_called()
-    assert ctx.nixl_manager is shared
-    shared.register_additional_tensors.assert_called_once_with(ctx.tensors)
-    assert list(ctx.tensors) == ["mx_draft::w"]
-    shared.register_arena.assert_not_called()
-
-
-def test_sglang_draft_registration_and_receive_use_only_matching_namespace(
-    monkeypatch,
-):
-    from modelexpress.load_strategy.base import register_tensors
-    from modelexpress.load_strategy.rdma_strategy import RdmaStrategy
-    from modelexpress.nixl_transfer import TensorDescriptor
-
-    ctx = build_sglang_load_context(
-        _load_config(), _model_config(is_draft_model=True), _device_config()
-    )
-    ctx.p2p_role = "draft"
-    ctx.draft_tensor_namespace = "mx_draft::compatible::"
-    ctx.shared_nixl_manager = MagicMock()
-    ctx.adapter = MagicMock()
-    ctx.adapter.discover_tensors.return_value = {"w": torch.ones(1)}
-    monkeypatch.setenv("MX_SERVER_ADDRESS", "localhost:8001")
-    with patch("modelexpress.load_strategy.base.is_nixl_available", return_value=True):
-        register_tensors(nn.Module(), ctx)
-
-    assert list(ctx.tensors) == ["mx_draft::compatible::w"]
-    manifest = [
-        TensorDescriptor("mx_draft::other::w", 1, 4, 0, "torch.float32"),
-        TensorDescriptor("mx_draft::compatible::w", 2, 4, 0, "torch.float32"),
-    ]
-    assert [
-        tensor.name for tensor in RdmaStrategy._scope_source_tensors(ctx, manifest)
-    ] == ["mx_draft::compatible::w"]
-
-
-def test_sglang_main_publication_waits_for_draft_pass(
-    _clean_sglang_registries, monkeypatch
-):
-    monkeypatch.setattr(
-        "modelexpress.engines.sglang.loader._sglang_version", lambda: "0.5.16"
-    )
-    loader_mod = _clean_sglang_registries
-    manager = MagicMock()
-    _, main_ctx, _, _ = _run_nixl_pass(
-        _model_config(),
-        _target_chain(manager, {"target.weight": torch.zeros(1)}),
-        expects_draft=True, model=Qwen3_5MoeForCausalLM(),
-    )
-    assert callable(main_ctx.source_ready_fn)
-    assert main_ctx.source_ready_fn() is False
-
-    def draft_chain(model, ctx):
-        assert main_ctx.source_ready_fn() is False
-        ctx.nixl_manager = ctx.shared_nixl_manager
-        ctx.tensors = {"mx_draft::w": torch.zeros(1)}
-        ctx.draft_published = True
-        return model
-
-    _run_nixl_pass(
-        _model_config(is_draft_model=True), draft_chain, model=Qwen3_5ForCausalLMMTP()
-    )
-
-    assert main_ctx.source_ready_fn() is True
-    assert 0 not in loader_mod._draft_publication_gates
-
-
-def test_sglang_qwen35_draft_failure_keeps_main_publication_hidden(
-    _clean_sglang_registries, monkeypatch,
-):
-    monkeypatch.setattr(
-        "modelexpress.engines.sglang.loader._sglang_version", lambda: "0.5.16"
-    )
-    loader = MxModelLoader(_load_config(modelexpress_transport="nixl"))
-    with patch.dict(os.environ, {"MX_ARTIFACT_READY_URL": ""}), patch(
-        "modelexpress.engines.sglang.loader.run_load_strategy_chain",
-        side_effect=_target_chain(MagicMock(), {"target.weight": torch.zeros(1)}),
-    ), patch("modelexpress.engines.sglang.loader._expects_draft_pass", return_value=True), patch(
-        "modelexpress.engines.sglang.loader.install_sglang_cache_artifacts"
-    ), patch("modelexpress.engines.sglang.loader.schedule_sglang_cache_artifact_publish"):
-        loader.load_model(
-            model=Qwen3_5MoeForCausalLM(),
-            model_config=_model_config(),
-            device_config=_device_config(),
-        )
-    main_ctx = loader._ctx
-    assert main_ctx.source_ready_fn() is False
-
-    def failing_chain(model, ctx):
-        raise RuntimeError("no strategy")
-
-    with patch(
-        "modelexpress.engines.sglang.loader._sglang_version", return_value="0.5.16"
-    ), pytest.raises(RuntimeError, match="no strategy"):
-        _run_nixl_pass(
-            _model_config(is_draft_model=True), failing_chain,
-            model=Qwen3_5ForCausalLMMTP(),
-        )
-
-    assert main_ctx.source_ready_fn() is False
-
-
-def test_sglang_qwen35_gate_does_not_expire_without_draft_registration():
-    from modelexpress.engines.sglang.loader import _DraftPublicationGate
-
-    gate = _DraftPublicationGate(grace_secs=None)
-    gate.arm()
-
-    assert gate.is_open() is False
-
-
-def test_sglang_health_url_replaces_draft_gate(_clean_sglang_registries):
-    loader_mod = _clean_sglang_registries
-    _, main_ctx, _, _ = _run_nixl_pass(
-        _model_config(),
-        _target_chain(MagicMock(), {}),
-        ready_url="http://127.0.0.1:30000/health",
-        expects_draft=True,
-    )
-    assert callable(main_ctx.source_ready_fn)
-    assert 0 not in loader_mod._draft_publication_gates
-
-
-@pytest.mark.parametrize(
-    ("spec", "expected"),
-    [
-        (None, False),
-        (SimpleNamespace(speculative_algorithm=None), False),
-        (SimpleNamespace(speculative_algorithm="NGRAM"), False),
-        (SimpleNamespace(speculative_algorithm="NEXTN"), True),
-        (
-            SimpleNamespace(
-                speculative_algorithm="EAGLE",
-                speculative_draft_load_format="remote_instance",
-            ),
-            True,
-        ),
-        (
-            SimpleNamespace(
-                speculative_algorithm="EAGLE",
-                speculative_draft_load_format="auto",
-            ),
-            False,
-        ),
-    ],
-)
-def test_sglang_expects_draft_pass(spec, expected):
-    from modelexpress.engines.sglang import loader as loader_mod
-
-    with patch.object(loader_mod, "_speculative_server_args", return_value=spec):
-        ctx = build_sglang_load_context(_load_config(), _model_config(), _device_config())
-        assert loader_mod._expects_draft_pass(ctx) is expected
-
-
-@pytest.mark.parametrize(
-    "case", ["independent", "native", "disabled", "main_disabled", "revision", "unsupported"]
-)
-def test_sglang_main_does_not_wait_for_non_p2p_draft(
-    case, monkeypatch, _clean_sglang_registries
-):
-    loader_mod = _clean_sglang_registries
-    spec = SimpleNamespace(speculative_algorithm="NEXTN")
-    if case == "independent":
-        spec.speculative_draft_model_path = "org/draft"
-    elif case == "native":
-        spec.speculative_draft_load_format = "auto"
-    elif case == "disabled":
-        monkeypatch.setenv("MX_DISABLE_DRAFT_P2P", "1")
-    elif case == "revision":
-        spec.speculative_draft_model_revision = "other"
-    ctx = build_sglang_load_context(_load_config(), _model_config(), _device_config())
-    if case == "main_disabled":
-        ctx.p2p_enabled = False
-    monkeypatch.setenv("MX_ARTIFACT_READY_URL", "")
-    monkeypatch.setattr(loader_mod, "_speculative_server_args", lambda: spec)
-    monkeypatch.setattr(loader_mod, "_sglang_version", lambda: "0.5.16")
-    monkeypatch.setattr(loader_mod, "build_sglang_load_context", lambda *args: ctx)
-    monkeypatch.setattr(
-        loader_mod.MxModelLoader, "_run_nixl_load", lambda self, model, ctx: model
-    )
-    loader = MxModelLoader(_load_config(modelexpress_transport="nixl"))
-    loader.load_model(
-        model=nn.Linear(2, 2) if case == "unsupported" else Qwen3_5MoeForCausalLM(),
-        model_config=ctx.model_config, device_config=_device_config(),
-    )
-    assert ctx.source_ready_fn is None
-    assert 0 not in loader_mod._draft_publication_gates
-
-
-def test_sglang_transfer_engine_draft_loads_natively_without_publishing():
-    model = nn.Linear(2, 2)
-    loader = MxModelLoader(_load_config(modelexpress_transport="transfer_engine"))
-    adapter = MagicMock()
-    adapter.load_via_native.side_effect = lambda result: result
-    ctx = SimpleNamespace(global_rank=0, adapter=adapter, tensors={"stale": 1})
-
-    with patch(
-        "modelexpress.engines.sglang.loader.build_sglang_load_context",
-        return_value=ctx,
-    ), patch.object(loader, "_find_transfer_engine_source") as find, patch.object(
-        loader, "_publish_transfer_engine_source"
-    ) as publish:
-        loaded = loader._load_model_via_transfer_engine(
-            model=model,
-            model_config=_model_config(is_draft_model=True),
-            device_config=_device_config(),
-        )
-
-    assert loaded is model
-    adapter.load_via_native.assert_called_once()
-    find.assert_not_called()
-    publish.assert_not_called()
-    assert ctx.tensors == {}
-    assert loader._ctx is None
-
-
 class _SharedHeadDraft(nn.Module):
     def __init__(self):
         super().__init__()
@@ -2200,7 +1992,7 @@ class _SharedHeadDraft(nn.Module):
         pass
 
 
-def test_sglang_draft_discovery_drops_target_shared_embed_and_head():
+def test_sglang_unknown_draft_discovery_keeps_prebinding_tensor_catalog():
     adapter = SglangAdapter(
         _load_config(), _model_config(is_draft_model=True), _device_config()
     )
@@ -2214,7 +2006,13 @@ def test_sglang_draft_discovery_drops_target_shared_embed_and_head():
             LoadResult(value=None, model=_SharedHeadDraft())
         )
 
-    assert set(tensors) == {"model.eh_proj.weight", "model.eh_proj.bias"}
+    assert set(tensors) == {
+        "model.embed_tokens.weight",
+        "model.eh_proj.weight",
+        "model.eh_proj.bias",
+        "lm_head.weight",
+        "lm_head.bias",
+    }
 
 
 def test_sglang_target_discovery_keeps_embed_and_head():
@@ -2268,3 +2066,129 @@ def test_sglang_context_captures_http_readiness(monkeypatch, local_dummy):
     monkeypatch.setenv("MX_ARTIFACT_READY_URL", "https://custom-health/ready")
     assert ctx.artifact_ready_fn()
     assert probe.call_args.args == ("https://custom-health/ready",)
+
+
+def _patch_sglang_default_loader(tensors, *, has_instanttensor=True):
+    load_format = SimpleNamespace(AUTO="auto")
+    if has_instanttensor:
+        load_format.INSTANTTENSOR = "instanttensor"
+    loader_instance = MagicMock()
+    loader_instance._get_all_weights.return_value = iter(tensors)
+    loader_cls = MagicMock(return_value=loader_instance)
+    return patch.dict(
+        sys.modules,
+        {
+            "sglang.srt.configs.load_config": SimpleNamespace(LoadFormat=load_format),
+            "sglang.srt.model_loader.loader": SimpleNamespace(DefaultModelLoader=loader_cls),
+        },
+    ), loader_cls, loader_instance
+
+
+def test_sglang_instanttensor_iter_uses_instanttensor_load_format():
+    tensor = torch.randn(2, 2)
+    model_config = _model_config()
+    load_config = _load_config(load_format="remote_instance")
+    adapter = SglangAdapter(load_config, model_config, _device_config())
+    patcher, loader_cls, loader_instance = _patch_sglang_default_loader([("w", tensor)])
+    model = MagicMock()
+
+    with patcher:
+        weights = list(adapter.build_instanttensor_weight_iter(model=model))
+
+    assert loader_cls.call_args.args[0].load_format == "instanttensor"
+    assert load_config.load_format == "remote_instance"
+    loader_instance._get_all_weights.assert_called_once_with(model_config, model)
+    assert weights == [("w", tensor)]
+
+
+def test_sglang_instanttensor_iter_drops_default_loader_options():
+    extra_config = {"enable_multithread_load": True, "num_threads": 8, "enable_gds": True, "other": 1}
+    load_config = _load_config(model_loader_extra_config=extra_config)
+    adapter = SglangAdapter(load_config, _model_config(), _device_config())
+    patcher, loader_cls, _ = _patch_sglang_default_loader([])
+
+    with patcher:
+        adapter.build_instanttensor_weight_iter(model=MagicMock())
+
+    assert loader_cls.call_args.args[0].model_loader_extra_config == {"other": 1}
+    assert load_config.model_loader_extra_config is extra_config
+    assert len(extra_config) == 4
+
+
+def test_sglang_apply_weight_iter_uses_sglang_load_weights_only():
+    adapter = SglangAdapter(_load_config(), _model_config(), _device_config())
+    weights_iter = iter([("w", torch.randn(2))])
+    model = MagicMock()
+    loader_cls = SimpleNamespace(load_weights_only=MagicMock())
+    result = LoadResult(value=None, model=model)
+
+    with patch.dict(
+        sys.modules,
+        {"sglang.srt.model_loader.loader": SimpleNamespace(DefaultModelLoader=loader_cls)},
+    ):
+        assert adapter.apply_weight_iter(result, weights_iter) is result
+
+    loader_cls.load_weights_only.assert_called_once_with(
+        model, weights_iter, adapter.target_device
+    )
+    model.load_weights.assert_not_called()
+
+
+def test_sglang_apply_weight_iter_without_load_weights_only_calls_model():
+    adapter = SglangAdapter(_load_config(), _model_config(), _device_config())
+    weights_iter = iter([("w", torch.randn(2))])
+    model = MagicMock()
+    result = LoadResult(value=None, model=model)
+
+    with patch.dict(
+        sys.modules,
+        {"sglang.srt.model_loader.loader": SimpleNamespace(DefaultModelLoader=SimpleNamespace())},
+    ):
+        adapter.apply_weight_iter(result, weights_iter)
+
+    model.load_weights.assert_called_once_with(weights_iter)
+
+
+def test_sglang_instanttensor_iter_requires_model():
+    adapter = SglangAdapter(_load_config(), _model_config(), _device_config())
+    with pytest.raises(RuntimeError, match="requires result.model"):
+        adapter.build_instanttensor_weight_iter(model=None)
+
+
+def test_sglang_instanttensor_iter_requires_sglang_with_instanttensor():
+    adapter = SglangAdapter(_load_config(), _model_config(), _device_config())
+    patcher, loader_cls, _ = _patch_sglang_default_loader([], has_instanttensor=False)
+    with patcher, pytest.raises(RuntimeError, match="SGLang >= 0.5.22"):
+        adapter.build_instanttensor_weight_iter(model=MagicMock())
+    loader_cls.assert_not_called()
+
+
+def test_sglang_adapter_is_eligible_for_instant_tensor_strategy(monkeypatch):
+    from modelexpress.load_strategy.instant_tensor_strategy import InstantTensorStrategy
+
+    adapter = SglangAdapter(_load_config(), _model_config(), _device_config())
+    monkeypatch.setattr(SglangAdapter, "is_cuda_alike", lambda self: True)
+    monkeypatch.setattr(
+        "modelexpress.load_strategy.instant_tensor_strategy.importlib.util.find_spec",
+        lambda name: object(),
+    )
+    monkeypatch.setenv("MX_INSTANT_TENSOR", "1")
+    monkeypatch.delenv("MX_MODEL_URI", raising=False)
+    ctx = SimpleNamespace(adapter=adapter, global_rank=0)
+
+    assert InstantTensorStrategy().is_available(ctx)
+
+
+def test_sglang_after_weight_iter_load_releases_cache_before_post_processing(monkeypatch):
+    adapter = SglangAdapter(_load_config(), _model_config(), _device_config())
+    calls_at_processing = []
+
+    def process(result):
+        calls_at_processing.append(adapter.accelerator_backend.empty_cache_calls)
+        return result
+
+    monkeypatch.setattr(adapter, "_process_weights_after_loading", process)
+    result = LoadResult(value=MagicMock(), model=MagicMock())
+
+    assert adapter.after_weight_iter_load(result) is result
+    assert calls_at_processing == [1]

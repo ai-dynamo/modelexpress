@@ -44,6 +44,7 @@ from modelexpress_rl.refit.reshard.transport import ReadDescriptor
 from modelexpress_rl.refit.reshard.transport.nixl import NixlReshardTransport
 from modelexpress_rl.refit.reshard.types import (
     CaptureResult,
+    IncompleteRefit,
 )
 from modelexpress_rl.refit.reshard.verify import shard_region, tensor_digest
 
@@ -51,8 +52,9 @@ from modelexpress_rl.inference.plan import SourceReplayBatch, TrainerSourceSnaps
 
 from ..train.manifest import ShardChecksumKey
 from ..version import MeshIdentity
-from .plan import StreamingSettings
-from .trainer_plan import TrainerTransferPlan, TransferBatch
+from .nixl_peer import load_agent_metadata
+from .plan import StreamingSettings, _PreparationCleanupError
+from .trainer_plan import ARENA_ALIGNMENT, TrainerTransferPlan, TransferBatch
 
 # Named under modelexpress.* (not modelexpress_rl) so the per-update summary surfaces
 # in the vLLM engine process, which only configures the modelexpress logger.
@@ -199,21 +201,6 @@ def _required_agent_metadata(
     }
 
 
-def _load_agent_metadata(
-    manager: NixlTransferManager, metadata_by_agent: dict[str, bytes]
-) -> None:
-    """Load the exact source registrations carried by the version manifests."""
-    for expected_agent, metadata in metadata_by_agent.items():
-        loaded_agent = manager.add_remote_agent(metadata)
-        if isinstance(loaded_agent, bytes):
-            loaded_agent = loaded_agent.decode("utf-8")
-        if loaded_agent != expected_agent:
-            raise RuntimeError(
-                "NIXL metadata agent does not match its manifest: "
-                f"expected {expected_agent!r}, got {loaded_agent!r}"
-            )
-
-
 class _NixlStagedTransfer:
     """Own trainer receive storage and NIXL transfer execution.
 
@@ -308,7 +295,7 @@ class _NixlStagedTransfer:
         backend = self._backend
         if backend is None:
             return nullcontext()
-        return registered_buffer_alloc_scope(backend)
+        return registered_buffer_alloc_scope(backend, device=self._device)
 
     def _invalidate_descriptors(self) -> None:
         self._descriptor_caches = None
@@ -430,12 +417,12 @@ class _NixlStagedTransfer:
             if self._loaded_agent_metadata.get(agent) != metadata
         }
         if recreate_workspace or any(agent in self._loaded_agent_metadata for agent in changed):
-            self.reset_workspace()
+            self._reset_preparation()
             changed = dict(required_metadata)
         self._ensure_manager_initialized()
         if changed:
             self._native_setup_started = True
-        _load_agent_metadata(self._manager, changed)
+        load_agent_metadata(self._manager, changed)
         self._loaded_agent_metadata.update(changed)
         return NixlReshardTransport(
             self._manager,
@@ -456,16 +443,19 @@ class _NixlStagedTransfer:
         except Exception:
             self._invalidate_cached_transfer()
             if self._native_setup_started:
-                try:
-                    self.reset_workspace()
-                except Exception as cleanup_error:
-                    mode = "streaming" if self._streaming is not None else "full-copy"
-                    raise ValueError(
-                        f"failed to reset {mode} preparation; restart the generator engine"
-                    ) from cleanup_error
+                self._reset_preparation()
             raise
         finally:
             self._native_setup_started = False
+
+    def _reset_preparation(self) -> None:
+        try:
+            self.reset_workspace()
+        except Exception as cleanup_error:
+            mode = "streaming" if self._streaming is not None else "full-copy"
+            raise _PreparationCleanupError(
+                f"failed to reset {mode} preparation; restart the generator engine"
+            ) from cleanup_error
 
     def prepare(
         self,
@@ -646,6 +636,22 @@ class _NixlStagedTransfer:
             compiled.batches, source_binding.resolved.sources, transport, source_binding,
             metrics, checksums, tuple(descriptors), tuple(reused),
         )
+
+    def reserve_staging(self) -> None:
+        """Reserve bounded storage before native reload reveals the read geometry."""
+        streaming = self._streaming
+        if streaming is None or self._staging_arenas:
+            return
+        budget = streaming.max_staging_bytes // streaming.staging_buffers
+        capacity = budget // ARENA_ALIGNMENT * ARENA_ALIGNMENT
+        if not capacity:
+            raise IncompleteRefit(
+                f"direct reload requires at least {ARENA_ALIGNMENT} bytes per "
+                f"staging buffer, got {budget}"
+            )
+        with self._preparing():
+            self._ensure_manager_initialized()
+            self._prepare_arenas(capacity)
 
     def _prepare_arenas(
         self,

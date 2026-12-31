@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from functools import cached_property
 
 import torch
+
 from modelexpress_rl.refit.reshard.geometry import _validate_physical_destination
 from modelexpress_rl.refit.reshard.slice_plan import _row_major_strides
 from modelexpress_rl.refit.reshard.transfer_plan import (
@@ -27,7 +28,11 @@ from modelexpress_rl.refit.reshard.types import (
     summarize_unsupported,
 )
 from modelexpress_rl.version import MeshIdentity
+
 from .plan import StreamingSettings
+from .replay import ReplayChunk
+
+ARENA_ALIGNMENT = 256
 
 
 @dataclass(frozen=True)
@@ -86,16 +91,15 @@ class TrainerTransferPlan:
         started = time.perf_counter()
         cls.validate_capture(capture, parameter_layout, logical)
         metrics["initial_whole_validation_s"] = time.perf_counter() - started
-        batches = (
-            ()
-            if streaming is None
-            else _bounded_batches(
+        batches = ()
+        if streaming is not None:
+            logical = _split_oversized_pulls(logical, budget)
+            batches = _bounded_batches(
                 logical,
                 budget,
                 total_staging_bytes=streaming.max_staging_bytes,
                 staging_buffers=streaming.staging_buffers,
             )
-        )
         return cls(mesh_identity, capture, parameter_layout, logical, batches)
 
     def validate(self) -> None:
@@ -158,6 +162,76 @@ class TrainerTransferPlan:
             )
 
 
+def _chunk_operations(copy, elements):
+    """Drop shape-only views and retain operations that act independently per element."""
+    ops = []
+    for op in copy.op_chain:
+        name, args, _ = op
+        if name in {"reshape", "flatten", "unsqueeze", "squeeze", "contiguous"}:
+            continue
+        if name == "view" and args and not isinstance(args[0], torch.dtype):
+            continue
+        if name not in {"to", "float", "double", "half", "bfloat16", "zero_"}:
+            raise IncompleteRefit(
+                f"{copy.src_name}: oversized replay requires a whole-input transform ({name})"
+            )
+        ops.append(op)
+    if math.prod(copy.dest_shape) != elements:
+        raise IncompleteRefit(f"{copy.src_name}: chunked replay changes element count")
+    return tuple(ops)
+
+
+def _split_oversized_pulls(
+    plan: LogicalTransferPlan, budget: int
+) -> LogicalTransferPlan:
+    """Cut logical reads at arena boundaries before binding physical addresses."""
+    capacity = budget // ARENA_ALIGNMENT * ARENA_ALIGNMENT
+    if capacity <= 0:
+        return plan  # The batching check reports the minimum aligned capacity.
+    pulls = []
+    for pull in plan.full_pulls:
+        size = math.prod(pull.global_shape) * pull.elsize
+        if size <= capacity:
+            pulls.append(pull)
+            continue
+        if plan.verify_full_sources:
+            raise IncompleteRefit(
+                "whole-shard digest verification requires an unsplit pull"
+            )
+        (copy,) = pull.copies
+        (index,) = pull.copy_indices
+        copy = replace(copy, op_chain=_chunk_operations(copy, size // pull.elsize))
+
+        # Shards may arrive in any order. Bucket by destination byte in one pass.
+        chunks = [[] for _ in range(0, size, capacity)]
+        for read in pull.segments:
+            consumed = 0
+            while consumed < read.nbytes:
+                part, offset = divmod(read.dst_byte + consumed, capacity)
+                length = min(read.nbytes - consumed, capacity - offset)
+                chunks[part].append(
+                    read._replace(
+                        src_byte=read.src_byte + consumed,
+                        dst_byte=offset,
+                        nbytes=length,
+                    )
+                )
+                consumed += length
+        for part, reads in enumerate(chunks):
+            start = part * capacity
+            elements = min(size - start, capacity) // pull.elsize
+            pulls.append(
+                replace(
+                    pull,
+                    global_shape=(elements,),
+                    segments=tuple(reads),
+                    copies=(copy,),
+                    copy_indices=(ReplayChunk(index, start // pull.elsize),),
+                )
+            )
+    return replace(plan, full_pulls=tuple(pulls))
+
+
 def _bounded_batches(
     complete: LogicalTransferPlan,
     max_staging_bytes: int,
@@ -181,7 +255,7 @@ def _bounded_batches(
 
     for pull in complete.full_pulls:
         raw_bytes = math.prod(pull.global_shape) * pull.dtype.itemsize
-        nbytes = ((raw_bytes + 255) // 256) * 256
+        nbytes = raw_bytes + (-raw_bytes % ARENA_ALIGNMENT)
         if nbytes > max_staging_bytes:
             raise IncompleteRefit(
                 f"recorded source write requires {nbytes} staging bytes; "

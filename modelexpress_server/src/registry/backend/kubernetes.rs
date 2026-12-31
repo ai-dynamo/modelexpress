@@ -151,7 +151,7 @@ pub struct KubernetesRegistryBackend {
 impl KubernetesRegistryBackend {
     /// Build a new backend. Actual API handshake happens in `connect`.
     pub async fn new(namespace: &str) -> RegistryResult<Self> {
-        let client = Client::try_default().await?;
+        let client = crate::kube_client::connect().await?;
         Ok(Self {
             client,
             namespace: namespace.to_string(),

@@ -8,9 +8,11 @@ FROM vllm/vllm-openai:v0.19.1
 # regenerate them with grpcio-tools when p2p.proto changes.
 COPY modelexpress_client/python /opt/modelexpress/client
 WORKDIR /opt/modelexpress/client
+# Ray 2.61.0 turns on token authentication by default, and the multi-node
+# TP manifest starts Ray without a token. Keep Ray at 2.60.1.
 RUN pip uninstall -y modelexpress 2>/dev/null || true && \
     rm -rf "$(python3 -c 'import site; print(site.getsitepackages()[0])')"/modelexpress* && \
-    pip install . transformers==5.5.1 "ray[default]"
+    pip install . transformers==5.5.1 "ray[default]==2.60.1"
 
 RUN ray --version
 

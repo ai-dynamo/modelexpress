@@ -25,7 +25,7 @@ memory-backend = []
 # memory-backend because the test boots run_server with MX_METADATA_BACKEND=memory.
 integration-tests = ["memory-backend"]
 tls-openssl = ["modelexpress-common/tls-native", "kube/openssl-tls"]
-tls-rustls = ["modelexpress-common/tls-rustls", "kube/rustls-tls"]
+tls-rustls = ["modelexpress-common/tls-rustls", "kube/rustls-tls", "kube/ring"]
 
 [dependencies]
 modelexpress-common = { workspace = true, default-features = false }

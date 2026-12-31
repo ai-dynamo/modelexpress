@@ -7,7 +7,7 @@ Runs after the workflow has applied the source and target Jobs and both pods
 have reached Running state.  Asserts:
   1. Target pod logs contain the framework-specific P2P transfer marker (--p2p-marker).
   2. Target connected to source NIXL agents covering ranks 0..tp_size-1, with a
-     distinct-agent count in [tp_size, tp_size * dp_size] (catches TP collapse
+     per-session agent count in [tp_size, tp_size * dp_size] (catches TP collapse
      and source-rank-pairing regressions; the range accommodates interchangeable
      DP replicas that share a rank — see --dp-size).
   3. AIPerf MMLU scores do not significantly regress from the source baseline
@@ -30,11 +30,10 @@ Invoked by the workflow as:
       [--expected-max-total-tokens N] \
       [--expect-mtp]
 
---p2p-marker defaults:
-  vLLM: "RDMA transfer complete" (emitted by vLLM's RdmaStrategy)
+--p2p-marker defaults to "P2P transfer complete" for NIXL transfers.
 
---tp-size default is 1 — every existing TP=1 P2P test still asserts exactly
-one source agent, which is the correct expectation and adds a free safety net.
+With the default TP=1 and DP=1, the target connects to one agent per session.
+SGLang MTP uses separate main and draft sessions.
 
 --dp-size default is 1 — with a single copy per rank the accepted range
 collapses to exactly tp_size, so TP-only jobs are unaffected. Set it to the
@@ -104,7 +103,7 @@ def _all_pod_logs(namespace: str, job_name: str, container: str) -> str:
     `--distributed-executor-backend=ray` on vLLM, rank-1's worker process
     lives in pod-1 and Ray doesn't forward worker stdout to the head
     pod's container logs by default. So lines like rank-1's
-    `[Worker 1] RDMA transfer complete` or remote-agent load logs only
+    `[Worker 1] [TIMING] P2P transfer complete` or remote-agent load logs only
     appear in pod-1's logs, not pod-0's.
 
     For single-pod Jobs (existing TP=1 / single-node TP>=2 cases) this
@@ -163,7 +162,7 @@ def _ready_artifact_source_types(namespace: str) -> set[str]:
 def test_rdma_transfer_logged(namespace: str, p2p_marker: str) -> None:
     """Target pod logs must contain the framework's P2P transfer marker.
 
-    Absence means the target loaded weights via a fallback path, not RDMA.
+    Absence means the target did not confirm a successful P2P transfer.
     """
     # Concat logs across every pod under the job/StatefulSet label so the
     # marker is found regardless of which rank/replica emitted it. For
@@ -204,19 +203,20 @@ def _deduplicate_log_handlers(lines: list[str]) -> list[str]:
     return result
 
 
-def test_mtp_load_phases(namespace: str, expect_mtp: bool, tp_size: int) -> None:
-    """Every target rank must finish main and draft loads through RDMA."""
+def test_mtp_load_phases(
+    namespace: str, expect_mtp: bool, tp_size: int, p2p_marker: str
+) -> None:
+    """Every target rank must finish main and draft loads through P2P."""
     if not expect_mtp:
         pytest.skip("MTP phase assertion not enabled")
 
     logs = _all_pod_logs(namespace, "mx-target", "mx-target")
-    transfer_marker = "RDMA transfer complete"
     start_marker = "MxModelLoader starting"
     complete_marker = "MxModelLoader.load_model() COMPLETE"
     phase_lines = [
         line
         for line in logs.splitlines()
-        if any(marker in line for marker in (start_marker, transfer_marker, complete_marker))
+        if any(marker in line for marker in (start_marker, p2p_marker, complete_marker))
     ]
     print("[mx-target] MTP load phases:\n" + "\n".join(phase_lines))
     for rank in range(tp_size):
@@ -237,7 +237,7 @@ def test_mtp_load_phases(namespace: str, expect_mtp: bool, tp_size: int) -> None
             assert phase.count(start_marker) == 1, (
                 f"Rank {rank}: another load started before {role} completed"
             )
-            assert transfer_marker in phase, f"Rank {rank}: no {role} RDMA transfer"
+            assert p2p_marker in phase, f"Rank {rank}: no {role} P2P transfer"
             assert "Streaming weights from" not in phase, (
                 f"Rank {rank}: {role} fell back to ModelStreamer"
             )
@@ -245,7 +245,7 @@ def test_mtp_load_phases(namespace: str, expect_mtp: bool, tp_size: int) -> None
 
 
 def test_per_rank_source_agents(
-    namespace: str, tp_size: int, dp_size: int, transport: str
+    namespace: str, tp_size: int, dp_size: int, transport: str, expect_mtp: bool
 ) -> None:
     """Target's source NIXL agents must cover every rank without mis-pairing.
 
@@ -254,7 +254,7 @@ def test_per_rank_source_agents(
     (transport=transfer_engine) transfers via batch_transfer_sync_read and
     never registers NIXL agents, so there is nothing to count — skip it there.
 
-    Each source rank publishes exactly one NIXL agent. The shared
+    Each source rank publishes one NIXL agent per session and replica. The shared
     NixlTransferManager.receive_from_source (in modelexpress.nixl_transfer)
     logs either `add_remote_agent: ... (agent=b'<name>')` for central metadata
     or `Using pre-loaded remote agent <name>` for P2P metadata.
@@ -270,7 +270,7 @@ def test_per_rank_source_agents(
          shards share a shape per rank, so a wrong-rank load succeeds with
          garbage values and still produces plausible text.
 
-      2. tp_size <= distinct_agents <= tp_size * dp_size. Distinct-agent count
+      2. Each rank uses 1..dp_size agents per session. Distinct-agent count
          is NOT deterministic under DP: DP replicas are interchangeable full
          copies at the SAME worker_rank, so a rank can expose up to dp_size
          agents and each target core of that rank picks one at random (default
@@ -300,17 +300,20 @@ def test_per_rank_source_agents(
     source_ranks = sorted({int(r) for _, r in distinct_pairs})
     print(f"[mx-target] distinct source agents: {distinct_agents}  source_ranks={source_ranks}")
 
-    lo, hi = tp_size, tp_size * dp_size
-    assert lo <= len(distinct_agents) <= hi, (
-        f"Expected between {lo} and {hi} distinct source agent(s) "
-        f"(tp_size={tp_size}, dp_size={dp_size}), got {len(distinct_agents)}: "
-        f"{distinct_agents}. Below {lo} means TP collapse (a target rank didn't "
-        f"run) or source-rank collapse (a rank's target cores all pulled from a "
-        f"single source); above {hi} means agents outside the expected rank set."
-    )
     assert source_ranks == list(range(tp_size)), (
         f"Expected source ranks {list(range(tp_size))}, got {source_ranks}."
     )
+    sessions = 1
+    if expect_mtp:
+        sglang = "] SGLang MxModelLoader starting (" in logs
+        vllm = "] MxModelLoader starting (" in logs
+        assert sglang != vllm, "Expected one known MTP loader in target logs"
+        sessions = 2 if sglang else 1
+    for rank in source_ranks:
+        count = sum(int(agent_rank) == rank for _, agent_rank in distinct_pairs)
+        assert sessions <= count <= sessions * dp_size, (
+            f"Rank {rank}: expected {sessions}..{sessions * dp_size} distinct source agents, got {count}"
+        )
 
 
 EFFECTIVENESS_TIMEOUT_SECS = 180

@@ -17,16 +17,16 @@ Coverage matrix for the ModelExpress CI infrastructure. Reflects what's currentl
 | 4.1 | Source Bootstrap — HuggingFace | vLLM, TRT-LLM, SGLang | **Covered implicitly by P1+P3** for vLLM and SGLang. TRT-LLM will have the same coverage when P2 is re-enabled | — |
 | 4.2 | Source Bootstrap — NGC | vLLM, TRT-LLM, SGLang | **Not started** | NGC model registry path with a CI-accessible API key + a small published model to pull |
 | 4.3 | Source Bootstrap — GCS | vLLM, TRT-LLM, SGLang | **Not started** | GCS bucket reachable from K8s nodes (workload identity or a service-account key secret) |
-| 5.1 | Parallelism > 1 — TP (multi-node preferred) | vLLM, SGLang | **Configured; new SGLang lane awaits GPU qualification** — single-node TP2 uses GLM for vLLM and SGLang on full GPUs. The `large` partition runs cross-node TP2 with two source and two target pods on a100a: vLLM uses Ray; SGLang uses native `--nnodes 2 --node-rank` and a headless rendezvous Service. Same-rank source/target anti-affinity requires cross-host RDMA; both lanes run MMLU score comparison | TRT-LLM; GPU qualification of new SGLang lane |
-| 5.2 | Parallelism > 1 — DP | vLLM, SGLang | **Configured; new SGLang lane awaits GPU qualification** — The framework partitions run native DP2/TP1 on a100b, using two full GPUs per replica. Both DP cores share rank-0 model identity and pull the complete weights. SGLang uses `--dp-size 2 --load-balance-method round_robin`. Shared P2P transfer assertions and MMLU source/target scores apply | A single endpoint cannot address each internal DP core separately; TRT-LLM |
-| 5.3 | Parallelism > 1 — EP | vLLM, SGLang | **Configured; new SGLang lane awaits GPU qualification** — The framework partitions run vLLM and SGLang GLM-4.7-Flash with TP2/EP2 on a100b. SGLang uses `--tp 2 --ep-size 2`; vLLM uses `--tensor-parallel-size 2 --enable-expert-parallel`. Requires rank-paired RDMA and MMLU score comparison | Per-expert subset verification; cross-node TP × EP; TRT-LLM |
+| 5.1 | Parallelism > 1 — TP (multi-node preferred) | vLLM, SGLang | **In CI (vLLM, SGLang)** — the `large` partition runs both MLA TP2 cases and both cross-node TP2 cases on full GPUs in one IB domain. Cross-node TP2 uses two source and two target pods: vLLM uses Ray; SGLang uses native `--nnodes 2 --node-rank` and a headless rendezvous Service. Same-rank source/target anti-affinity requires cross-host RDMA; both lanes run MMLU score comparison | TRT-LLM |
+| 5.2 | Parallelism > 1 — DP | vLLM, SGLang | **In CI (vLLM, SGLang)** — The `large` partition runs native DP2/TP1 in one IB domain, using two full GPUs per replica. Both DP cores share rank-0 model identity and pull the complete weights. SGLang uses `--dp-size 2 --load-balance-method round_robin`. Shared P2P transfer assertions and MMLU source/target scores apply | A single endpoint cannot address each internal DP core separately; TRT-LLM |
+| 5.3 | Parallelism > 1 — EP | vLLM, SGLang | **In CI (vLLM, SGLang)** — The `large` partition runs vLLM and SGLang GLM-4.7-Flash with TP2/EP2 in one IB domain. SGLang uses `--tp 2 --ep-size 2`; vLLM uses `--tensor-parallel-size 2 --enable-expert-parallel`. Requires rank-paired RDMA and MMLU score comparison | Per-expert subset verification; cross-node TP × EP; TRT-LLM |
 | 6 | Model Streamer — S3 *(direct streaming, no server cache)* | vLLM, SGLang | **In CI** — direct-streaming matrix entries run for vLLM and SGLang on `prod-modelexpress-tester-amd-gpu-v1` in a single Docker container with no vCluster or MX server. IRSA provides S3 access; the first run uploads safetensors to `s3://ai-dynamo-modelexpress-ci/models/...`. The shared composite action dispatches vLLM's `modelexpress` load format or SGLang's `remote_instance` + `backend=modelexpress` command, then verifies the MX ModelStreamer completion marker, server health, and a deterministic 32-token decode (temperature/seed zero, EOS ignored). Empty output, early termination, and API errors fail the test. Standalone streamer jobs have a 30-minute deadline. vLLM uses `--language-model-only` because the staged S3 model assets do not include a vision processor. After loading, a separate 300-second readiness budget covers compilation and CUDA-graph warmup; each health request is limited to 5 seconds. TRT-LLM remains gated because it has no `build_model_streamer_weight_iter` adapter ([MX-299](https://linear.app/nvidia/issue/MX-299/trt-llm-adapter)). | — |
 | 7 | Dynamo aggregated serving | vLLM, SGLang | **Configured; Dynamo 1.5.1 upgrade and new SGLang lane await GPU qualification** — both frameworks build from Dynamo 1.5.1 runtime images with matching frontends. The Dynamo partitions scale the serving worker from one to two, require MX transfer, and compare worker-pinned MMLU source/target scores | TRT-LLM; runtime compatibility with the existing CI operator |
 | 8 | Dynamo disaggregated serving | vLLM, SGLang | **Configured; Dynamo 1.5.1 upgrade and new SGLang lane await GPU qualification** — separate prefill/decode workers use NIXL KV transfer. The shared action scales the framework-specific decode component and compares pinned original/new decode workers using MMLU | TRT-LLM; TP × disaggregation; runtime compatibility with the existing CI operator |
 | 9.1 | Metadata Backend — K8s CRD | — | **Covered implicitly** — exercised by the active P1 and P3 runs (mx-server uses `MX_METADATA_BACKEND=kubernetes`) | — |
 | 9.2 | Metadata Backend — Redis | — | **Covered implicitly** — exercised by row 18's stale-metadata test, which deploys mx-server with the Redis backend (sidecar pattern at `ci/k8s/server/mx-server-redis.yaml`, `MX_METADATA_BACKEND=redis` + `REDIS_URL=redis://localhost:6379`). Confirms the Redis backend round-trips metadata correctly under the same publish + list code paths a full P2P workload would use. If we ever need explicit Redis coverage on a full source/target P2P run (vs the source-only staleness test), `run-mx-p2p-test` could grow a `backend` input to switch between mx-server manifests | — |
 | 9.3 | Metadata Backend — K8s Service / Peer-Direct (PR #251) | — | **Not started** — third shipped backend. No central mx-server in this topology: sources sit behind a K8s Service, clients open direct gRPC to the Service DNS name and compute `mx_source_id` client-side. Differs from Redis/CRD on live weight refit and rolling-update recovery. Example manifests live at [`examples/k8s_service_sources/`](../examples/k8s_service_sources/) | Multi-pod Deployments with scale/restart hooks; mx-server-less manifest variant |
-| 10 | MLA Model Testing (e.g. DeepSeek) | vLLM, TRT-LLM, SGLang | **In CI (vLLM + SGLang); TRT-LLM follow-up** — dedicated `P2P MLA model test (vllm TP=2)` and `P2P MLA model test (sglang TP=2)` jobs on the full-GPU A100b pool run `zai-org/GLM-4.7-Flash` for both engines, an MLA + MoE model, with TP=2 and VRAM parity assertions for peak and final-after-initialization memory. vLLM pins a fixed 1 GiB KV cache per GPU via `--kv-cache-memory-bytes` + `--max-model-len 2048`; SGLang fixes the pool at 131,072 tokens with `--max-total-tokens` and verifies that source and target report that capacity. The SGLang path gates the DeepSeek MLA `w_kc`/`w_vc` hidden-tensor capture (invisible to `named_parameters()`; corrupts the target if not captured + transferred) via `ci/k8s/client/sgl/manifest-azure-tp2.yaml`. | TRT-LLM variant only; TP=8 `deepseek-ai/DeepSeek-V2` requires two available full 8-GPU A100b nodes and did not schedule reliably in CI |
+| 10 | MLA Model Testing (e.g. DeepSeek) | vLLM, TRT-LLM, SGLang | **In CI (vLLM + SGLang); TRT-LLM follow-up** — dedicated `P2P MLA model test (vllm TP=2)` and `P2P MLA model test (sglang TP=2)` jobs on full-GPU nodes run `zai-org/GLM-4.7-Flash` for both engines, an MLA + MoE model, with TP=2 and VRAM parity assertions for peak and final-after-initialization memory. vLLM pins a fixed 1 GiB KV cache per GPU via `--kv-cache-memory-bytes` + `--max-model-len 2048`; SGLang fixes the pool at 131,072 tokens with `--max-total-tokens` and verifies that source and target report that capacity. The SGLang path gates the DeepSeek MLA `w_kc`/`w_vc` hidden-tensor capture (invisible to `named_parameters()`; corrupts the target if not captured + transferred) via `ci/k8s/client/sgl/manifest-azure-tp2.yaml`. | TRT-LLM variant only; TP=8 `deepseek-ai/DeepSeek-V2` requires two available full 8-GPU A100b nodes and did not schedule reliably in CI |
 | 11 | GPUDirect Storage | vLLM, TRT-LLM, SGLang | **Not started** | K8s nodes with GDS-capable hardware (DGX A100/H100) + nvidia-fs kernel module |
 | 12.1 | P2P Weight Transfer — EFA via NIXL libfabric plugin (`MX_NIXL_BACKEND=LIBFABRIC`) | vLLM, TRT-LLM, SGLang | **Not started** — libfabric talks to EFA directly through NIXL, bypassing UCX | AWS K8s nodes with EFA-enabled instances (e.g., p4d/p5); libfabric installed and discoverable by NIXL |
 | 12.2 | P2P Weight Transfer — EFA via UCX over libfabric (`MX_NIXL_BACKEND=UCX`, UCX configured with libfabric underneath) | vLLM, TRT-LLM, SGLang | **Not started** — same fabric as 12.1 but routed through UCX with libfabric as its provider; tests the UCX integration path | Same hardware as 12.1; UCX built with the libfabric provider enabled |
@@ -38,12 +38,13 @@ Coverage matrix for the ModelExpress CI infrastructure. Reflects what's currentl
 | 17 | Rolling-Update Revision-Mismatch Recovery (k8s-service handshake) | — | **Not started** — pairs with 9.3. Tests how the k8s-service backend's clients recover when a rolling update lands a new revision and old sources go away mid-pull | Multi-replica Deployment with scriptable scale/restart hooks |
 | 18 | Stale Metadata After Redeploy (Redis + K8s CRD) | vLLM, TRT-LLM, SGLang | **Post-heartbeat path In CI (vLLM, SGLang); within-window race still open; TRT-LLM gated** — stale-metadata cases in the `vllm` and `sglang` partitions of the unified `test` matrix deploy a single source against mx-server (Redis backend, compressed reaper knobs threaded through the action so manifest + pytest stay aligned), force-kill it, and assert `ListSources(status_filter=READY)` returns 0 instances after the heartbeat window. The cases are backend-agnostic by construction (rolls up row 9.2). Catches reaper-scheduling / status-transition / status_filter regressions. Doesn't catch the within-window race (kill + replace inside `MX_HEARTBEAT_TIMEOUT_SECS` returns stale alongside live). TRT-LLM coverage remains gated | (1) Within-window race needs publish-time cleanup OR client-side liveness probe — independent of this test. (2) Add TRT-LLM after its MX CI entry is enabled |
 | 19 | S3 Fallback | vLLM, TRT-LLM, SGLang | **In CI (vLLM, SGLang), gated (TRT-LLM)** — the `model-streamer-vllm` and `model-streamer-sglang` jobs each include a fallback case that points `MX_MODEL_URI` at a run-specific missing S3 prefix while keeping the Hugging Face model as the default-loader source; each verifies ModelStreamer fails, the default loader succeeds, the server becomes healthy, and inference works | TRT-LLM has no ModelStreamer adapter ([MX-299](https://linear.app/nvidia/issue/MX-299/trt-llm-adapter)) |
-| 20 | Small Fleet (~15 workers, CRD + P2P metadata) | vLLM | **In CI** — the 15-worker fleet case is in the `large` partition of the unified `test` matrix. Raw Deployment (no Dynamo), no anti-affinity (pack a100a MIG slices), NIXL over TCP (`NIXL_UCX_TLS=tcp,cuda_copy`) because MIG slices GPU but not RDMA — each a100a node has one IB NIC, so requesting `rdma/ib: 1` per pod caps schedulable replicas to the node count. Scales in waves (1→5→10→15), each wave gated on workers reaching Ready so failures localise to a wave. Asserts ≥ fleet_size Ready CRs, permits retained Stale generations, rejects other non-Ready states and ≥ fleet_size − 1 P2P transfers. Inference correctness from P2P-loaded weights is delegated to the row 1/7 tests (`test_p2p_k8s.py`, `test_dynamo_p2p.py`); a single fleet-Service request would hit one pod non-deterministically and add no scale-specific signal. TRT-LLM/SGLang variants are follow-ups | — |
-| 21 | Rolling-Update Fleet (5 workers, CRD + P2P metadata) | vLLM, SGLang | **In CI** — vLLM and SGLang rolling-update cases are in the `large` partition of the unified `test` matrix. All five large cases share a repository-wide concurrency group, so only one runs at a time. Each framework scales directly from 1→5, waits for all five workers to become Ready, then rolls with `maxUnavailable: 1`, `maxSurge: 0`, a 10-minute progress deadline, and an application `/health` readiness probe. Each replacement starts after one source terminates while four live sources remain. The full rollout has a 20-minute timeout, including scheduling and startup of all five replacements. Artifact transfer is enabled for both frameworks; vLLM pins its compile-cache directory. Readiness counts exclude cache artifact sources. Assertions require exactly 5 live Ready generations, every pre-roll Ready generation to become Stale, and a P2P completion marker with no disk fallback in every replacement pod | TRT-LLM variant |
+| 20 | Small Fleet (~15 workers, CRD + P2P metadata) | vLLM | **In CI** — the 15-worker fleet case is in the `large` partition of the unified `test` matrix. Raw Deployment (no Dynamo), no anti-affinity, with NIXL over TCP (`NIXL_UCX_TLS=tcp,cuda_copy`) so workers can share eligible hosts without requesting an IB device per pod. Scales in waves (1→5→10→15), each wave gated on workers reaching Ready so failures localise to a wave. Asserts ≥ fleet_size Ready CRs, permits retained Stale generations, rejects other non-Ready states and ≥ fleet_size − 1 P2P transfers. Inference correctness from P2P-loaded weights is delegated to the row 1/7 tests (`test_p2p_k8s.py`, `test_dynamo_p2p.py`); a single fleet-Service request would hit one pod non-deterministically and add no scale-specific signal. TRT-LLM/SGLang variants are follow-ups | — |
+| 21 | Rolling-Update Fleet (5 workers, CRD + P2P metadata) | vLLM, SGLang | **In CI** — vLLM and SGLang rolling-update cases are in the `large` partition of the unified `test` matrix. Both share the fleet concurrency group with the fleet-scale test. Each framework scales directly from 1→5, waits for all five workers to become Ready, then rolls with `maxUnavailable: 1`, `maxSurge: 0`, a 10-minute progress deadline, and an application `/health` readiness probe. Each replacement starts after one source terminates while four live sources remain. The full rollout has a 30-minute timeout for vLLM and a 20-minute timeout for SGLang, including scheduling and startup of all five replacements. Artifact transfer is enabled for both frameworks; vLLM pins its compile-cache directory. Readiness counts exclude cache artifact sources. Assertions require exactly 5 live Ready generations, every pre-roll Ready generation to become Stale, and a P2P completion marker with no disk fallback in every replacement pod | TRT-LLM variant |
 | 22 | Pool Registration / `MX_POOL_REG=1` | — | **Not started** — collapses per-tensor NIXL registrations into region-level ones via `cuMemGetAddressRange`. Big lever on `register_tensors` cost when many NICs are visible. Assertion: region-count stays bounded on large multi-tensor models (not linear in tensor count) | Multi-NIC node + a large multi-tensor model; need a way to introspect NIXL region count (e.g., scrape NIXL agent logs or expose a count via the manager) |
 | 23.1 | Cache Artifact Transfer — install path (`MX_ARTIFACT_TRANSFER=1`) | vLLM, SGLang | **Enabled across supported P2P, MLA/TP, multi-node TP, DP/EP, Mooncake, fleet, Dynamo, stale-metadata and Python RL refit workloads; install assertions remain partial** — `test_p2p_k8s.py::test_artifact_transfer` runs wherever `--require-artifact-transfer` is passed; it asserts the CRD lists ready artifact sources and the target logged `artifact install complete` for each expected type. `test_p2p_artifacts.py` self-tests the assertion logic against captured log shapes without a cluster | Full-manifest metadata mode, standalone ModelStreamer and Vime Rust serving cannot use these artifact hooks. Enabling transfer alone does not prove reuse. Install assertions only prove the bytes arrived, not that anything was gained; no wall-clock or recompile-time comparison against a no-artifact control run |
 | 23.2 | Cache Artifact Transfer — effectiveness (engine actually reuses the cache) | vLLM | **In CI** — `test_artifact_transfer` fails if the target logs `was not reused and the engine recompiled`, and requires the effectiveness line whenever a `torch_compile_cache` install happened. It also requires all targets to resolve one `mx_source_id` per artifact type, catching non-deterministic identity construction. Guards the failure mode where a cache compiled under a different configuration installs cleanly and is then ignored — see [Pairing workers by compile configuration](../docs/DEPLOYMENT.md#pairing-workers-by-compile-configuration) | (a) No positive test that two *deliberately* differently-configured workers stay in separate pools — needs a manifest pair differing only in `--max-num-batched-tokens` plus distinct `MX_ARTIFACT_COMPILE_CONFIG_DIGEST` values. (b) SGLang has no equivalent check: the loader cannot observe which Inductor cache directory SGLang selected |
 | 24 | RL Delta Refit — SeaweedFS object storage | Vime/Megatron, Dynamo/vLLM | **In CI** — every trusted PR uses the CPU deploy runner's rotating tbot kubeconfig and the shared example manifests to create a TP2 Vime trainer pod and a TP1 Dynamo/vLLM rollout worker on `dynamo-aws-dev-02`, bounded by a three-H100 namespace quota. The rollout uses the example's DynamoGraphDeployment and requires a healthy, compatible `v1beta1` Dynamo operator. CPU pods provide the Dynamo frontend, SeaweedFS, and Redis-backed ModelExpress, and a download Job places the pinned Qwen revision in the central FSx-backed `shared-model-cache`. The smoke requires all ten updates, verifies catalog-only `v0` is `FULL_TENSOR`, verifies updates 4 and 8 are full HF checkpoints, and verifies all other updates are XOR deltas | — |
+| 24.1 | RL Full-Weight Refit — PrimeRL | PrimeRL/FSDP, vLLM | **Configured; GPU qualification pending** — v0.12.1 upstream reverse-text test with the candidate MX client/server, one trainer GPU and one inference GPU. Requires successful training, reward improvement, and mean mismatch KL below 0.01 over the last three steps | Cross-node RDMA and TP/EP resharding |
 | 25 | Multi-Token Prediction (MTP) speculative decoding | vLLM, SGLang | **Configured; new SGLang lane awaits GPU qualification** — Qwen3.5-0.8B uses native vLLM MTP or SGLang EAGLE with the same-checkpoint MTP head. Both require main and draft RDMA transfers plus MMLU scores and two 128-token long-decode requests per worker. SGLang pins matching main/draft checkpoint revisions, sets `remote_instance` for both loaders, and disables radix caching for the pinned runtime's default Mamba scheduler | Larger MTP models; TP > 1 MTP; GPU qualification of SGLang lane |
 
 The shared inference CI model is `Qwen/Qwen3.5-0.8B`, including P2P,
@@ -147,6 +148,54 @@ When a row moves status, update this table in the same PR so the doc stays the s
 The existing Vime smoke uses a digest-pinned SeaweedFS S3 fixture, shared with
 the benchmark CI workflow.
 
+## PrimeRL ModelExpress refit CI
+
+Trusted PR and nightly RL workflows also run the upstream PrimeRL reverse-text
+integration test with one trainer GPU and one inference GPU on the same H100
+node. The runtime is `ghcr.io/primeintellect-ai/prime-rl:v0.12.1`, pinned
+by digest; upstream tests are pinned to its source commit
+`d293fd0813c97d46ad3e4fe00655fa0c9b349eca`. The image overlays the candidate MX
+client and reuses the generator-only server image by digest from the same candidate
+revision. PrimeRL launches the candidate server and its bundled Valkey from
+`/app/.venv/bin`. The client install uses `--no-deps` to preserve the upstream
+Torch/vLLM/NIXL dependency set. Dependency syncing
+is disabled at runtime so PrimeRL cannot restore its older MX dependency pin.
+The image pins verifiers 0.5.0 and renderers 0.3.0 because the bundled
+verifiers lacks `episode_restore_point`. The build imports the environment
+worker pool to check this dependency before GPU admission.
+The Prime hosted monitor uses `PRIME_RUNS_MODE=disabled` and W&B runs offline,
+so CI needs no telemetry credentials. Local metrics and training logs remain
+enabled for the upstream assertions.
+
+The workload uses `weight_broadcast.type = "modelexpress"`, which transfers
+weights through MX/NIXL, rather than PrimeRL's separate native `nixl` transport.
+It preserves the upstream 15-step reverse-text configuration and renderer with
+the `PrimeIntellect/Qwen3-0.6B-Reverse-Text-SFT` checkpoint pinned to revision
+`c97a910849ec6aa962add3dc253a0817d61c0210`. Upstream assertions require successful
+training, increasing reward, and mean mismatch KL below 0.01 over the last three
+steps. This is real training and same-node refit coverage; it does not qualify
+cross-node RDMA, TP/EP resharding, or a general model-quality benchmark.
+
+The parent RL workflow builds the PrimeRL image in `build-primerl` and passes
+its immutable digest to `modelexpress-rl-primerl-gpu-ci.yml`. The GPU workflow
+shares the existing RL GPU admission slots and
+uses an owned namespace with a two-GPU quota. The workload has no automatic
+retry. A CPU-only reader retains access to full logs and JUnit results on the
+namespace's shared-model-cache PVC after the GPU job exits. Evidence is copied
+and uploaded before inline cleanup stops the trainer, removes the exact run
+directory from the shared cache through the reader, and deletes the namespace.
+If the reader never becomes ready or cannot remove the run directory, cleanup
+still deletes the owned namespace and reports failure. Fallback cleanup uses
+the same procedure. Model and optimizer checkpoints
+use `/checkpoints/reverse-text-modelexpress` inside the GPU pod's emptyDir rather
+than the retained model cache. PrimeRL can clean this subdirectory without
+removing the volume mount; normal and fallback pod cleanup reclaim all
+checkpoints. Collector metadata reads use
+bounded retries for transient Kubernetes API failures. A separate fallback job
+handles failure/cancellation cleanup. GPU test jobs require their own build to
+succeed before requesting admission. Ordinary comments and `/bench` do not start this
+additional workload. GPU qualification of this new lane remains pending.
+
 ## Comment-triggered model benchmark CI
 
 `ci/bench/` contains registered Nemotron and Kimi-K2.7-Code profiles. Offline
@@ -176,23 +225,53 @@ of the existing Vime/Dynamo E2E smoke and does not enforce performance threshold
 `modelexpress-rl-ci.yml` workflows. The existing required `CI status check` requires
 both to succeed. Each child checks all of its test and cleanup results.
 Inference owns image builds, ModelStreamer, and the reusable GPU test workflow.
-RL owns Vime and generator-only refit, including their builds and cleanup.
+RL owns Vime, generator-only refit, and PrimeRL, including their builds and cleanup.
+Each lane follows the same structure: `build-generator-only` / `test-generator-only`, `build-vime` /
+`test-vime`, and `build-primerl` / `test-primerl`. Builds use the validated
+candidate SHA and pass immutable image digests and the trusted harness SHA to
+their reusable `modelexpress-rl-<lane>-gpu-ci.yml` workflow. Each GPU workflow
+contains a queued `test` job and an independent `cleanup` fallback job. The test
+collects evidence on success or failure, honors `upload_evidence`, records the
+tested revision, and cleans its owned namespace before releasing admission.
+Fallback cleanup starts after that lane fails or is cancelled, without waiting
+for the other lanes. Vime now retains full trainer/rollout logs and namespace
+diagnostics; its ten-update and payload-format assertions remain unchanged.
+
+Each RL job prints an **RL performance summary** in the Actions log and job
+summary, even when artifact uploads are disabled. Generator-only reports valid
+cold-load and refit timings by role. Vime and PrimeRL report completed updates
+and mean receiver stage and install times when logged. PrimeRL also shows mean
+step throughput, peak trainer memory, first and last reward, and mean mismatch
+KL over the last three steps. Failed workloads can show partial measurements.
+These summaries do not gate the tests.
+
+PrimeRL uses two 1 GiB receiver buffers for streaming. The CI image applies
+`ci/rl/primerl/metrics.patch` to the pinned runtime to record publication,
+watcher and receiver measurements. Steps 6–15 supply ten samples after warmup.
+Trainer blocked time uses PrimeRL's `time/broadcast_weights`. Inference update
+uses the watcher's receive timer. Both report median and nearest-rank P95
+(the maximum of ten). Publication and apply records join by version ID.
+The table reports median publication, streaming apply and wire time. Wire
+overlaps apply. Extra inference memory is the median PyTorch peak allocation
+above the baseline before the first stage. The separate per-role GPU peaks
+use device UUIDs and 500 ms `nvidia-smi` samples over the whole test.
+Incomplete windows show **Unavailable** for the affected metrics.
+
 The cleanup image installs the lockfile-selected boto3 with a 60-second pip
 network timeout and up to three installation attempts, each capped at five
-minutes; exhausted retries still fail the build.
-One RL `GPU cleanup` fallback job handles both workloads after both tests finish;
-each cleanup path runs only when its test needs it, and Vime cleanup still runs
-if refit cleanup fails. Normal inline cleanup remains in each test job.
-`modelexpress-rl-refit-gpu-ci.yml` and `modelexpress-rl-vime-gpu-ci.yml`
-contain one GPU job each, avoiding skipped jobs for the other suite. One
+minutes; exhausted retries still fail the build. One
 workflow-level group in `modelexpress-e2e-ci.yml` cancels superseded PR runs
 while repository-wide child groups retain GPU slots. Cleanup jobs use `always()`
 so cancellation still runs independent fallback cleanup. Inference
 and RL skip it when the GPU tests and their inline cleanup succeed; failures and
 cancellations retain fallback cleanup. Status checks accept a skipped fallback
 only when its corresponding tests succeeded.
+The parent status check requires every selected build and GPU workflow to
+succeed, including cleanup failures propagated by those workflows.
 The RL validation job also handles `/bench` authorization with the existing
 writer and approved-mirror checks; comment runs execute only the selected refit profile.
+Validation receives the same `MX_BENCH_KUBE_CONTEXT` setting and default as the
+generator-only GPU workflow before authorizing the candidate revision.
 Ordinary comments do not start RL builds, GPU tests, or Vime jobs.
 
 `nightly-ci.yml` reuses the core, inference and RL workflows on upstream `main`.
@@ -248,7 +327,7 @@ interruptions; they do not establish the cause of the host API resets.
 
 Dynamo aggregated, prefill, and decode CI workers use a 1 GiB KV cache,
 a 2,048-token context limit, a 1,024-token batch limit, and at most 16 concurrent sequences to
-leave GPU memory headroom for sampler warmup on A100a MIG slices. These smoke
+leave GPU memory headroom for sampler warmup on MIG slices. These smoke
 tests exercise short requests, scaling, P2P weights, and disaggregated KV transfer.
 
 Inference worker builds have independent jobs for vLLM, SGLang, Mooncake, and
@@ -263,30 +342,30 @@ Replacement GPU tests become eligible after their image builds and setup finish.
 The E2E caller cancels a superseded PR run as one unit; its `always()` cleanup
 jobs continue after cancellation. Nightly calls are not superseded.
 
-The parent workflow calls inference GPU tests per framework without additional
-supersession groups. A100a defaults to 8 repository-wide test
-slots; A100b defaults to one concurrent test requiring four full GPUs at peak.
-`MX_CI_A100B_CONCURRENCY` can override its limit to 1–4, and the inference `MX_CI_GPU_CONCURRENCY` limit also applies. Inference cases have distinct indices rotated by PR number and reduced
-modulo the configured limit; RL refit and Vime use PR-based slots per Kubernetes
-context. One complete workload occupies each slot through execution and cleanup.
-Builds and independent cleanup remain outside these queues. GitHub's `queue: max`
-retains pending jobs. After all 13 small Kubernetes GPU cases in the same run
-succeed, seven large cases become eligible: vLLM and SGLang multi-node TP2, both
-Dynamo disaggregated variants, the 15-worker vLLM fleet, and the vLLM and SGLang
-5-worker rolling tests. Their required builds and vCluster setup must have
-succeeded. These cases share the separate `modelexpress-gpu-a100a-large-workload`
-group and `large-workload` cleanup lane. Only one of these tests runs across PRs at a time. Ordinary A100a tests keep their
-eight-slot limit; small tests from other PRs may still run alongside a large test.
-Model Streamer and RL use separate pools and do not gate this phase.
+Ordinary RDMA cases default to eight repository-wide slots. After the 13
+smaller Kubernetes GPU cases, required builds, and vCluster setup succeed,
+13 large cases become eligible.
 
-`MX_CI_GPU_CONCURRENCY` overrides the default of 8 and accepts integers from 1 to 16; 1
-serializes ordinary tests in each inference pool through `slot-0`; the shared
-large-workload group remains separate. Eight is an experimental default, not a
-capacity reservation; slot collisions or runner availability may reduce actual
-concurrency. Drain current runs (or cancel and finish cleanup) before changing
-limits, because changing slot assignments does not move already queued or
-running jobs. The cleanup guard streams cluster JSON to jq so large pod lists
-do not exceed operating-system command argument limits.
+| Placement | Large test cases | GitHub admission |
+| --- | --- | --- |
+| RDMA | Both Dynamo disaggregated cases | One job in `modelexpress-gpu-rdma-large-workload` |
+| Fleet | 15-worker vLLM fleet and both five-worker rolling updates | One job in `modelexpress-gpu-fleet-large-workload` |
+| Multi-node | vLLM and SGLang cross-node TP2, MLA TP2, DP2, and EP2 | One job in `modelexpress-gpu-multi-node-large-workload` |
+
+One workload occupies each slot through execution and normal cleanup. GitHub's
+`queue: max` retains pending jobs. Small RDMA tests from other runs may run
+alongside a large test. Model Streamer and RL use separate capacity and do not
+gate this phase. See the [AKS node discovery](../docs/DEPLOYMENT.md#inference-ci-vcluster)
+for how Kubernetes chooses hosts.
+
+`MX_CI_GPU_CONCURRENCY` configures ordinary RDMA slots from 1 to 16. A value
+of 1 serializes only those jobs. Each large-workload lane admits one job.
+Serializing multi-node jobs prevents two MX sources from occupying the hosts
+needed by each other's targets. Ordinary RDMA slot indices rotate by PR number or by run
+ID for nightly runs. Slot counts bound admission without reserving GPUs. Drain
+current runs before changing the limit because queued and running jobs retain
+their original slot assignments. The cleanup guard streams cluster JSON to jq
+so large pod lists do not exceed operating-system command argument limits.
 
 P2P sources and targets, the fleet seed, and every fleet scale wave wait for all
 controller-desired pods to be scheduled before starting their startup deadline.
@@ -343,7 +422,9 @@ and namespace finalization, then verifies host pod removal. A DP2 run needed
 about eight minutes to finalize after deletion, exceeding the previous 180-second
 budget. Ownership checks and finalizers remain intact. The guard only reads
 namespaces in the same labeled slot; inference also checks vCluster host pods
-using their mirrored pool/slot labels, including after virtual namespace deletion.
+using their mirrored placement and slot labels, including after virtual namespace deletion.
+The RDMA, fleet, and multi-node large-workload lanes can reclaim
+stale namespaces with a valid run owner in the same placement and lane.
 Reads use server-side label selectors and the host namespace instead of listing
 all cluster pods. RL namespace finalization already covers its directly hosted
 pods. Other slots, unlabeled legacy workloads, and previous concurrency modes
@@ -354,14 +435,16 @@ fallback cleanup continues when a PR workflow is cancelled.
 
 RL GPU jobs default to 4 repository-wide slots per Kubernetes context,
 configured independently with `MX_CI_RL_GPU_CONCURRENCY` (1–16). Refit
-runs choose PR number modulo the configured limit; Vime uses PR number plus one
-modulo that limit. This bounds concurrency across PRs without a reservation
-ledger. One-job mode serializes both workloads. Normal namespace deletion finishes before
-releasing a slot. Independent cleanup remains outside the queues. Refit jobs have
-a two-hour budget including admission, setup, execution and cleanup.
+runs choose PR number modulo the configured limit; Vime uses PR number plus one,
+and PrimeRL uses PR number plus two, modulo that limit. All assignments come
+from one `slots` array in the parent validation job. This bounds concurrency across PRs without a
+reservation ledger. One-job mode serializes all three workloads. Normal
+namespace deletion finishes before releasing a slot. Independent cleanup remains
+outside the queues. All RL GPU jobs have a two-hour budget including admission,
+setup, execution and cleanup.
 
-The 8/1/4 defaults for A100a/A100b/RL need live qualification of CPU, memory,
-GPU/MIG and RDMA headroom.
-Lower the limit when scheduling delays or resource contention appear. Source/target,
+The inference and RL slot counts need live qualification of CPU, memory,
+GPU/MIG, and RDMA headroom.
+Lower configurable limits when scheduling delays or resource contention appear. Source/target,
 artifact, metadata and model assertions remain unchanged. These limits neither
 reserve cluster-wide capacity nor guarantee placement against other workloads.

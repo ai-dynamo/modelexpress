@@ -8,25 +8,26 @@ engine-neutral manifest (``PublishedTensor`` / ``PublishedShard`` +
 receiver maps these native trainer-format sources into the HF/vLLM param layout
 (see the ``convert_native_to_hf=`` field on ``VllmGeneratorContext``).
 
-Extraction rules (per state_dict tensor, floating point only):
+Extraction rules (per state_dict tensor, every dtype):
 - unsharded (not a DTensor): every rank holds + publishes the full tensor;
   the identical copies across ranks are deduped by box upstream of the
   transfer planner (merge_shard_tables)
 - replicated DTensor: same as unsharded
 - sharded DTensor: this rank serves its per-dim local box (general: FSDP dim 0,
   tensor-parallel dim 1, or 2-D meshes) via compute_local_shape_and_global_offset
-- served in the selected per-tensor wire dtype, cast into the staging arena for
-  COPY_TO_HOST or COPY_TO_DEVICE only when the source differs
+- floating-point tensors are served in the selected per-tensor wire dtype, cast
+  into the staging arena for COPY_TO_HOST or COPY_TO_DEVICE only when the source
+  differs; other dtypes (integer lookup tables such as a hash-routing map) are
+  served unchanged, so a full refit can write every engine parameter
 """
 
 from __future__ import annotations
 
-import logging
 import time
 from dataclasses import dataclass
 
 import torch
-from torch.distributed.tensor import DTensor
+from torch.distributed.tensor import DTensor, DeviceMesh, Placement
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 
 from modelexpress.nixl_transfer import NIXL_DRAM_MEM_TYPE, NIXL_VRAM_MEM_TYPE
@@ -37,7 +38,6 @@ from modelexpress_rl.refit.reshard.rendezvous import (
 )
 from modelexpress_rl.train.adapter import NixlMetadataProvider
 
-logger = logging.getLogger("modelexpress_rl.train.engines.fsdp.publisher")
 
 # Default transfer dtype; FSDPTrainerContext can override it per tensor.
 WIRE_DTYPE = torch.bfloat16
@@ -71,6 +71,12 @@ class LocalTensorShard:
         )
 
 
+_ShardGeometryCache = dict[
+    tuple[torch.Size, DeviceMesh, tuple[Placement, ...]],
+    tuple[tuple[int, ...], tuple[int, ...]],
+]
+
+
 def capture_local_shards(
     state_dict: dict[str, torch.Tensor],
 ) -> list[LocalTensorShard]:
@@ -81,12 +87,14 @@ def capture_local_shards(
     across ranks; deduping them to one shard per box is handled upstream of
     the transfer planner (merge_shard_tables), not here.
     """
+    return _capture_local_shards(state_dict, {})
+
+
+def _capture_local_shards(
+    state_dict: dict[str, torch.Tensor], geometry: _ShardGeometryCache
+) -> list[LocalTensorShard]:
     shards: list[LocalTensorShard] = []
-    skipped: list[str] = []
     for name, value in state_dict.items():
-        if not value.is_floating_point():
-            skipped.append(name)
-            continue
         full_shape = tuple(value.shape)
         zero_offset = tuple(0 for _ in full_shape)
 
@@ -108,9 +116,11 @@ def capture_local_shards(
             continue
 
         placements = value.placements
-        local_shape, global_offset = compute_local_shape_and_global_offset(
-            value.shape, value.device_mesh, placements
-        )
+        # PyTorch may materialize every row index for strided placements.
+        key = (value.shape, value.device_mesh, placements)
+        if key not in geometry:
+            geometry[key] = compute_local_shape_and_global_offset(*key)
+        local_shape, global_offset = geometry[key]
         local = value.to_local().detach()
         if tuple(local.shape) != tuple(local_shape):
             local = local[tuple(slice(size) for size in local_shape)]
@@ -141,12 +151,6 @@ def capture_local_shards(
                     source_tensor=local,
                 )
             )
-    if skipped:
-        logger.debug(
-            "capture_local_shards: skipped %d non-floating-point entries: %s",
-            len(skipped),
-            sorted(skipped),
-        )
     return shards
 
 

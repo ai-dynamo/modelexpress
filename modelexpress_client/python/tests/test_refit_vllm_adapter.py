@@ -12,9 +12,15 @@ from modelexpress_rl.inference.engines.vllm import (
     VllmGeneratorContext,
     _create_vllm_engine_runtime,
 )
+from modelexpress_rl.inference.methods.load_time_tensor import (
+    InstallTimeTensorNixlUpdateMethod,
+    LoadTimeTensorNixlUpdateMethod,
+)
+from modelexpress_rl.inference.plan import WeightSource
 
 
 @pytest.mark.parametrize("model_name", [None, "mx_model_abc"])
+@pytest.mark.parametrize("use_load_plan", [False, True])
 @pytest.mark.parametrize(
     (
         "quant_config",
@@ -45,7 +51,9 @@ def test_vllm_engine_runtime_exposes_installation_and_full_tensor_geometry(
     has_nixl_manager,
     runtime_p2p_available,
     model_name,
+    use_load_plan,
 ):
+    monkeypatch.setenv("MX_REFIT_VLLM_ENABLE_LOAD_PLAN", str(int(use_load_plan)))
     if model_name is None:
         monkeypatch.delenv("MX_MODEL_NAME_OVERRIDE", raising=False)
     else:
@@ -86,13 +94,6 @@ def test_vllm_engine_runtime_exposes_installation_and_full_tensor_geometry(
         def get_worker_rank(self):
             return 3
 
-    class Installer:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-
-        def capture(self, manifest):
-            return manifest
-
     adapter_module = ModuleType("modelexpress.engines.vllm.adapter")
     adapter_module.VllmAdapter = Engine
     monkeypatch.setitem(
@@ -101,7 +102,6 @@ def test_vllm_engine_runtime_exposes_installation_and_full_tensor_geometry(
     model = torch.nn.Linear(4, 4)
 
     class Loader:
-        tensors = {"weight": model.weight}
         worker_id = "inference-worker-3"
 
         def unpublish_runtime_tensors(self):
@@ -111,6 +111,7 @@ def test_vllm_engine_runtime_exposes_installation_and_full_tensor_geometry(
             publication_events.append(("publish", self, version_id))
 
     loader = Loader()
+    loader.tensors = {"weight": model.weight}
     loader.nixl_manager = object() if has_nixl_manager else None
     loader_module = ModuleType("modelexpress.engines.vllm.loader")
     loader_module.get_model_loader = lambda device_id: loader
@@ -118,15 +119,21 @@ def test_vllm_engine_runtime_exposes_installation_and_full_tensor_geometry(
         sys.modules, "modelexpress.engines.vllm.loader", loader_module
     )
     publication_events = []
-    installer_module = ModuleType(
-        "modelexpress_rl.inference.engines.vllm.installer"
+    from modelexpress_rl.inference.engines.vllm.layerwise import (
+        _LazyWeightLayerwiseInstaller,
     )
-    installer_module._VllmInstaller = Installer
-    monkeypatch.setitem(
-        sys.modules,
-        "modelexpress_rl.inference.engines.vllm.installer",
-        installer_module,
+    from modelexpress_rl.inference.engines.vllm.load_plan import (
+        _LoadPlanDirectInstaller,
     )
+
+    expected_installer = (
+        _LoadPlanDirectInstaller if use_load_plan else _LazyWeightLayerwiseInstaller
+    )
+
+    def record_init(self, **kwargs):
+        self.kwargs = kwargs
+
+    monkeypatch.setattr(expected_installer, "__init__", record_init)
 
     config = VllmConfig()
     config.model_config.enforce_eager = enforce_eager
@@ -136,10 +143,19 @@ def test_vllm_engine_runtime_exposes_installation_and_full_tensor_geometry(
             model,
             config,
             convert_native_to_hf=convert_native_to_hf,
-        )
+        ),
+        source_order=(WeightSource.GENERATOR, WeightSource.TRAINER),
     )
 
     assert runtime.model_name == (model_name or "test/model")
+    assert type(runtime.installer) is expected_installer
+    assert runtime.full_tensor is not None
+    expected_method = (
+        InstallTimeTensorNixlUpdateMethod
+        if use_load_plan
+        else LoadTimeTensorNixlUpdateMethod
+    )
+    assert runtime.full_tensor.trainer_update_method is expected_method
     assert config.model_config.model == "test/model"
     assert {
         key: value
@@ -156,10 +172,9 @@ def test_vllm_engine_runtime_exposes_installation_and_full_tensor_geometry(
         {"weight": model.weight} if runtime_p2p_available else None
     )
     assert runtime.installer.kwargs["runtime_tensors"] == expected_runtime_tensors
-    assert runtime.full_tensor is not None
     assert runtime.full_tensor.device_id == 2
     assert runtime.full_tensor.worker_rank == 3
-    assert runtime.full_tensor.capture_layout(["manifest"]) == ["manifest"]
+    assert runtime.full_tensor.capture_layout == runtime.installer.capture
     assert (runtime.full_tensor.runtime_tensors is loader.tensors) is (
         runtime_p2p_available
     )

@@ -183,5 +183,5 @@ Known limitations:
 - Bump pointer is monotonic. Long-lived processes that load and unload
   many models within one arena lifetime will fragment the VA but never
   reclaim it. The arena is designed to be torn down between loads.
-- The `_alloc_ext` extension targets Python 3.10+ with the `Py_mod_gil`
+- The `_alloc_ext` extension targets Python 3.11+ with the `Py_mod_gil`
   slot for free-threaded Python (3.13+).

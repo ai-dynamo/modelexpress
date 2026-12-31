@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import copy
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 import gc
 import inspect
 import json
@@ -24,9 +24,15 @@ from ... import envs
 from ...adapter import EngineAdapter
 from ...accelerators import accelerator_backend_for
 from ...load_strategy.context import LoadContext, LoadResult
+from ...metadata.artifact_lifecycle import _is_loopback
 from ...metadata.client_factory import create_metadata_client
 from ...rank_utils import get_global_rank
-from ...tensor_utils import adopt_hidden_tensors, capture_tensor_attrs, collect_module_tensors
+from ...tensor_utils import (
+    adopt_hidden_tensors,
+    capture_tensor_attrs,
+    collect_module_tensors,
+    symmetric_memory_pointer_tables,
+)
 from .host_quantization import refresh_host_quantization_state
 from .source_identity import build_source_identity
 
@@ -79,18 +85,51 @@ def cold_start_expected_workers(vllm_config) -> int:
         expected *= getattr(parallel, name, 1) or 1
     return expected
 
+_PROCESS_LOCAL_HIDDEN_CLASSES = frozenset(
+    {
+        ("vllm.models.kimi_k3.nvidia.ops.latent_moe_tail", "KimiK3LatentMoETailOp"),
+        ("vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar", "GemmRsAr"),
+        ("vllm.models.common.ops.gemm_rs_ar", "GemmRsAr"),
+        ("vllm.v1.attention.ops.dcp", "MLADCPManager"),
+        ("vllm.v1.attention.ops.cp_common", "DirectCPWorkspace"),
+    }
+)
+
+
 def _local_runtime_tensors(model: torch.nn.Module) -> list[torch.Tensor]:
-    """Identify local state through the attention layer's declared backend."""
+    """Identify local attention and collective state by engine type."""
     tensors = []
     for module in model.modules():
+        local_fields = {
+            ("vllm.models.kimi_k3.nvidia.latent_moe_runner",
+             "LatentMoERunner"): "_zero_residual",
+            ("vllm.model_executor.models.kimi_k25_vit",
+             "Rope2DPosEmbRepeated"): "freqs_cis",
+        }
+        for cls in type(module).__mro__:
+            name = local_fields.get((cls.__module__, cls.__name__))
+            if name is not None:
+                tensor = getattr(module, name, None)
+                if isinstance(tensor, torch.Tensor):
+                    tensors.append(tensor)
         backend = getattr(module, "attn_backend", None)
         get_name = getattr(backend, "get_name", None)
-        if not callable(get_name) or get_name() != "FLASHINFER_MLA":
+        if not callable(get_name):
             continue
+        fields = {
+            "FLASHINFER_MLA": ("_multi_ctas_kv_counter_buffer",),
+            "FLASHINFER_MLA_SPARSE": (
+                "topk_indices_buffer", "_workspace_buffer",
+            ),
+            "FLASHINFER_MLA_SPARSE_SM120": (
+                "topk_indices_buffer", "_workspace_buffer",
+            ),
+        }.get(get_name(), ())
         impl = getattr(module, "impl", None)
-        counter = getattr(impl, "_multi_ctas_kv_counter_buffer", None)
-        if isinstance(counter, torch.Tensor):
-            tensors.append(counter)
+        for name in fields:
+            tensor = getattr(impl, name, None)
+            if isinstance(tensor, torch.Tensor):
+                tensors.append(tensor)
     return tensors
 
 
@@ -326,9 +365,13 @@ def _select_remote_weight_files(
 
 
 def _converge_streamer_files(
-    files: list[str], selected: list[str], distributed: bool
-) -> list[str]:
-    """Distributed RunAI ranks must stream the same union of selected files."""
+    files: list[str] | None, selected: list[str] | None, distributed: bool
+) -> list[str] | None:
+    """Distributed RunAI ranks must stream the same union of selected files.
+
+    A rank that failed to list or select its files passes ``None``; every rank
+    then raises.
+    """
     if not distributed or not torch.distributed.is_initialized():
         return selected
     from vllm.distributed import get_world_group
@@ -338,10 +381,37 @@ def _converge_streamer_files(
     torch.distributed.all_gather_object(
         selections, (files, selected), group=group.cpu_group
     )
+    if any(original is None for original, _ in selections):
+        raise RuntimeError("A distributed rank failed to list or select its streamer files")
     if any(original != files for original, _ in selections):
         return files
     needed = {path for _, subset in selections for path in subset}
     return [path for path in files if path in needed]
+
+
+def _streams_across_ranks(loader) -> bool:
+    """Whether vLLM's RunAI loader gathers and streams across the world group.
+
+    As in the loader, a model built on a single pipeline stage streams alone.
+    """
+    if not getattr(loader, "_is_distributed", False) or not torch.distributed.is_initialized():
+        return False
+    try:
+        from vllm.distributed import in_single_pp_stage
+    except ImportError:
+        return True
+    return not in_single_pp_stage()
+
+
+@contextmanager
+def _fail_with_peers(distributed: bool):
+    """When the block raises, join the peers' file gather with no files so they raise too."""
+    try:
+        yield
+    except Exception:
+        with suppress(RuntimeError):
+            _converge_streamer_files(None, None, distributed)
+        raise
 
 
 def _own_buffered_indexer_tensors(
@@ -434,6 +504,19 @@ def cold_start_load_config(load_config):
     ``.bin``/``.pt`` checkpoints, which ``auto`` would load through ``torch.load``.
     """
     disk_config = copy.copy(load_config)
+    # ModelStreamer options are not accepted by the default checkpoint loader.
+    extra_config = {
+        key: value
+        for key, value in (getattr(load_config, "model_loader_extra_config", None) or {}).items()
+        if key not in {
+            "memory_limit",
+            "concurrency",
+            "distributed",
+            "cpu_weight_files",
+            "cpu_memory_limit",
+        }
+    }
+    _set_load_config_extra_config(disk_config, extra_config)
     fmt = validate_cold_start_format()
     try:
         disk_config.load_format = fmt
@@ -442,12 +525,26 @@ def cold_start_load_config(load_config):
     return disk_config
 
 
+# Classes defined under these modules hold process-local communicator state.
+# The torch entries stay narrow so helpers such as
+# torch.distributed.checkpoint.stateful.Stateful are still scanned.
+_DISTRIBUTED_MODULE_PREFIXES = (
+    "vllm.distributed.",
+    "torch.distributed.distributed_c10d.",
+    "torch._C._distributed_c10d.",
+    "torch.distributed._symmetric_memory.",
+)
+
+
 class VllmAdapter(EngineAdapter):
     """Adapter that maps strategy hooks onto vLLM's native loader APIs."""
 
-    def __init__(self, vllm_config, model_config):
+    supports_adaptive_p2p = True
+
+    def __init__(self, vllm_config, model_config, prefix=""):
         self.vllm_config = vllm_config
         self.model_config = model_config
+        self.prefix = prefix
         # Resolve the MX name separately from vLLM's model-loading configuration.
         self._identity_model_config = copy.copy(model_config)
         self._identity_model_config.model = (
@@ -498,11 +595,30 @@ class VllmAdapter(EngineAdapter):
 
     @staticmethod
     def _exclude_hidden_tensor_object(obj: object) -> bool:
-        """Keep K3 peer pointers, barriers, and collective workspaces local."""
-        cls = type(obj)
-        return (
-            cls.__module__ == "vllm.models.kimi_k3.nvidia.ops.latent_moe_tail"
-            and cls.__name__ == "KimiK3LatentMoETailOp"
+        """Keep K3 peer pointers, barriers, and collective workspaces local.
+
+        Classes listed in _PROCESS_LOCAL_HIDDEN_CLASSES (K3 latent-MoE tail,
+        GEMM-RS/AR, MLA DCP manager, direct CP workspaces) are matched by
+        exact module and name anywhere in the MRO.
+
+        Also keeps distributed process-group and communicator state local
+        (GroupCoordinator, device communicators, custom all-reduce, symm_mem):
+        their buffers hold peer-GPU memory, epochs, and rank-local pointers.
+        Matches classes defined under vllm.distributed,
+        torch.distributed.distributed_c10d, torch._C._distributed_c10d, or
+        torch.distributed._symmetric_memory, with an MRO walk so subclasses
+        defined outside those modules match too.
+        """
+        mro = type(obj).__mro__
+        if any(
+            (cls.__module__, cls.__name__) in _PROCESS_LOCAL_HIDDEN_CLASSES
+            for cls in mro
+        ):
+            return True
+        return any(
+            isinstance(module := getattr(base, "__module__", None), str)
+            and (module + ".").startswith(_DISTRIBUTED_MODULE_PREFIXES)
+            for base in mro
         )
 
     def discovers_host_parameters(self) -> bool:
@@ -523,6 +639,7 @@ class VllmAdapter(EngineAdapter):
             self.accelerator_backend,
             exclude=exclude,
         )
+        local_tensors += symmetric_memory_pointer_tables(result.model)
         tensors = collect_module_tensors(
             result.model,
             self.accelerator_backend,
@@ -543,21 +660,64 @@ class VllmAdapter(EngineAdapter):
         if result.model is None:
             raise RuntimeError("vLLM streaming reload requires result.model")
 
-        from vllm.model_executor.model_loader.reload import (
-            initialize_layerwise_reload,
-        )
+        from vllm.config import set_current_vllm_config
 
-        initialize_layerwise_reload(result.model)
+        try:
+            from vllm.model_executor.model_loader.reload import start_reload
+        except ImportError:
+            from vllm.model_executor.model_loader.reload import (
+                initialize_layerwise_reload,
+            )
+
+            with set_current_vllm_config(self.vllm_config):
+                initialize_layerwise_reload(result.model)
+            return
+
+        with set_current_vllm_config(self.vllm_config):
+            start_reload(result.model)
 
     def end_streaming_reload(self, result: LoadResult) -> None:
         if result.model is None:
             return
 
-        from vllm.model_executor.model_loader.reload import (
-            finalize_layerwise_reload,
-        )
+        from vllm.config import set_current_vllm_config
 
-        finalize_layerwise_reload(result.model, self.model_config)
+        try:
+            from vllm.model_executor.model_loader.reload import finish_reload
+        except ImportError:
+            from vllm.model_executor.model_loader.reload import (
+                finalize_layerwise_reload,
+            )
+
+            with set_current_vllm_config(self.vllm_config):
+                finalize_layerwise_reload(result.model, self.model_config)
+            return
+
+        with set_current_vllm_config(self.vllm_config):
+            finish_reload(result.model, self.model_config, self.target_device)
+
+    def abort_streaming_reload(self, result: LoadResult) -> None:
+        if result.model is None:
+            return
+
+        try:
+            from vllm.model_executor.model_loader.reload import lifecycle
+            from vllm.model_executor.model_loader.reload.direct import (
+                direct_reload_active,
+            )
+        except ImportError:
+            self.end_streaming_reload(result)
+            return
+
+        if callable(direct_reload_active) and direct_reload_active(result.model) is True:
+            # vLLM has no public direct-abort hook. Clear attempt state without
+            # post-processing partial weights; the next strategy reloads in full.
+            result.model.__dict__.pop("_direct_reload_begun", None)
+            result.model.__dict__.pop("_loaded_params", None)
+            lifecycle._weight_update_active = False
+            return
+
+        self.end_streaming_reload(result)
 
     def prepare_rdma_target(self, result: LoadResult) -> LoadResult:
         if result.model is None:
@@ -587,12 +747,21 @@ class VllmAdapter(EngineAdapter):
         result = self._finalize_model_specific_weights(
             result, _VLLM_PRE_RDMA_FINALIZER_NAMES
         )
-        return self._process_weights_after_loading(result)
+        # vLLM's model-level post-load hook also calls the target-local
+        # finalizers. Their tensors are not sent by RDMA, so keep them out of
+        # tensor discovery until after_rdma_receive builds them.
+        with self._defer_model_specific_finalizers(
+            result, _VLLM_POST_RDMA_FINALIZER_NAMES
+        ):
+            return self._process_weights_after_loading(result)
 
     def after_rdma_receive(self, result: LoadResult) -> LoadResult:
         """Build target-local tensors derived from the received weights."""
+        # Native load_weights() builds these outside tensor capture, so a
+        # source does not publish them. Keep them bare here as well, or a later
+        # discovery on this worker would register tensors no source provides.
         result = self._finalize_model_specific_weights(
-            result, _VLLM_POST_RDMA_FINALIZER_NAMES
+            result, _VLLM_POST_RDMA_FINALIZER_NAMES, capture_tensors=False
         )
         result = self._refresh_host_quantization_state(result)
         # Release idle post-processing storage after the receive is complete,
@@ -633,6 +802,27 @@ class VllmAdapter(EngineAdapter):
 
         loader = RunaiModelStreamerLoader(load_config)
         revision = getattr(self.model_config, "revision", None)
+        try:
+            loader_params = inspect.signature(loader._get_weights_iterator).parameters
+        except (TypeError, ValueError):
+            loader_params = {}
+
+        # Without the model's borrow rule, vLLM's RunAI loader clones every
+        # CPU-staged tensor, even those the model copies before the next one.
+        borrow = {}
+        can_borrow_weight = getattr(model, "can_borrow_checkpoint_weight", None)
+        if callable(can_borrow_weight) and "can_borrow_weight" in loader_params:
+            borrow["can_borrow_weight"] = can_borrow_weight
+
+        distributed = _streams_across_ranks(loader)
+        if distributed:
+            # List the checkpoint on every rank before any file or stream
+            # collective, and have vLLM's loader reuse that listing, so a rank
+            # that cannot list it fails its peers instead of out of step.
+            with _fail_with_peers(distributed):
+                files = loader._prepare_weights(model_uri, revision)
+            _converge_streamer_files(files, files, distributed)
+            loader._prepare_weights = lambda *_args: files
 
         is_unused_weight = getattr(model, "is_unused_checkpoint_weight", None)
         rule_source = "vLLM model"
@@ -642,19 +832,13 @@ class VllmAdapter(EngineAdapter):
             is_unused_weight = _legacy_draft_weight_rule(model)
             rule_source = "legacy vLLM MTP compatibility rule"
         if not callable(is_unused_weight):
-            return loader._get_weights_iterator(model_uri, revision)
+            return loader._get_weights_iterator(model_uri, revision, **borrow)
 
         # Once vLLM's RunAI loader accepts the model-owned rule, delegate the
         # entire selection path (including distributed agreement) to it.
-        try:
-            supports_rule = "is_unused_weight" in inspect.signature(
-                loader._get_weights_iterator
-            ).parameters
-        except (TypeError, ValueError):
-            supports_rule = False
-        if supports_rule:
+        if "is_unused_weight" in loader_params:
             return loader._get_weights_iterator(
-                model_uri, revision, is_unused_weight
+                model_uri, revision, is_unused_weight, **borrow
             )
 
         from vllm.model_executor.model_loader.weight_utils import (
@@ -670,15 +854,16 @@ class VllmAdapter(EngineAdapter):
             filter_safetensors_files_by_weight_name = None
 
         files = loader._prepare_weights(model_uri, revision)
-        if is_runai_obj_uri(model_uri) or filter_safetensors_files_by_weight_name is None:
-            selected = _select_remote_weight_files(
-                model_uri, files, is_unused_weight
-            )
-        else:
-            selected = filter_safetensors_files_by_weight_name(
-                files, is_unused_weight
-            )
-        selected = _converge_streamer_files(files, selected, loader._is_distributed)
+        with _fail_with_peers(distributed):
+            if is_runai_obj_uri(model_uri) or filter_safetensors_files_by_weight_name is None:
+                selected = _select_remote_weight_files(
+                    model_uri, files, is_unused_weight
+                )
+            else:
+                selected = filter_safetensors_files_by_weight_name(
+                    files, is_unused_weight
+                )
+        selected = _converge_streamer_files(files, selected, distributed)
         logger.info(
             "Streaming %d/%d safetensors shards selected by the %s",
             len(selected),
@@ -766,6 +951,7 @@ class VllmAdapter(EngineAdapter):
             model = initialize_model(
                 vllm_config=self.vllm_config,
                 model_config=self.model_config,
+                prefix=self.prefix,
             )
         return LoadResult(value=model, model=model, publishable=result.publishable)
 
@@ -821,6 +1007,8 @@ class VllmAdapter(EngineAdapter):
         self,
         result: LoadResult,
         finalizer_names: tuple[str, ...],
+        *,
+        capture_tensors: bool = True,
     ) -> LoadResult:
         """Run selected model finalizers that vLLM normally calls in load_weights()."""
 
@@ -828,7 +1016,12 @@ class VllmAdapter(EngineAdapter):
             raise RuntimeError("vLLM RDMA post-load processing requires result.model")
 
         finalized_prefixes: list[str] = []
-        with capture_tensor_attrs(self.accelerator_backend):
+        capture = (
+            capture_tensor_attrs(self.accelerator_backend)
+            if capture_tensors
+            else nullcontext()
+        )
+        with capture:
             for name, module in result.model.named_modules():
                 # Some vLLM finalizers are model-level hooks that recursively
                 # transform child layers. If a parent ran one, do not call another
@@ -856,6 +1049,36 @@ class VllmAdapter(EngineAdapter):
                 if module_finalized:
                     finalized_prefixes.append(name)
         return result
+
+    @contextmanager
+    def _defer_model_specific_finalizers(
+        self,
+        result: LoadResult,
+        finalizer_names: tuple[str, ...],
+    ) -> Iterator[None]:
+        """Make selected model finalizers no-ops while post-load processing runs."""
+
+        if result.model is None:
+            raise RuntimeError("vLLM RDMA post-load processing requires result.model")
+
+        deferred: list[tuple[torch.nn.Module, str]] = []
+        try:
+            for name, module in result.model.named_modules():
+                for finalizer_name in finalizer_names:
+                    if not callable(getattr(module, finalizer_name, None)):
+                        continue
+
+                    logger.debug(
+                        "Deferring vLLM model finalizer %s on %s",
+                        finalizer_name,
+                        name or type(module).__name__,
+                    )
+                    module.__dict__[finalizer_name] = lambda: None
+                    deferred.append((module, finalizer_name))
+            yield
+        finally:
+            for module, finalizer_name in deferred:
+                module.__dict__.pop(finalizer_name, None)
 
     def _resolve_target_device(self) -> torch.device:
         load_device = (
@@ -896,9 +1119,12 @@ class VllmAdapter(EngineAdapter):
                 _drop_owned_entries(attr, registry, owned_ids, owned_names)
 
     def _model_streamer_distributed_enabled(self) -> bool:
-        tp_size = getattr(self.vllm_config.parallel_config, "tensor_parallel_size", 1)
+        parallel = self.vllm_config.parallel_config
+        tp_size = getattr(parallel, "tensor_parallel_size", 1)
+        # Prefill context-parallel ranks read the whole checkpoint, as TP ranks do.
+        pcp_size = getattr(parallel, "prefill_context_parallel_size", 1) or 1
         return (
-            tp_size > 1
+            tp_size * pcp_size > 1
             and envs.MX_MS_DISTRIBUTED
         )
 
@@ -985,29 +1211,163 @@ def _get_vllm_device_id(target_device: torch.device) -> int:
     return device_id
 
 
-def build_vllm_load_context(vllm_config, model_config) -> LoadContext:
+def _int_attr(obj: object, name: str, default: int) -> int:
+    value = getattr(obj, name, default)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return default
+    return value
+
+
+def _uses_ray_executor(parallel_config) -> bool:
+    if getattr(parallel_config, "use_ray", False) is True:
+        return True
+    backend = getattr(parallel_config, "distributed_executor_backend", None)
+    return backend == "ray" or (
+        isinstance(backend, type) and getattr(backend, "uses_ray", False) is True
+    )
+
+
+def _get_local_device_count() -> int:
+    try:
+        from vllm.platforms import current_platform
+    except ImportError:
+        current_platform = None
+    if current_platform is not None:
+        device_count = getattr(current_platform, "device_count", None)
+        if callable(device_count):
+            try:
+                count = device_count()
+            except RuntimeError:
+                logger.debug("vllm current_platform.device_count() failed", exc_info=True)
+            else:
+                if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+                    return count
+    if torch.cuda.is_available():
+        count = torch.cuda.device_count()
+        if isinstance(count, int) and count > 0:
+            return count
+    return 0
+
+
+def _get_vllm_node_rank(
+    parallel_config,
+    *,
+    global_rank: int,
+    local_rank: int,
+) -> int:
+    """Resolve the node index for vLLM artifact matching.
+
+    vLLM only populates ``parallel_config.node_rank`` for the ``mp`` executor;
+    under Ray every node sees the default ``0``. Derive the node index from the
+    worker's rank placement (flattened across DP replicas) so each node maps to
+    its own rank slice in ``torch_compile_cache``.
+
+    Assumes uniform, fully allocated nodes (all visible GPUs on each node are
+    used by vLLM). Layouts where a node sees more GPUs than vLLM uses (for
+    example, partial-GPU placement or separate-host DP without restricting
+    ``CUDA_VISIBLE_DEVICES``) are out of scope and may not produce unique node
+    ranks.
+    """
+    configured = _int_attr(parallel_config, "node_rank", 0)
+    if configured != 0 or not _uses_ray_executor(parallel_config):
+        return configured
+
+    dp_size = max(_int_attr(parallel_config, "data_parallel_size", 1), 1)
+    dp_rank = max(_int_attr(parallel_config, "data_parallel_rank", 0), 0)
+    world_size = _int_attr(parallel_config, "world_size", 0)
+    if world_size <= 0:
+        tp_size = max(_int_attr(parallel_config, "tensor_parallel_size", 1), 1)
+        pp_size = max(_int_attr(parallel_config, "pipeline_parallel_size", 1), 1)
+        world_size = tp_size * pp_size
+
+    dp_offset = dp_rank * world_size if dp_size > 1 and world_size > 0 else 0
+    # Standard DP offsets torch.distributed rank by dp_offset; per-DP groups
+    # (e.g. elastic EP) keep global_rank within [0, world_size).
+    if dp_offset > 0 and global_rank < world_size:
+        rank_within_dp = global_rank
+        flat_rank = dp_offset + global_rank
+    else:
+        rank_within_dp = max(global_rank - dp_offset, 0)
+        flat_rank = global_rank
+    node_base_within_dp = max(rank_within_dp - local_rank, 0)
+    node_base = flat_rank - local_rank
+    if node_base <= 0:
+        return 0
+
+    # TODO: Derive node rank from Ray node/placement metadata instead of local
+    # GPU count if nodes where vLLM uses fewer GPUs than are visible need to
+    # be supported.
+    ranks_per_node = _get_local_device_count()
+    # Divide when on the first node of a DP replica (node_base_within_dp == 0,
+    # e.g. multiple DP replicas on one node) or when evenly divisible by
+    # ranks_per_node.
+    if ranks_per_node > 0 and (
+        node_base_within_dp == 0
+        or (
+            node_base_within_dp % ranks_per_node == 0
+            and node_base % ranks_per_node == 0
+        )
+    ):
+        return node_base // ranks_per_node
+    return node_base
+
+
+def _get_vllm_head_addr(parallel_config, *, node_rank: int) -> str | None:
+    """Resolve the engine head address for readiness probes.
+
+    vLLM defaults ``parallel_config.master_addr`` to ``127.0.0.1`` and only
+    updates it for ``mp``. On non-head Ray nodes, ignore that loopback default
+    so readiness falls back to ``data_parallel_master_ip`` or
+    ``LWS_LEADER_ADDRESS`` instead of probing the headless worker's loopback.
+    """
+    master_addr = getattr(parallel_config, "master_addr", None)
+    if not isinstance(master_addr, str):
+        master_addr = None
+    if not _uses_ray_executor(parallel_config) or node_rank == 0:
+        return master_addr
+    if master_addr and not _is_loopback(master_addr):
+        return master_addr
+    dp_master_ip = getattr(parallel_config, "data_parallel_master_ip", None)
+    if isinstance(dp_master_ip, str) and dp_master_ip and not _is_loopback(dp_master_ip):
+        return dp_master_ip
+    return None
+
+
+def build_vllm_load_context(vllm_config, model_config, prefix="") -> LoadContext:
     """Build a LoadContext from vLLM config objects."""
 
     from vllm.distributed import get_world_group
 
     from . import artifacts
 
-    adapter = VllmAdapter(vllm_config, model_config)
+    adapter = VllmAdapter(vllm_config, model_config, prefix)
     global_rank = adapter.get_global_rank()
     worker_rank = adapter.get_worker_rank()
+    identity = adapter.build_identity()
+    checkpoint_identity = type(identity)()
+    checkpoint_identity.CopyFrom(identity)
+    local_rank = int(get_world_group().local_rank)
+    parallel_config = vllm_config.parallel_config
+    node_rank = _get_vllm_node_rank(
+        parallel_config,
+        global_rank=global_rank,
+        local_rank=local_rank,
+    )
+    head_addr = _get_vllm_head_addr(parallel_config, node_rank=node_rank)
     ctx = LoadContext(
         model_config=model_config,
         load_config=vllm_config.load_config,
         target_device=adapter.get_target_device(),
         global_rank=global_rank,
         worker_rank=worker_rank,
-        local_rank=int(get_world_group().local_rank),
+        local_rank=local_rank,
         device_id=adapter.get_device_id(),
-        identity=adapter.build_identity(),
+        identity=identity,
         mx_client=create_metadata_client(worker_rank=worker_rank),
         worker_id=uuid.uuid4().hex[:8],
-        node_rank=int(getattr(vllm_config.parallel_config, "node_rank", 0)),
-        head_addr=getattr(vllm_config.parallel_config, "master_addr", None),
+        checkpoint_identity=checkpoint_identity,
+        node_rank=node_rank,
+        head_addr=head_addr,
         adapter=adapter,
         accelerator_backend=adapter.accelerator_backend,
     )

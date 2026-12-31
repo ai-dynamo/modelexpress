@@ -229,7 +229,6 @@ def test_sglang_mtp_revision_and_loaders():
         assert args[args.index(flag) + 1] == "remote_instance"
 
 
-@pytest.mark.skip(reason="a100b matrix cases temporarily disabled after hardware failure")
 @pytest.mark.parametrize("label,tp,dp,ep", [("DP=2", "1", "2", None), ("EP=2", "2", None, "2")])
 def test_sglang_parallel_matrix(label, tp, dp, ep):
     workflow = documents(".github/workflows/modelexpress-inference-gpu-ci.yml")[0]
@@ -238,12 +237,13 @@ def test_sglang_parallel_matrix(label, tp, dp, ep):
     match = re.search(r"fromJSON\('((?:''|[^'])*)'\)", include)
     partitions = json.loads(match[1].replace("''", "'"))
     case = next(
-        entry for entry in partitions["sglang"]
+        entry for entry in partitions["large"]
         if entry["name"] == f"P2P {label} test (sglang)"
     )
     manifest = documents(case["manifest"])[0]
     pod = manifest["spec"]["template"]["spec"]
-    assert pod["nodeSelector"]["agentpool"] == case["pool"]
+    assert case["placement"] == "multi-node"
+    assert pod["nodeSelector"]["nvidia.com/mig.config"] == "all-disabled"
     container = pod["containers"][0]
     assert container["resources"]["limits"]["nvidia.com/gpu"] == "2"
     args = container["args"]
@@ -257,14 +257,13 @@ def test_sglang_parallel_matrix(label, tp, dp, ep):
     assert case["tp_size"] == tp
 
 
-@pytest.mark.skip(reason="a100b matrix cases temporarily disabled after hardware failure")
 @pytest.mark.parametrize("name", ["P2P MLA model test (sglang TP=2)", "P2P EP=2 test (sglang)"])
 def test_sglang_glm_uses_non_distributed_model_streamer(name):
     workflow = documents(".github/workflows/modelexpress-inference-gpu-ci.yml")[0]
     include = workflow["jobs"]["test"]["strategy"]["matrix"]["include"]
     match = re.search(r"fromJSON\('((?:''|[^'])*)'\)", include)
     partitions = json.loads(match[1].replace("''", "'"))
-    case = next(entry for entry in partitions["sglang"] if entry["name"] == name)
+    case = next(entry for entry in partitions["large"] if entry["name"] == name)
     assert case["model"] == "zai-org/GLM-4.7-Flash"
     container = documents(case["manifest"])[0]["spec"]["template"]["spec"]["containers"][0]
     env = {entry["name"]: entry.get("value") for entry in container["env"]}
@@ -293,6 +292,84 @@ def test_vllm_qwen_graph_batches_fit_scheduler(name):
     assert max(sizes) <= limit <= 16
     assert config["cache_dir"]
     assert "--enforce-eager" not in args
+
+
+@pytest.mark.parametrize("name,service", [
+    ("manifest-azure.yaml", None),
+    ("manifest-azure-fleet.yaml", None),
+    ("manifest-azure-mtp.yaml", None),
+    ("dynamo/manifest-azure-aggregated.yaml", "VllmWorker"),
+    ("dynamo/manifest-azure-disaggregated.yaml", "VllmPrefillWorker"),
+    ("dynamo/manifest-azure-disaggregated.yaml", "VllmDecodeWorker"),
+])
+def test_vllm_p2p_startup_fits_mig_memory(name, service):
+    manifest = documents(f"ci/k8s/client/vllm/{name}")[0]
+    if service:
+        worker = manifest["spec"]["services"][service]
+        args = worker["extraPodSpec"]["mainContainer"]["args"]
+    else:
+        args = manifest["spec"]["template"]["spec"]["containers"][0]["args"]
+
+    # The fleet test observed 7.32 GiB free on a 9.5 GiB MIG slice.
+    utilization = float(args[args.index("--gpu-memory-utilization") + 1])
+    assert 9.5 * utilization <= 7.0
+    assert int(args[args.index("--kv-cache-memory-bytes") + 1]) == 1024**3
+
+
+@pytest.mark.parametrize("framework", ["sgl", "vllm"])
+def test_multi_node_tp_runs_on_full_gpus(framework):
+    # A MIG slice also counts as one nvidia.com/gpu, so the TP pods must select non-MIG nodes.
+    manifest = next(
+        doc for doc in documents(f"ci/k8s/client/{framework}/manifest-azure-multi-node-tp2.yaml")
+        if doc["kind"] == "StatefulSet"
+    )
+    selector = manifest["spec"]["template"]["spec"]["nodeSelector"]
+    assert selector.get("nvidia.com/mig.config") == "all-disabled"
+
+
+def test_vllm_workers_that_can_land_on_mig_slices_leave_startup_headroom():
+    # vLLM exits when free memory is below utilization x total. A100 MIG slices
+    # (9.5 GiB) had as little as 7.58 GiB free at startup, so 0.85 (8.08 GiB) can fail.
+    workers = {}
+    for path in sorted((ROOT / "ci/k8s/client/vllm").rglob("manifest-azure*.yaml")):
+        for index, doc in enumerate(yaml.safe_load_all(path.read_text())):
+            if not doc:
+                continue
+            if doc["kind"] == "DynamoGraphDeployment":
+                for name, service in doc["spec"]["services"].items():
+                    pod = service.get("extraPodSpec") or {}
+                    container = pod.get("mainContainer") or {}
+                    if (container.get("command") or [""])[-1] == "vllm":
+                        workers[f"{path.name}:{name}"] = (pod, container["args"])
+            elif doc["kind"] in {"Job", "Deployment", "StatefulSet"}:
+                pod = doc["spec"]["template"]["spec"]
+                workers[f"{path.name}:{index}"] = (pod, pod["containers"][0]["args"])
+    def requires_full_gpus(pod):
+        if pod.get("nodeSelector", {}).get("nvidia.com/mig.config") == "all-disabled":
+            return True
+        terms = (
+            pod.get("affinity", {}).get("nodeAffinity", {})
+            .get("requiredDuringSchedulingIgnoredDuringExecution", {}).get("nodeSelectorTerms", [])
+        )
+        return bool(terms) and all(
+            any(
+                expression.get("key") == "nvidia.com/mig.config"
+                and expression.get("operator") == "In"
+                and expression.get("values") == ["all-disabled"]
+                for expression in term.get("matchExpressions", [])
+            )
+            for term in terms
+        )
+
+    # Every eligible GPU pool can be a MIG pool, so only an explicit full-GPU requirement exempts a worker.
+    on_mig_pool = {name: args for name, (pod, args) in workers.items() if not requires_full_gpus(pod)}
+    # Guards against a discovery bug: 7 such workers existed when this test was added.
+    assert len(on_mig_pool) >= 7, sorted(on_mig_pool)
+    flag = "--gpu-memory-utilization"
+    for name, args in on_mig_pool.items():
+        utilization = float(args[args.index(flag) + 1]) if flag in args else 0.9
+        assert utilization <= 0.75, name
+        assert "--kv-cache-memory-bytes" in args, name
 
 
 @pytest.mark.parametrize("component", ["VllmPrefillWorker", "VllmDecodeWorker"])

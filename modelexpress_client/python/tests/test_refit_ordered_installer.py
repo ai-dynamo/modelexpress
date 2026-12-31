@@ -158,7 +158,7 @@ def _persistent_installer(monkeypatch, model, *, quantized=False):
     monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
     monkeypatch.setenv("MX_RESHARD_PUBLISH_DIGEST", "0")
     monkeypatch.setattr(
-        transfer_module, "registered_buffer_alloc_scope", lambda _backend: nullcontext()
+        transfer_module, "registered_buffer_alloc_scope", lambda _backend, **_: nullcontext()
     )
     return _cpu_installer(
         model,
@@ -688,3 +688,38 @@ def test_later_foreign_replay_batch_is_rejected_before_its_write(monkeypatch, fo
         installer.install_streaming(PreparedStreamingTensors(lambda: iter(batches), captured.replay_id, {}))
     torch.testing.assert_close(model.a, torch.ones(2))
     torch.testing.assert_close(model.b, torch.zeros(2))
+
+
+@pytest.mark.parametrize("offsets", [(0, 2), (0,), (0, 0), (0, 3), (2, 0)])
+def test_chunked_layerwise_replay_checks_continuity(monkeypatch, offsets):
+    from modelexpress_rl.inference.replay import ReplayChunk
+
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("weight", torch.zeros(4))
+
+        def load_weights(self, weights):
+            for _, value in weights:
+                self.weight.copy_(value)
+
+    model = Model()
+    installer = _persistent_installer(monkeypatch, model)
+    capture, _ = installer.capture([("a", torch.float32, (4,))])
+    (recorded,) = capture.copies
+
+    def batches():
+        for offset in offsets:
+            chunk = torch.arange(offset, offset + 2, dtype=torch.float32)
+            yield SourceReplayBatch(
+                ((ReplayChunk(0, offset), recorded, chunk),), capture.replay_id
+            )
+            chunk.fill_(97)
+
+    prepared = PreparedStreamingTensors(batches, capture.replay_id, {})
+    if offsets == (0, 2):
+        installer.install_streaming(prepared)
+        assert torch.equal(model.weight, torch.arange(4.0))
+    else:
+        with pytest.raises(IncompleteRefit, match="recorded order|before every"):
+            installer.install_streaming(prepared)

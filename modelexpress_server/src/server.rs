@@ -397,7 +397,7 @@ pub async fn run_server(
             .security
             .validate_resolved(mode)
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
-        let client = kube::Client::try_default().await.map_err(|e| {
+        let client = crate::kube_client::connect().await.map_err(|e| {
             error!("ServiceAccount auth enabled but kube client init failed: {e}");
             e
         })?;

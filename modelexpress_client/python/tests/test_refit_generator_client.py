@@ -607,32 +607,27 @@ def test_generator_config_rejects_invalid_source_order():
             ),
             source_order=(WeightSource.TRAINER,),
         )
-    ModelExpressGeneratorConfig(
-        engine_context=context,
-        object_storage=ObjectStorageGeneratorConfig(
-            storage_type=ObjectStorageType.S3,
-            initial_base_version_id="base-a",
-            seed_checkpoint_path="unused-launch",
-            refit_checkpoint_dir="unused-cache",
-        ),
-        source_order=(
-            WeightSource.GENERATOR,
-            WeightSource.OBJECT_STORAGE,
-        ),
+    storage = ObjectStorageGeneratorConfig(
+        storage_type=ObjectStorageType.S3,
+        initial_base_version_id="base-a",
+        seed_checkpoint_path="unused-launch",
+        refit_checkpoint_dir="unused-cache",
     )
-    ModelExpressGeneratorConfig(
-        engine_context=context,
-        object_storage=ObjectStorageGeneratorConfig(
-            storage_type=ObjectStorageType.S3,
-            initial_base_version_id="base-a",
-            seed_checkpoint_path="unused-launch",
-            refit_checkpoint_dir="unused-cache",
-        ),
-        source_order=(
-            WeightSource.OBJECT_STORAGE,
-            WeightSource.GENERATOR,
-        ),
-    )
+    with pytest.raises(ValueError, match="object_storage source_order may contain only"):
+        ModelExpressGeneratorConfig(
+            engine_context=context,
+            object_storage=storage,
+            source_order=(WeightSource.TRAINER, WeightSource.OBJECT_STORAGE),
+        )
+    for order in (
+        (WeightSource.GENERATOR, WeightSource.OBJECT_STORAGE),
+        (WeightSource.OBJECT_STORAGE, WeightSource.GENERATOR),
+    ):
+        ModelExpressGeneratorConfig(
+            engine_context=context,
+            object_storage=storage,
+            source_order=order,
+        )
 
 
 def test_generator_config_reads_source_order_from_env(monkeypatch):
@@ -862,7 +857,7 @@ def test_generator_handles_mesh_change_with_configured_peer_fallback(
                 )
                 return super().prepare(version=version, source=source)
 
-        class Installer:
+        class Installer(EngineInstaller):
             @property
             def capabilities(self) -> EngineCapabilities:
                 return EngineCapabilities(
@@ -1182,9 +1177,7 @@ def test_generator_dispatches_canonical_s3_without_fetching_a_worker_manifest(
         object_storage=True,
     )
     assert generator._runtime.p2p_client is None
-    assert [
-        resolver.kind for resolver in generator._runtime.session._resolvers
-    ] == [WeightSource.OBJECT_STORAGE]
+    assert generator.source_order == (WeightSource.OBJECT_STORAGE,)
 
     try:
         staged = generator.stage_weight(version=WeightVersionRef("version-a"))
@@ -2558,7 +2551,7 @@ def test_generic_streaming_client_preserves_ownership_and_guard_scope(
     import torch
     from modelexpress_rl.refit.reshard.types import RecordedCopy
     from modelexpress_rl.inference.plan import SourceReplayBatch
-    from modelexpress_rl.inference.engines.vllm.installer import _VllmInstaller
+    from modelexpress_rl.inference.engines.vllm.layerwise import _LazyWeightLayerwiseInstaller
 
     server, endpoint, service = _start_server()
     adapter = _Adapter(service)
@@ -2661,7 +2654,7 @@ def test_generic_streaming_client_preserves_ownership_and_guard_scope(
             events.append("release")
             return super().release(prepared)
 
-    class Installer(_VllmInstaller):
+    class Installer(_LazyWeightLayerwiseInstaller):
         def __init__(self):
             super().__init__(
                 model=model,

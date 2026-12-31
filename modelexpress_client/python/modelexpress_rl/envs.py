@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     MX_REFIT_STAGE_RECORD: bool
+    MX_REFIT_VLLM_ENABLE_LOAD_PLAN: bool
     MX_REFIT_PACK_MODULES: bool
     MX_REFIT_PREFETCH_REPLICA_METADATA: bool
     MX_REFIT_DEBUG_VALIDATE_REPLICAS: bool
@@ -45,6 +46,7 @@ if TYPE_CHECKING:
     MX_REFIT_CHECKPOINT_MAX_SIZE_GB: int
     MX_REFIT_CHECKPOINT_DIR: str | None
     MX_REFIT_DELTA_BUCKET_BYTES: int
+    MX_REFIT_CHECKPOINT_LOAD_PLAN: bool
     MX_REFIT_DELTA_SURGICAL: bool
     MX_REFIT_DEBUG_VALIDATE_PLAN: bool
     MX_REFIT_DEBUG_VALIDATE_GENERATOR_LAYOUT: bool
@@ -54,6 +56,11 @@ if TYPE_CHECKING:
     MX_REFIT_FULL_CHECKPOINT_BATCH_BYTES: int
     MX_REFIT_METADATA_PORT: int
     MX_MAX_REPLAY_CHAIN_LENGTH: int
+    MX_REFIT_PREFETCH_S3_WATCH: bool
+    MX_REFIT_PREFETCH_WORKERS: int
+    MX_REFIT_PREFER_PREPARED: bool
+    MX_REFIT_INPLACE: bool
+    MX_REFIT_PREFETCH: bool
     MX_REFIT_FULL_STREAMING: bool
     MX_REFIT_STREAM_WINDOW_LAYERS: int
     MX_REFIT_STAGE_PROCESS: bool
@@ -80,6 +87,10 @@ if TYPE_CHECKING:
 
 
 environment_variables: dict[str, Callable[[], Any]] = {
+    "MX_REFIT_VLLM_ENABLE_LOAD_PLAN": lambda: parse_bool(
+        os.environ.get("MX_REFIT_VLLM_ENABLE_LOAD_PLAN", "1"),
+        "MX_REFIT_VLLM_ENABLE_LOAD_PLAN",
+    ),
     # One JSON stage record per refit. On by default: the timings are already
     # computed, and at INFO they were never captured by a benchmark run.
     "MX_REFIT_STAGE_RECORD": lambda: _env_bool("MX_REFIT_STAGE_RECORD", True),
@@ -269,10 +280,32 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("MX_S3_TCP_KEEPALIVE", "true"),
         "MX_S3_TCP_KEEPALIVE",
     ),
+    # Install materialized checkpoints through the upstream vLLM load plan.
+    "MX_REFIT_CHECKPOINT_LOAD_PLAN": lambda: parse_bool(
+        os.environ.get("MX_REFIT_CHECKPOINT_LOAD_PLAN", "false"),
+        "MX_REFIT_CHECKPOINT_LOAD_PLAN",
+    ),
     # Install a delta by reloading only the modules it changes.
     "MX_REFIT_DELTA_SURGICAL": lambda: parse_bool(
         os.environ.get("MX_REFIT_DELTA_SURGICAL", "false"),
         "MX_REFIT_DELTA_SURGICAL",
+    ),
+    "MX_REFIT_PREFETCH_S3_WATCH": lambda: parse_bool(
+        os.environ.get("MX_REFIT_PREFETCH_S3_WATCH", "false"),
+        "MX_REFIT_PREFETCH_S3_WATCH",
+    ),
+    "MX_REFIT_PREFETCH_WORKERS": lambda: require_positive_int(
+        int(os.environ.get("MX_REFIT_PREFETCH_WORKERS", min(8, os.cpu_count() or 8))),
+        "MX_REFIT_PREFETCH_WORKERS",
+    ),
+    "MX_REFIT_PREFER_PREPARED": lambda: parse_bool(
+        os.environ.get("MX_REFIT_PREFER_PREPARED", "false"), "MX_REFIT_PREFER_PREPARED"
+    ),
+    "MX_REFIT_INPLACE": lambda: parse_bool(
+        os.environ.get("MX_REFIT_INPLACE", "false"), "MX_REFIT_INPLACE"
+    ),
+    "MX_REFIT_PREFETCH": lambda: parse_bool(
+        os.environ.get("MX_REFIT_PREFETCH", "false"), "MX_REFIT_PREFETCH"
     ),
     "MX_REFIT_FULL_STREAMING": lambda: parse_bool(
         os.environ.get("MX_REFIT_FULL_STREAMING", "false"),

@@ -3,16 +3,14 @@
 
 """The vLLM adapter with a stage process, driven as vLLM's worker drives it.
 
-vLLM has no staging step: the trainer pauses generation, then the worker calls
-``start_weight_update``, ``update_weights`` and ``finish_weight_update``. The
-adapter stages and installs inside ``update_weights``. With a stage process the
-download and decode run in that process while the update waits for it. Behind
-the adapter are the real generator client, update session and node checkpoint
-store; the engine installer, object storage and the MX server are stand-ins.
+The worker can stage before the pause or prepare inline during ``update_weights``.
+Both paths use the real generator client, update session and node checkpoint
+store. The engine installer, object storage and the MX server are stand-ins.
 """
 
 import logging
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -120,7 +118,7 @@ class _Rig:
         monkeypatch.setattr(
             engines_module,
             "_create_engine_runtime",
-            lambda _context: EngineRuntime(
+            lambda _context, *, source_order: EngineRuntime(
                 model_name=STORE_KEY, installer=self.installer
             ),
         )
@@ -200,6 +198,21 @@ def vllm(harness, monkeypatch):
     finally:
         for rig in rigs:
             rig.worker.shutdown()
+
+
+@_stage_process_modes
+def test_prepared_version_is_reused_during_update(vllm, harness, stage_process):
+    rig = vllm(stage_process=stage_process)
+    info = rig.engine.update_info_cls(version_id="v1")
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        worker.submit(rig.engine.stage_weights, info).result(timeout=60)
+
+    assert rig.installed() == []
+    assert [version for version, _ in rig.stage_calls] == ["v1"]
+    rig.update("v1")
+    assert rig.installed() == ["v1"]
+    assert len(rig.stage_calls) == 1
+    _wait_until(lambda: not harness.service.leases, "leases to be released")
 
 
 @_stage_process_modes
@@ -291,3 +304,30 @@ def test_init_info_carries_the_stage_process_switch(monkeypatch, stage_process):
     engine.init_transfer_engine(engine.init_info_cls(**init_info))
 
     assert initialize.call_args.args[0].stage_process is stage_process
+
+
+def test_shared_stage_worker_produces_inplace_artifacts(vllm, monkeypatch):
+    from modelexpress_rl.version import WeightVersionRef
+    from modelexpress_rl.inference.staging import StagedDelta
+
+    monkeypatch.setenv("MX_REFIT_INPLACE", "true")
+    monkeypatch.setattr(
+        _Installer,
+        "capabilities",
+        property(
+            lambda self: EngineCapabilities(
+                artifact_types=frozenset({PreparedCheckpointArtifact}),
+                staged_checkpoints=True,
+            )
+        ),
+    )
+    rig = vllm(stage_process=True)
+    handle = rig.client.stage_weight(version=WeightVersionRef("v1"))
+    try:
+        checkpoint = handle._update.prepared.checkpoint
+        assert checkpoint.staging is not None
+        assert checkpoint.staging_base == "v0"
+        assert StagedDelta.base_of(checkpoint.staging) == "v0"
+        assert rig.parent_reads == []
+    finally:
+        handle.release()

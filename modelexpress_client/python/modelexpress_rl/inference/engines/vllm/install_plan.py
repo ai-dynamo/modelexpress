@@ -6,20 +6,35 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass, field
 from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+from uuid import UUID
+from weakref import ref
 
 import torch
-from modelexpress_rl.inference.plan import SourceReplayBatch
-from modelexpress_rl.refit.reshard.types import CaptureResult, IncompleteRefit
-from typing import TYPE_CHECKING
-from weakref import ref
-from uuid import UUID
 
-from modelexpress_rl.refit.reshard.types import _connected_groups
+from modelexpress_rl.inference.plan import SourceReplayBatch
+from modelexpress_rl.inference.replay import ReplayChunk, ReplayCursor, copy_chunk
+from modelexpress_rl.refit.reshard.types import (
+    CaptureResult,
+    IncompleteRefit,
+    _connected_groups,
+    run_epilogue,
+)
 
 if TYPE_CHECKING:
-    from .installer import _ParameterAliases
+    from .layerwise import _ParameterAliases
+
+
+def _tensor_geometry(tensor):
+    return (
+        tuple(tensor.shape),
+        tuple(tensor.stride()),
+        tensor.dtype,
+        tensor.device,
+        tensor.data_ptr(),
+    )
 
 
 @dataclass(frozen=True, eq=False)
@@ -31,6 +46,9 @@ class _EngineRuntimeBindings:
     overlap_tensors: dict
     aliases: _ParameterAliases
     load_aliases: _ParameterAliases
+    # Full names of runtime-only alias slots; see
+    # ``_VllmInstaller._runtime_alias_slots``.
+    runtime_alias_slots: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -199,7 +217,7 @@ class _InstallExecution:
     _bounded: bool = False
     _pending: dict = field(default_factory=dict, init=False)
     _replay_started: dict = field(default_factory=dict, init=False)
-    _replay_next: int = field(default=0, init=False)
+    _cursor: ReplayCursor = field(default_factory=ReplayCursor, init=False)
     tied_input_peak_bytes: int = field(default=0, init=False)
 
     def __post_init__(self):
@@ -216,8 +234,12 @@ class _InstallExecution:
                 f"a post-load hook replaced module {plan.path!r} "
                 "before its parameters were committed"
             )
+        runtime_slots = self._captured.engine.runtime.runtime_alias_slots
         current = {
-            name for name, value in layer._parameters.items() if value is not None
+            name
+            for name, value in layer._parameters.items()
+            if value is not None
+            and (f"{plan.path}.{name}" if plan.path else name) not in runtime_slots
         }
         current.update(
             name
@@ -243,19 +265,20 @@ class _InstallExecution:
             )
         if not batch.writes:
             raise IncompleteRefit("empty source replay batch")
-        for index, recorded, source in batch.writes:
-            if (
-                index != self._replay_next
-                or index >= self._captured.schedule.total_copies
-            ):
-                raise IncompleteRefit("source replay is not in recorded order")
+        for position, recorded, source in batch.writes:
+            index = self._cursor.index
+            complete = self._cursor.advance(
+                position, recorded, source, self._captured.schedule.total_copies
+            )
             owner = self._captured.targets.by_name[recorded.param_name]
             if owner not in self._replay_started:
                 for pending_owner in self._captured.schedule.groups[owner]:
                     if pending_owner not in self._replay_started:
                         self._begin_source_owner(pending_owner)
-            self._copy_source_write(owner, recorded, source)
-            self._replay_next += 1
+            offset = position.offset if isinstance(position, ReplayChunk) else None
+            self._copy_source_write(owner, recorded, source, offset, complete)
+            if not complete:
+                continue
             for ready in self._captured.schedule.ready.get(index, ()):
                 self._finish_source_group(ready)
 
@@ -313,7 +336,7 @@ class _InstallExecution:
                 self._restore_parameter_aliases(aliases)
             self._replay_started.pop(owner)
 
-    def _copy_source_write(self, owner, recorded, source):
+    def _copy_source_write(self, owner, recorded, source, offset=None, complete=True):
         if self._model.get_submodule(owner.path) is not owner.layer:
             raise IncompleteRefit(f"replay owner {owner.path!r} was replaced")
         leaf = recorded.param_name.rpartition(".")[2]
@@ -322,10 +345,10 @@ class _InstallExecution:
             raise IncompleteRefit(
                 f"pending parameter slot {recorded.param_name!r} was replaced"
             )
-        destination = _receive_destination(target, bounded=self._bounded)
+        whole = _receive_destination(target, bounded=self._bounded)
         if target.dtype != recorded.dest_dtype:
             raise IncompleteRefit("recorded destination has no compatible live storage")
-        destination = destination.as_strided(
+        destination = whole.as_strided(
             recorded.dest_shape,
             recorded.dest_stride,
             target.storage_offset() + recorded.dest_offset,
@@ -333,13 +356,23 @@ class _InstallExecution:
         value = source
         for op_name, args, frozen_kwargs in recorded.op_chain:
             value = getattr(value, op_name)(*args, **dict(frozen_kwargs))
-        if tuple(value.shape) != tuple(recorded.dest_shape):
+        if offset is None and tuple(value.shape) != tuple(recorded.dest_shape):
             raise IncompleteRefit("recorded source shape differs from its destination")
         if type(value) is not torch.Tensor:
             raise IncompleteRefit(
                 "weight installation requires an ordinary source tensor"
             )
-        torch.Tensor.copy_(destination, value)
+        if offset is None:
+            torch.Tensor.copy_(destination, value)
+        else:
+            copy_chunk(destination, offset, value)
+        if complete and recorded.epilogue:
+            # Capture admits only an epilogue whose value ``copy_`` broadcasts
+            # to the destination, as the loader's own ``copy_`` did.
+            value = run_epilogue(whole, recorded.epilogue)
+            if type(value) is not torch.Tensor:
+                raise IncompleteRefit("recorded epilogue did not produce a tensor")
+            torch.Tensor.copy_(whole, value)
 
     def _begin_source_owner(self, owner):
         from vllm.model_executor.model_loader.reload.layerwise import LAYERWISE_INFO
@@ -433,12 +466,12 @@ class _InstallExecution:
             info.reset()
 
     def finish(self):
-        if self._bounded and self._replay_next == 0:
+        if self._bounded and self._cursor.index == 0:
             raise IncompleteRefit(
                 "streaming transfer ended before every parameter was installed"
             )
         if (
-            self._replay_next != self._captured.schedule.total_copies
+            self._cursor.index != self._captured.schedule.total_copies
             or self._replay_started
         ):
             raise IncompleteRefit(
