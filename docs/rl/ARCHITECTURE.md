@@ -1010,6 +1010,10 @@ box in temporary device memory outside the receive arena budget and copies it
 into the original destinations when the last piece arrives. vLLM owns loader
 geometry. MX does not run vLLM loaders on LazyWeight placeholders.
 
+MX checks that planned writes cover each direct target's checkpoint data.
+For padded weights, vLLM's `weight_loader_numel` excludes alignment rows.
+Without that metadata, MX requires coverage of the entire tensor.
+
 For bounded direct reload, MX checks that each buffer can hold at least one
 256-byte aligned block and reserves and registers the full aligned buffer
 budget before capture. This can reserve more memory than the largest batch.

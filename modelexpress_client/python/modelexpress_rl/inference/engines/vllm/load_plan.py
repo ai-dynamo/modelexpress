@@ -321,7 +321,10 @@ class _LoadPlanDirectInstaller(_VllmInstaller):
         for name, written in target_bytes.items():
             if name not in targets:
                 raise IncompleteRefit(f"unknown direct load target: {name}")
-            expected = targets[name].nbytes
+            target = targets[name]
+            # vLLM excludes alignment padding from the checkpoint element count.
+            numel = getattr(target, "weight_loader_numel", target.numel())
+            expected = numel * target.element_size()
             if written != expected:
                 raise IncompleteRefit(
                     f"incomplete direct load for {name}: planned {written} of {expected} bytes"
