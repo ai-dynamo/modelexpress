@@ -1013,12 +1013,15 @@ when the loaded NIXL wheel is older or its version cannot be verified; upgrade
 the CUDA-matching NIXL wheel to enable this path. Fixed-port automatic
 receivers keep their existing version requirements.
 
-This release enables `adaptive` for SGLang and vLLM main-model first loads with
-CUDA and direct worker discovery. Adapters must explicitly opt in; TRT-LLM
-skips P2P under `adaptive` and uses storage loading.
+SGLang and vLLM support `adaptive` for initial main and compatible draft loads
+with CUDA and direct worker discovery. SGLang drafts use their own source
+identity and `MX_DRAFT_PORT_OFFSET`. vLLM drafts use temporary receivers for
+both strategies and publish through the main agent. A separate-checkpoint
+vLLM draft also requires `MX_ENABLE_SEPARATE_DRAFT_P2P=1`. TRT-LLM uses storage
+loading under `adaptive`.
 With `MX_NIXL_BACKEND=LIBFABRIC`, the target retains P2P through
 LIBFABRIC, restricted to the domain when configured, and skips the UCX-only TCP
-strategy. If no eligible source succeeds, it continues to storage loading. Draft, reload, and Service discovery
+strategy. If no eligible source succeeds, it continues to storage loading. Reload and Service discovery
 skip P2P under `adaptive` and retain storage loading. SGLang `transfer_engine`
 skips peer transfer. Remote JIT cache fetching is deferred under `adaptive`;
 the engine compiles locally.

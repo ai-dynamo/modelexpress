@@ -20,7 +20,7 @@ from modelexpress.adapter import EngineAdapter, StrategyFailed, StrategyRecovery
 from modelexpress.load_strategy import _strategy_phases
 from modelexpress.load_strategy.context import LoadResult
 from modelexpress.nixl_transfer import NixlTransferManager
-from modelexpress.types import TensorDescriptor
+from modelexpress.types import ManifestMismatchError, TensorDescriptor
 
 
 # ---------------------------------------------------------------------------
@@ -1950,7 +1950,7 @@ class TestMtpDrafterSecondLoad:
         ] == ["mx_draft::eagle-hash::model.layers.0.w"]
 
         draft_ctx.tensors["mx_draft::model.layers.1.w"] = MagicMock()
-        with pytest.raises(RuntimeError, match="lacks 1 of 2 draft tensors"):
+        with pytest.raises(ManifestMismatchError, match="lacks 1 of 2 draft tensors"):
             RdmaStrategy._scope_source_tensors(draft_ctx, manifest)
 
     def test_mtp_draft_rejects_separate_draft_manifest(self):

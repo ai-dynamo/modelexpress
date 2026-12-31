@@ -126,9 +126,8 @@ class LoadContext:
     # False still lets this load receive weights over P2P but keeps it from
     # being advertised as a source: publish_metadata() becomes a no-op.
     serve_p2p_source: bool = True
-    # Legacy shared draft only: the main load's initialized NIXL manager. The
-    # draft registers into it instead of binding MX_METADATA_PORT + device_id
-    # a second time.
+    # Shared drafts register their finalized tensors on the main agent
+    # after releasing the temporary receiver.
     shared_nixl_manager: NixlTransferManager | None = None
     # Set only after the draft's descriptors have extended the main publication.
     draft_published: bool = False
