@@ -1427,6 +1427,8 @@ Target fails with `Remote access error on mlx5_X:1/IB`. Common causes: source cr
 
 Some models keep parameters in pinned host memory, such as the DeepSeek V4.1 Engram tables.
 
+During vLLM RDMA target preparation, ModelExpress asks the dummy loader to zero-fill already allocated CPU FP8 weights on PyTorch and vLLM vocabulary embeddings. It skips output heads and preserves model-provided dummy values. The override ends when the loader returns or raises. The receiver still requires the source manifest to cover every registered destination tensor.
+
 The vLLM and SGLang adapters discover these parameters (`EngineAdapter.discovers_host_parameters()`). On the NIXL transport they move as NIXL DRAM next to the GPU weights. SGLang's `transfer_engine` transport registers them with Mooncake, which, at the time of writing, detects host memory itself. Host buffers are not collected.
 
 A guard in `register_tensors()` keeps a target from serving initial values for parameters that discovery does not collect. It skips NIXL registration when the model has a non-empty parameter that is:
