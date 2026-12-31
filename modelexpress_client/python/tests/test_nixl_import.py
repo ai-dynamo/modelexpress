@@ -55,6 +55,72 @@ def test_load_nixl_api_falls_back_to_meta_package(monkeypatch) -> None:
     assert load_nixl_api() is api
 
 
+def _meta_package_error(wheel: str) -> ImportError:
+    error = ImportError(f"{wheel} is not installed")
+    error.__cause__ = ModuleNotFoundError(f"No module named {wheel}", name=wheel)
+    return error
+
+
+@pytest.mark.parametrize("selected", ["nixl_cu13", "nixl_cu14"])
+def test_load_nixl_api_uses_installed_wheel_without_cuda(monkeypatch, selected) -> None:
+    monkeypatch.setattr(torch.version, "cuda", None)
+    api = ModuleType("nixl_cu12._api")
+
+    def import_module(name: str) -> ModuleType:
+        if name == "nixl._api":
+            raise _meta_package_error(selected)
+        if name == api.__name__:
+            return api
+        raise ModuleNotFoundError(name, name=name.split(".")[0])
+
+    monkeypatch.setattr(importlib, "import_module", import_module)
+
+    assert load_nixl_api() is api
+
+
+@pytest.mark.parametrize("cuda", [None, "12.9"])
+def test_load_nixl_api_reraises_missing_wheel(monkeypatch, cuda) -> None:
+    monkeypatch.setattr(torch.version, "cuda", cuda)
+    error = _meta_package_error("nixl_cu13")
+
+    def import_module(name: str) -> ModuleType:
+        if name == "nixl._api":
+            raise error
+        raise ModuleNotFoundError(name, name=name.split(".")[0])
+
+    monkeypatch.setattr(importlib, "import_module", import_module)
+
+    with pytest.raises(ImportError) as exc_info:
+        load_nixl_api()
+    assert exc_info.value is error
+
+
+@pytest.mark.parametrize(
+    "cause",
+    [
+        ModuleNotFoundError("No module named nixl_cu13._api", name="nixl_cu13._api"),
+        ModuleNotFoundError("No module named libfoo", name="libfoo"),
+        ImportError("broken native dependency", name="nixl_cu13"),
+    ],
+)
+def test_load_nixl_api_reraises_broken_wheel(monkeypatch, cause) -> None:
+    monkeypatch.setattr(torch.version, "cuda", None)
+    error = ImportError("cannot load NIXL")
+    error.__cause__ = cause
+    attempted = []
+
+    def import_module(name: str) -> ModuleType:
+        attempted.append(name)
+        raise error
+
+    monkeypatch.setattr(importlib, "import_module", import_module)
+
+    with pytest.raises(ImportError) as exc_info:
+        load_nixl_api()
+    assert exc_info.value is error
+    assert attempted == ["nixl._api"]
+
+
 def test_load_nixl_api_reraises_internal_import_error(monkeypatch) -> None:
     def import_module(name: str) -> ModuleType:
         raise ImportError(f"{name} has a broken native dependency")

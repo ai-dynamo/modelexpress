@@ -1058,13 +1058,23 @@ class NixlTransferManager:
             CUDA allocations.
 
         Raises:
-            RuntimeError: a tensor runs past the allocation containing its
-                start address, so no single registration could cover it.
+            RuntimeError: the CUDA bindings are not installed, or a tensor runs
+                past the allocation containing its start address, so no single
+                registration could cover it.
         """
         if not descriptors:
             return []
 
-        from cuda.bindings import driver as cuda_driver
+        try:
+            from cuda.bindings import driver as cuda_driver
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"cuda", "cuda.bindings"}:
+                raise
+            raise RuntimeError(
+                "Pool registration needs the CUDA bindings. Install cuda-python, "
+                "or set MX_POOL_REG=0 for per-tensor registration if no tensor "
+                "spans multiple CUDA allocations."
+            ) from exc
 
         seen: dict[int, int] = {}  # alloc_base -> alloc_size
 
