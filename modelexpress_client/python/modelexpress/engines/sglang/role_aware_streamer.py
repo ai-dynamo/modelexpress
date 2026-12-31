@@ -30,8 +30,8 @@ class RoleAwareModelStreamerLoader(RunaiModelStreamerLoader):
         self._mx_role = role
         self._mx_rank = rank
 
-    def _prepare_weights(self, source_uri, revision):
-        folder, files = super()._prepare_weights(source_uri, revision)
+    def _prepare_weights(self, source_uri, revision, *args, **kwargs):
+        folder, files = super()._prepare_weights(source_uri, revision, *args, **kwargs)
         if source_uri != self._mx_model_uri:
             return folder, files
         selected = select_role_shards(
