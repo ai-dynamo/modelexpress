@@ -31,6 +31,7 @@ from typing import Any
 
 import numpy as np
 import torch
+from modelexpress.accelerators import accelerator_backend_for
 from modelexpress.gds_loader import SAFETENSORS_DTYPE_MAP
 from torch.multiprocessing.reductions import StorageWeakRef
 
@@ -140,8 +141,8 @@ def xor_into(target: torch.Tensor, value: torch.Tensor) -> None:
 
 
 def _synchronize(device: torch.device) -> None:
-    if device.type == "cuda":
-        torch.cuda.synchronize(device)
+    if device.type != "cpu":
+        accelerator_backend_for(device).synchronize(device.index)
 
 
 def layer_key(name: str) -> int | None:
