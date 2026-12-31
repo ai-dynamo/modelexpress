@@ -434,15 +434,33 @@ def test_failed_reload_lifecycle_fences_model(planned_engine, monkeypatch, phase
         _ = installer.capabilities
 
 
+def _pad_qkv(model):
+    model.qkv.weight_loader_numel = model.qkv.numel()
+    model.qkv.data = torch.zeros(16, 4)
+
+
+def test_direct_plan_excludes_declared_padding(planned_engine):
+    installer, model, _ = planned_engine
+    _pad_qkv(model)
+    sources = source_values()
+    apply_values(installer, sources)
+
+    torch.testing.assert_close(model.qkv[:12], sources["stack"][:, 4:8].reshape(12, 4))
+    assert not model.qkv[12:].count_nonzero()
+
+
 @pytest.mark.parametrize("missing", ["q", "k", "v"])
-def test_direct_plan_rejects_incomplete_fused_target(planned_engine, missing):
+@pytest.mark.parametrize("padded", [False, True])
+def test_direct_plan_rejects_incomplete_fused_target(planned_engine, missing, padded):
     installer, model, events = planned_engine
+    if padded:
+        _pad_qkv(model)
     installer._convert_native_to_hf = None
     sources = source_values()
     sources.update(zip(("q", "k", "v"), sources.pop("stack").unbind()))
     del sources[missing]
 
-    with pytest.raises(RuntimeError, match="incomplete.*qkv"):
+    with pytest.raises(RuntimeError, match="incomplete.*qkv: planned 128 of 192 bytes"):
         apply_values(installer, sources)
     assert events == ["start", "plan"]
     assert not model.loaded
