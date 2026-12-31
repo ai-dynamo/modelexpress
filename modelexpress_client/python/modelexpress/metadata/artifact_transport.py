@@ -35,6 +35,7 @@ class ArtifactInstallStatus(Enum):
     ATTEMPTED = "attempted"
     MISS = "miss"
     INSTALLED = "installed"
+    FAILED = "failed"
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,7 @@ class ArtifactInstallState:
     transport: str | None = None
     owner_pid: int | None = None
     owner_starttime: str | None = None
+    error: str | None = None
 
 
 class ArtifactInstallDisposition(Enum):
@@ -115,3 +117,12 @@ class ArtifactCacheStale(ArtifactCacheMiss):
 
 class ArtifactTransportUnavailable(RuntimeError):
     """The transport cannot currently serve or publish the artifact."""
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        reason: str = "transport_error",
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason

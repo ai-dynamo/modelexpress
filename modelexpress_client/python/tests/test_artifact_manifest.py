@@ -342,16 +342,23 @@ def test_artifact_chunk_manager_close_deregisters_buffers(tmp_path):
     fake_nixl = _FakeNixlManager()
     manager = NixlArtifactChunkManager(fake_nixl, max_buffers=2)
 
-    lease_id, _, _ = manager.prepare(
+    first_lease, _, _ = manager.prepare(
         manifest,
         "artifact-1",
         manifest.chunks[0],
     )
-    manager.release(lease_id)
+    assert fake_nixl.registered_sizes == [3]
+    second_lease, _, _ = manager.prepare(
+        manifest,
+        "artifact-1",
+        manifest.chunks[1],
+    )
+    assert fake_nixl.registered_sizes == [3, 3]
+    manager.release(first_lease)
+    manager.release(second_lease)
     manager.close()
     manager.close()
 
-    assert fake_nixl.registered_sizes == [3, 3]
     assert fake_nixl.deregistered_count == 2
 
 
