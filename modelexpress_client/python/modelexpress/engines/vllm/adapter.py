@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import copy
-from contextlib import nullcontext, suppress
+from contextlib import ExitStack, nullcontext, suppress
 import gc
 import inspect
 import json
@@ -723,6 +723,10 @@ class VllmAdapter(EngineAdapter):
         if result.model is None:
             raise RuntimeError("vLLM RDMA target preparation requires result.model")
 
+        from vllm.model_executor.layers.vocab_parallel_embedding import (
+            ParallelLMHead,
+            VocabParallelEmbedding,
+        )
         from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 
         dummy_config = copy.copy(self.load_config)
@@ -736,7 +740,27 @@ class VllmAdapter(EngineAdapter):
         # carry. Rebind rather than mutate: the shared dict is still used by the
         # streamer fallback path.
         _set_load_config_extra_config(dummy_config, {})
-        DummyModelLoader(dummy_config).load_weights(result.model, self.model_config)
+
+        # The peer overwrites these tables. Avoid generating random FP8 values
+        # on the CPU, but leave vLLM's scale and layer finalization paths intact.
+        with ExitStack() as cleanup:
+            for module in result.model.modules():
+                if not isinstance(module, (torch.nn.Embedding, VocabParallelEmbedding)):
+                    continue
+                # vLLM's output head also derives from VocabParallelEmbedding.
+                if isinstance(module, ParallelLMHead):
+                    continue
+                weight = getattr(module, "weight", None)
+                if (
+                    isinstance(weight, torch.nn.Parameter)
+                    and weight.device.type == "cpu"
+                    and weight.ndim == 2
+                    and weight.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+                    and not hasattr(weight, "dummy_weight_value")
+                ):
+                    weight.dummy_weight_value = 0.0
+                    cleanup.callback(delattr, weight, "dummy_weight_value")
+            DummyModelLoader(dummy_config).load_weights(result.model, self.model_config)
         return result
 
     def before_rdma_receive(self, result: LoadResult) -> LoadResult:
