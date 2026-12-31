@@ -1928,22 +1928,26 @@ class NixlTransferManager:
                     "Failed to release completed model READ source lease", exc_info=True,
                 )
 
-    def shutdown(self) -> None:
+    def shutdown(self, *, strict: bool = False) -> None:
         """Disconnect remote agents before releasing local NIXL resources."""
         self._cleanup_weight_read()
-        if self._atexit_registered:
-            atexit.unregister(self._shutdown_at_exit)
-            self._atexit_registered = False
         disconnected = self.disconnect_remote_agents()
         if self._agent is not None:
-            for registered in reversed(self._registered_memory):
+            while self._registered_memory:
                 try:
-                    self._agent.deregister_memory(registered)
+                    self._agent.deregister_memory(self._registered_memory[-1])
                 except Exception:
+                    if strict:
+                        # Keep the registration and receiver alive for retry.
+                        raise
                     logger.warning(
                         "Failed to deregister NIXL memory during shutdown",
                         exc_info=True,
                     )
+                self._registered_memory.pop()
+        if self._atexit_registered:
+            atexit.unregister(self._shutdown_at_exit)
+            self._atexit_registered = False
         self._registered_memory = []
         self._base_registration_ranges = []
         self._appended_registrations = {}

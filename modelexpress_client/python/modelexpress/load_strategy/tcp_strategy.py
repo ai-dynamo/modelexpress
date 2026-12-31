@@ -5,9 +5,7 @@
 
 from .. import envs
 from ..adapter import StrategyFailed
-from ..nixl_transfer import is_nixl_available
 from ..topology import adaptive_enabled
-from .base import register_tensors
 from .context import LoadContext, LoadResult, P2PFailure
 from .nixl_p2p_strategy import NixlP2PStrategy
 
@@ -24,7 +22,6 @@ class TcpStrategy(NixlP2PStrategy):
             adaptive_enabled()
             and envs.MX_NIXL_BACKEND == "UCX"
             and super().is_available(ctx)
-            and is_nixl_available(ephemeral_listener=True)
         )
 
     def prepare(self, result: LoadResult, ctx: LoadContext) -> None:
@@ -33,9 +30,3 @@ class TcpStrategy(NixlP2PStrategy):
                 "P2P model preparation, discovery or processing failed; use a storage loader",
                 mutated=False,
             )
-
-    def finalize(self, result: LoadResult, ctx: LoadContext) -> None:
-        """Hand TCP-received weights to the normal publication agent."""
-        self.rollback(ctx)
-        if result.model_for_publish is not None:
-            register_tensors(result, ctx)

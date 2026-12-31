@@ -149,6 +149,9 @@ class NixlP2PStrategy(LoadStrategy):
     requires = (EngineAdapter.discover_tensors,)
     requires_tensor_read_lease = False
 
+    def _uses_temporary_receiver(self, ctx: LoadContext) -> bool:
+        return self.channel == "tcp" or _is_shared_draft_pass(ctx)
+
     def _state(self, ctx: LoadContext) -> P2PState:
         if ctx.p2p_state is None:
             ctx.p2p_state = P2PState(resolve_policy())
@@ -182,7 +185,11 @@ class NixlP2PStrategy(LoadStrategy):
         """
 
     def finalize(self, result: LoadResult, ctx: LoadContext) -> None:
-        """Already finalized inside the candidate loop; do not process twice."""
+        """Hand finalized weights from a temporary receiver to the serving agent."""
+        if self._uses_temporary_receiver(ctx):
+            self.rollback(ctx)
+            if result.model_for_publish is not None:
+                register_tensors(result, ctx)
 
     def abort(self, result: LoadResult, ctx: LoadContext) -> None:
         """Nothing to undo: prepare() starts no engine state, and rollback()
@@ -192,12 +199,13 @@ class NixlP2PStrategy(LoadStrategy):
         """Clean up NIXL state from a failed RDMA target attempt."""
         try:
             if ctx.nixl_manager is not None:
-                if _is_shared_draft_pass(ctx) and ctx.nixl_manager is ctx.shared_nixl_manager:
-                    # The agent belongs to the main load, which keeps serving from
-                    # it. Release only the draft's own registrations.
+                if not _is_shared_draft_pass(ctx):
+                    ctx.nixl_manager.shutdown()
+                elif ctx.nixl_manager is ctx.shared_nixl_manager:
+                    # A peer rank may fail after the draft joined the main publication.
                     ctx.nixl_manager.deregister_tensors(ctx.tensors)
                 else:
-                    ctx.nixl_manager.shutdown()
+                    ctx.nixl_manager.shutdown(strict=True)
         except Exception as error:
             raise StrategyRecoveryError(
                 f"Failed to release NIXL receiver: {error}"
@@ -219,7 +227,7 @@ class NixlP2PStrategy(LoadStrategy):
                 return False
         if not ctx.p2p_enabled or getattr(ctx, "skip_rdma", False) is True:
             return False
-        if not is_nixl_available():
+        if not is_nixl_available(ephemeral_listener=self._uses_temporary_receiver(ctx)):
             return False
 
         if not ctx.accelerator_backend.supports_rdma_p2p():
@@ -391,9 +399,10 @@ class NixlP2PStrategy(LoadStrategy):
                     ) from cleanup_error
                 # A reload target is the engine's live model; the next
                 # candidate overwrites it in place, see execute_load_strategies.
+                if e.mutated:
+                    clear_exception_tracebacks(e)
                 if e.mutated and not ctx.is_reload:
                     try:
-                        clear_exception_tracebacks(e)
                         reinitialized = ctx.adapter.reinit_for_retry(result)
                         # LoadResult is the stable envelope shared with the
                         # outer strategy chain. Some adapters return a new
@@ -860,16 +869,13 @@ class NixlP2PStrategy(LoadStrategy):
                     ]
                 ctx.adapter.prepare_rdma_target_from_manifest(result, adapter_tensors)
             state = self._state(ctx)
-            if adaptive_enabled() and ctx.nixl_manager is None:
+            if self._uses_temporary_receiver(ctx) and ctx.nixl_manager is None:
                 state.last_failure = P2PFailure.CHANNEL
                 ctx.nixl_manager = _init_nixl_manager(
                     ctx.global_rank,
                     ctx.device_id,
                     self.channel,
-                    listen_port=(
-                        0 if self.channel == "tcp"
-                        else envs.MX_METADATA_PORT + ctx.device_id
-                    ),
+                    listen_port=0,
                     accelerator_backend=ctx.accelerator_backend,
                     ucx_mode=self.channel,
                 )
@@ -977,8 +983,6 @@ class NixlP2PStrategy(LoadStrategy):
                             timeout_seconds=_transfer_timeout_seconds(),
                             remote_agent_name=remote_agent_name,
                             require_exact_match=require_exact_match,
-                            # The shared agent's catalog also holds the main
-                            # load's tensors; match only the draft's.
                             destination_tensors=(
                                 ctx.tensors if _is_shared_draft_pass(ctx) else None
                             ),
