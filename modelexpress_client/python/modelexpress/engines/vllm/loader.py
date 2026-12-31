@@ -85,6 +85,15 @@ _draft_publication_gates: dict[int, DraftPublicationGate] = {}
 _sleep_hook_guard_warned = False
 
 
+def _registered_loader_cls(load_format) -> type | None:
+    """The loader class vLLM registered for `load_format`, or None."""
+    import vllm.model_executor.model_loader as model_loader
+
+    registry = getattr(model_loader, "_LOAD_FORMAT_TO_MODEL_LOADER", None)
+    registered = registry.get(load_format) if isinstance(registry, dict) else None
+    return registered if isinstance(registered, type) else None
+
+
 def _sleep_hook_gap(load_format) -> str | None:
     """Why vLLM's worker will not call this loader's sleep hooks, or None if it will.
 
@@ -93,30 +102,32 @@ def _sleep_hook_gap(load_format) -> str | None:
     on the loader bound to the model. Before it, MX's overrides are dead code.
     Probed by capability rather than version so nightlies and backports count.
 
-    Binding happens in BaseModelLoader.load_model or in vLLM's in-tree
-    ModelExpressModelLoader wrapper, which also forwards the hooks to MX.
-    MxModelLoader overrides load_model and does not bind itself, so a load
-    format MX registered as a plugin (mapped straight to MxModelLoader) never
-    gets the hooks called, even on a vLLM that has them.
+    The worker finds the loader through the binding BaseModelLoader.load_model
+    records. vLLM's in-tree ModelExpressModelLoader wrapper binds itself and
+    forwards the hooks to MX. MxModelLoader overrides load_model and binds
+    itself through the same API, so a load format MX registered as a plugin
+    (mapped straight to MxModelLoader) gets the hooks too, as long as vLLM
+    exposes that binding API.
     """
     if "on_sleep" not in vars(BaseModelLoader):
         return (
             "the installed vLLM does not call model loader sleep hooks "
             "(needs a vLLM release containing vllm-project/vllm#57011)"
         )
-    import vllm.model_executor.model_loader as model_loader
-
-    registry = getattr(model_loader, "_LOAD_FORMAT_TO_MODEL_LOADER", None)
-    registered = registry.get(load_format) if isinstance(registry, dict) else None
-    if (
-        not isinstance(registered, type)
-        or issubclass(registered, MxModelLoader)
-        or "on_sleep" not in vars(registered)
-    ):
+    registered = _registered_loader_cls(load_format)
+    if registered is not None and issubclass(registered, MxModelLoader):
+        if _vllm_bind_model_loader() is not None:
+            return None
+        return (
+            f"load format {load_format!r} is served by MxModelLoader directly "
+            "and the installed vLLM has no bind_model_loader to register it "
+            "for the hooks"
+        )
+    if registered is None or "on_sleep" not in vars(registered):
         return (
             f"load format {load_format!r} is not served by vLLM's in-tree "
-            "ModelExpress loader, the only path that forwards sleep hooks to MX "
-            "(use --load-format modelexpress)"
+            "ModelExpress loader or by MxModelLoader, the loaders that receive "
+            "the sleep hooks"
         )
     return None
 
@@ -145,8 +156,7 @@ def _guard_sleep_without_hooks(load_config, model_config, ctx: LoadContext) -> N
             "unmapped, crashing peers that read it, so this engine will NOT "
             "serve as a ModelExpress P2P source; it can still load weights from "
             "peers. To serve, upgrade vLLM to a release containing "
-            "vllm-project/vllm#57011 and load with --load-format modelexpress, "
-            "or disable sleep mode."
+            "vllm-project/vllm#57011, or disable sleep mode."
         )
 
 
@@ -229,6 +239,31 @@ def get_model_loader(device_id: int) -> MxModelLoader | None:
     return _loader_registry.get(device_id)
 
 
+def _vllm_bind_model_loader():
+    """vLLM's `bind_model_loader`, or None on a vLLM without it."""
+    try:
+        from vllm.model_executor.model_loader.base_loader import bind_model_loader
+    except ImportError:
+        return None
+    return bind_model_loader
+
+
+def _bind_model_loader(model: nn.Module, loader: BaseModelLoader) -> None:
+    """Record `loader` as the loader that loaded `model`, as vLLM's
+    BaseModelLoader.load_model does (vllm-project/vllm#57011).
+
+    Worker.sleep()/wake_up()/reload_weights() find the loader through this
+    binding and call its on_sleep/on_wake_up/reload_model. MxModelLoader
+    overrides load_model, so without this a plugin-registered load format
+    ("mx") never has the hooks called. vLLM's in-tree
+    "modelexpress" wrapper binds itself over this entry, which is harmless.
+    Older vLLM has no binding API and no hook callers: nothing to do.
+    """
+    bind_model_loader = _vllm_bind_model_loader()
+    if bind_model_loader is not None:
+        bind_model_loader(model, loader)
+
+
 class MxModelLoader(BaseModelLoader):
     """
     Auto-detecting model loader for ModelExpress.
@@ -251,6 +286,10 @@ class MxModelLoader(BaseModelLoader):
         # Set by on_sleep(), consulted by on_wake_up(): wake_up(tags) doesn't
         # carry the preceding sleep's level, so this loader remembers it.
         self._last_sleep_level: int | None = None
+        # model_config.model of the last successful main load. vLLM's
+        # reload_weights(weights_path=...) rewrites model_config in place, so
+        # this is a snapshot of the string, not a reference to the config.
+        self._loaded_model: str | None = None
 
     def load_model(
         self,
@@ -264,7 +303,9 @@ class MxModelLoader(BaseModelLoader):
         a model subtree. ModelExpress does not interpret it; it is passed through
         to vLLM's initialize_model().
         """
-        return self._load_or_reload_model(vllm_config, model_config, prefix)
+        model = self._load_or_reload_model(vllm_config, model_config, prefix)
+        _bind_model_loader(model, self)
+        return model
 
     def reload_model(
         self,
@@ -296,18 +337,58 @@ class MxModelLoader(BaseModelLoader):
         catalog naming every target tensor and a reachable peer; otherwise the
         reload comes from storage. After a level-2 sleep, map the weight storage
         back before calling.
+
+        `is_checkpoint_format` is vLLM's keyword (BaseModelLoader.reload_model,
+        passed by reload_weights()). MX always reloads from its own sources, in
+        checkpoint format, so only True is accepted; False raises ValueError
+        before anything is touched.
+
+        With MX_MODEL_URI set, a storage reload streams that URI whatever
+        `model_config.model` says, so a reload that names another checkpoint
+        than the one this loader loaded (reload_weights(weights_path=...))
+        raises ValueError instead of streaming the old one under the new name.
+
+        A speculative draft is not reloaded by vLLM, and the reloaded catalog
+        holds only the target's tensors: the republished source does not wait
+        for a draft pass, and peers do not get the draft from this source after
+        a reload.
+
+        When the load format is registered to MxModelLoader (or a subclass),
+        this loader binds itself to `model`, so the worker's next sleep() calls
+        the hooks of the loader that published the source, even if another
+        loader loaded `model`.
         """
         if not is_checkpoint_format:
             raise ValueError(
-                "MxModelLoader.reload_model does not support is_checkpoint_format=False"
+                "ModelExpress reloads weights from its own sources and does not "
+                "support is_checkpoint_format=False"
+            )
+        model_uri = envs.MX_MODEL_URI
+        requested = getattr(model_config, "model", None)
+        if (
+            model_uri
+            and isinstance(self._loaded_model, str)
+            and requested != self._loaded_model
+        ):
+            raise ValueError(
+                f"MX_MODEL_URI is set ({model_uri!r}), so a reload streams that "
+                f"URI; it cannot reload {requested!r} in place of "
+                f"{self._loaded_model!r}"
             )
         if envs.MX_P2P_COLD_START:
             raise RuntimeError("MX cold start does not support model reload")
         if self._last_sleep_level is None:
             self._stop_serving()
-        return self._load_or_reload_model(
+        model = self._load_or_reload_model(
             vllm_config, model_config, prefix, model, restore
         )
+        registered = _registered_loader_cls(
+            getattr(self.load_config, "load_format", None)
+        )
+        if registered is not None and issubclass(registered, MxModelLoader):
+            # Rebind even over another MxModelLoader: this instance published.
+            _bind_model_loader(model, self)
+        return model
 
     def _load_or_reload_model(
         self,
@@ -397,7 +478,12 @@ class MxModelLoader(BaseModelLoader):
             # The engine is not healthy until the draft has loaded too, so this
             # already keeps the main publication hidden until then.
             ctx.source_ready_fn = lambda: _vllm_health_ready(ctx)
-        elif ctx.p2p_role == "main" and _expects_draft_pass(vllm_config, ctx):
+        elif (
+            ctx.p2p_role == "main"
+            and not ctx.is_reload
+            and _expects_draft_pass(vllm_config, ctx)
+        ):
+            # vLLM's reload_weights() reloads only the target: no draft pass follows.
             main_gate = DraftPublicationGate()
             _draft_publication_gates[ctx.device_id] = main_gate
             ctx.source_ready_fn = main_gate.is_open
@@ -425,6 +511,10 @@ class MxModelLoader(BaseModelLoader):
             main_gate_pending = _draft_publication_gates.get(ctx.device_id)
             if ctx.p2p_role == "main" and main_gate_pending is not None:
                 main_gate_pending.arm()
+
+        if ctx.p2p_role == "main":
+            loaded = getattr(model_config, "model", None)
+            self._loaded_model = loaded if isinstance(loaded, str) else None
 
         total_time = time.perf_counter() - load_start
         logger.info(
