@@ -164,7 +164,13 @@ Use a central backend for mixed revisions, live updates, or per-worker addressab
 | NIXL_LOG_LEVEL | runtime default | NIXL logging level |
 | UCX_LOG_LEVEL | runtime default | UCX logging level |
 
-MX_POOL_REG and MX_VMM_ARENA are alternative registration optimizations. Pool registration is on unless MX_POOL_REG=0 or MX_VMM_ARENA=1 is set without MX_POOL_REG; qualify the chosen combination on the exact GPU, driver, NIXL, and UCX stack. Pool registration registers the CUDA allocation containing each tensor; a tensor spanning several mappings (PyTorch expandable segments, a VA reservation) is rejected at registration and the worker continues without P2P serving. Serving such a tensor needs its own allocation and registration design; MX_POOL_REG=0 does not support it. The older `MX_VMM_ARENA_BYTES` and `MX_VMM_ARENA_CHUNK_BYTES` settings are ignored apart from a deprecation warning.
+Pool registration is on by default. Set `MX_POOL_REG=0` to turn it off. If you use the VMM arena (`MX_VMM_ARENA=1`), pool registration is off unless you explicitly set `MX_POOL_REG=1`. Test your settings with the GPU, driver, NIXL, and UCX versions you plan to deploy.
+
+Pool registration requires the CUDA bindings. If your PyTorch build does not install them, see [`MX_POOL_REG` in the deployment guide](DEPLOYMENT.md#p2p-environment-variables).
+
+Pool registration uses the CUDA allocation that contains each tensor. If a tensor spans multiple mappings, as can happen with PyTorch expandable segments or a virtual address reservation, registration fails and the worker continues without serving weights over P2P. Setting `MX_POOL_REG=0` does not help in this case. Serving these tensors requires a different allocation and registration scheme.
+
+The older `MX_VMM_ARENA_BYTES` and `MX_VMM_ARENA_CHUNK_BYTES` settings trigger a deprecation warning but otherwise have no effect.
 
 ## ModelStreamer and local-load tuning
 

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import importlib
+import re
 from importlib.metadata import PackageNotFoundError, version as package_version
 from types import ModuleType
 
@@ -42,6 +43,7 @@ def load_nixl_api() -> ModuleType | None:
         (f"nixl_cu{cuda.split('.', 1)[0]}", "nixl")
         if cuda else ("nixl", "nixl_cu13", "nixl_cu12")
     )
+    wheel_error = None
     for package in packages:
         module_name = f"{package}._api"
         try:
@@ -50,4 +52,18 @@ def load_nixl_api() -> ModuleType | None:
             if exc.name not in {package, module_name}:
                 raise
             continue
+        except ImportError as exc:
+            # Without a CUDA build of PyTorch, the meta package still picks a wheel
+            # from any imported cuda.bindings, even if that wheel is not installed.
+            cause = exc.__cause__
+            if (
+                cuda
+                or package != "nixl"
+                or not isinstance(cause, ModuleNotFoundError)
+                or not re.fullmatch(r"nixl_cu\d+", cause.name or "")
+            ):
+                raise
+            wheel_error = exc
+    if wheel_error is not None:
+        raise wheel_error
     return None

@@ -7,6 +7,8 @@ and receive_from_source manifest validation."""
 from __future__ import annotations
 
 import logging
+import sys
+from types import ModuleType
 from unittest.mock import MagicMock, call
 
 import pytest
@@ -249,6 +251,48 @@ class TestRawDescriptorMemType:
             mem_type=NIXL_ACCELERATOR_MEM_TYPE,
             backends=["UCX"],
         )
+
+    @pytest.mark.parametrize("missing", ["cuda", "cuda.bindings"])
+    def test_missing_cuda_bindings_fail_before_registration(self, monkeypatch, missing):
+        monkeypatch.delenv("MX_POOL_REG", raising=False)
+        monkeypatch.delenv("MX_VMM_ARENA", raising=False)
+        monkeypatch.delitem(sys.modules, "cuda.bindings", raising=False)
+        monkeypatch.setitem(sys.modules, missing, None)
+        tensor = MagicMock(wraps=torch.zeros(4, dtype=torch.float32))
+        tensor.is_cuda = True
+        mgr = self._make_manager()
+
+        with pytest.raises(RuntimeError, match="Install cuda-python.*MX_POOL_REG=0"):
+            mgr.register_tensors({"w": tensor})
+        mgr._agent.register_memory.assert_not_called()
+
+    def test_broken_cuda_bindings_are_not_reported_as_missing(self, monkeypatch):
+        monkeypatch.setenv("MX_POOL_REG", "1")
+
+        class BrokenBindings(ModuleType):
+            def __getattr__(self, name):
+                raise ModuleNotFoundError("No module named libfoo", name="libfoo")
+
+        monkeypatch.setitem(sys.modules, "cuda", ModuleType("cuda"))
+        monkeypatch.setitem(
+            sys.modules, "cuda.bindings", BrokenBindings("cuda.bindings")
+        )
+        tensor = MagicMock(wraps=torch.zeros(4, dtype=torch.float32))
+        tensor.is_cuda = True
+
+        with pytest.raises(ModuleNotFoundError) as exc_info:
+            self._make_manager().register_tensors({"w": tensor})
+        assert exc_info.value.name == "libfoo"
+
+    def test_per_tensor_registration_works_without_cuda_bindings(self, monkeypatch):
+        monkeypatch.setenv("MX_POOL_REG", "0")
+        monkeypatch.setitem(sys.modules, "cuda.bindings", None)
+        tensor = MagicMock(wraps=torch.zeros(4, dtype=torch.float32))
+        tensor.is_cuda = True
+        mgr = self._make_manager()
+
+        assert mgr.register_tensors({"w": tensor}) == b"metadata"
+        mgr._agent.register_memory.assert_called_once_with([tensor], backends=["UCX"])
 
     def test_pool_registration_keeps_allocations_when_tensors_fit(self, monkeypatch):
         monkeypatch.setenv("MX_POOL_REG", "1")
