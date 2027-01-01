@@ -320,6 +320,13 @@ def test_identities_differing_only_in_digest_get_different_source_ids():
     )
 
 
+def test_gpu_arch_comes_from_the_load_context_backend():
+    backend = SimpleNamespace(device_arch=lambda device_id: f"arch-{device_id}")
+    ctx = SimpleNamespace(accelerator_backend=backend, device_id=1)
+
+    assert artifact_lifecycle.gpu_arch(ctx) == "arch-1"
+
+
 def test_install_artifact_once_calls_completion_hook(monkeypatch, tmp_path):
     monkeypatch.setattr(
         artifact_lifecycle.tempfile, "gettempdir", lambda: str(tmp_path)

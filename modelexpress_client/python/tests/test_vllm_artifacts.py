@@ -9,8 +9,10 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 
 from modelexpress import p2p_pb2
+from modelexpress.accelerators import XpuAcceleratorBackend
 from modelexpress.engines.vllm import artifacts
 from modelexpress.metadata import artifact_lifecycle
 from modelexpress.metadata.artifact_transfer import ArtifactCacheRoot
@@ -75,7 +77,7 @@ def test_torch_compile_artifact_identity_uses_model_cache_criteria(monkeypatch):
     monkeypatch.setattr(artifacts, "_vllm_version", lambda: "0.17.1")
     monkeypatch.setattr(artifacts, "_triton_version", lambda: "3.4.0")
     monkeypatch.setattr(artifacts, "_triton_key", lambda: "triton-key")
-    monkeypatch.setattr(artifacts, "_gpu_arch", lambda device_id: f"sm90-{device_id}")
+    monkeypatch.setattr(artifacts, "_gpu_arch", lambda ctx: f"sm90-{ctx.device_id}")
     base_extra_parameters = {"weight_only": "not-artifact"}
     ctx = SimpleNamespace(
         device_id=2,
@@ -128,7 +130,7 @@ def test_artifact_identity_does_not_mask_builder_key_error(monkeypatch):
 def test_triton_artifact_identity_uses_runtime_cache_criteria(monkeypatch):
     monkeypatch.setattr(artifacts, "_triton_version", lambda: "3.4.0")
     monkeypatch.setattr(artifacts, "_triton_key", lambda: "triton-key")
-    monkeypatch.setattr(artifacts, "_gpu_arch", lambda device_id: "sm90")
+    monkeypatch.setattr(artifacts, "_gpu_arch", lambda ctx: "sm90")
     monkeypatch.setattr(artifacts.torch.version, "cuda", "12.8")
     ctx = SimpleNamespace(
         device_id=0,
@@ -161,7 +163,7 @@ def test_triton_artifact_identity_uses_runtime_cache_criteria(monkeypatch):
 
 
 def test_deep_gemm_artifact_identity_uses_deep_gemm_cache_criteria(monkeypatch):
-    monkeypatch.setattr(artifacts, "_gpu_arch", lambda device_id: "sm90")
+    monkeypatch.setattr(artifacts, "_gpu_arch", lambda ctx: "sm90")
     monkeypatch.setattr(artifacts, "_deep_gemm_jit_key", lambda: "deep-gemm-key")
     monkeypatch.setattr(artifacts.torch.version, "cuda", "12.8")
     ctx = SimpleNamespace(
@@ -201,7 +203,7 @@ def test_deep_gemm_artifact_identity_uses_deep_gemm_cache_criteria(monkeypatch):
 def test_triton_artifact_identity_omits_internal_key_when_unavailable(monkeypatch):
     monkeypatch.setattr(artifacts, "_triton_version", lambda: "3.4.0")
     monkeypatch.setattr(artifacts, "_triton_key", lambda: "")
-    monkeypatch.setattr(artifacts, "_gpu_arch", lambda device_id: "sm90")
+    monkeypatch.setattr(artifacts, "_gpu_arch", lambda ctx: "sm90")
     ctx = SimpleNamespace(
         device_id=0,
         identity=p2p_pb2.SourceIdentity(model_name="test/model"),
@@ -214,7 +216,7 @@ def test_triton_artifact_identity_omits_internal_key_when_unavailable(monkeypatc
 
 
 def test_deep_gemm_artifact_identity_omits_jit_key_when_unavailable(monkeypatch):
-    monkeypatch.setattr(artifacts, "_gpu_arch", lambda device_id: "sm90")
+    monkeypatch.setattr(artifacts, "_gpu_arch", lambda ctx: "sm90")
     monkeypatch.setattr(artifacts, "_deep_gemm_jit_key", lambda: "")
     ctx = SimpleNamespace(
         device_id=0,
@@ -230,7 +232,7 @@ def test_deep_gemm_artifact_identity_omits_jit_key_when_unavailable(monkeypatch)
 
 
 def test_tilelang_artifact_identity_uses_tilelang_cache_criteria(monkeypatch):
-    monkeypatch.setattr(artifacts, "_gpu_arch", lambda device_id: "sm100")
+    monkeypatch.setattr(artifacts, "_gpu_arch", lambda ctx: "sm100")
     monkeypatch.setattr(artifacts, "_tilelang_version", lambda: "0.1.11")
     monkeypatch.setattr(artifacts.torch.version, "cuda", "13.0")
     ctx = SimpleNamespace(
@@ -259,7 +261,7 @@ def test_tilelang_artifact_identity_uses_tilelang_cache_criteria(monkeypatch):
 
 def test_cute_dsl_artifact_identity_uses_compiler_criteria(monkeypatch):
     monkeypatch.setattr(artifacts, "_cutlass_dsl_version", lambda: "4.5.2")
-    monkeypatch.setattr(artifacts, "_gpu_arch", lambda device_id: "sm100")
+    monkeypatch.setattr(artifacts, "_gpu_arch", lambda ctx: "sm100")
     monkeypatch.setattr(artifacts.torch.version, "cuda", "13.0")
     ctx = SimpleNamespace(
         device_id=0,
@@ -281,7 +283,7 @@ def test_cute_dsl_artifact_identity_uses_compiler_criteria(monkeypatch):
 
 def test_flashinfer_artifact_identity_uses_runtime_criteria(monkeypatch):
     monkeypatch.setattr(artifacts, "_flashinfer_version", lambda: "0.6.12")
-    monkeypatch.setattr(artifacts, "_gpu_arch", lambda device_id: "sm100")
+    monkeypatch.setattr(artifacts, "_gpu_arch", lambda ctx: "sm100")
     monkeypatch.setattr(artifacts.torch.version, "cuda", "13.0")
     ctx = SimpleNamespace(
         device_id=0,
@@ -316,7 +318,7 @@ def test_vllm_artifact_transfers_use_distinct_cache_source_types(monkeypatch, tm
     monkeypatch.setenv("MX_ARTIFACT_BUNDLE_ROOT", str(tmp_path / "bundles"))
     monkeypatch.setattr(artifacts, "_vllm_version", lambda: "0.17.1")
     monkeypatch.setattr(artifacts, "_triton_key", lambda: "triton-key")
-    monkeypatch.setattr(artifacts, "_gpu_arch", lambda device_id: f"sm90-{device_id}")
+    monkeypatch.setattr(artifacts, "_gpu_arch", lambda ctx: f"sm90-{ctx.device_id}")
     ctx = SimpleNamespace(
         worker_rank=1,
         worker_id="worker-a",
@@ -1141,7 +1143,7 @@ def _kernel_cache_identity(monkeypatch, source_type, digest):
         ("_flashinfer_version", "0.4.0"),
     ):
         monkeypatch.setattr(artifacts, name, lambda value=value: value)
-    monkeypatch.setattr(artifacts, "_gpu_arch", lambda device_id: "sm90")
+    monkeypatch.setattr(artifacts, "_gpu_arch", lambda ctx: "sm90")
     monkeypatch.setattr(artifacts.torch.version, "cuda", "12.8")
     if digest is None:
         monkeypatch.delenv("MX_ARTIFACT_COMPILE_CONFIG_DIGEST", raising=False)
@@ -1180,3 +1182,35 @@ def test_kernel_cache_identity_without_digest_keeps_existing_source_id(monkeypat
 
     assert identity.compile_config_digest == ""
     assert compute_mx_source_id(identity) == compute_mx_source_id(without_field)
+
+
+@pytest.mark.parametrize(
+    "source_type",
+    [p2p_pb2.MX_SOURCE_TYPE_TORCH_COMPILE_CACHE, p2p_pb2.MX_SOURCE_TYPE_TRITON_CACHE],
+)
+def test_vllm_artifacts_from_different_xpu_products_get_different_source_ids(
+    monkeypatch, source_type
+):
+    names = ["Intel(R) Arc(TM) Pro B60 Graphics", "Intel(R) Arc(TM) Pro B70 Graphics"]
+    monkeypatch.setattr(
+        torch, "xpu", SimpleNamespace(get_device_name=names.__getitem__), raising=False
+    )
+
+    source_ids = {
+        compute_mx_source_id(
+            artifacts._artifact_identity(
+                SimpleNamespace(
+                    device_id=device_id,
+                    accelerator_backend=XpuAcceleratorBackend(),
+                    identity=p2p_pb2.SourceIdentity(
+                        model_name="test/model",
+                        backend_framework=p2p_pb2.BACKEND_FRAMEWORK_VLLM,
+                    ),
+                ),
+                source_type,
+            )
+        )
+        for device_id in range(len(names))
+    }
+
+    assert len(source_ids) == len(names)

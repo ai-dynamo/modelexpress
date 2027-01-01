@@ -51,6 +51,10 @@ class AcceleratorBackend(Protocol):
         """Return a torch device object for ``device_id``."""
         ...
 
+    def device_arch(self, device_id: int) -> str:
+        """Return the label that partitions JIT cache artifacts by device."""
+        ...
+
     def is_accel_tensor(self, tensor: torch.Tensor) -> bool:
         """Return whether ``tensor`` lives on this backend's accelerator memory."""
         ...

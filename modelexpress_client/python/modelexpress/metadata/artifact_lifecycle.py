@@ -25,8 +25,6 @@ from pathlib import Path
 from stat import S_ISREG
 from typing import Callable, Iterator, TextIO
 
-import torch
-
 from .. import envs
 from .. import p2p_pb2
 from ..load_strategy.base import _init_nixl_manager, _metadata_publication_configured
@@ -1020,8 +1018,5 @@ def flashinfer_version() -> str:
         return ""
 
 
-def gpu_arch(device_id: int) -> str:
-    if not torch.cuda.is_available():
-        return ""
-    major, minor = torch.cuda.get_device_capability(device_id)
-    return f"sm{major}{minor}"
+def gpu_arch(ctx: LoadContext) -> str:
+    return ctx.accelerator_backend.device_arch(ctx.device_id)

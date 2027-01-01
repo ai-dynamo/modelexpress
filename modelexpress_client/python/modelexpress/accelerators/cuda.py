@@ -47,6 +47,10 @@ class CudaAcceleratorBackend:
     def torch_device(self, device_id: int) -> torch.device:
         return torch.device(self.torch_device_type, device_id)
 
+    def device_arch(self, device_id: int) -> str:
+        major, minor = torch.cuda.get_device_capability(device_id)
+        return f"sm{major}{minor}"
+
     def is_accel_tensor(self, tensor: torch.Tensor) -> bool:
         return bool(tensor.is_cuda)
 

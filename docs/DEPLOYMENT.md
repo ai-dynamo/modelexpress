@@ -1342,6 +1342,8 @@ vLLM publishes torch compile (`VLLM_CACHE_ROOT/torch_compile_cache`), Triton (`T
 
 SGLang's NIXL loader publishes torch compile (`TORCHINDUCTOR_CACHE_DIR`, or PyTorch Inductor's runtime `cache_dir()`), Triton (`TRITON_CACHE_DIR`, or `~/.triton/cache`), TVM-FFI (`TVM_FFI_CACHE_DIR`, or `~/.cache/tvm-ffi`), DeepGEMM (`SGLANG_DG_CACHE_DIR`, or `~/.cache/deep_gemm`), TileLang (`TILELANG_CACHE_DIR`, or `~/.tilelang/cache`), CuTe DSL (`CUTE_DSL_CACHE_DIR`, or `$TMPDIR/<user>/cutlass_python_cache`), and FlashInfer (`FLASHINFER_WORKSPACE_BASE/.cache/flashinfer`, or `~/.cache/flashinfer`) caches. The FlashInfer artifact also includes SGLang's persistent autotune directory from `SGLANG_CACHE_DIR/flashinfer/autotune`, or `~/.cache/sglang/flashinfer/autotune` when unset. SGLang runs that autotuner only for eligible FlashInfer MoE or FP4 backends; DeepGEMM + DeepEP does not produce an autotune cache. SGLang's Mooncake TransferEngine selection for model weights is independent of `MX_ARTIFACT_BACKEND`; its TransferEngine model-loading mode remains weight-only, while the NIXL loader can use either artifact backend.
 
+Use separate cache directories for workers with different XPU products or CUDA compute capabilities. ModelExpress tracks artifact installations separately for each GPU architecture, but workers sharing a directory can overwrite each other's files without invalidating the corresponding install markers. Use the environment variables above to configure separate paths.
+
 Artifacts are sealed as tar archives holding regular files and directories
 only. Symlinks in a cache directory are left out of the archive rather than
 followed or copied verbatim, because engines treat them as derived state and
